@@ -590,9 +590,9 @@
     var accumulated = '';
 
     // Fast transformer pacing:
-    // 25ms per tick = 1.75× the original 14ms pacing. The old speed flashed
-    // by so fast the streaming was invisible; at this pace any length answer
-    // streams smoothly in ~1.8 to 3.2 seconds and the arrival is readable.
+    // 38ms per tick (25ms × 1.5 on user request). A typical answer now
+    // streams over ~2.7 to 4.8 seconds — the arrival reads naturally
+    // instead of flashing by.
     var totalTokens = tokens.length;
     var targetTicks = Math.min(80, Math.max(25, Math.round(totalTokens / 4)));
     var tokensPerTick = Math.max(2, Math.ceil(totalTokens / targetTicks));
@@ -657,7 +657,7 @@
       if (tokenIndex >= tokens.length) {
         finish();
       }
-    }, 25);
+    }, 38);
   }
 
   // ─── Welcome Card with 4 Interactive Starter Chips ─────────────────────
