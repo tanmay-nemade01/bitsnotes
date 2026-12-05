@@ -47,9 +47,10 @@ test.describe('support page', () => {
     await expect(page.getByRole('link', { name: /support/i }).first()).toBeVisible();
   });
 
-  // Tamper-evidence: the receiver VPA + bank-verified name are rendered in
-  // multiple places so a swapped QR is visible to donors and to monitors.
-  test('donation receiver is tamper-evident', async ({ page }) => {
+  // The UPI receiver still lives in the data attributes, pay deeplink and QR,
+  // but personal details (payee name, VPA text) are no longer printed in the
+  // payment box. They are surfaced only through the separate Creator card.
+  test('donation receiver works without exposing details in the UPI box', async ({ page }) => {
     const EXPECTED_UPI_ID = 'tanmaynemade-3@okicici';
     const EXPECTED_PAYEE = 'Tanmay Nemade';
     await page.goto('/support');
@@ -59,10 +60,15 @@ test.describe('support page', () => {
     await expect(widget).toHaveAttribute('data-upi-id', EXPECTED_UPI_ID);
     await expect(widget).toHaveAttribute('data-payee-name', EXPECTED_PAYEE);
 
-    // Visible to donors (not hidden behind copy-only).
-    await expect(widget.locator('[data-upi-id-text]')).toContainText(EXPECTED_UPI_ID);
-    await expect(widget.locator('[data-payee-name-text]').first()).toContainText(EXPECTED_PAYEE);
-    await expect(widget.locator('[data-verify-payee-notice]')).toContainText(EXPECTED_PAYEE);
+    // No visible VPA or payee name inside the UPI box.
+    await expect(widget.locator('[data-upi-id-text]')).toHaveCount(0);
+    await expect(widget.locator('[data-payee-name-text]')).toHaveCount(0);
+    await expect(widget).not.toContainText(EXPECTED_UPI_ID);
+    await expect(widget).not.toContainText(EXPECTED_PAYEE);
+
+    // Creator is identified in a separate card.
+    await expect(page.getByText('Tanmay Nemade')).toBeVisible();
+    await expect(page.getByText('Creator', { exact: true })).toBeVisible();
 
     // Pay deeplink + QR both encode the same receiver.
     const href = await widget.locator('#upi-pay-btn').getAttribute('href');

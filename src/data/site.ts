@@ -54,8 +54,8 @@ export const site: SiteConfig = {
       url: 'https://buymeacoffee.com/bitsnotes',
     },
     // The live QR is generated in the browser from this config.
-    // The UPI ID IS rendered visibly on the page (and in data attributes)
-    // on purpose: transparency lets donors + monitors spot a swapped VPA.
+    // The VPA/payee name are no longer printed in the support UI; they stay in
+    // data attributes so the payment mechanism keeps working unchanged.
     // payeeName must stay equal to EXPECTED_PAYEE_NAME (bank-verified name).
     upi: {
       enabled: true,
