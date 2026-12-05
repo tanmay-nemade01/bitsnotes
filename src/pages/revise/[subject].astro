@@ -1,0 +1,344 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import '../../styles/revision.css';
+import {
+  getSubjectByNameOrSlug,
+  getSubjectRevision,
+  listLectures,
+} from '../../utils/notesLoader';
+import { slugify } from '../../utils/lectureDisplay';
+import { estimateRevisionMinutes, renderRevisionText, renderRevisionFormula } from '../../utils/revision';
+import { getEnv, getUser } from '../../lib/apiHelpers';
+import {
+  getHiddenSubjectNames,
+  SubjectVisibilityUnavailableError,
+} from '../../lib/subjectVisibility';
+import {
+  getHiddenLectureKeys,
+  filterVisibleLectures,
+  LectureVisibilityUnavailableError,
+} from '../../lib/lectureVisibility';
+
+export const prerender = false;
+
+const { subject } = Astro.params;
+if (!subject) return Astro.redirect('/');
+
+const decodedSubject = decodeURIComponent(subject);
+const matchedSubject = await getSubjectByNameOrSlug(decodedSubject);
+if (!matchedSubject) return Astro.redirect('/');
+
+const env = await getEnv(Astro).catch(() => null);
+const viewer = getUser(Astro);
+const isAdmin = Boolean((Astro.locals as any).isAdmin);
+
+let hiddenSubjects: Set<string>;
+try {
+  hiddenSubjects = await getHiddenSubjectNames(env?.DB);
+} catch (err) {
+  if (err instanceof SubjectVisibilityUnavailableError) {
+    if (isAdmin) hiddenSubjects = new Set();
+    else return new Response('Temporarily unavailable', { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  } else {
+    throw err;
+  }
+}
+
+const subjectName = matchedSubject.name;
+if (hiddenSubjects.has(subjectName) && !isAdmin) {
+  return Astro.redirect('/');
+}
+
+let hiddenLectures: Set<string>;
+try {
+  hiddenLectures = await getHiddenLectureKeys(env?.DB);
+} catch (err) {
+  if (err instanceof LectureVisibilityUnavailableError) {
+    if (isAdmin) hiddenLectures = new Set();
+    else return new Response('Temporarily unavailable', { status: 503, headers: { 'Cache-Control': 'no-store' } });
+  } else {
+    throw err;
+  }
+}
+
+const canonicalSubjectSlug = slugify(subjectName);
+const allLectures = await listLectures(subjectName);
+const lectures = filterVisibleLectures(allLectures, subjectName, hiddenLectures, isAdmin);
+const bundle = await getSubjectRevision(subjectName);
+
+const lectureByFolder = new Map(lectures.map((lec) => [lec.folderName, lec]));
+const lectureOrder = new Map(lectures.map((lec, index) => [lec.folderName, index]));
+
+const sheets = Object.entries(bundle.sheets)
+  .filter(([folderName]) => lectureByFolder.has(folderName))
+  .sort((a, b) => (lectureOrder.get(a[0]) ?? 999) - (lectureOrder.get(b[0]) ?? 999))
+  .map(([folderName, sheet]) => ({
+    folderName,
+    sheet,
+    lecture: lectureByFolder.get(folderName)!,
+    minutes: estimateRevisionMinutes(sheet),
+  }));
+
+const totalMinutes = sheets.reduce((total, entry) => total + entry.minutes, 0);
+const isAccessExpired = Boolean(viewer && !isAdmin && viewer.accessExpiresAt && Date.now() > viewer.accessExpiresAt);
+const gated = (!viewer || isAccessExpired) && !isAdmin;
+const visibleSheets = gated ? sheets.slice(0, 2) : sheets;
+const hiddenSheetCount = sheets.length - visibleSheets.length;
+const totalCheckable = visibleSheets.reduce((total, entry) => total + entry.sheet.items.length, 0);
+
+const signInUrl = `/auth/signin?redirect=${encodeURIComponent(Astro.url.pathname)}`;
+const subjectUrl = `/subject/${encodeURIComponent(canonicalSubjectSlug)}`;
+const pageTitle = `Revise ${subjectName}${sheets.length ? ` in about ${totalMinutes} minutes` : ''} | BitsNotes`;
+const pageDescription = `Exam-hall revision sheets for ${subjectName}: definitions, formulas, comparisons and traps from ${sheets.length || 'all'} lectures, condensed into a ${totalMinutes || 60}-minute read.`;
+const robots = sheets.length > 0 ? 'index, follow' : 'noindex, follow';
+
+const learningResourceSchema = {
+  '@context': 'https://schema.org',
+  '@type': 'LearningResource',
+  name: `${subjectName} — Exam Revision`,
+  description: pageDescription,
+  learningResourceType: 'Revision sheet',
+  educationalLevel: 'higher education',
+  inLanguage: 'en',
+  isAccessibleForFree: !gated,
+  author: { '@type': 'Organization', name: 'BitsNotes' },
+  publisher: { '@type': 'Organization', name: 'BitsNotes' },
+};
+---
+
+<BaseLayout title={pageTitle} description={pageDescription} robots={robots}>
+  <script type="application/ld+json" set:html={JSON.stringify(learningResourceSchema)} />
+
+  <div class="max-w-4xl mx-auto w-full px-4 sm:px-6 lg:px-8">
+    <div class="rev-cram" data-rev-subject={subjectName}>
+      <header class="rev-cram-head">
+        <a
+          href={subjectUrl}
+          class="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--text-muted)] hover:text-[var(--accent)] no-underline mb-3"
+        >
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
+          </svg>
+          {subjectName}
+        </a>
+        <span class="rev-eyebrow">Exam revision</span>
+        <h1 class="rev-cram-title">Revise {subjectName}</h1>
+        <p class="rev-cram-sub">
+          {sheets.length > 0
+            ? `${sheets.length} lecture ${sheets.length === 1 ? 'sheet' : 'sheets'} · about ${totalMinutes} minutes of reading · ${gated ? 'preview' : 'all cards unlocked'}`
+            : 'Revision sheets for this subject are still being prepared.'}
+        </p>
+      </header>
+
+      {sheets.length === 0 ? (
+        <div class="rev-empty">
+          <p class="font-semibold text-[var(--text)] mb-1">No revision sheets yet</p>
+          <p class="text-sm">The full lecture notes are available while the revision line is being generated.</p>
+          <a href={subjectUrl} class="rev-action mt-4">Browse {subjectName} lectures →</a>
+        </div>
+      ) : (
+        <>
+          <div class="rev-cram-sticky">
+            <div class="rev-progress">
+              <div class="rev-progress-track">
+                <div class="rev-progress-fill" id="rev-progress-fill"></div>
+              </div>
+              <div class="rev-progress-label">
+                <span id="rev-progress-text">0 of {totalCheckable} cards revised</span>
+                <span>{gated ? 'Preview' : 'Tap a card to mark it done'}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              id="rev-print-btn"
+              class="rev-action min-h-10 px-3"
+              title="Print or save as PDF"
+            >
+              Print
+            </button>
+          </div>
+
+          <nav class="rev-cram-jump" aria-label="Jump to lecture">
+            {visibleSheets.map((entry, index) => (
+              <a href={`#lecture-${index + 1}`}>
+                {entry.lecture.lectureNumber != null
+                  ? `L${entry.lecture.lectureNumber.toString().padStart(2, '0')} · ${entry.lecture.topicTitle || 'Revision'}`
+                  : entry.lecture.topicTitle || entry.lecture.displayTitle}
+              </a>
+            ))}
+          </nav>
+
+          {visibleSheets.map((entry, sheetIndex) => (
+            <section class="rev-cram-section" id={`lecture-${sheetIndex + 1}`}>
+              <div class="rev-cram-section-head">
+                <h2>{entry.lecture.displayTitle || entry.lecture.name}</h2>
+                <span>{entry.minutes} min</span>
+              </div>
+
+              {entry.sheet.tldr.length > 0 && (
+                <section class="rev-tldr" aria-label="If you remember nothing else">
+                  <span class="rev-tldr-label">If you remember nothing else</span>
+                  <ul>
+                    {entry.sheet.tldr.map((line) => (
+                      <li><Fragment set:html={renderRevisionText(line)} /></li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
+              {entry.sheet.items.map((item, itemIndex) => (
+                <article class="rev-card" id={`rev-${sheetIndex + 1}-${itemIndex + 1}`}>
+                  <header class="rev-card-head">
+                    <div class="rev-cram-check">
+                      <input
+                        type="checkbox"
+                        id={`rev-check-${sheetIndex + 1}-${itemIndex + 1}`}
+                        data-rev-key={`${entry.folderName}::${itemIndex}`}
+                      />
+                      <label
+                        for={`rev-check-${sheetIndex + 1}-${itemIndex + 1}`}
+                        class="rev-topic"
+                      >
+                        <Fragment set:html={renderRevisionText(item.topic)} />
+                      </label>
+                    </div>
+                    <span class={`rev-tier ${item.tier === 1 ? 'rev-tier-1' : 'rev-tier-2'}`}>
+                      {item.tier === 1 ? 'Must know' : 'If time'}
+                    </span>
+                  </header>
+                  <div class="rev-card-body">
+                    <ul class="rev-facts">
+                      {item.facts.map((fact) => (
+                        <li><Fragment set:html={renderRevisionText(fact)} /></li>
+                      ))}
+                    </ul>
+
+                    {item.formulas && item.formulas.length > 0 && (
+                      <div class="rev-formulas">
+                        {item.formulas.map((formula) => (
+                          <div class="rev-formula"><Fragment set:html={renderRevisionFormula(formula)} /></div>
+                        ))}
+                      </div>
+                    )}
+
+                    {item.table && (
+                      <div class="rev-table-wrap">
+                        <table class="rev-table">
+                          <thead>
+                            <tr>
+                              {item.table.columns.map((column) => (
+                                <th scope="col"><Fragment set:html={renderRevisionText(column)} /></th>
+                              ))}
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {item.table.rows.map((row) => (
+                              <tr>
+                                {row.map((cell, cellIndex) => (
+                                  <td data-label={item.table!.columns[cellIndex] || ''}>
+                                    <Fragment set:html={renderRevisionText(cell)} />
+                                  </td>
+                                ))}
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+
+                    {item.pitfall && (
+                      <div class="rev-callout rev-pitfall">
+                        <span class="rev-callout-label">Trap</span>
+                        <span><Fragment set:html={renderRevisionText(item.pitfall)} /></span>
+                      </div>
+                    )}
+
+                    {item.trigger && (
+                      <div class="rev-callout rev-trigger">
+                        <span class="rev-callout-label">If asked</span>
+                        <span><Fragment set:html={renderRevisionText(item.trigger)} /></span>
+                      </div>
+                    )}
+
+                    {item.check && (
+                      <details class="rev-check">
+                        <summary><Fragment set:html={renderRevisionText(item.check.q)} /></summary>
+                        <div class="rev-check-answer">
+                          <Fragment set:html={renderRevisionText(item.check.a)} />
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                </article>
+              ))}
+            </section>
+          ))}
+
+          {hiddenSheetCount > 0 && (
+            <div class="rev-gate">
+              <h3>{hiddenSheetCount} more lecture {hiddenSheetCount === 1 ? 'sheet' : 'sheets'}</h3>
+              <p>
+                Sign in with Google (free) to unlock the rest of this cram sheet, every lecture,
+                and the AI study tutor.
+              </p>
+              <a href={signInUrl} class="rev-gate-btn">Unlock the full cram sheet</a>
+            </div>
+          )}
+
+          <p class="rev-cram-footnote">
+            Revision sheets are condensed from the full lecture notes. They are a memory aid,
+            not a replacement for the lecture. Progress is saved on this device.
+          </p>
+        </>
+      )}
+    </div>
+  </div>
+
+  <script is:inline data-astro-rerun>
+    (function () {
+      var root = document.querySelector('.rev-cram');
+      if (!root) return;
+
+      var subject = root.getAttribute('data-rev-subject') || 'subject';
+      var storeKey = 'bitsnotes-revise:' + subject;
+      var boxes = Array.prototype.slice.call(root.querySelectorAll('[data-rev-key]'));
+      var fill = document.getElementById('rev-progress-fill');
+      var text = document.getElementById('rev-progress-text');
+      var saved = {};
+
+      try {
+        saved = JSON.parse(localStorage.getItem(storeKey) || '{}') || {};
+      } catch (e) {
+        saved = {};
+      }
+
+      function updateProgress() {
+        var done = boxes.filter(function (box) { return box.checked; }).length;
+        var pct = boxes.length ? Math.round((done / boxes.length) * 100) : 0;
+        if (fill) fill.style.width = pct + '%';
+        if (text) text.textContent = done + ' of ' + boxes.length + ' cards revised';
+      }
+
+      boxes.forEach(function (box) {
+        var key = box.getAttribute('data-rev-key') || '';
+        if (saved[key]) box.checked = true;
+        box.addEventListener('change', function () {
+          saved[key] = box.checked;
+          try {
+            localStorage.setItem(storeKey, JSON.stringify(saved));
+          } catch (e) {}
+          updateProgress();
+        });
+      });
+
+      updateProgress();
+
+      var printBtn = document.getElementById('rev-print-btn');
+      if (printBtn) {
+        printBtn.addEventListener('click', function () {
+          window.print();
+        });
+      }
+    })();
+  </script>
+</BaseLayout>

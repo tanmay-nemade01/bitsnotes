@@ -244,7 +244,7 @@ function extractCanonicalSlug(htmlContent) {
   return null;
 }
 
-function normalizeCatalogEntry({ folderName, fileName, name, metadata, htmlContent }) {
+function normalizeCatalogEntry({ folderName, fileName, name, metadata, htmlContent, hasRevision }) {
   const resourceKind = detectResourceKind(folderName, metadata);
   const scope = (metadata && metadata.scope) || (resourceKind === 'lecture' ? 'lecture' : 'subject');
   const folderNums = parseFolderLectureNumbers(folderName);
@@ -290,6 +290,7 @@ function normalizeCatalogEntry({ folderName, fileName, name, metadata, htmlConte
     topics: metadata && metadata.topics,
     metadataSource,
     authoredQuizCount,
+    hasRevision: Boolean(hasRevision) || Boolean(metadata && metadata.revision),
   };
 }
 
@@ -399,6 +400,7 @@ for (const subjectName of subjectFolders) {
     .map(dirent => dirent.name);
 
   const lecturesList = [];
+  const revisionSheets = {};
 
   for (const lectureFolder of lectureFolders) {
     const lecturePath = path.join(subjectPath, lectureFolder);
@@ -418,7 +420,11 @@ for (const subjectName of subjectFolders) {
 
     // Find companion JSON or extract embedded metadata
     let metadata = null;
-    const jsonFile = files.find(f => f.endsWith('.json') && !f.endsWith('_enhancement_audit.json'));
+    const jsonFile = files.find(
+      f => f.endsWith('.json')
+        && !f.endsWith('_enhancement_audit.json')
+        && !f.endsWith('_revision.json')
+    );
     if (jsonFile) {
       try {
         metadata = JSON.parse(fs.readFileSync(path.join(lecturePath, jsonFile), 'utf-8'));
@@ -444,7 +450,8 @@ for (const subjectName of subjectFolders) {
       folderName: lectureFolder,
       fileName: fileName,
       name: displayName,
-      metadata: metadata
+      metadata: metadata,
+      hasRevision: files.some(f => f.endsWith('_revision.json')),
     });
 
     // Auto-fix canonical URL & og:url in HTML content if missing or mismatched
@@ -500,6 +507,34 @@ for (const subjectName of subjectFolders) {
         });
       } else {
         skippedCount++;
+      }
+    }
+
+    // Revision sheet companion — the exam-hall line of content.
+    const revisionFile = files.find(f => f.endsWith('_revision.json'));
+    if (revisionFile) {
+      const revisionPath = path.join(lecturePath, revisionFile);
+      try {
+        const revisionSheet = JSON.parse(fs.readFileSync(revisionPath, 'utf-8'));
+        if (revisionSheet && Array.isArray(revisionSheet.items) && revisionSheet.items.length > 0) {
+          revisionSheets[lectureFolder] = revisionSheet;
+          const revisionHash = getFileMd5(revisionPath);
+          const remoteRevisionKey = `revision/${subjectName}/${lectureFolder}.json`;
+          if (FORCE_UPLOAD || getCachedHash(remoteRevisionKey) !== revisionHash) {
+            uploadQueue.push({
+              localPath: revisionPath,
+              remoteKey: remoteRevisionKey,
+              contentType: 'application/json',
+              hash: revisionHash
+            });
+          } else {
+            skippedCount++;
+          }
+        } else {
+          console.warn(`${YELLOW}Warning: ${revisionFile} has no revision items in ${subjectName}/${lectureFolder}${RESET}`);
+        }
+      } catch (err) {
+        console.error(`${RED}Error parsing ${revisionFile} in ${subjectName}/${lectureFolder}: ${err.message}${RESET}`);
       }
     }
 
@@ -592,6 +627,25 @@ for (const subjectName of subjectFolders) {
       topicTitle: catalogEntry.topicTitle || '',
       text: cleanText,
       snippet: snippet.slice(0, 300)
+    });
+  }
+
+  // Build one small bundle per subject so the cram page makes a single fetch.
+  if (Object.keys(revisionSheets).length > 0) {
+    const bundle = {
+      version: 1,
+      subject: subjectName,
+      generatedAt: new Date().toISOString(),
+      sheets: revisionSheets,
+    };
+    const bundleDir = path.join(STAGING_DIR, 'revision', subjectName);
+    fs.mkdirSync(bundleDir, { recursive: true });
+    const bundlePath = path.join(bundleDir, 'all.json');
+    fs.writeFileSync(bundlePath, JSON.stringify(bundle, null, 2), 'utf-8');
+    uploadQueue.push({
+      localPath: bundlePath,
+      remoteKey: `revision/${subjectName}/all.json`,
+      contentType: 'application/json',
     });
   }
 
