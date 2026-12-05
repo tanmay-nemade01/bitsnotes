@@ -145,6 +145,15 @@ export const GET: APIRoute = async (context) => {
     });
 
     const lectures = await listLectures(subject.name);
+
+    if (lectures.some((lecture) => lecture.hasRevision)) {
+      pages.push({
+        path: `/revise/${subjectParam}`,
+        changefreq: 'weekly',
+        priority: '0.7',
+      });
+    }
+
     for (const lecture of lectures) {
       if (
         !isAdmin &&

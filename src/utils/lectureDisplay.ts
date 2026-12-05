@@ -50,6 +50,8 @@ export interface CatalogEntry {
   metadataSource: MetadataSource;
   /** Authored quiz question count (0 unless metadata is authored). */
   authoredQuizCount: number;
+  /** Whether a revision sheet exists for this resource. */
+  hasRevision?: boolean;
 }
 
 export function extractCanonicalSlug(htmlContent?: string | null): string | null {
@@ -89,6 +91,7 @@ export interface RawCatalogEntry {
   name: string;
   metadata?: DocumentMetadata | null;
   htmlContent?: string | null;
+  hasRevision?: boolean;
 }
 
 // ─── Resource-kind detection ────────────────────────────────────────────────
@@ -300,5 +303,6 @@ export function normalizeCatalogEntry(entry: RawCatalogEntry): CatalogEntry {
     topics: metadata?.topics,
     metadataSource,
     authoredQuizCount,
+    hasRevision: Boolean(entry.hasRevision) || Boolean((metadata as any)?.revision),
   };
 }

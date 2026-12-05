@@ -3,6 +3,7 @@ import { getFallbackMetadata } from './metadata';
 import type { DocumentMetadata, ResourceKind, AvailableMode, ResourceScope, MetadataSource } from './metadata';
 import { normalizeCatalogEntry, type RawCatalogEntry, slugify } from './lectureDisplay';
 import { renderMathInHtml, containsMath } from './mathRender';
+import { parseRevisionSheet, type RevisionSheet, type SubjectRevisionBundle } from './revision';
 import { getSubjectInfo, type SubjectInfo } from '../data/subjects';
 
 function getEdgeCache(): Cache | undefined {
@@ -55,6 +56,8 @@ export interface CatalogLecture {
   topics?: string[];
   metadataSource: MetadataSource;
   authoredQuizCount: number;
+  /** Whether a revision sheet exists for this resource. */
+  hasRevision?: boolean;
 }
 
 interface LectureEntry {
@@ -114,6 +117,10 @@ const jsonFiles = import.meta.env.DEV
   ? (import.meta.glob('/src/content/notes/**/*.json', { import: 'default' }) as Record<string, any>)
   : {};
 
+const revisionFiles = import.meta.env.DEV
+  ? (import.meta.glob('/src/content/notes/**/*_revision.json', { import: 'default' }) as Record<string, any>)
+  : {};
+
 async function resolveGlobEntry<T = string>(entry: any): Promise<T | null> {
   if (!entry) return null;
   if (typeof entry === 'function') {
@@ -147,6 +154,13 @@ function findLectureEntry(subject: SubjectEntry, lectureFolderName: string) {
   );
 }
 
+/** Dev-only: does a `<folder>/*_revision.json` companion exist on disk? */
+function hasLocalRevision(subjectName: string, folderName: string): boolean {
+  const prefix = `/src/content/notes/${subjectName}/${folderName}/`.toLowerCase();
+  return Object.keys(revisionFiles).some(
+    (key) => key.toLowerCase().startsWith(prefix) && key.toLowerCase().endsWith('_revision.json')
+  );
+}
 
 
 // ─── Shared Helpers ──────────────────────────────────────────────────────────
@@ -323,6 +337,7 @@ async function buildLocalManifest(): Promise<NotesManifest> {
           name: lec.name,
           metadata: lec.metadata as DocumentMetadata | null,
           htmlContent: lec.htmlContent,
+          hasRevision: Boolean(lec.metadata?.revision) || hasLocalRevision(subjectName, lec.folderName),
         };
         // Keep the normalized catalog fields AND the raw metadata so that
         // getLectureContent() can return the original metadata (scope,
@@ -432,6 +447,7 @@ export async function listLectures(subjectName: string): Promise<CatalogLecture[
     topics: l.topics,
     metadataSource: l.metadataSource,
     authoredQuizCount: l.authoredQuizCount,
+    hasRevision: l.hasRevision,
   }));
 }
 
@@ -467,6 +483,7 @@ export async function listCatalog(): Promise<CatalogSubject[]> {
       topics: l.topics,
       metadataSource: l.metadataSource,
       authoredQuizCount: l.authoredQuizCount,
+      hasRevision: l.hasRevision,
     })),
   }));
 }
@@ -654,10 +671,240 @@ export async function getLectureContent(subjectName: string, lectureFolderName: 
   };
 }
 
+// ─── Revision Sheets ─────────────────────────────────────────────────────────
+
+function parseSubjectRevisionBundle(raw: any, subjectName: string): SubjectRevisionBundle {
+  const sheets: Record<string, RevisionSheet> = {};
+  const rawSheets = raw && typeof raw === 'object' && raw.sheets && typeof raw.sheets === 'object'
+    ? raw.sheets
+    : {};
+
+  for (const [folderName, value] of Object.entries(rawSheets)) {
+    const sheet = parseRevisionSheet(value);
+    if (sheet) sheets[folderName] = sheet;
+  }
+
+  return {
+    version: typeof raw?.version === 'number' ? raw.version : 1,
+    subject: typeof raw?.subject === 'string' && raw.subject ? raw.subject : subjectName,
+    generatedAt: typeof raw?.generatedAt === 'string' ? raw.generatedAt : undefined,
+    sheets,
+  };
+}
+
+/**
+ * Load the revision sheet for one lecture.
+ *
+ * Resolution order:
+ *   1. `<notes folder>/*_revision.json` companion (dev) / `revision/{subject}/{folder}.json` (R2)
+ *   2. `revision` object embedded in the lecture metadata
+ */
+export async function getLectureRevision(
+  subjectName: string,
+  lectureFolderName: string
+): Promise<RevisionSheet | null> {
+  const manifest = await getManifest();
+  const manifestSubject = manifest.subjects.find(
+    (s) => s.name === subjectName || slugify(s.name) === slugify(subjectName)
+  );
+  const manifestLecture = manifestSubject ? findLectureEntry(manifestSubject, lectureFolderName) : undefined;
+  const embeddedRevision = (manifestLecture as any)?.metadata?.revision;
+
+  // The uploaded manifest records whether a sheet exists. Skip the R2 miss
+  // entirely for the ~48 lectures per subject that have no revision yet.
+  if ((manifestLecture as any)?.hasRevision === false && !embeddedRevision) {
+    return null;
+  }
+
+  if (import.meta.env.DEV) {
+    const prefix = `/src/content/notes/${subjectName}/${lectureFolderName}/`.toLowerCase();
+    const key = Object.keys(revisionFiles).find(
+      (item) => item.toLowerCase().startsWith(prefix) && item.toLowerCase().endsWith('_revision.json')
+    );
+    if (key) {
+      try {
+        const sheet = parseRevisionSheet(await resolveGlobEntry(revisionFiles[key]));
+        if (sheet) return sheet;
+      } catch { /* fall through to embedded metadata */ }
+    }
+  } else {
+    const bucket = (env as any).NOTES_BUCKET;
+    const cache = getEdgeCache();
+    const cacheKey = new Request(
+      `https://bitsnotes.com/__cache/revision-v1/${encodeURIComponent(manifest.version)}/${encodeURIComponent(subjectName)}/${encodeURIComponent(lectureFolderName)}`
+    );
+
+    if (cache) {
+      try {
+        const hit = await cache.match(cacheKey);
+        if (hit) {
+          const payload = (await hit.json()) as { sheet?: unknown };
+          const sheet = parseRevisionSheet(payload?.sheet);
+          if (sheet) return sheet;
+        }
+      } catch { /* best effort */ }
+    }
+
+    if (bucket) {
+      const key = `revision/${subjectName}/${lectureFolderName}.json`;
+      try {
+        let obj = await bucket.get(key);
+        if (!obj) {
+          // R2 keys are case-sensitive, same fallback as lecture HTML.
+          const listRes = await bucket.list({ prefix: `revision/${subjectName}/` });
+          const lowerKey = key.toLowerCase();
+          const match = (listRes?.objects || []).find(
+            (item: { key: string }) => item.key.toLowerCase() === lowerKey
+          );
+          if (match) obj = await bucket.get(match.key);
+        }
+        if (obj) {
+          const sheet = parseRevisionSheet(await obj.json());
+          if (sheet) {
+            if (cache) {
+              try {
+                cache.put(cacheKey, new Response(JSON.stringify({ sheet }), {
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Cache-Control': 'public, max-age=86400',
+                    'ETag': `"${manifest.version}"`,
+                  },
+                })).catch(() => {});
+              } catch { /* best effort */ }
+            }
+            return sheet;
+          }
+        }
+      } catch (err: any) {
+        console.warn(`[notesLoader] Error fetching revision sheet (${key}):`, err.message);
+      }
+    }
+  }
+
+  // Embedded fallback: `metadata.revision` in the lecture HTML.
+  const subject = manifest.subjects.find(
+    (s) => s.name === subjectName || slugify(s.name) === slugify(subjectName)
+  );
+  if (subject) {
+    const lecture = findLectureEntry(subject, lectureFolderName);
+    if (lecture?.metadata?.revision) {
+      return parseRevisionSheet(lecture.metadata.revision);
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Load every revision sheet for a subject.
+ *
+ * Production reads the pre-built `revision/{subject}/all.json` bundle. If the
+ * bundle is missing it falls back to listing and fetching the per-lecture keys.
+ * Development composes the bundle from the local `_revision.json` files.
+ */
+export async function getSubjectRevision(subjectName: string): Promise<SubjectRevisionBundle> {
+  const empty: SubjectRevisionBundle = { version: 1, subject: subjectName, sheets: {} };
+  const manifest = await getManifest();
+
+  if (!import.meta.env.DEV) {
+    const manifestSubject = manifest.subjects.find(
+      (s) => s.name === subjectName || slugify(s.name) === slugify(subjectName)
+    );
+    // Old manifests have no flag (undefined), so only skip when explicitly false.
+    if (manifestSubject && (manifestSubject.lectures as any[]).every((l) => l.hasRevision === false)) {
+      return empty;
+    }
+  }
+
+  if (import.meta.env.DEV) {
+    const prefix = `/src/content/notes/${subjectName}/`.toLowerCase();
+    const sheets: Record<string, RevisionSheet> = {};
+    for (const key of Object.keys(revisionFiles)) {
+      const lower = key.toLowerCase();
+      if (!lower.startsWith(prefix) || !lower.endsWith('_revision.json')) continue;
+      const rest = key.slice(`/src/content/notes/${subjectName}/`.length);
+      const folderName = rest.split('/')[0];
+      if (!folderName) continue;
+      try {
+        const sheet = parseRevisionSheet(await resolveGlobEntry(revisionFiles[key]));
+        if (sheet) sheets[folderName] = sheet;
+      } catch { /* skip malformed sheet */ }
+    }
+    return { version: 1, subject: subjectName, sheets };
+  }
+
+  const bucket = (env as any).NOTES_BUCKET;
+  if (!bucket) return empty;
+
+  const cache = getEdgeCache();
+  const cacheKey = new Request(
+    `https://bitsnotes.com/__cache/revision-bundle-v1/${encodeURIComponent(manifest.version)}/${encodeURIComponent(subjectName)}`
+  );
+
+  if (cache) {
+    try {
+      const hit = await cache.match(cacheKey);
+      if (hit) {
+        const payload = await hit.json();
+        return parseSubjectRevisionBundle(payload, subjectName);
+      }
+    } catch { /* best effort */ }
+  }
+
+  try {
+    const bundleKey = `revision/${subjectName}/all.json`;
+    const obj = await bucket.get(bundleKey);
+    if (obj) {
+      const bundle = parseSubjectRevisionBundle(await obj.json(), subjectName);
+      if (cache) {
+        try {
+          cache.put(cacheKey, new Response(JSON.stringify(bundle), {
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': 'public, max-age=86400',
+              'ETag': `"${manifest.version}"`,
+            },
+          })).catch(() => {});
+        } catch { /* best effort */ }
+      }
+      return bundle;
+    }
+
+    // Bundle missing: compose from per-lecture keys.
+    const listRes = await bucket.list({ prefix: `revision/${subjectName}/` });
+    const keys = (listRes?.objects || [])
+      .map((item: { key: string }) => item.key)
+      .filter((key: string) => key.endsWith('.json') && !key.endsWith('/all.json'));
+
+    const sheets: Record<string, RevisionSheet> = {};
+    for (let i = 0; i < keys.length; i += 12) {
+      const chunk = keys.slice(i, i + 12);
+      const results = await Promise.all(chunk.map(async (key: string) => {
+        try {
+          const item = await bucket.get(key);
+          if (!item) return null;
+          const sheet = parseRevisionSheet(await item.json());
+          if (!sheet) return null;
+          const folderName = key.slice(`revision/${subjectName}/`.length).replace(/\.json$/i, '');
+          return [folderName, sheet] as const;
+        } catch {
+          return null;
+        }
+      }));
+      for (const result of results) {
+        if (result) sheets[result[0]] = result[1];
+      }
+    }
+
+    return { version: 1, subject: subjectName, sheets };
+  } catch (err: any) {
+    console.warn(`[notesLoader] Error loading revision bundle for ${subjectName}:`, err.message);
+    return empty;
+  }
+}
+
 export async function resolveLectureFolderName(subjectName: string, lectureSlugOrFolderName: string): Promise<string | null> {
   const lectures = await listLectures(subjectName);
-
-  // Match by slug first
   const bySlug = lectures.find((l) => l.slug === lectureSlugOrFolderName);
   if (bySlug) return bySlug.folderName;
 

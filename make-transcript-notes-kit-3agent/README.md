@@ -1,8 +1,9 @@
-# make-transcript-notes-kit — 3-Agent Pipeline
+# make-transcript-notes-kit — 3-Agent Pipeline + Revision Editor
 
 Turn `.txt` lecture transcripts into self-contained, lecture-faithful HTML notes
 using **three specialized agents** — each loads only its phase's rules,
-dramatically reducing context-window bloat.
+dramatically reducing context-window bloat. An optional **Agent 4** then derives
+a mobile-first revision sheet from any finished HTML (new or pre-existing).
 
 The target is not a generic textbook summary. The notes preserve how an idea
 was taught: motivating questions, student misconceptions, terminology
@@ -66,7 +67,15 @@ outputs/<Subject>/<LecturePrefix>/
     └── <LecturePrefix>_notes.html             ← Agent 3 final HTML output
 ```
 
-All metadata, SEO tags (Open Graph, Twitter Cards, structured data), and lecture content are embedded directly in the single HTML file — **no companion `.json` files are created**. The BitsNotes viewer reads everything from the HTML itself via `<script id="lecture-metadata">`.
+Below the lecture folder, Agent 4 writes:
+
+```
+└── <LecturePrefix>_notes/
+    ├── <LecturePrefix>_notes.html             ← Agent 3 final HTML output
+    └── <LecturePrefix>_notes_revision.json    ← Agent 4 revision sheet
+```
+
+All lecture metadata and SEO tags are embedded directly in the single HTML file. The revision sheet is the one intentional companion JSON: it is small, standalone, and published separately for Revise mode.
 
 ## Setup
 
@@ -89,6 +98,8 @@ Run the process in the following sequence:
 2. "Use Agent 2 (enricher) to split <LecturePrefix>_notes_dense.md, close every essential manifest item section-by-section, preserve Q&A/correction flow, resolve all *[verify]* markers, apply only useful teaching-spine elements, assemble and re-split <LecturePrefix>_notes_enriched.md, then run lint_dense.py and verify_manifest.py --phase enriched. Treat readability warnings as advisory and never rewrite correct math to shorten text."
 
 3. "Use Agent 3 (formatter) to re-split <LecturePrefix>_notes_enriched.md, convert every section without inventing or dropping content, assemble strictly, read topic_mappings/<Subject>.yaml for prerequisite detection, run lint.py, and produce the final HTML under <LecturePrefix>_notes/. Return placeholders or missing instructional content to Agent 2."
+
+4. "Use Agent 4 (revision editor) on <LecturePrefix>_notes.html to produce <LecturePrefix>_notes_revision.json, then run scripts/lint_revision.py." (Also works standalone on any existing lecture HTML.)
 ```
 
 ## What's inside
@@ -98,12 +109,14 @@ make-transcript-notes-kit-3agent/
 ├── SKILL_agent1_extractor.md  ← Agent 1: Exhaustive extraction
 ├── SKILL_agent2_enricher.md   ← Agent 2: Teaching editor + manifest closure
 ├── SKILL_agent3_formatter.md  ← Agent 3: Format-only HTML + SEO + lint
+├── SKILL_agent4_revision.md   ← Agent 4: Exam-hall fact sheet from finished HTML
 ├── templates/
 │   └── notes.html             ← HTML template (with {{PREREQUISITE_KNOWLEDGE}})
 ├── scripts/
 │   ├── convert_md_to_html.py  ← Section-by-section markdown to HTML converter
 │   ├── lint.py                ← HTML quality gate
 │   ├── lint_dense.py          ← Markdown gate with math-aware prose warnings
+│   ├── lint_revision.py       ← Revision-sheet schema + grounding gate
 │   ├── verify_manifest.py     ← Source-anchored semantic handoff gate
 │   ├── _plain_language.py     ← Shared word lists and PII policies for lint
 │   ├── section_splitter.py    ← Splits drafts; refuses partial assembly by default

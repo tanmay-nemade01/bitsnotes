@@ -1,10 +1,12 @@
 ---
 import BaseLayout from '../../layouts/BaseLayout.astro';
 import '../../styles/lecture-notes.css';
+import '../../styles/revision.css';
 import 'katex/dist/katex.min.css';
 import { getFallbackMetadata } from '../../utils/metadata';
 import type { QuizQuestion } from '../../utils/metadata';
-import { listSubjects, listLectures, getLectureContent, getSubjectByNameOrSlug } from '../../utils/notesLoader';
+import { listSubjects, listLectures, getLectureContent, getSubjectByNameOrSlug, getLectureRevision } from '../../utils/notesLoader';
+import { estimateRevisionMinutes, revisionWordCount, renderRevisionText, renderRevisionFormula } from '../../utils/revision';
 import { parseLectureHtml } from '../../utils/htmlParser';
 import { splitLectureTopics } from '../../utils/topicSplitter';
 import { getGatedContent } from '../../utils/gatedContent';
@@ -36,6 +38,7 @@ const isAccessExpired = Boolean(viewer && !isAdmin && viewer.accessExpiresAt && 
 const isBot = viewer ? false : await isVerifiedSearchBot(Astro.request);
 const gated = (!viewer || isAccessExpired) && !isBot;
 const signInUrl = `/auth/signin?redirect=${encodeURIComponent(Astro.url.pathname)}`;
+const reviseSignInUrl = `/auth/signin?redirect=${encodeURIComponent(`${Astro.url.pathname}?mode=revise`)}`;
 const formattedAccessExpiry = viewer?.accessExpiresAt ? formatAccessDate(viewer.accessExpiresAt) : '';
 
 const { path } = Astro.params;
@@ -118,6 +121,7 @@ if (isLectureHidden && !isAdmin) {
 // Redirect to canonical slug if raw/unslugified names or folderNames were used in URL
 const canonicalSubjectSlug = slugify(subjectName);
 const canonicalLectureSlug = matchedLecture.slug;
+const subjectRevisionUrl = `/revise/${encodeURIComponent(canonicalSubjectSlug)}`;
 
 if (subjectSlugOrFolderName !== canonicalSubjectSlug || lectureSlugOrFolderName !== canonicalLectureSlug) {
   const targetUrl = new URL(`/view/${encodeURIComponent(canonicalSubjectSlug)}/${encodeURIComponent(canonicalLectureSlug)}`, Astro.url);
@@ -144,6 +148,19 @@ if (lectureContent) {
 } else {
   errorMsg = `No notes found for "${subjectName}/${lectureFolderName}". Check that the HTML file exists in src/content/notes/.`;
 }
+
+// Revision sheet (the exam-hall line). Rendered alongside the notes; the
+// viewer exposes it through a Notes | Revise control.
+const revision = await getLectureRevision(subjectName, lectureFolderName);
+const hasRevision = Boolean(revision && revision.items.length > 0);
+const reviseMode = hasRevision && Astro.url.searchParams.get('mode') === 'revise';
+const revisionMinutes = revision ? estimateRevisionMinutes(revision) : 0;
+const revisionWords = revision ? revisionWordCount(revision) : 0;
+// Signed-out readers get the TL;DR plus the first three cards as a preview.
+const visibleRevisionItems = revision
+  ? (gated ? revision.items.slice(0, 3) : revision.items)
+  : [];
+const hiddenRevisionCount = revision ? revision.items.length - visibleRevisionItems.length : 0;
 
 let bodyContent = '';
 let inlineStyles = '';
@@ -409,7 +426,7 @@ const quizJson = quizSchema && !gated ? JSON.stringify(quizSchema) : null;
     )}
 
     {hasHtmlContent && (
-      <div id="lecture-viewer-container" class="max-w-[1560px] mx-auto w-full px-4 sm:px-6 lg:px-8 py-4 flex-grow relative">
+      <div id="lecture-viewer-container" class:list={["max-w-[1560px] mx-auto w-full px-4 sm:px-6 lg:px-8 py-4 flex-grow relative", reviseMode && "revision-active"]}>
         <div class="lecture-layout-flex flex gap-4 lg:gap-5 items-start">
           <!-- Mobile toggles -->
           <button id="sidebar-toggle" aria-label="Toggle lecture list">
@@ -513,9 +530,40 @@ const quizJson = quizSchema && !gated ? JSON.stringify(quizSchema) : null;
               </div>
             </div>
 
+            <!-- Notes | Revise switch (only when a revision sheet exists) -->
+            {hasRevision && (
+              <div class="rev-mode-bar">
+                <div class="rev-segment" role="tablist" aria-label="Study mode">
+                  <button
+                    type="button"
+                    class="rev-segment-btn"
+                    role="tab"
+                    id="tab-notes"
+                    data-rev-mode="notes"
+                    aria-selected={!reviseMode}
+                    aria-controls="panel-notes"
+                  >
+                    Notes
+                  </button>
+                  <button
+                    type="button"
+                    class="rev-segment-btn"
+                    role="tab"
+                    id="tab-revise"
+                    data-rev-mode="revise"
+                    aria-selected={reviseMode}
+                    aria-controls="panel-revise"
+                  >
+                    Revise
+                    <span class="rev-segment-meta">{revisionMinutes} min</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
             <!-- Tab panels -->
             <!-- Notes panel -->
-            <div class="tab-panel active" id="panel-notes" role="tabpanel" aria-labelledby="tab-notes">
+            <div class="tab-panel active" id="panel-notes" role="tabpanel" aria-labelledby="tab-notes" hidden={reviseMode}>
               {inlineStyles && <style set:html={inlineStyles} />}
               <div class="lecture-notes-wrapper" id="lecture-content" data-subject={subjectName} data-lecture={lectureFolderName}>
 
@@ -629,6 +677,147 @@ const quizJson = quizSchema && !gated ? JSON.stringify(quizSchema) : null;
             </div>
 
 
+
+            <!-- Revise panel -->
+            {hasRevision && revision && (
+              <div
+                class:list={["tab-panel", reviseMode && "active"]}
+                id="panel-revise"
+                role="tabpanel"
+                aria-labelledby="tab-revise"
+                hidden={!reviseMode}
+              >
+                <div class="rev-panel" data-subject={subjectName} data-lecture={lectureFolderName}>
+                  <header class="rev-hero">
+                    <span class="rev-eyebrow">Exam revision</span>
+                    <h2 class="rev-title">{conceptTitle || cleanLectureName}</h2>
+                    <div class="rev-meta">
+                      <span class="rev-chip"><strong>{revisionMinutes} min</strong> read</span>
+                      <span class="rev-chip"><strong>{revision.items.length}</strong> topics</span>
+                      <span class="rev-chip"><strong>{revisionWords}</strong> words</span>
+                      {gated && <span class="rev-chip">Preview</span>}
+                    </div>
+                  </header>
+
+                  {revision.tldr.length > 0 && (
+                    <section class="rev-tldr" aria-label="If you remember nothing else">
+                      <span class="rev-tldr-label">If you remember nothing else</span>
+                      <ul>
+                        {revision.tldr.map((line) => (
+                          <li><Fragment set:html={renderRevisionText(line)} /></li>
+                        ))}
+                      </ul>
+                    </section>
+                  )}
+
+                  {visibleRevisionItems.length > 1 && (
+                    <nav class="rev-chipbar" aria-label="Revision topics">
+                      {visibleRevisionItems.map((item, index) => (
+                        <a href={`#rev-${index + 1}`}>
+                          <Fragment set:html={renderRevisionText(item.topic)} />
+                        </a>
+                      ))}
+                    </nav>
+                  )}
+
+                  <div class="rev-list">
+                    {visibleRevisionItems.map((item, index) => (
+                      <article class="rev-card" id={`rev-${index + 1}`}>
+                        <header class="rev-card-head">
+                          <h2 class="rev-topic"><Fragment set:html={renderRevisionText(item.topic)} /></h2>
+                          <span class={`rev-tier ${item.tier === 1 ? 'rev-tier-1' : 'rev-tier-2'}`}>
+                            {item.tier === 1 ? 'Must know' : 'If time'}
+                          </span>
+                        </header>
+                        <div class="rev-card-body">
+                          <ul class="rev-facts">
+                            {item.facts.map((fact) => (
+                              <li><Fragment set:html={renderRevisionText(fact)} /></li>
+                            ))}
+                          </ul>
+
+                          {item.formulas && item.formulas.length > 0 && (
+                            <div class="rev-formulas">
+                              {item.formulas.map((formula) => (
+                                <div class="rev-formula"><Fragment set:html={renderRevisionFormula(formula)} /></div>
+                              ))}
+                            </div>
+                          )}
+
+                          {item.table && (
+                            <div class="rev-table-wrap">
+                              <table class="rev-table">
+                                <thead>
+                                  <tr>
+                                    {item.table.columns.map((column) => (
+                                      <th scope="col"><Fragment set:html={renderRevisionText(column)} /></th>
+                                    ))}
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {item.table.rows.map((row) => (
+                                    <tr>
+                                      {row.map((cell, cellIndex) => (
+                                        <td data-label={item.table!.columns[cellIndex] || ''}>
+                                          <Fragment set:html={renderRevisionText(cell)} />
+                                        </td>
+                                      ))}
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+
+                          {item.pitfall && (
+                            <div class="rev-callout rev-pitfall">
+                              <span class="rev-callout-label">Trap</span>
+                              <span><Fragment set:html={renderRevisionText(item.pitfall)} /></span>
+                            </div>
+                          )}
+
+                          {item.trigger && (
+                            <div class="rev-callout rev-trigger">
+                              <span class="rev-callout-label">If asked</span>
+                              <span><Fragment set:html={renderRevisionText(item.trigger)} /></span>
+                            </div>
+                          )}
+
+                          {item.check && (
+                            <details class="rev-check">
+                              <summary><Fragment set:html={renderRevisionText(item.check.q)} /></summary>
+                              <div class="rev-check-answer">
+                                <Fragment set:html={renderRevisionText(item.check.a)} />
+                              </div>
+                            </details>
+                          )}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+
+                  {hiddenRevisionCount > 0 && (
+                    <div class="rev-gate">
+                      <h3>{hiddenRevisionCount} more revision cards</h3>
+                      <p>
+                        Sign in with Google (free) to unlock the full sheet, the subject cram page,
+                        and the AI study tutor.
+                      </p>
+                      <a href={reviseSignInUrl} class="rev-gate-btn">Unlock full revision sheet</a>
+                    </div>
+                  )}
+
+                  <div class="rev-actions">
+                    <a class="rev-action" href={subjectRevisionUrl}>
+                      Revise the whole subject →
+                    </a>
+                    <a class="rev-action" href={Astro.url.pathname} data-rev-mode-link="notes">
+                      Back to full notes
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
 
             <!-- Prev / Next navigation -->
             <div class="flex gap-3 mt-8 pt-6 border-t border-[var(--border)]">
@@ -1111,6 +1300,65 @@ const quizJson = quizSchema && !gated ? JSON.stringify(quizSchema) : null;
     });
   }
 
+  // ===================== NOTES | REVISE MODE =====================
+  function initRevisionMode() {
+    var buttons = document.querySelectorAll('[data-rev-mode]');
+    if (!buttons.length) return;
+
+    var notesPanel = document.getElementById('panel-notes');
+    var revisePanel = document.getElementById('panel-revise');
+    var container = document.getElementById('lecture-viewer-container');
+    if (!notesPanel || !revisePanel || !container) return;
+
+    function applyMode(mode, updateUrl) {
+      var isRevise = mode === 'revise';
+      notesPanel.hidden = isRevise;
+      revisePanel.hidden = !isRevise;
+      notesPanel.classList.toggle('active', !isRevise);
+      revisePanel.classList.toggle('active', isRevise);
+      container.classList.toggle('revision-active', isRevise);
+
+      buttons.forEach(function (btn) {
+        var active = btn.getAttribute('data-rev-mode') === mode;
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+
+      if (updateUrl && window.history && window.history.replaceState) {
+        var url = new URL(window.location.href);
+        if (isRevise) url.searchParams.set('mode', 'revise');
+        else url.searchParams.delete('mode');
+        var next = url.pathname + (url.searchParams.toString() ? '?' + url.searchParams.toString() : '') + url.hash;
+        window.history.replaceState({}, '', next);
+      }
+    }
+
+    buttons.forEach(function (btn) {
+      if (btn.dataset.revInited) return;
+      btn.dataset.revInited = 'true';
+      btn.addEventListener('click', function () {
+        var mode = btn.getAttribute('data-rev-mode') || 'notes';
+        applyMode(mode, true);
+        window.scrollTo({ top: Math.max(0, container.offsetTop - 70), behavior: 'smooth' });
+      });
+    });
+
+    document.querySelectorAll('[data-rev-mode-link="notes"]').forEach(function (link) {
+      if (link.dataset.revInited) return;
+      link.dataset.revInited = 'true';
+      link.addEventListener('click', function (event) {
+        if (link.getAttribute('href') !== window.location.pathname) return;
+        event.preventDefault();
+        applyMode('notes', true);
+        window.scrollTo({ top: Math.max(0, container.offsetTop - 70), behavior: 'smooth' });
+      });
+    });
+
+    // Deep link: /view/...?mode=revise should land in revision mode.
+    if (new URLSearchParams(window.location.search).get('mode') === 'revise') {
+      applyMode('revise', false);
+    }
+  }
+
   // Run initializers on load / view transitions
   initMobileDrawers();
   initSidebarCollapse();
@@ -1118,6 +1366,7 @@ const quizJson = quizSchema && !gated ? JSON.stringify(quizSchema) : null;
   initTopicNavLinks();
   initScrollSpy();
   initCodeCopy();
+  initRevisionMode();
 </script>
 
 <script is:inline data-astro-rerun>

@@ -78,7 +78,8 @@ Directly navigate to the files listed below instead of executing repository-wide
 - `src/utils/mathRender.ts` — KaTeX math expression rendering.
 - `src/utils/htmlParser.ts`, `topicSplitter.ts`, `lectureDisplay.ts`, `gatedContent.ts`, `metadata.ts` — HTML extraction/sanitization, topic splitting, lecture display helpers, auth-gated content checks, SEO metadata.
 - `src/data/` — `site.ts` (site metadata), `subjects.ts`, `supporters.ts`.
-- `make-transcript-notes-kit-3agent/` — Root-level toolkit: a 3-agent pipeline (Extractor → Teaching Editor → Formatter) that converts raw `.txt` lecture transcripts into lecture-faithful, self-contained HTML notes. Each agent loads only its phase rules (`SKILL_agent*.md`); the Python scripts lint/verify output before it lands in `src/content/notes/`.
+- `make-transcript-notes-kit-3agent/` — Root-level toolkit: a 3-agent pipeline (Extractor → Teaching Editor → Formatter) that converts raw `.txt` lecture transcripts into lecture-faithful, self-contained HTML notes, plus a standalone Agent 4 revision editor (`SKILL_agent4_revision.md` + `scripts/lint_revision.py`) that turns any finished lecture HTML into a `<name>_revision.json` exam-hall fact sheet. Each agent loads only its phase rules (`SKILL_agent*.md`); the Python scripts lint/verify output before it lands in `src/content/notes/`.
+- Revision mode: `src/utils/revision.ts` parses/renders sheets; `src/pages/revise/[subject].astro` is the subject cram page; the viewer renders a mobile-first `Notes | Revise` panel; `scripts/upload-notes.mjs` publishes `revision/{subject}/{folder}.json` and a per-subject `all.json` bundle to R2.
 - *Root prompt/runbook files (`BLOG-TUTORIAL.md`, `COMPANION-LOCAL.md`, `*-PROMPT.md`, `MONETIZATION-ROADMAP.md`) are local-only and git-ignored — do not treat them as part of the repo contract.*
 
 ### E. Pages & Layouts (`src/pages/`, `src/layouts/`)
@@ -153,6 +154,9 @@ npm run db:migrate:local
 
 # Upload content bundles to R2
 npm run upload-notes   # also: upload-blog, upload-bits, upload-companion
+
+# Report revision-sheet coverage (add --missing to list gaps)
+npm run revision:status -- --missing
 
 # Scaffold new content
 npm run blog:new       # also: bits:new

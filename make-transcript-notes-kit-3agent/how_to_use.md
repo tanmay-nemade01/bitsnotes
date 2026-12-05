@@ -1,4 +1,4 @@
-# How to Use — Transcript Notes Kit (3-Agent Pipeline)
+# How to Use — Transcript Notes Kit (4-Agent Pipeline)
 
 ## Prerequisites
 
@@ -58,7 +58,7 @@ python utils/clean_vtt.py Lecture01.vtt Lecture01.txt
 
 ---
 
-## Step 3 — Run the 3-Agent Pipeline
+## Step 3 — Run the Pipeline
 
 > **Important:** Each agent must run in a **new chat window with no prior chat history**. This ensures the highest quality output. A single agent cannot match the quality of three specialized agents working sequentially.
 
@@ -102,6 +102,34 @@ python utils/clean_vtt.py Lecture01.vtt Lecture01.txt
 
 ---
 
+### Agent 4 — Revision Editor
+
+This phase is optional for a brand-new lecture and **required** for every lecture that should appear in Revise mode. It also runs standalone on any older notes file already in `src/content/notes/`.
+
+1. Open a **new chat window with no history**.
+2. Pass **one finished HTML file**: `<LecturePrefix>_notes.html` (or `_notes_enhanced.html`).
+3. Attach the Agent 4 prompt: `SKILL_agent4_revision.md`.
+4. Run the agent. It ignores the old `examRevisionNotes` metadata, reads the teaching body, and writes a fact-only sheet.
+5. Lint the result:
+
+```bash
+python scripts/lint_revision.py path/to/<LecturePrefix>_notes_revision.json \
+  --notes path/to/<LecturePrefix>_notes.html
+```
+
+**Input:** One finished lecture HTML.
+**Output:** `<LecturePrefix>_notes_revision.json` — an 8–11 card, 350–750 word exam-hall fact sheet.
+
+Check rollout coverage from the repository root:
+
+```bash
+npm run revision:status -- --missing
+```
+
+> **Important:** Revision is not a summary. Hooks, analogies, derivations, worked-example steps and Q&A must be stripped. If a card cannot be read as a standalone fact, rewrite it.
+
+---
+
 ## Output Structure
 
 All outputs are saved under `outputs/<Subject>/<LecturePrefix>/`:
@@ -115,7 +143,8 @@ outputs/<Subject>/<LecturePrefix>/
 │   ├── _inventory.json                    ← Locked heading numbering
 │   └── section_XX_summary.json            ← Bound section summaries
 └── <LecturePrefix>_notes/
-    └── <LecturePrefix>_notes.html          ← Agent 3 final HTML
+    ├── <LecturePrefix>_notes.html          ← Agent 3 final HTML
+    └── <LecturePrefix>_notes_revision.json ← Agent 4 revision sheet
 ```
 
 ---
