@@ -8,6 +8,7 @@ import {
   LectureVisibilityUnavailableError,
 } from '../../../lib/lectureVisibility';
 import { v1CorsHeaders, v1OptionsResponse, checkApiKey } from '../../../lib/cors';
+import { getClientIp } from '../../../lib/apiHelpers';
 
 export const prerender = false;
 
@@ -20,6 +21,19 @@ export const GET: APIRoute = async ({ request }) => {
       JSON.stringify({ error: 'Unauthorized: Invalid or missing API key' }),
       { status: 401, headers: corsHeaders }
     );
+  }
+
+  const rateLimiter = (env as any).V1_API_RATE_LIMITER;
+  if (rateLimiter) {
+    try {
+      const { success } = await rateLimiter.limit({ key: `v1:${getClientIp(request)}` });
+      if (!success) {
+        return new Response(
+          JSON.stringify({ error: 'Too many requests' }),
+          { status: 429, headers: corsHeaders }
+        );
+      }
+    } catch {}
   }
 
   try {

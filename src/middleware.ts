@@ -63,11 +63,10 @@ export const onRequest = defineMiddleware(async (context, next) => {
   // Skip cookie parsing and all session/DB imports for assets, fonts, and
   // other static files. This keeps the hot path (public HTML, CSS, JS, fonts)
   // free of any D1/Workers auth work (Phase 8.7).
-  const isAsset = /\.(css|js|woff2?|ttf|otf|png|jpeg|jpg|gif|svg|webp|ico|webmanifest|txt|xml|json|map)$/i.test(pathname)
+  const isAsset = /\.(css|js|woff2?|ttf|otf|png|jpeg|jpg|gif|svg|webp|ico|webmanifest|txt|map)$/i.test(pathname)
     || pathname.startsWith('/fonts/')
     || pathname === '/favicon.ico'
-    || pathname === '/robots.txt'
-    || pathname === '/sitemap.xml';
+    || pathname === '/robots.txt';
 
   // ─── Session resolution (lazy imports to avoid startup errors) ───────
   let user: any = null;
@@ -300,13 +299,13 @@ export const onRequest = defineMiddleware(async (context, next) => {
     // stay no-store so personalized UI is never served from cache (Phase 8.10).
     const isAdmin = isBackstageRoute(pathname);
     const isMutation = request.method !== 'GET' && request.method !== 'HEAD';
-    // Lecture notes (/view/) are gated per-viewer (verified bot vs anonymous teaser vs
-    // signed-in), so a cached copy could leak full notes to anonymous users or serve
-    // a teaser to Googlebot. Always no-store there.
-    const isGatedNotes = pathname.startsWith('/view/');
-    // Subject pages (/subject/) display real-time lists of lectures and should reflect newly uploaded notes immediately.
-    const isSubjectPage = pathname.startsWith('/subject/');
-    if (!user && !isAdmin && !isMutation && !isGatedNotes && !isSubjectPage) {
+    const isNoEdgeCachePath = pathname.startsWith('/view/')
+      || pathname.startsWith('/revise/')
+      || pathname.startsWith('/subject/')
+      || pathname === '/support' || pathname.startsWith('/support/')
+      || pathname === '/account' || pathname.startsWith('/account/')
+      || pathname === '/bookmarks' || pathname.startsWith('/bookmarks/');
+    if (!user && !isAdmin && !isMutation && !isNoEdgeCachePath) {
       // Edge-only caching: s-maxage lets Cloudflare cache anonymous page shells,
       // but no `max-age`/`public` means browsers never store HTML — so a page
       // cached while signed-out can never be shown to a just-signed-in user.

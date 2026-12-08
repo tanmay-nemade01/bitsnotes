@@ -25,10 +25,6 @@ vi.mock('../src/lib/auth/oauth', async (importOriginal) => {
   };
 });
 
-vi.mock('../src/lib/auth/email', () => ({
-  sendVerificationEmail: vi.fn(async () => {}),
-}));
-
 import { makeDb } from './setup';
 import type { AuthDb } from '../src/lib/auth/db';
 import { setTestEnv } from './cloudflare-shim';

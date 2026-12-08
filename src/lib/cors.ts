@@ -41,12 +41,12 @@ export function v1OptionsResponse(request: Request, baseUrl: string): Response {
   return new Response(null, { status: 204, headers });
 }
 
-/** Constant-time string compare for API keys (length mismatch still returns false). */
+/** Constant-time string compare for API keys (without leaking length). */
 export function timingSafeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let out = 0;
-  for (let i = 0; i < a.length; i++) {
-    out |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  let out = a.length ^ b.length;
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    out |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
   }
   return out === 0;
 }

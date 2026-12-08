@@ -51,6 +51,10 @@ export function makeDb(): AuthDb {
       db.exec(sql);
       return {} as any;
     },
+    async batch(statements: any[]) {
+      const tx = db.transaction((stmts: any[]) => stmts.map((s) => s.run()));
+      return tx(statements);
+    },
   };
 }
 

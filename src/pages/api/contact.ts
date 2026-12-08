@@ -66,8 +66,10 @@ export const POST: APIRoute = async (context) => {
 
     // Strip CRLF from header-injectable fields to prevent email header injection
     const sanitizeHeader = (s: string) => s.replace(/[\r\n]/g, '').trim();
+    // Strip RFC-5322 address delimiters from Reply-To display name
+    const sanitizeDisplayName = (s: string) => sanitizeHeader(s).replace(/["<>(),;\\]/g, '');
 
-    const safeName = sanitizeHeader(name).slice(0, 100);
+    const safeName = sanitizeDisplayName(name).slice(0, 100);
     const safeEmail = sanitizeHeader(email).toLowerCase();
     const safeSubject = sanitizeHeader(subject).slice(0, 150);
     const safeMessage = message.trim().slice(0, 5000);

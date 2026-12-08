@@ -27,16 +27,18 @@ export const POST: APIRoute = async (context) => {
   }
 
   const contentType = context.request.headers.get('content-type') || '';
-  if (contentType.includes('application/json')) {
-    let body: Record<string, unknown> = {};
-    try {
-      body = await context.request.json();
-    } catch {
-      return json({ error: 'Invalid JSON' }, 400);
-    }
-    if (body.confirm !== true && body.confirm !== 'DELETE') {
-      return json({ error: 'Confirmation required. Send { "confirm": true }.' }, 400);
-    }
+  if (!contentType.includes('application/json')) {
+    return json({ error: 'Confirmation required. Send JSON { "confirm": true }.' }, 400);
+  }
+
+  let body: Record<string, unknown> = {};
+  try {
+    body = await context.request.json();
+  } catch {
+    return json({ error: 'Invalid JSON' }, 400);
+  }
+  if (body.confirm !== true && body.confirm !== 'DELETE') {
+    return json({ error: 'Confirmation required. Send { "confirm": true }.' }, 400);
   }
 
   try {

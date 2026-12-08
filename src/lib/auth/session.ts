@@ -127,12 +127,15 @@ export async function verifyRefreshToken(
 
   if (row.expires_at < now) return null;
 
-  // Rotate: generate new token, revoke current and record successor, then insert new
+  // Rotate atomically: only revoke if still unrevoked, so concurrent
+  // refreshes with the same token cannot both mint successor chains.
   const newToken = generateToken(32);
   const newTokenHash = await sha256Hex(newToken);
-  await db.prepare(
-    'UPDATE refresh_tokens SET revoked_at = ?, replaced_by = ? WHERE token_hash = ?',
+  const revokeRes = await db.prepare(
+    'UPDATE refresh_tokens SET revoked_at = ?, replaced_by = ? WHERE token_hash = ? AND revoked_at IS NULL',
   ).bind(now, newTokenHash, tokenHash).run();
+  const revokeChanges = (revokeRes as any)?.meta?.changes ?? (revokeRes as any)?.changes ?? 0;
+  if (revokeChanges === 0) return null;
 
   await db.prepare(
     'INSERT INTO refresh_tokens (token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)',
@@ -232,15 +235,6 @@ export function getRefreshTokenFromCookie(cookieHeader: string | null): string |
 // ─── OAuth state cookie ─────────────────────────────────────────────────────
 
 const STATE_COOKIE = '__oauth_state';
-const STATE_TTL = 10 * 60; // 10 minutes
-
-export function setOAuthStateCookie(headers: Headers, state: string, request?: Request): void {
-  const sec = request ? cookieSecure(request) : ' Secure;';
-  headers.append(
-    'Set-Cookie',
-    `${STATE_COOKIE}=${state}; Path=/api/auth/callback; HttpOnly;${sec} SameSite=Lax; Max-Age=${STATE_TTL}`,
-  );
-}
 
 export function getOAuthStateFromCookie(cookieHeader: string | null): string | null {
   if (!cookieHeader) return null;
@@ -252,6 +246,3 @@ export function clearOAuthStateCookie(headers: Headers, request?: Request): void
   const sec = request ? cookieSecure(request) : ' Secure;';
   headers.append('Set-Cookie', `${STATE_COOKIE}=; Path=/api/auth/callback; HttpOnly;${sec} SameSite=Lax; Max-Age=0`);
 }
-
-/** Alias for backward compat */
-export { setOAuthStateCookie as setOAuthStateCookieLegacy };

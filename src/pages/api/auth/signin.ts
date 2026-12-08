@@ -4,7 +4,7 @@
  */
 
 import type { APIRoute } from 'astro';
-import { getEnv, badRequest, getClientIp } from '../../../lib/apiHelpers';
+import { getEnv, badRequest, tooMany, getClientIp } from '../../../lib/apiHelpers';
 import {
   verifyTurnstile,
   generateCodeVerifier,
@@ -25,6 +25,18 @@ export const POST: APIRoute = async (context) => {
   // CSRF: validate Origin/Referer
   if (!validateOrigin(request, env.APP_BASE_URL)) {
     return csrfForbidden();
+  }
+
+  // Rate limit sign-in attempts per IP
+  if (env.AUTH_RATE_LIMITER) {
+    try {
+      const { success } = await env.AUTH_RATE_LIMITER.limit({ key: `auth:${ip}` });
+      if (!success) {
+        return tooMany('Too many sign-in attempts. Please wait a moment and try again.');
+      }
+    } catch (err) {
+      console.warn('[signin] Rate limiter unavailable:', err);
+    }
   }
 
   // Accept both JSON and application/x-www-form-urlencoded (native <form> POST)

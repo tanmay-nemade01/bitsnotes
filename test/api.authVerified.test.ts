@@ -27,13 +27,6 @@ vi.mock('../src/lib/auth/oauth', async (importOriginal) => {
   };
 });
 
-const { sendVerificationEmailMock } = vi.hoisted(() => ({
-  sendVerificationEmailMock: vi.fn(async () => {}),
-}));
-vi.mock('../src/lib/auth/email', () => ({
-  sendVerificationEmail: sendVerificationEmailMock,
-}));
-
 import { makeDb } from './setup';
 import type { AuthDb } from '../src/lib/auth/db';
 import { setTestEnv } from './cloudflare-shim';
@@ -82,7 +75,6 @@ beforeEach(() => {
     GITHUB_CLIENT_ID: 'github-client-id',
     GITHUB_CLIENT_SECRET: 'github-client-secret',
   });
-  sendVerificationEmailMock.mockClear();
 });
 
 describe('Task 2 Acceptance Criteria — Only trust provider-verified emails', () => {
@@ -120,8 +112,6 @@ describe('Task 2 Acceptance Criteria — Only trust provider-verified emails', (
 
     const identities = await db.prepare('SELECT * FROM identities').all<any>();
     expect(identities.results.length).toBe(0);
-
-    expect(sendVerificationEmailMock).not.toHaveBeenCalled();
   });
 
   // 2. Existing active user, GitHub login with unverified email

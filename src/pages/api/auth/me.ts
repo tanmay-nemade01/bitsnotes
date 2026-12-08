@@ -24,12 +24,14 @@ export const GET: APIRoute = async ({ locals }) => {
     return new Response(JSON.stringify({ user: null, loggedIn: false }), { status: 200, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
   }
 
-  let admin = false;
-  try {
-    const env = await getEnv();
-    if (env.DB) admin = await isAdmin(env.DB, user.id);
-  } catch {
-    // best-effort — never block the auth response on the admin lookup
+  let admin = typeof (locals as any).isAdmin === 'boolean' ? Boolean((locals as any).isAdmin) : false;
+  if ((locals as any).isAdmin === undefined) {
+    try {
+      const env = await getEnv();
+      if (env.DB) admin = await isAdmin(env.DB, user.id);
+    } catch {
+      // best-effort — never block the auth response on the admin lookup
+    }
   }
 
   return new Response(JSON.stringify({
@@ -39,6 +41,8 @@ export const GET: APIRoute = async ({ locals }) => {
       displayName: user.displayName,
       avatarUrl: user.avatarUrl,
       backupEmail: user.backupEmail ?? null,
+      tags: user.tags ?? 'normal',
+      isAccessExpired: Boolean(user.isAccessExpired),
       isAdmin: admin,
     },
   }), {

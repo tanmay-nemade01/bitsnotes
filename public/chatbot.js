@@ -244,19 +244,19 @@
     // 3. Stash Display Math: $$...$$ or \[...\]
     processed = processed.replace(/\$\$([\s\S]*?)\$\$/g, function (_match, math) {
       var cleanMath = math.trim();
-      return '\n' + saveToken('<div class="bn-math-display">\\[' + cleanMath + '\\]</div>', true) + '\n';
+      return '\n' + saveToken('<div class="bn-math-display">\\[' + escapeHtml(cleanMath) + '\\]</div>', true) + '\n';
     });
     processed = processed.replace(/\\\[([\s\S]*?)\\\]/g, function (_match, math) {
       var cleanMath = math.trim();
-      return '\n' + saveToken('<div class="bn-math-display">\\[' + cleanMath + '\\]</div>', true) + '\n';
+      return '\n' + saveToken('<div class="bn-math-display">\\[' + escapeHtml(cleanMath) + '\\]</div>', true) + '\n';
     });
 
     // 4. Stash Inline Math: \(...\) or $...$ (avoid matching currency like $5 and $10)
     processed = processed.replace(/\\\(([\s\S]*?)\\\)/g, function (_match, math) {
-      return saveToken('\\(' + math.trim() + '\\)', false);
+      return saveToken('\\(' + escapeHtml(math.trim()) + '\\)', false);
     });
     processed = processed.replace(/(^|[^\\\$])\$(?!\s)([^\$\n]+?)(?<!\s)\$(?!\d)/g, function (_match, prefix, math) {
-      return prefix + saveToken('\\(' + math.trim() + '\\)', false);
+      return prefix + saveToken('\\(' + escapeHtml(math.trim()) + '\\)', false);
     });
 
     // 5. Escape rest of HTML text safely
