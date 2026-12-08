@@ -24,6 +24,8 @@ export interface EnvBindings {
   FEEDBACK_RATE_LIMITER?: { limit: (opts: { key: string }) => Promise<{ success: boolean }> };
   CONTACT_RATE_LIMITER?: { limit: (opts: { key: string }) => Promise<{ success: boolean }> };
   CHATBOT_RATE_LIMITER?: { limit: (opts: { key: string }) => Promise<{ success: boolean }> };
+  AUTH_RATE_LIMITER?: { limit: (opts: { key: string }) => Promise<{ success: boolean }> };
+  V1_API_RATE_LIMITER?: { limit: (opts: { key: string }) => Promise<{ success: boolean }> };
   OPENROUTER_API_KEY?: string;
 }
 

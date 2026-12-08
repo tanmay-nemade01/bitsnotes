@@ -39,6 +39,20 @@ export function normalizeSubjectName(name: string): string {
   return name.trim();
 }
 
+/**
+ * Case-insensitive check for whether a subject name is present in a hidden-subject Set.
+ */
+export function isSubjectHidden(subjectName: string, hiddenSubjects: Set<string>): boolean {
+  const target = normalizeSubjectName(subjectName).toLowerCase();
+  if (!target || hiddenSubjects.size === 0) return false;
+  for (const entry of hiddenSubjects) {
+    if (normalizeSubjectName(entry).toLowerCase() === target) {
+      return true;
+    }
+  }
+  return false;
+}
+
 let cachedHiddenSubjectNames: { data: Set<string>; expiresAt: number } | null = null;
 let cachedAutoHideLectureSubjects: { data: Set<string>; expiresAt: number } | null = null;
 const CACHE_TTL_MS = 60_000; // 60 seconds memory cache per isolate

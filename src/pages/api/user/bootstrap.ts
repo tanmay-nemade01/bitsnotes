@@ -13,7 +13,7 @@
  */
 
 import type { APIRoute } from 'astro';
-import { getEnv, json, unauthorized, badRequest, getUser, sanitizeString } from '../../../lib/apiHelpers';
+import { getEnv, json, badRequest, getUser, sanitizeString } from '../../../lib/apiHelpers';
 import { listCollections, listBookmarks } from '../../../lib/bookmarks';
 import { listProgress, getProgressSummary, listTopicProgress } from '../../../lib/progress';
 import { listCatalog } from '../../../utils/notesLoader';
@@ -85,6 +85,8 @@ export const GET: APIRoute = async (context) => {
       displayName: user.displayName,
       avatarUrl: user.avatarUrl,
       status: user.status,
+      tags: user.tags ?? 'normal',
+      isAccessExpired: Boolean(user.isAccessExpired),
     },
     bookmarks: { collections, bookmarks: grouped, uncategorized: [], recentBookmarks },
     progress,

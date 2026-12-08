@@ -20,7 +20,6 @@ import { getHiddenSubjectNames } from './subjectVisibility';
 import {
   getHiddenLectureKeys,
   makeLectureKey,
-  LectureVisibilityUnavailableError,
 } from './lectureVisibility';
 
 // ─── Constants & Types ────────────────────────────────────────────────────────

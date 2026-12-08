@@ -24,7 +24,7 @@ function makeContext(opts: {
   };
 }
 
-describe('GET /api/supporters (Privacy & Leak Prevention)', () => {
+describe('GET /api/supporters (Public Wall of Gratitude)', () => {
   let db: AuthDb;
 
   beforeEach(async () => {
@@ -35,7 +35,7 @@ describe('GET /api/supporters (Privacy & Leak Prevention)', () => {
     });
   });
 
-  it('hides supporters list from unauthenticated users and does not leak names', async () => {
+  it('returns public supporters list to unauthenticated users', async () => {
     // Add supporters to DB
     const input1 = normalizeSupporterInput({ name: 'Alice Wonder', message: 'Keep it up!' });
     const input2 = normalizeSupporterInput({ name: 'Bob Builder', message: 'Awesome notes!' });
@@ -47,32 +47,17 @@ describe('GET /api/supporters (Privacy & Leak Prevention)', () => {
     const res = await supportersGet(ctx);
 
     expect(res.status).toBe(200);
+    expect(res.headers.get('Cache-Control')).toBe('no-store');
     const body = await res.json();
 
-    // Must be marked unauthenticated
     expect(body.authenticated).toBe(false);
-
-    // Total count can be known for social proof
     expect(body.total).toBe(2);
-
-    // Crucial: supporters & latest lists must be empty
-    expect(body.supporters).toEqual([]);
-    expect(body.latest).toEqual([]);
-
-    // Stringified response must NOT contain any supporter names or messages
-    const raw = JSON.stringify(body);
-    expect(raw).not.toContain('Alice Wonder');
-    expect(raw).not.toContain('Bob Builder');
-    expect(raw).not.toContain('Keep it up!');
-    expect(raw).not.toContain('Awesome notes!');
-
-    // Also verify none of the fallback names are in the response
-    for (const s of fallbackSupporters) {
-      expect(raw).not.toContain(s.name);
-    }
+    expect(body.supporters).toHaveLength(2);
+    expect(body.supporters.map((s: any) => s.name)).toEqual(['Alice Wonder', 'Bob Builder']);
+    expect(body.latest).toHaveLength(2);
   });
 
-  it('never leaks fallback supporter names to unauthenticated users when DB is down', async () => {
+  it('falls back to static supporter list when DB is unavailable', async () => {
     // Simulate DB failure by not providing DB
     setTestEnv({
       DB: null as any,
@@ -86,17 +71,13 @@ describe('GET /api/supporters (Privacy & Leak Prevention)', () => {
     const body = await res.json();
 
     expect(body.authenticated).toBe(false);
-    expect(body.supporters).toEqual([]);
-    expect(body.latest).toEqual([]);
+    expect(body.fallback).toBe(true);
     expect(body.total).toBe(fallbackSupporters.length);
-
-    const raw = JSON.stringify(body);
-    for (const s of fallbackSupporters) {
-      expect(raw).not.toContain(s.name);
-    }
+    expect(body.supporters).toHaveLength(fallbackSupporters.length);
+    expect(body.latest).toHaveLength(Math.min(3, fallbackSupporters.length));
   });
 
-  it('returns supporters list to logged-in users', async () => {
+  it('returns supporters list with authenticated: true to logged-in users', async () => {
     const input = normalizeSupporterInput({ name: 'Secret Supporter', message: 'Proud to back!', lecturesContributed: 4 });
     if (input.ok) await addSupporter(db, input.value, 'admin-1');
 
@@ -122,34 +103,21 @@ describe('GET /api/supporters (Privacy & Leak Prevention)', () => {
     expect(body.supporters[0].lecturesContributed).toBe(4);
   });
 
-  it('support page has SSR dynamic rendering and login gate contract', async () => {
+  it('support page renders Wall of Gratitude and donate widget without login gates', async () => {
     const fs = await import('node:fs');
     const path = await import('node:path');
     const src = fs.readFileSync(path.resolve('src/pages/support.astro'), 'utf8');
 
-    // Dynamic SSR so unauthenticated visitors receive clean HTML without supporter names
+    // Dynamic SSR so live D1 supporter updates show immediately
     expect(src).toContain('export const prerender = false;');
+    expect(src).toContain('Wall of Gratitude');
+    expect(src).toContain('id="donate-widget"');
+    expect(src).toContain('upiParams');
 
-    // Login prompt for unauthenticated users
-    expect(src).toContain('data-supporter-login-prompt');
-    expect(src).toContain('/auth/signin?redirect=/support#wall-of-gratitude');
-    expect(src).toContain('Sign in to view');
-    expect(src).toContain('renderLoginPrompt');
-
-    // User session reactivity
-    expect(src).toContain('bitsnotes:user-updated');
-
-    // Only populate arrays when logged in
-    expect(src).toContain('const orderedSupporters = isLoggedIn ? allSupporters : [];');
-
-    // Voluntary support section gate
-    expect(src).toContain('data-support-login-prompt');
-    expect(src).toContain('/auth/signin?redirect=/support#voluntary-support');
-    expect(src).toContain('Sign in to support');
-
-    // Payee and UPI details only generated when logged in
-    expect(src).toContain('const upiParams = isLoggedIn ? new URLSearchParams(');
-    expect(src).toContain('const widgetConfig = isLoggedIn ? {');
+    // No login gates on supporters or donation widget
+    expect(src).not.toContain('data-supporter-login-prompt');
+    expect(src).not.toContain('data-support-login-prompt');
+    expect(src).not.toContain('renderLoginPrompt');
   });
 });
 

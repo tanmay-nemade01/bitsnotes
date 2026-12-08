@@ -44,6 +44,7 @@ export interface AuthEntitlement {
 export interface AuthDb {
   prepare(sql: string): D1PreparedStatement;
   exec(sql: string): Promise<D1ExecResult>;
+  batch?(statements: D1PreparedStatement[]): Promise<unknown[]>;
 }
 
 // ─── User CRUD ──────────────────────────────────────────────────────────────
@@ -163,42 +164,50 @@ export async function deleteUserAccount(db: AuthDb, userId: string): Promise<voi
   const now = Date.now();
   const tombstoneEmail = `deleted-${userId}@deleted.local`;
 
-  // Anonymize authored comments (keep public body; drop identity linkage).
-  await db.prepare(
-    `UPDATE comments SET author_user_id = NULL, author_email_hash = NULL, updated_at = ? WHERE author_user_id = ?`,
-  ).bind(now, userId).run();
+  const coreStatements = [
+    // Anonymize authored comments (keep public body; drop identity linkage).
+    db.prepare(
+      `UPDATE comments SET author_user_id = NULL, author_email_hash = NULL, updated_at = ? WHERE author_user_id = ?`,
+    ).bind(now, userId),
+    // Revoke sessions
+    db.prepare(
+      `UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
+    ).bind(now, userId),
+    // Delete owned rows (FKs cascade for some; explicit for clarity)
+    db.prepare('DELETE FROM bookmarks WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM collections WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM reading_progress WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM topic_progress WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM blog_likes WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM blog_follows WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM bit_reactions WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM chatbot_usage WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM admin_users WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM identities WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM entitlements WHERE user_id = ?').bind(userId),
+    db.prepare('DELETE FROM verification_tokens WHERE user_id = ?').bind(userId),
+    // Soft-delete user row (unique email freed via tombstone)
+    db.prepare(
+      `UPDATE users SET email = ?, display_name = NULL, avatar_url = NULL, backup_email = NULL, backup_email_verified_at = NULL, status = 'deleted', updated_at = ? WHERE id = ?`,
+    ).bind(tombstoneEmail, now, userId),
+  ];
 
-  // Revoke sessions
-  await db.prepare(
-    `UPDATE refresh_tokens SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`,
-  ).bind(now, userId).run();
-
-  // Delete owned rows (FKs cascade for some; explicit for clarity)
-  await db.prepare('DELETE FROM bookmarks WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM collections WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM reading_progress WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM topic_progress WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM blog_likes WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM blog_follows WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM bit_reactions WHERE user_id = ?').bind(userId).run();
-  // These tables are created by migration 016. Guard them so account deletion
-  // still works on a database where that migration has not been applied yet.
+  // Optional chatbot tracking tables created by migration 016 — guard before
+  // batching so deletion still works on databases without migration 016.
   try {
     await db.prepare('DELETE FROM chatbot_questions WHERE user_id = ?').bind(userId).run();
   } catch {}
   try {
     await db.prepare('DELETE FROM chatbot_requests WHERE user_id = ?').bind(userId).run();
   } catch {}
-  await db.prepare('DELETE FROM chatbot_usage WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM admin_users WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM identities WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM entitlements WHERE user_id = ?').bind(userId).run();
-  await db.prepare('DELETE FROM verification_tokens WHERE user_id = ?').bind(userId).run();
 
-  // Soft-delete user row (unique email freed via tombstone)
-  await db.prepare(
-    `UPDATE users SET email = ?, display_name = NULL, avatar_url = NULL, backup_email = NULL, backup_email_verified_at = NULL, status = 'deleted', updated_at = ? WHERE id = ?`,
-  ).bind(tombstoneEmail, now, userId).run();
+  if (typeof db.batch === 'function') {
+    await db.batch(coreStatements);
+  } else {
+    for (const stmt of coreStatements) {
+      await stmt.run();
+    }
+  }
 }
 
 /**
@@ -274,9 +283,11 @@ export async function consumeVerificationToken(
   if (row.consumed_at) return null; // already used
   if (row.expires_at < now) return null; // expired
 
-  await db.prepare(
-    'UPDATE verification_tokens SET consumed_at = ? WHERE token_hash = ?',
+  const consumeRes = await db.prepare(
+    'UPDATE verification_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL',
   ).bind(now, tokenHash).run();
+  const changes = (consumeRes as any)?.meta?.changes ?? (consumeRes as any)?.changes ?? 0;
+  if (changes === 0) return null;
 
   return { userId: row.user_id };
 }

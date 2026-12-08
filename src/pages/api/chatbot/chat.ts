@@ -17,7 +17,8 @@
 
 import type { APIRoute } from 'astro';
 import { getEnv } from '../../../lib/getEnv';
-import { getHiddenSubjectNames, SubjectVisibilityUnavailableError } from '../../../lib/subjectVisibility';
+import { getHiddenSubjectNames, isSubjectHidden, SubjectVisibilityUnavailableError } from '../../../lib/subjectVisibility';
+import { getSubjectByNameOrSlug } from '../../../utils/notesLoader';
 import {
   getHiddenLectureKeys,
   makeLectureKey,
@@ -230,6 +231,23 @@ export const POST: APIRoute = async ({ locals, request }) => {
     if (!excludeFolder) excludeFolder = parsed.lectureFolder;
   }
 
+  // Canonicalize subject against the manifest so arbitrary inputs cannot bypass
+  // case-sensitive checks or pollute in-memory companion caches.
+  if (subject && subject !== 'Subject') {
+    try {
+      const matchedSubject = await getSubjectByNameOrSlug(subject);
+      if (matchedSubject) {
+        subject = matchedSubject.name;
+      } else {
+        subject = '';
+        excludeFolder = '';
+      }
+    } catch {
+      subject = '';
+      excludeFolder = '';
+    }
+  }
+
   // ─── Visibility gates (parallel reads; both must pass before any work) ──
   let hiddenLectures = new Set<string>();
   if (!isAdmin) {
@@ -241,7 +259,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
       ]);
       hiddenLectures = lectureKeys;
 
-      if (subject && hiddenSubjects.has(subject)) {
+      if (subject && isSubjectHidden(subject, hiddenSubjects)) {
         await logBlockedRequest(db, {
           requestId,
           userId: user.id,

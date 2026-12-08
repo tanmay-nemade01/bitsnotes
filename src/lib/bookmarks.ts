@@ -142,10 +142,3 @@ export async function moveBookmark(db: AuthDb, userId: string, bookmarkId: strin
   ).bind(collectionId, bookmarkId, userId).run();
   return (result.meta?.changes ?? 0) > 0;
 }
-
-export async function listRecentBookmarks(db: AuthDb, userId: string, limit = 5): Promise<Bookmark[]> {
-  const result = await db.prepare(
-    'SELECT * FROM bookmarks WHERE user_id = ? ORDER BY created_at DESC LIMIT ?',
-  ).bind(userId, limit).all<Bookmark>();
-  return result.results ?? [];
-}

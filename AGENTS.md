@@ -32,7 +32,7 @@ Directly navigate to the files listed below instead of executing repository-wide
 - `src/lib/bookmarks.ts` — Bookmarks and collection management.
 - `src/lib/progress.ts` — User lecture reading progress & streak tracking.
 - `src/lib/users.ts` — User accounts, profiles, and auth record operations.
-- `src/lib/auth/` — Full auth stack: `session.ts` (JWT + refresh tokens), `oauth.ts`/`oauthState.ts` (Google/GitHub), `turnstile.ts` (captcha verification), `csrf.ts`, `crypto.ts` (HMAC signing), `email.ts`, `backupEmail.ts`/`backupLink.ts` (account recovery), `access.ts` + `audit.ts` (roles/entitlements/audit log), `db.ts`, `redirect.ts`.
+- `src/lib/auth/` — Full auth stack: `session.ts` (JWT + refresh tokens), `oauth.ts`/`oauthState.ts` (Google/GitHub), `turnstile.ts` (captcha verification), `csrf.ts`, `crypto.ts` (HMAC signing), `backupEmail.ts`/`backupLink.ts` (account recovery), `access.ts` + `audit.ts` (roles/entitlements/audit log), `db.ts`, `redirect.ts`.
 - `src/lib/moderation/` — `profanity.ts`, `spam.ts`, `normalize.ts`, `terms.ts` — UGC screening for comments & feedback.
 - `src/lib/chatbotRetrieval.ts` — AI doubt-solver context retrieval (R2 notes + textbook companions).
 - `src/lib/chatbotUsage.ts`, `chatbotTracking.ts`, `chatbotSettings.ts`, `openrouterModels.ts` — chatbot monthly limits, request/question tracking, admin-configurable settings, model catalog.
@@ -40,13 +40,13 @@ Directly navigate to the files listed below instead of executing repository-wide
 - `src/lib/tags.ts` — Subject tags & homepage section organization.
 - `src/lib/supporters.ts` — D1-backed supporter roll & contributed-lecture attribution.
 - `src/lib/bitReactions.ts`, `blogInteractions.ts`, `feedback.ts` — bits/blog engagement + page usefulness feedback.
-- `src/lib/searchBots.ts` — search-crawler detection; `visitor.ts` — anonymous visitor identity.
+- `src/lib/visitor.ts` — anonymous visitor identity.
 - `src/lib/apiHelpers.ts`, `cors.ts`, `getEnv.ts` — Standard JSON response formatters, error wrappers, and the Cloudflare bindings accessor (imports `cloudflare:workers`, no more `locals.runtime.env`).
 
 ### B. API Routes (`src/pages/api/`)
 *All dynamic API endpoints live here. Every dynamic route file MUST include `export const prerender = false;`.*
 
-- `src/pages/api/auth/` — signin/signout, `callback/[provider]`, `me`, backup-email, link-backup, resend-verification, verify-email, delete-account.
+- `src/pages/api/auth/` — signin/signout, `callback/[provider]`, `me`, backup-email, link-backup, verify-email, delete-account.
 - `src/pages/api/chatbot/` — `chat.ts` (streaming chat), `usage.ts` (per-user quota).
 - `src/pages/api/admin/` — Backstage endpoints: `users/` (list & edit), `comments/[id]`, `supporters/[id]`, `tags/` (CRUD, reorder, seed, subject assignment), `subjects/visibility`, `chatbot/` (analytics, models, settings).
 - `src/pages/api/v1/` — Public machine-readable API: `manifest.ts`, `subjects.ts`, `subjects/[name]/`, `content/[subject]/`.
@@ -61,7 +61,6 @@ Directly navigate to the files listed below instead of executing repository-wide
 - **Navigation & Layout:** `Navbar.astro`, `Footer.astro`, `ThemeToggle.astro`, `BannerCarousel.astro`.
 - **Search:** `SearchModal.astro` (Ctrl+K global search).
 - **Comments & Feedback:** `CommentsSection.astro`, `UsefulnessFeedback.astro`.
-- **Engagement:** `BookmarkButton.astro`, `CollectionPicker.astro`, `RecentlySaved.astro`, `ProgressBar.astro`.
 - **Study Tools:** `PomodoroTimer.astro`, `ChatbotPanel.astro`.
 - **Banners & Modals:** `CookieConsent.astro`.
 - **Subdirectories:**
@@ -76,7 +75,7 @@ Directly navigate to the files listed below instead of executing repository-wide
 - `src/utils/notesLoader.ts` — Loads note content from R2 or local filesystem.
 - `src/utils/searchEngine.ts` — Client/server search indexing logic.
 - `src/utils/mathRender.ts` — KaTeX math expression rendering.
-- `src/utils/htmlParser.ts`, `topicSplitter.ts`, `lectureDisplay.ts`, `gatedContent.ts`, `metadata.ts` — HTML extraction/sanitization, topic splitting, lecture display helpers, auth-gated content checks, SEO metadata.
+- `src/utils/htmlParser.ts`, `topicSplitter.ts`, `lectureDisplay.ts`, `metadata.ts` — HTML extraction/sanitization, topic splitting, lecture display helpers, SEO metadata.
 - `src/data/` — `site.ts` (site metadata), `subjects.ts`, `supporters.ts`.
 - `make-transcript-notes-kit-3agent/` — Root-level toolkit: a 3-agent pipeline (Extractor → Teaching Editor → Formatter) that converts raw `.txt` lecture transcripts into lecture-faithful, self-contained HTML notes, plus a standalone Agent 4 revision editor (`SKILL_agent4_revision.md` + `scripts/lint_revision.py`) that turns any finished lecture HTML into a `<name>_revision.json` exam-hall fact sheet. Each agent loads only its phase rules (`SKILL_agent*.md`); the Python scripts lint/verify output before it lands in `src/content/notes/`.
 - Revision mode: `src/utils/revision.ts` parses/renders sheets; `src/pages/revise/[subject].astro` is the subject cram page; the viewer renders a mobile-first `Notes | Revise` panel; `scripts/upload-notes.mjs` publishes `revision/{subject}/{folder}.json` and a per-subject `all.json` bundle to R2.

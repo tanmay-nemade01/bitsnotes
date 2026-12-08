@@ -1133,7 +1133,18 @@ export interface CompanionSnippet {
 }
 
 const COMPANION_INDEX_TTL_MS = 60000;
+const MAX_COMPANION_CACHE_ENTRIES = 100;
 const companionIndexCache = new Map<string, { data: CompanionChapter[]; time: number }>();
+
+function setCompanionIndexCache(subject: string, chapters: CompanionChapter[], time: number): void {
+  if (!companionIndexCache.has(subject) && companionIndexCache.size >= MAX_COMPANION_CACHE_ENTRIES) {
+    const oldestKey = companionIndexCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      companionIndexCache.delete(oldestKey);
+    }
+  }
+  companionIndexCache.set(subject, { data: chapters, time });
+}
 
 /**
  * Derive a human-readable chapter title from a companion txt filename.
@@ -1326,7 +1337,7 @@ async function getCompanionIndex(subject: string): Promise<CompanionChapter[] | 
         if (hit) {
           const payload = (await hit.json()) as { chapters?: CompanionChapter[] };
           const chapters = Array.isArray(payload?.chapters) ? payload.chapters : [];
-          companionIndexCache.set(subject, { data: chapters, time: now });
+          setCompanionIndexCache(subject, chapters, now);
           return chapters;
         }
       } catch { /* cache read is best-effort */ }
@@ -1346,7 +1357,7 @@ async function getCompanionIndex(subject: string): Promise<CompanionChapter[] | 
       } catch { /* best-effort */ }
     }
 
-    companionIndexCache.set(subject, { data: chapters, time: now });
+    setCompanionIndexCache(subject, chapters, now);
     return chapters;
   } catch (err) {
     console.error('[chatbotRetrieval] Non-fatal companion index failure:', err);

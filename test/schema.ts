@@ -197,6 +197,22 @@ CREATE TABLE IF NOT EXISTS bit_reactions (
   UNIQUE(user_id, slug, emoji)
 );
 
+CREATE TABLE IF NOT EXISTS blog_likes (
+  id            TEXT PRIMARY KEY,
+  user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  slug          TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  UNIQUE(user_id, slug)
+);
+
+CREATE TABLE IF NOT EXISTS blog_follows (
+  id            TEXT PRIMARY KEY,
+  user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  author        TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  UNIQUE(user_id, author)
+);
+
 CREATE TABLE IF NOT EXISTS supporters (
   id             TEXT PRIMARY KEY,
   name           TEXT NOT NULL,

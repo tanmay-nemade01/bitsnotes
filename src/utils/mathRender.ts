@@ -164,7 +164,7 @@ function escapeHtml(s: string): string {
  * undefined in text mode.
  */
 function sanitizeTextGroups(tex: string): string {
-  return tex.replace(TEXT_GROUP_RE, (m, inner: string) =>
+  return tex.replace(TEXT_GROUP_RE, (_m, inner: string) =>
     '\\text{' +
     inner
       .replace(/_/g, '\\_')
