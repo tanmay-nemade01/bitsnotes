@@ -662,8 +662,75 @@
   </table>
   <p>Hybrid retrieval — combining TF-IDF or BM25 (sparse) with dense vector embeddings — is increasingly common in production RAG systems. This will be covered in more depth in advanced NLP courses.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Mechanism — How BM25 actually scores (saturation and length normalisation):</strong> The table above names BM25 but does not show its scoring rule. BM25 improves on raw term frequency in two specific ways: repeated occurrences of a term give <em>diminishing</em> extra credit (saturation), and a long chunk is penalised because its terms are spread over more tokens (length normalisation). For query \(q\) and chunk \(d\):</p>
+  <p>\[ \text{BM25}(q,d) = \sum_{t \in q} \text{IDF}(t) \cdot \frac{\text{tf}(t,d)\,(k_1+1)}{\text{tf}(t,d) + k_1\left(1 - b + b\frac{|d|}{|d|_{\text{avg}}}\right)} \]</p>
+  <p>where \(\text{IDF}(t)\) is the rarity weight of term \(t\), \(\text{tf}(t,d)\) is how often \(t\) occurs in chunk \(d\), and \(|d|_{\text{avg}}\) is the average chunk length. The two knobs are: \(k_1\) controls saturation — as \(\text{tf}(t,d) \to \infty\) the fraction approaches the bound \(k_1+1\), so stuffing a chunk with repeats cannot win by an unbounded margin (reasonable values are commonly \(k_1 \in [1.2, 2.0]\)); \(b\) controls length normalisation — \(b=0\) ignores chunk length, \(b=1\) scales fully by \(|d|/|d|_{\text{avg}}\) (a common setting is \(b=0.75\)). This is exactly why sparse retrieval still wins on exact identifiers, error codes, and part numbers that dense embeddings blur.</p>
+  <p><strong>Mechanism — How hybrid scores merge (Reciprocal Rank Fusion):</strong> BM25 scores and cosine similarities live on incompatible scales, so averaging the raw numbers is meaningless. Reciprocal Rank Fusion (RRF) discards the raw scores and merges only the <em>ranks</em> each retriever assigns, starting at rank 1:</p>
+  <p>\[ \text{RRF}(d) = \sum_{i} \frac{1}{k + \text{rank}_i(d)} \]</p>
+  <p>A chunk absent from a retriever's list contributes \(0\) from that retriever. The constant \(k\) dampens the gap between top ranks; a widely used default is \(k=60\). Because only ranks are combined, no score normalisation or weight tuning between the sparse and dense systems is required.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked traces — BM25 saturation/length and RRF consensus:</strong></p>
+  <p><em>BM25 trace.</em> Take \(\text{IDF}(t)=2.0\), \(k_1=2.0\), \(b=0.75\), and \(|d|_{\text{avg}}=100\) tokens. A chunk with \(\text{tf}=1\) at average length scores \(2.0 \times 1(3)/(1+2) = 2.0\). Raising \(\text{tf}\) to \(4\) at average length scores \(2.0 \times 4(3)/(4+2) = 4.0\) — quadrupling the count only doubles the contribution. Raising \(\text{tf}\) further to \(12\) scores \(2.0 \times 12(3)/(12+2) \approx 5.14\), approaching the \(2.0 \times 3 = 6.0\) ceiling: saturation in action. Length matters independently: the same \(\text{tf}=4\) in a \(400\)-token chunk scores \(2.0 \times 12/(4 + 2(0.25+0.75 \times 4)) \approx 2.29\), well below the \(4.0\) earned at average length.</p>
+  <p><em>RRF trace.</em> For readability use \(k=1\) (the production default is larger). Chunk X ranks \#1 in BM25 and \#3 in dense search: \(1/2 + 1/4 = 0.75\). Chunk Y ranks \#2 in both: \(1/3 + 1/3 \approx 0.67\). Chunk Z ranks \#3 in BM25 and \#1 in dense: \(1/4 + 1/2 = 0.75\). A chunk ranked \#1 by only one retriever scores just \(1/2 = 0.50\). Consensus across both systems therefore beats a single system's top hit — which is the entire point of hybrid retrieval.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Semantic search replaces rigid keyword matching with meaning-based vector comparison. Every chunk and query is embedded into the same high-dimensional space using the same model. Cosine similarity measures how aligned two vectors are — a score close to 1 means high relevance. Production systems increasingly use hybrid retrieval that combines keyword and semantic approaches.</p>
+</div>
+<h3 id="14.3.5-advanced-retrieval-variants">14.3.5 Advanced Retrieval Variants — Learned Sparse, Late Interaction, Query Transformation, and Metadata Filtering</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Retrieval variants the three-row table does not cover:</strong> §14.3.4 contrasts sparse, dense, and hybrid retrieval. Production systems additionally use the variants below, which extend — rather than replace — that baseline. Each row fills a different failure of the baseline systems: vocabulary mismatch, exact-identifier miss, short-query sparsity, and unfilterable business constraints.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Variant</th>
+      <th>How It Works</th>
+      <th>Where It Beats the Baseline</th>
+      <th>Cost / Failure Mode</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Learned sparse (SPLADE)</strong></td>
+      <td>A neural model predicts a sparse weight for every vocabulary term for the query and the chunk — including expansion terms that never appear in the original text — with a log-saturation effect on term weights and an explicit sparsity penalty; scoring stays a sparse dot product over an inverted index</td>
+      <td>Keeps exact term/identifier matching and inverted-index speed while adding learned expansion, so it narrows the synonymy gap of BM25 without giving up interpretability</td>
+      <td>Expansion can inject off-topic terms; the sparsity-regularisation strength trades effectiveness against index size and speed</td>
+    </tr>
+    <tr>
+      <td><strong>Late interaction (ColBERT)</strong></td>
+      <td>Query and chunk are encoded <em>separately</em>, but into one vector per token instead of one vector per text; every query token is matched against its most similar chunk token (MaxSim, formalised below)</td>
+      <td>Retains fine-grained token-level interaction that a single dense vector compresses away, while chunk token vectors are still precomputable offline</td>
+      <td>Stores many vectors per chunk, so memory grows roughly with token count; needs a dedicated multi-vector index</td>
+    </tr>
+    <tr>
+      <td><strong>Query transformation (HyDE)</strong></td>
+      <td>An instruction-following model first writes a <em>hypothetical</em> document that would answer the query; that hypothetical text is embedded and used to retrieve real chunks near it in the corpus</td>
+      <td>A short, underspecified query ("visa rules") becomes a full passage whose embedding has more retrieval surface than the query alone — useful when no relevance labels exist for fine-tuning</td>
+      <td>One extra generation step adds latency; a hallucinated hypothetical can pull retrieval toward the wrong neighbourhood, so the retrieved real chunks must ground the final answer</td>
+    </tr>
+    <tr>
+      <td><strong>Metadata / payload filtering (self-query)</strong></td>
+      <td>Structured conditions on stored payload fields (date range, source, document type, tier) are applied as search constraints, optionally extracted from the natural-language query itself, alongside vector similarity</td>
+      <td>Enforces constraints an embedding cannot express — for example "only policies effective in 2024" or "only Tier-1 city rules"</td>
+      <td>Hard filters return nothing when metadata is missing or the extracted filter is wrong; filtered subsets can also be too small for ANN indexes tuned for the full collection</td>
+    </tr>
+    <tr>
+      <td><strong>Two-stage retrieve-and-rerank</strong></td>
+      <td>A cheap first-stage retriever (sparse, dense, or hybrid) returns a large candidate set, then an expensive joint scorer re-orders only those candidates (§14.6.1 gives the mechanism and its cost model)</td>
+      <td>Combines first-stage recall over the whole corpus with second-stage precision on a shortlist</td>
+      <td>Recall is capped by stage one: a relevant chunk the first stage never returns can never be reranked into the prompt</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>ColBERT MaxSim scoring:</strong> Let the unit-normalised per-token query vectors be \(\mathbf{E}_q = [\mathbf{E}_{q_1}, \ldots, \mathbf{E}_{q_N}]\) and the chunk token vectors be \(\mathbf{E}_d = [\mathbf{E}_{d_1}, \ldots, \mathbf{E}_{d_m}]\). The score sums, for each query token, its best match anywhere in the chunk:</p>
+  <p>\[ \text{score}(q,d) = \sum_{i=1}^{N} \max_{1 \le j \le m} \left( \mathbf{E}_{q_i} \cdot \mathbf{E}_{d_j} \right) \]</p>
+  <p>Because the vectors are unit-normalised, each dot product is a cosine similarity. There are no learned parameters in this interaction step itself; the encoders and projection layers are trained end-to-end (typically on query / relevant-passage / negative-passage triples) so that the MaxSim score ranks relevant chunks highest.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — MaxSim on a 3-token query:</strong> Suppose the cosine-similarity matrix between \(3\) query tokens (rows) and \(4\) chunk tokens (columns) for a relevant chunk is: token 1 matches at \([0.9, 0.2, 0.1, 0.3]\), token 2 at \([0.3, 0.8, 0.2, 0.1]\), token 3 at \([0.1, 0.4, 0.7, 0.2]\). MaxSim takes the maximum of each row — \(0.9\), \(0.8\), \(0.7\) — and sums them: \(\text{score} = 2.4\). For an irrelevant chunk whose best per-token matches are only \(0.5, 0.5, 0.5\), the score is \(1.5\). Every query token found a strong partner in the relevant chunk, which a single pooled vector cannot express.</p>
 </div>
 
 <h2 id="14.4-chunking-strategies">14.4 Chunking Strategies</h2>
@@ -732,6 +799,60 @@
 <h3 id="14.4.4-variable-length-chunks">14.4.4 Variable-Length Chunks</h3>
 <div class="warning-box">
   <p><strong>Scope — Fixed vs. variable chunks:</strong> The examples above use fixed-length chunks (same \(S\) and \(O\) for every chunk). Recent research explores variable-length chunks — for example, splitting at paragraph or section boundaries rather than at a fixed token count. The advantage is more natural semantic units. The challenge is memory allocation — if chunks vary in size, the vector store may need to allocate space equal to the maximum possible chunk size, wasting memory for smaller chunks. Optimization techniques for variable-length chunking exist and will be covered in advanced courses.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Chunking strategies beyond fixed-size and variable-length:</strong> §14.4.1–14.4.4 teach fixed-size splitting with overlap, and note that boundaries can instead follow paragraphs or sections. Production systems choose among the following boundary strategies; they differ in <em>where</em> cuts are allowed and in <em>what text is embedded</em>, which is the decision that determines retrieval quality.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Strategy</th>
+      <th>How It Works</th>
+      <th>Strength</th>
+      <th>Trade-Off / Cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Recursive / structure-aware</strong></td>
+      <td>Try separators in a hierarchy (headings, then paragraphs, then lines, then sentences, then words); split a piece further only when it still exceeds the target size, so cuts respect document structure such as Markdown headings or HTML sections</td>
+      <td>Chunks align with the author's own units with no semantic computation; the safe default for structured documents and code</td>
+      <td>Separator hierarchy must be designed per format; plain-text corpora have little structure to exploit</td>
+    </tr>
+    <tr>
+      <td><strong>Semantic chunking</strong></td>
+      <td>Embed individual sentences, measure similarity between adjacent sentences, and place a breakpoint where similarity drops sharply (a percentile threshold over the document's adjacent-similarities)</td>
+      <td>Variable-length chunks that stay on one topic, instead of fixed windows that glue unrelated sentences together</td>
+      <td>Every sentence must be embedded offline and the breakpoint threshold tuned; a threshold fit for one corpus may mis-split another</td>
+    </tr>
+    <tr>
+      <td><strong>Sentence-window / parent-document (small-to-big)</strong></td>
+      <td>Index small units (single sentences or leaf chunks) for sharp matching, but when one is retrieved, pass its parent paragraph, surrounding \(\pm k\) sentences, or page to the LLM</td>
+      <td>Retrieval precision of a tiny unit with the generation context of a large one — sharper than indexing the large unit directly</td>
+      <td>Needs parent/neighbour lookup metadata per chunk and spends more prompt tokens at generation time</td>
+    </tr>
+    <tr>
+      <td><strong>Proposition-based</strong></td>
+      <td>Rewrite each passage into atomic, self-contained propositions — one distinct factoid per unit, with entities and scope made explicit — and index the propositions as the retrieval units</td>
+      <td>Fine-grained units match a query's specific fact directly instead of forcing the retriever through a mixed-topic passage</td>
+      <td>An LLM extraction pass over every document; propositions can lose narrative connections between facts</td>
+    </tr>
+    <tr>
+      <td><strong>Late chunking</strong></td>
+      <td>Embed the whole long document with a long-context embedding model <em>first</em>, then split the token embeddings into chunks afterwards (just before pooling), so each chunk vector was formed with full surrounding context</td>
+      <td>Retrieves the small units dense search prefers without the context loss of embedding each chunk in isolation; no additional training is required for the basic method</td>
+      <td>Requires a long-context embedding model and enough memory for whole-document token embeddings before pooling</td>
+    </tr>
+    <tr>
+      <td><strong>Contextual retrieval</strong></td>
+      <td>Generate a short (typically 50–100 token) explanation situating each chunk in its whole document — which company, which period, which exception applies — and prepend it to the chunk <em>before</em> both embedding and BM25 indexing</td>
+      <td>A chunk saying only "revenue grew by 3%" becomes retrievable by queries naming the company and quarter it never mentions</td>
+      <td>One LLM call per chunk offline plus larger indexes; the added context must be kept distinguishable from the chunk text itself at generation time</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Choosing among them:</strong> Structure-aware splitting is the low-cost default when documents have headings. Add semantic breakpoints when fixed windows visibly mix topics. Use small-to-big expansion when retrieval is precise but answers lack surrounding context. Use late chunking or contextual retrieval when the recurring failure is a chunk that is correct but <em>unsituated</em> — pronouns, "the company", and "the previous quarter" with no antecedent inside the chunk. The overlap arithmetic of §14.4.3 still governs storage counts only for the fixed-size family; variable and semantic strategies must be budgeted by measured chunk-token distributions instead.</p>
 </div>
 <h3 id="14.4.5-who-decides-the-chunk-size">14.4.5 Who Decides the Chunk Size?</h3>
 <p>Chunk size is a <strong>hyperparameter</strong> — a design choice made by the developer, not learned from data. The optimal value depends on:</p>
@@ -903,6 +1024,14 @@
   </table>
 </div>
 <div class="warning-box">
+  <p><strong>Pitfall — Lost in the middle: correct chunks in the wrong position:</strong> Retrieval quality (§14.5.7 above) measures <em>which</em> chunks reach the prompt, but generation also depends on <em>where</em> they sit inside it. Controlled experiments on multi-document question answering and key-value retrieval find a U-shaped position effect: models perform best when the relevant information is at the very beginning or the very end of a long context, and performance degrades significantly when the same information is placed in the middle — even in models marketed for long contexts. A RAG system can therefore retrieve exactly the right chunk and still answer wrongly if that chunk is buried as item 9 of 14.</p>
+  <ul>
+    <li><strong>Diagnostic:</strong> permute the retrieved chunks and re-run the same query. If the answer flips with order, the failure is positional, not retrieval — no threshold or \(K\) change will fix it.</li>
+    <li><strong>Ordering mitigation:</strong> after reranking, place the highest-relevance chunks at the prompt's edges (first and last) rather than strictly by rank, so the weakest evidence occupies the middle.</li>
+    <li><strong>Length mitigation:</strong> the effect grows with context length, which reinforces §14.5.6 — fewer, high-precision chunks (and compression of retrieved text) shrink the "middle" in which evidence can get lost.</li>
+  </ul>
+</div>
+<div class="warning-box">
   <p><strong>Pitfall — padding raises K without helping recall:</strong> Adding chunks below the similarity threshold increases the retrieved count but contributes no true positives, so precision falls while recall stays flat. This is the quantitative form of the "never pad with irrelevant chunks" rule: prefer a few high-precision chunks over a full context window of noise.</p>
 </div>
 <div class="key-takeaway">
@@ -955,6 +1084,40 @@
   </table>
   <p>Total latency:</p>
   <p>\[ T_{\text{total}} = T_{\text{embed}} + T_{\text{retrieval}} + T_{\text{gen}} + T_{\text{rerank}} \]</p>
+</div>
+<div class="key-concept">
+  <p><strong>Mechanism — What reranking actually computes (bi-encoder vs cross-encoder):</strong> §14.6.1 budgets \(T_{\text{rerank}}\) but the cost only makes sense once the architecture is clear. There are three points on the interaction spectrum:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Architecture</th>
+        <th>Interaction</th>
+        <th>Precomputation</th>
+        <th>Cost Profile</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Bi-encoder</strong> (the §14.3 dense retriever)</td>
+        <td>Query and chunk encoded separately into one vector each; relevance is a dot product / cosine of the two finished vectors, so query tokens and chunk tokens never attend to each other</td>
+        <td>Chunk vectors computed once at indexing time; only the query is encoded live</td>
+        <td>Cheapest per query — one short encoding plus an ANN lookup — but the single-vector bottleneck loses token-level interactions</td>
+      </tr>
+      <tr>
+        <td><strong>Cross-encoder</strong> (pure reranker)</td>
+        <td>Query and chunk are concatenated and passed <em>jointly</em> through one transformer, whose self-attention mixes every query token with every chunk token; a classifier head on the \([CLS]\) output emits the relevance score</td>
+        <td>None possible — the representation depends on the pair, so every query–chunk pair must be encoded live</td>
+        <td>Most accurate interaction, but cost scales linearly with the number of candidate pairs; feasible only as a second stage over a shortlist</td>
+      </tr>
+      <tr>
+        <td><strong>Late interaction</strong> (ColBERT, §14.3.5)</td>
+        <td>Separate per-token encodings, then a cheap MaxSim interaction between the finished token vectors</td>
+        <td>Chunk token vectors precomputed offline</td>
+        <td>Middle ground: cross-encoder-like fine-grained matching at bi-encoder-like query cost, paid for in storage</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Cost model:</strong> for a cross-encoder, \(T_{\text{rerank}} \approx N_{\text{candidates}} \times t_{\text{pair}}\), where \(t_{\text{pair}}\) is one joint encoding. Batching and parallelism reduce wall-clock time but not total compute. Under an illustrative assumption of \(t_{\text{pair}} = 20\) ms sequential-equivalent, reranking \(20\) candidates costs about \(400\) ms while reranking \(150\) costs about \(3{,}000\) ms — a \(7.5\times\) difference from candidate count alone. That is why production pipelines retrieve a wide first-stage net and rerank down to a shortlist (one reported configuration retrieves the top-150, reranks, and passes the top-20 to the generator), and why the §14.6.2 budget decision is really a decision about \(N_{\text{candidates}}\): when slack is small, shrink the shortlist before abandoning reranking altogether.</p>
 </div>
 <div class="important-note">
   <p><strong>Intuition — The assembly line:</strong> Think of the RAG pipeline as a factory assembly line with four stations. The product (the answer) must pass through each station in order. Stations 1, 2, and 4 (embed, retrieve, generate) are mandatory — the product cannot skip them. Station 3 (re-ranking) is optional — it improves quality but adds time. If the assembly line has a deadline (the latency budget), the manager must decide whether there is enough time to include the optional station.</p>
@@ -1092,6 +1255,28 @@
   <li><strong>Human-in-the-loop</strong> — manual review and cleanup, especially for high-stakes domains like medicine.</li>
   <li><strong>Ready-made knowledge graphs</strong> — high-quality, pre-built domain-specific graphs (e.g., Hetionet for biomedical data, KEGG for metabolic pathways) that can be used directly, avoiding the duplication problem entirely.</li>
 </ul>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Local vs global search in GraphRAG:</strong> The hybrid architecture of §14.7.2 answers entity-centric questions by finding seed nodes and traversing their neighbourhood — call this <em>local</em> search. It cannot answer corpus-level questions such as "What are the main themes in this dataset?" or "How did this organisation's priorities change across all twelve reports?", because no single chunk or neighbourhood contains the answer; the evidence is distributed over the whole corpus. The GraphRAG approach designed for such global, query-focused-summarisation questions works in two stages:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>What Happens</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Index by community</strong></td>
+        <td>An LLM derives an entity knowledge graph from the source documents, the graph is partitioned into communities of closely related entities, and a summary is pre-generated for every community — turning a million-token corpus into a library of community-level digests</td>
+      </tr>
+      <tr>
+        <td><strong>2. Map-reduce at query time (global search)</strong></td>
+        <td>For a global question, each community summary is used to generate a partial response (the map step); all partial responses are then summarised again into one final answer (the reduce step)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Use <em>local</em> search for specific multi-hop fact questions (§14.7.2) and <em>global</em> search for sensemaking over the entire collection. The trade-off is index-build cost: entity extraction, community detection, and summary generation are one-time LLM expenses over the whole corpus, and the summaries must be rebuilt when the corpus changes materially — a poor bargain for a small, fast-changing document set that flat vector retrieval already serves well.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfall — Assuming graphs are always better:</strong> Graph RAG is more powerful for multi-hop queries, but it is also more complex and expensive to build and maintain. For simple factoid questions ("What is the company's phone number?"), a vector store is faster, cheaper, and perfectly adequate. Use graphs when the query complexity demands it — not as a default.</p>
 </div>
@@ -1419,6 +1604,40 @@ RETURN country.name</code></pre>
       </tr>
     </tbody>
   </table>
+</div>
+<div class="important-note">
+  <p><strong>Mechanism — How the vector stores above actually search (ANN indexing):</strong> None of the tools in the table computes cosine similarity against every stored chunk for every query at scale. Exact ("flat") search does the honest thing — scan all \(N\) vectors at \(O(N \cdot d)\) arithmetic per query — and production stores instead use approximate nearest-neighbour (ANN) indexes that trade a controlled chance of missing the true nearest neighbour for large speed and memory savings. The two families behind most deployments are:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Index Family</th>
+        <th>Mechanism</th>
+        <th>Key Knobs</th>
+        <th>Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>HNSW</strong> (graph)</td>
+        <td>Chunks are nodes in a multi-layer proximity graph: sparse long-range links on the top layers, dense short-range links below. Search greedily routes from the top layer down, always moving to the neighbour closest to the query — expected logarithmic-time routing to the nearest region, then local refinement</td>
+        <td>\(M\) links kept per node; <code>efConstruction</code> build quality; <code>efSearch</code> candidates examined per query</td>
+        <td>Higher <code>efSearch</code> raises recall at latency cost; graph edges add memory on top of the vectors themselves</td>
+      </tr>
+      <tr>
+        <td><strong>IVF</strong> (inverted file)</td>
+        <td>A coarse quantiser partitions the space into cells around \(n_{\text{list}}\) centroids; each chunk is filed in its nearest centroid's list. A query probes only the \(n_{\text{probe}}\) nearest cells and scans just those lists</td>
+        <td>\(n_{\text{list}}\) number of cells; \(n_{\text{probe}}\) cells scanned per query</td>
+        <td>Probing more cells raises recall linearly in scanned vectors; a true neighbour filed in an unprobed cell is silently missed</td>
+      </tr>
+      <tr>
+        <td><strong>PQ</strong> (product quantisation, often IVF-PQ)</td>
+        <td>Each vector is split into \(M\) sub-vectors, each replaced by the nearest codeword of a learned sub-codebook — a lossy compression from which approximate distances are computed directly in the compressed domain</td>
+        <td>\(M\) sub-spaces and codebook size per sub-space</td>
+        <td>Orders-of-magnitude smaller memory footprint, paid for with approximation error on every distance</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Scale trace (illustrative parameters):</strong> with \(N = 1{,}000{,}000\) chunks of dimension \(d = 768\), exact search performs \(N \cdot d = 768{,}000{,}000\) multiply-adds per query. An IVF index with \(n_{\text{list}} = 1024\) cells probed at \(n_{\text{probe}} = 8\) scans roughly \(8/1024 \approx 0.78\%\) of the vectors if cells are balanced. Product-quantising the same vectors with \(M = 96\) one-byte codes stores \(96\) bytes per chunk instead of \(768 \times 4 = 3{,}072\) bytes of float32 — a \(32\times\) compression. In short, <code>efSearch</code> / \(n_{\text{probe}}\) / \(M\) are recall–latency–memory dials: every vector store in the table above exposes some version of this triangle, and "top-K returned" in §14.2 means top-K <em>found by the approximate index</em>, with recall@K below \(1\) by design.</p>
 </div>
 <h3 id="14.12.2-graph-data-stores">14.12.2 Graph Data Stores</h3>
 <div class="key-concept">

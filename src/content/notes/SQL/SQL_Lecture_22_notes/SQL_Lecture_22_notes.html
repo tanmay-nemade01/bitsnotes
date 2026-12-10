@@ -435,9 +435,33 @@ CREATE INDEX idx_orders_ship_city ON orders (ship_city);</code></pre>
 <p>The comprehensive syntax allows administrators to choose the access method, the sorting direction, and the placement of null values:</p>
 <pre><code>CREATE INDEX index_name ON table_name USING method (column_name ASC/DESC NULLS FIRST/LAST);</code></pre>
 <p>By default, PostgreSQL builds a B-tree index, sorts keys in ascending order, and positions null values at the end (<code>NULLS LAST</code>).</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — <code>INCLUDE</code> Non-Key (Payload) Columns:</strong> The key columns inside the parentheses before <code>INCLUDE</code> are the columns the planner can search, order, and enforce uniqueness on. Columns listed after <code>INCLUDE</code> are <em>non-key</em> payload: they are stored in the index's leaf tuples only (never in the upper-level pages used for tree navigation), so an index-only scan can return them without visiting the heap, while the planner cannot use them as search qualifications and uniqueness ignores them. This is strictly more expressive than adding the payload column as an extra key column, which would change the sort/search structure of the whole index:</p>
+  <pre><code>-- Filter on customer_id (key), return ship_city (payload) with no heap visit
+CREATE INDEX idx_orders_customer_city ON orders (customer_id) INCLUDE (ship_city);</code></pre>
+  <table>
+    <thead>
+      <tr><th>Property</th><th>Key column <code>(customer_id)</code></th><th><code>INCLUDE</code> column <code>(ship_city)</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Stored in internal (navigation) pages</td><td>Yes</td><td>No — leaf tuples only</td></tr>
+      <tr><td>Usable in index search qualifications / ordering</td><td>Yes</td><td>No</td></tr>
+      <tr><td>Counts toward <code>UNIQUE</code> enforcement</td><td>Yes</td><td>No — disregarded</td></tr>
+      <tr><td>Needs an operator class for its data type</td><td>Yes</td><td>No</td></tr>
+      <tr><td>Returned by an index-only scan without heap visits</td><td>Yes</td><td>Yes</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Limits and trade-offs:</strong> An index may contain at most 32 columns in total, <em>including</em> <code>INCLUDE</code> columns. <code>INCLUDE</code> is supported by B-tree, GiST, and SP-GiST; expressions are not supported as included columns. Payload columns duplicate heap data, so wide columns bloat the index, slow searches, and can push an index tuple past the maximum size for its access method — be conservative.</li>
+    <li><strong>Deduplication interaction:</strong> B-tree <em>deduplication</em> (default on, controlled by <code>deduplicate_items</code>) stores one leaf entry plus a posting list of TIDs for repeated identical keys. Deduplication is <strong>never</strong> used with indexes that have a non-key column, because payload values may differ between rows sharing the same key — a direct size-versus-coverage trade-off to weigh before adding payload columns.</li>
+  </ul>
+</div>
 <p>When creating composite indexes spanning multiple columns, column order determines index utility. Consider an index on orders spanning customer identifier and order identifier:</p>
 <pre><code>CREATE INDEX idx_orders_customer_id_order_id ON orders (customer_id, order_id);</code></pre>
 <p>The database engine navigates composite indexes from the leading column outward. If a query filters on <code>customer_id</code>, the engine uses the composite index efficiently. However, if a query filters only on the second column <code>order_id</code>, the composite index is far less effective. Administrators should place the most selective column first. A <em>selective</em> column contains a high proportion of distinct values, filtering out the largest volume of candidate rows early.</p>
+<div class="important-note">
+  <p><strong>Version-Qualified Exception — B-Tree Skip Scan (PostgreSQL 18+):</strong> The leading-column rule above is the default behaviour, but modern PostgreSQL can also apply a <em>skip scan</em>: for an index on \( (x, y) \) and a predicate only on the second column, <code>WHERE y = 7700</code>, the planner may internally generate a dynamic equality constraint for \( x \) and run one short index search per distinct \( x \) value (\( x = N_1 \land y = 7700 \), \( x = N_2 \land y = 7700, \dots \)), effectively skipping over leaf ranges that cannot contain matches. This is chosen only when the planner expects very few distinct values in the leading column, so that most of the index can be skipped; with many distinct leading values the whole index would have to be traversed and a sequential scan wins instead. In <code>EXPLAIN ANALYZE</code> output a skip scan is visible as an <code>Index Only Scan</code> / <code>Index Scan</code> whose <code>Index Searches</code> count exceeds 1 (one search per skipped-to grouping) even though the query contains a single predicate — so do not assume a second-column-only predicate can never use a composite index on current versions, and check the distinct-value count of the leading column before redesigning it.</p>
+</div>
 <p>A structured naming convention prevents naming conflicts across database schemas. A standard convention uses the prefix <code>idx_</code>, followed by the table name, followed by the column names:</p>
 <pre><code>-- Format: idx_&lt;table_name&gt;_&lt;column1&gt;_&lt;column2&gt;
 CREATE INDEX idx_orders_order_date ON orders (order_date);</code></pre>
@@ -858,6 +882,14 @@ ORDER BY amname;</code></pre>
   </ol>
   <p>\[ T_{\text{nested\_indexed}} = \mathcal{O}(N \log M) \] where \( \log M \) represents the balanced B-tree traversal cost per outer row. This yields near-linear performance when \( N \) is small and \( M \) is indexed.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Missing Node — <code>Memoize</code> Caching of Parameterized Inner Scans:</strong> The \( \mathcal{O}(N \log M) \) bound above assumes every outer row triggers a fresh inner probe. When the outer relation repeats the same parameter values (for example, many orders for one of a few customers), PostgreSQL can interpose a <code>Memoize</code> node between the nested loop and a parameterized inner scan: on a cache hit keyed by the current outer parameters, the inner scan is skipped entirely and the cached rows are replayed. If \( N \) outer rows carry only \( D \le N \) distinct parameter combinations, the number of real inner probes falls from \( N \) to \( D \):</p>
+  <p>\[ T_{\text{memoized}} \approx D \cdot T_{\text{probe}} + (N - D) \cdot T_{\text{cache\_lookup}} \]</p>
+  <ul>
+    <li>The cache is bounded by <code>work_mem</code>; less frequently used entries may be evicted when space is required for new ones. <code>EXPLAIN ANALYZE</code> reports <code>Cache Hits</code> / <code>Cache Misses</code> and peak <code>Memory Usage</code> on the <code>Memoize</code> node, which is the live diagnostic for whether repetition is actually being exploited.</li>
+    <li><code>Memoize</code> only applies to <em>parameterized</em> inner paths of nested-loop joins (controlled by <code>enable_memoize</code>, on by default); it does not turn hash or merge joins into cached probes, and a miss-heavy workload (nearly every outer row distinct, \( D \approx N \)) gains nothing.</li>
+  </ul>
+</div>
 <h3 id="22.3.4-memory-management-and-the-work-mem-configuration">22.3.4 Memory Management and the work_mem Configuration</h3>
 <p>Join and sort nodes rely on memory allocated by the configuration parameter <code>work_mem</code>. The <code>work_mem</code> setting specifies the maximum memory allocated to an individual sort operation or hash table before data spills to temporary disk files. The default value in PostgreSQL is 4 megabytes:</p>
 <pre><code>SHOW work_mem; -- Reports default: 4MB</code></pre>
@@ -1239,6 +1271,24 @@ Execution Time: 0.941 ms</code></pre>
 <p>To inspect buffer cache usage during execution, administrators can add the <code>BUFFERS</code> option:</p>
 <pre><code>EXPLAIN (ANALYZE, BUFFERS, TIMING) SELECT * FROM orders WHERE order_id = 1;</code></pre>
 <p>This command outputs <code>Buffers: shared hit=3</code>, indicating that three 8192-byte pages were served directly from memory buffers without requiring disk reads.</p>
+<div class="important-note">
+  <p><strong>Beyond <code>ANALYZE</code>/<code>BUFFERS</code> — The Rest of the <code>EXPLAIN</code> Option Taxonomy:</strong> The lecture so far used <code>ANALYZE</code>, <code>BUFFERS</code>, <code>TIMING</code>, and <code>FORMAT</code>. The remaining options answer different diagnostic questions, and several are only legal in combination with (or exclusion from) <code>ANALYZE</code>:</p>
+  <table>
+    <thead>
+      <tr><th>Option</th><th>What It Adds</th><th>Constraint</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>VERBOSE</code></td><td>Output column list per node, schema-qualified table/function names, range-table aliases on variables, trigger names, query identifier</td><td>None — use when a plan's expressions are ambiguous</td></tr>
+      <tr><td><code>COSTS FALSE</code></td><td>Suppresses the <code>(cost=.. rows=.. width=..)</code> tuples entirely</td><td>Defaults to <code>TRUE</code>; useful for compact plan diffs in CI</td></tr>
+      <tr><td><code>SETTINGS</code></td><td>Lists planner-affecting configuration parameters whose value differs from the built-in default</td><td>None — reveals a session that silently changed <code>work_mem</code> or cost constants</td></tr>
+      <tr><td><code>GENERIC_PLAN</code></td><td>Plans a statement containing parameter placeholders such as <code>$1</code> without knowing their values</td><td><strong>Cannot</strong> be combined with <code>ANALYZE</code></td></tr>
+      <tr><td><code>SUMMARY</code></td><td>Planning/execution timing summary block after the plan</td><td>On by default under <code>ANALYZE</code>; enable explicitly otherwise</td></tr>
+      <tr><td><code>WAL</code></td><td>WAL records and full-page images generated (count and bytes), WAL-full events</td><td><code>ANALYZE</code> only</td></tr>
+      <tr><td><code>SERIALIZE</code></td><td>Measures converting output rows to text/binary for the client, including TOAST fetches</td><td><code>ANALYZE</code> only; actual transmission is never performed</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Diagnostic rule:</strong> <code>GENERIC_PLAN</code> and the <code>ANALYZE</code>-only options exist because a parameterized generic plan (§22.2.4, prepared statements) must be inspectable <em>without</em> executing it, while write-amplification questions (how much WAL did this update generate?) can only be answered by an executing plan — pick the option family that matches the question instead of defaulting to <code>EXPLAIN ANALYZE</code> for everything.</p>
+</div>
 <h3 id="22.5.4-transaction-safety-during-query-analysis">22.5.4 Transaction Safety during Query Analysis</h3>
 <p><code>EXPLAIN ANALYZE</code> executes the query it inspects. If an administrator runs <code>EXPLAIN ANALYZE</code> on a write query—such as an <code>INSERT</code>, <code>UPDATE</code>, or <code>DELETE</code>—the data modifications are committed to disk.</p>
 <p>To prevent unintended modifications during performance testing, write statements should be wrapped in an explicit transaction block that rolls back:</p>
@@ -1343,6 +1393,29 @@ ROLLBACK;</code></pre>
     <li>\( C_{\text{cpu\_operator}} \in \mathbb{R}^+ \): CPU operator cost (the unit cost to evaluate a filter operator on a tuple, default \( 0.0025 \)).</li>
   </ul>
 </div>
+<div class="key-concept">
+  <p><strong>Completing the Cost-Constant Taxonomy — What Prices an Index Scan?</strong> The sequential-scan formula above uses only three of the five core planner cost constants. The two that make index paths comparable to sequential paths are:</p>
+  <table>
+    <thead>
+      <tr><th>Constant</th><th>Default</th><th>What It Prices</th><th>Planner Effect</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>seq_page_cost</code></td><td>\( 1.0 \)</td><td>One page fetch inside a sequential series</td><td>Baseline unit; all other constants are relative to it</td></tr>
+      <tr><td><code>random_page_cost</code></td><td>\( 4.0 \)</td><td>One non-sequentially fetched page (index descent, scattered heap fetches)</td><td>Lowering it relative to <code>seq_page_cost</code> makes index scans look cheaper and more likely to be chosen</td></tr>
+      <tr><td><code>cpu_tuple_cost</code></td><td>\( 0.01 \)</td><td>Processing each heap tuple</td><td>—</td></tr>
+      <tr><td><code>cpu_index_tuple_cost</code></td><td>\( 0.005 \)</td><td>Processing each index entry during an index scan</td><td>Half a heap-tuple cost: index entries are cheaper to process than full tuples</td></tr>
+      <tr><td><code>cpu_operator_cost</code></td><td>\( 0.0025 \)</td><td>Each operator/function evaluation</td><td>—</td></tr>
+      <tr><td><code>effective_cache_size</code></td><td>\( 4\text{ GB} \)</td><td>Assumed disk-cache size available to one query (shared buffers plus OS cache share)</td><td>Factored into index-cost estimates: larger values favour index scans, smaller values favour sequential scans; estimation only — it reserves no memory</td></tr>
+    </tbody>
+  </table>
+  <p>Schematically, an index-access path is priced by descending the tree, walking index entries, and fetching heap pages, with the heap-page count estimated from selectivity and the physical correlation \( \rho \) of §22.7.4 (correlated rows fetch fewer distinct pages for the same row count):</p>
+  <p>\[ \text{Cost}_{\text{index}} \approx P_{\text{idx}} \times C_{\text{random}} + N_{\text{idx\_entries}} \times C_{\text{cpu\_index}} + P_{\text{heap}} \times C_{\text{random}} + N_{\text{tuples}} \times C_{\text{cpu\_tuple}} \]</p>
+  <ul>
+    <li><strong>Scale invariance:</strong> Only <em>relative</em> values matter — multiplying every constant by \( 10 \) changes no plan choice; changing <code>random_page_cost</code> from \( 4.0 \) to \( 1.1 \) on SSD/NVMe storage changes the <em>ratio</em> and flips borderline seq-scan/index-scan decisions, which is why the lecture's SSD guidance in §22.6.2 works.</li>
+    <li><strong>Per-tablespace overrides:</strong> <code>seq_page_cost</code> and <code>random_page_cost</code> can be set per tablespace (<code>ALTER TABLESPACE … SET (random_page_cost = …)</code>), so a hot SSD tablespace and a cold/archive tablespace can be priced differently in the same database.</li>
+    <li><strong>Warning from the official guidance:</strong> There is no well-defined method for ideal values; constants are averages over the whole query mix, so retuning them from a few experiments is risky — prefer <code>ANALYZE</code> and better statistics (§22.7.3) before touching them.</li>
+  </ul>
+</div>
 <h3 id="22.6.2-step-by-step-worked-computation-on-four-million-rows">22.6.2 Step-by-Step Worked Computation on Four Million Rows</h3>
 <div class="example-box">
   <p><strong>Worked Example: Step-by-Step Cost Computation on Four Million Records</strong></p>
@@ -1436,6 +1509,18 @@ EXPLAIN SELECT * FROM t_big WHERE id = 12345;</code></pre>
   <li>Execution time drops to <code>0.038 ms</code>.</li>
 </ul>
 <p>The index reduces query latency from 6117 ms to 0.038 ms, achieving a performance improvement of more than 160,000x. However, the index requires 86 MB of storage. Furthermore, every subsequent insert, update, or delete must update both the table and the index. On tables with 20 indexes, every insert forces 20 additional index updates, creating a write amplification bottleneck.</p>
+<div class="key-concept">
+  <p><strong>Mechanism the Above Claim Omits — HOT (Heap-Only Tuple) Updates:</strong> The statement "every update must modify all indexes" is only true for <em>non-HOT</em> updates. PostgreSQL can perform a HOT update — writing the new row version on the same heap page <em>without creating any new index entries</em> — when <strong>both</strong> conditions hold:</p>
+  <ol>
+    <li>The update modifies <strong>no column referenced by any index</strong> on the table (summarizing indexes such as BRIN are excluded from this rule, since they may still need updating); and</li>
+    <li>The page holding the old row has enough free space for the new version.</li>
+  </ol>
+  <ul>
+    <li><strong>How it works:</strong> Index entries keep pointing at the original page item, which becomes a <em>redirect</em> to the oldest still-visible version; intermediate versions that no concurrent transaction can see are pruned away during ordinary reads, not only by <code>VACUUM</code>. Repeatedly updating a non-indexed status column on a HOT-friendly table therefore costs heap writes but zero index maintenance per version.</li>
+    <li><strong>Failure mode:</strong> Updating <em>any</em> indexed column — even to the same value in a way the planner cannot prove unchanged — or a full page with no free space, forces a non-HOT update with fresh entries in every index: the full write-amplification penalty above returns.</li>
+    <li><strong>Engineering HOT eligibility:</strong> Lowering the table's <code>fillfactor</code> (for example <code>WITH (fillfactor = 70)</code>) reserves page space so future row versions fit on the same page, trading slightly larger initial storage for far cheaper updates. Monitor the outcome in <code>pg_stat_all_tables</code> via <code>n_tup_hot_upd</code> versus <code>n_tup_upd</code>: a near-zero HOT ratio on an update-heavy table usually means indexed columns are being touched, pages are packed at <code>fillfactor = 100</code>, or both.</li>
+  </ul>
+</div>
 <h3 id="22.6.4-parallel-index-construction-and-maintenance-workers">22.6.4 Parallel Index Construction and Maintenance Workers</h3>
 <p>Building indexes on multi-million-row tables can take substantial time and lock resources. Starting in PostgreSQL 11, B-tree indexes support parallel index construction. The engine leverages multiple CPU workers to sort data and assemble the tree concurrently:</p>
 <pre><code>SHOW max_parallel_maintenance_workers; -- Default: 2</code></pre>
@@ -1546,6 +1631,23 @@ EXPLAIN SELECT * FROM t_big WHERE id = 12345;</code></pre>
 <p>If we query for rare values that make up a tiny fraction of the table:</p>
 <pre><code>EXPLAIN SELECT * FROM t_big WHERE name = 'Adam2' OR name = 'Linda2';</code></pre>
 <p>The optimizer immediately switches to an index-driven bitmap scan because high selectivity justifies the index overhead.</p>
+<div class="important-note">
+  <p><strong>Beyond Single-Column <code>pg_stats</code> — Extended Statistics for Correlated Columns:</strong> Everything above rests on an assumption the lecture never states: with only per-column statistics, the planner assumes multiple filter conditions are <em>independent</em> and multiplies their selectivities, \( \text{sel}(A \land B) \approx \text{sel}(A) \times \text{sel}(B) \). When columns are correlated — a <code>city</code> paired with its <code>zip</code>, a <code>status</code> paired with a <code>region</code> that only sells that status — that product can underestimate the true row count by orders of magnitude and produce the wrong scan or join choice. <code>CREATE STATISTICS</code> objects collect <em>multivariate</em> statistics for a chosen column set when <code>ANALYZE</code> runs (creation alone collects nothing; collected values live in <code>pg_statistic_ext_data</code>):</p>
+  <table>
+    <thead>
+      <tr><th>Kind</th><th>Syntax</th><th>Captures</th><th>Fixes Which Misestimate</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>dependencies</code></td><td><code>CREATE STATISTICS s (dependencies) ON city, zip FROM t;</code></td><td>Functional dependencies with a degree in \( [0, 1] \) (e.g. <code>zip → city</code> at degree \( 1.0 \))</td><td>Redundant conditions on dependent columns no longer shrink the estimate twice</td></tr>
+      <tr><td><code>ndistinct</code></td><td><code>CREATE STATISTICS s (ndistinct) ON a, b FROM t;</code></td><td>Distinct-value counts for every column combination of size \( \ge 2 \)</td><td><code>GROUP BY a, b</code> group counts that single-column distinct counts badly misjudge</td></tr>
+      <tr><td><code>mcv</code></td><td><code>CREATE STATISTICS s (mcv) ON city, state FROM t;</code></td><td>Most-common <em>combinations</em> of values with their true frequencies</td><td>Multi-column equality filters whose common combinations are far commoner than independence predicts</td></tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Limitations to respect:</strong> Functional dependencies currently apply only to simple equality-to-constant conditions and <code>IN</code> lists — not ranges, <code>LIKE</code>, column-to-column comparisons, or expressions — and the planner assumes the conditions are compatible (a contradictory pairing that truly matches zero rows is still estimated as merely redundant).</li>
+    <li><strong>Cost discipline:</strong> Because the number of possible column combinations is huge, statistics are collected only for sets you name. Create objects only for combinations used together in real predicates or groupings <em>and</em> observed to misestimate; a larger statistics target improves accuracy but costs more <code>ANALYZE</code> and planning time. Diagnose first with <code>EXPLAIN ANALYZE</code>'s rows estimate versus actual rows — a persistent large gap on a multi-column predicate is the trigger, not a routine.</li>
+  </ul>
+</div>
 <h3 id="22.7.4-physical-correlation-and-buffer-cache-hit-ratios">22.7.4 Physical Correlation and Buffer Cache Hit Ratios</h3>
 <p>The efficiency of an index scan depends heavily on the physical arrangement of data on disk. Statistical correlation measures the relationship between physical row ordering on disk and logical ordering of column values.</p>
 <div class="key-concept">

@@ -645,6 +645,11 @@
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> Carrying a zero-based habit into PostgreSQL is the main trap — <code>customers[0]</code> never holds the first name. Guessing a value for an out-of-range slot is the second trap — the engine returns <code>NULL</code>, which then poisons comparisons silently. Forgetting which end counts first is the third trap — subscripts always count from the left starting at one.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — slices and arrays whose numbering does not start at 1:</strong> A colon turns a single-slot read into a <em>slice</em> read: \(A[l:u]\) returns the sub-array from slot \(l\) through slot \(u\), bounds included on both sides. Either bound may be omitted — \(A[:u]\) starts at the array's own first slot, \(A[l:]\) runs to its last slot, and \(A[:]\) copies the whole array. If any dimension of a multi-dimensional read is written as a slice, every dimension is treated as a slice, and a bare dimension <code>[2]</code> then means \([1:2]\); write slices explicitly on all dimensions, as in <code>schedule[1:2][1:1]</code>, to avoid that surprise.</p>
+  <p>Slice reads fail <em>softly</em> where element reads return <code>NULL</code>: a slice lying completely outside the array yields an empty, zero-dimensional array, and a slice that only partly overlaps is silently trimmed to the overlapping region. The same colon syntax works in assignment — <code>UPDATE … SET phones[1:2] = ARRAY['a','b']</code> rewrites a whole run of slots at once (20.15 showed only the single-slot form). Length of a slice follows from its printed bounds: \(\text{len}(A[l:u]) = u - l + 1\) when the slice is fully inside \(A\).</p>
+  <p>PostgreSQL arrays <em>default</em> to a lower bound of 1, but the bound is stored per array, not fixed by the type. The literal <code>'[0:2]={1,2,3}'::int[]</code> builds a three-slot array numbered \(0, 1, 2\): \(\text{array\_lower}(A,1) = 0\), \(\text{array\_upper}(A,1) = 2\), and \(A[1] = 2\) — the second value, not the first. Output prints the explicit <code>[0:2]=</code> decoration whenever any lower bound differs from 1, which is the tell-tale sign. Non-default bounds arise from such literals, from slice assignment such as <code>SET a[-2:7] = …</code>, and from the third argument of <code>array_fill</code> (20.9). Code that hard-codes “first element is slot 1” breaks silently on these arrays; read <code>array_lower</code> first, or iterate with <code>generate_subscripts(A, 1)</code> (20.17), which enumerates exactly the valid slots.</p>
+</div>
 <h3 id="20.1.3-worked-examples">20.1.3 Worked examples</h3>
 <div class="example-box">
   <p><strong>Worked examples.</strong> Example 1: name the cardinality. Take \(A = [10, 20, 30]\). Count the slots: first, second, third. So <strong>\(card(A) = 3\)</strong>. Sense-check: three boxes, three values, count 3.</p>
@@ -752,6 +757,47 @@
 <div class="example-box">
   <p><strong>Worked trace.</strong> Take \(R = \text{numrange}(1.1, 2.2)\) with the default close-open bounds. Then \(lower(R) = 1.1\) and \(upper(R) = 2.2\); combined with \(lower\_inc(R) = true\) and \(upper\_inc(R) = false\), those two scalars rebuild the display \([1.1, 2.2)\) exactly. Compare \(S = \text{numrange}(2.2, 3.3)\): <code>R &lt;&lt; S</code> is <code>false</code> because R ends where S begins, while <code>R -|- S</code> is <code>true</code> because the shared edge leaves neither a gap nor an overlap. Union works when spans touch or overlap — <code>numrange(5,15) + numrange(10,20)</code> returns <code>[5,20)</code> — but fails on two disjoint spans, since a single range cannot hold two separated pieces; that limitation is why multiranges exist for split spans.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — multiranges, empty and unbounded ranges, and the two operators the session omits:</strong> Every range type has a companion <em>multirange</em> type — <code>int4range</code> pairs with <code>int4multirange</code>, <code>daterange</code> with <code>datemultirange</code>, and so on for <code>int8</code>, <code>num</code>, <code>ts</code>, and <code>tstz</code>. A multirange is an ordered list of non-overlapping, non-empty ranges, built either by constructor — <code>nummultirange(numrange(1,3), numrange(5,7))</code> — or by literal, <code>'{[1,3),[5,7)}'::int4multirange</code>. Union, intersection, and difference on multiranges never fail for disjointness: <code>'{[1,3)}'::int4multirange + '{[5,7)}'::int4multirange</code> legally returns <code>{[1,3),[5,7)}</code>, where the single-range <code>+</code> above would error. Casting a range to its multirange type is the standard escape hatch when a result may split into pieces.</p>
+  <p>Two special range values complete the family. The literal <code>'empty'</code> is the range holding no points at all: <code>isempty</code> returns \(true\) for it, every range contains it under <code>@&gt;</code>, union with it is the identity, and the positional operators <code>&lt;&lt;</code>, <code>&gt;&gt;</code>, and <code>-|-</code> all return \(false\) for it — an empty range is neither left of, right of, nor adjacent to anything. A bound may also be <em>missing</em>: <code>'(,5]'::int4range</code> runs from minus infinity to 5, <code>'[5,)'::int4range</code> from 5 upward, and <code>'(,)'</code> covers every value of the subtype. Passing <code>NULL</code> as a constructor bound means exactly this unbounded side — <code>numrange(NULL, 2.2)</code> — which is different from a <code>NULL</code> range value itself. The readers <code>lower_inf(R)</code> and <code>upper_inf(R)</code> test for missing bounds; like <code>lower_inc</code> and <code>upper_inc</code>, they return \(false\) for the empty range.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing piece</th>
+        <th>Shape</th>
+        <th>Example</th>
+        <th>Result / reading</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Empty range</strong></td>
+        <td><code>'empty'</code></td>
+        <td><code>isempty('empty'::int4range)</code></td>
+        <td>\(true\); contained in every range</td>
+      </tr>
+      <tr>
+        <td><strong>Unbounded range</strong></td>
+        <td><code>'(,)'</code>, <code>'[5,)'</code></td>
+        <td><code>upper_inf('[5,)'::int4range)</code></td>
+        <td>\(true\); <code>NULL</code> bound in a constructor means the same</td>
+      </tr>
+      <tr>
+        <td><strong>Multirange</strong></td>
+        <td><code>'{[1,3),[5,7)}'::int4multirange</code></td>
+        <td><code>nummultirange(numrange(1,3), numrange(5,7))</code></td>
+        <td>two disjoint pieces kept as one value</td>
+      </tr>
+      <tr>
+        <td><code>&amp;&lt;</code> / <code>&amp;&gt;</code></td>
+        <td>does-not-extend tests</td>
+        <td><code>int8range(1,20) &amp;&lt; int8range(18,20)</code></td>
+        <td>\(true\): left range ends no later than the right one</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The <code>&amp;&lt;</code> operator asks whether the first range does not extend to the right of the second, and <code>&amp;&gt;</code> mirrors it on the left — weaker than containment, stronger than strict left/right. Together with <code>&lt;&lt;</code>, <code>&gt;&gt;</code>, and <code>-|-</code> they form the full positional vocabulary for ranges. A related helper, <code>range_merge</code>, returns the smallest single range covering its inputs — <code>range_merge('[1,2)'::int4range, '[3,4)'::int4range)</code> gives <code>[1,4)</code> — filling any gap between them, which is exactly the operation a single range needs when disjoint pieces must be bridged rather than preserved.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Range types with bound flags are a PostgreSQL specialty. MySQL has no range type — use <code>BETWEEN</code> or two columns. Snowflake has no range type either — its <code>:daterange</code> is only a Snowsight dashboard filter, not a stored value. Databricks and Spark SQL express the same span with two timestamp columns plus a <code>BETWEEN</code> check.</p>
 </div>
@@ -829,6 +875,10 @@ flowchart LR
 </div>
 <div class="example-box">
   <p><strong>Worked build.</strong> From teacher rows, <code>SELECT name, array_agg(phone ORDER BY phone) FROM teachers GROUP BY name;</code> returns one typed <code>text[]</code> per name with that teacher's phones sorted inside the slots. Adding DISTINCT inside the call, <code>array_agg(DISTINCT phone ORDER BY phone)</code>, drops repeated numbers before packing — the same dedup goal as 20.17, applied before the array is stored rather than after it is unpacked. Snowflake exposes <code>array_agg()</code> for this shape as well; Databricks uses <code>collect_list</code> and MySQL uses <code>JSON_ARRAYAGG</code>, since those engines have no native array type.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Formalize: the other row-built constructor, <code>ARRAY(subquery)</code>.</strong> Alongside literals and <code>array_agg</code>, PostgreSQL builds an array directly from a subquery's rows: <code>SELECT ARRAY(SELECT phone FROM phones WHERE teacher_id = 2 ORDER BY phone);</code>. The subquery must return exactly one column; each returned row becomes one element, in subquery order, so an <code>ORDER BY</code> inside the parentheses is what fixes slot order. The built array's subscripts always begin at 1, and when the subquery returns no rows the result is an empty array of the output type — unlike <code>array_agg</code> over no rows, which returns <code>NULL</code> (see above). That empty-versus-<code>NULL</code> distinction is the practical reason to choose one constructor over the other when callers require a real array in every case.</p>
+  <p>If the subquery's single output column is itself an array, the result gains one dimension: <code>ARRAY(SELECT ARRAY[i, i*2] FROM generate_series(1,5) AS a(i))</code> returns <code>{{1,2},{2,4},{3,6},{4,8},{5,10}}</code>. Every row must then yield an array of identical dimensions, or the build fails because multi-dimensional arrays must be rectangular (20.18). As a rule: reach for <code>array_agg</code> when aggregating inside a grouped query, and for <code>ARRAY(SELECT …)</code> when composing a standalone array value — in an <code>INSERT</code>, for instance, <code>INSERT INTO t VALUES (ARRAY(SELECT …))</code> stores the subquery's rows as one column value without any grouping.</p>
 </div>
 <h3 id="20.3.2-worked-examples">20.3.2 Worked examples</h3>
 <div class="example-box">
@@ -1103,6 +1153,51 @@ flowchart LR
 <div class="warning-box">
   <p><strong>Scope:</strong> These five names with all-copies removal and replacement semantics are PostgreSQL. Ports exist elsewhere but spellings and copy-rules differ, so verify before assuming twin handling travels.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — completing the reshaper family:</strong> The five helpers above are the everyday set, but current PostgreSQL adds six more reshapers. Learn them as one family with a shared rule: every member except <code>array_fill</code> acts on the <em>first dimension only</em> — on a multi-dimensional array it reorders, trims, or draws whole first-dimension slices, never individual cells. That mirrors the first-dimension behaviour of the concatenation rules in 20.6.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Function</th>
+        <th>What it does</th>
+        <th>Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>array_fill(value, dims [, lowers])</code></td>
+        <td>Builds an array of copies of one value; <code>dims</code> gives each dimension's length and the optional <code>lowers</code> array sets each lower bound (default 1)</td>
+        <td><code>array_fill(7, ARRAY[3], ARRAY[2])</code> → <code>[2:4]={7,7,7}</code></td>
+      </tr>
+      <tr>
+        <td><code>trim_array(A, n)</code></td>
+        <td>Drops the last \(n\) elements of the first dimension — the cutting twin of <code>array_append</code></td>
+        <td><code>trim_array(ARRAY[1,2,3,4,5,6], 2)</code> → <code>{1,2,3,4}</code></td>
+      </tr>
+      <tr>
+        <td><code>array_reverse(A)</code></td>
+        <td>Reverses the order of first-dimension entries (whole rows, for a 2-D array)</td>
+        <td><code>array_reverse(ARRAY[[1,2],[3,4],[5,6]])</code> → <code>{{5,6},{3,4},{1,2}}</code></td>
+      </tr>
+      <tr>
+        <td><code>array_sort(A [, descending [, nulls_first]])</code></td>
+        <td>Sorts the first dimension by the element type's default ordering; descending order and <code>NULL</code> placement are optional flags</td>
+        <td><code>array_sort(ARRAY[[2,4],[2,1],[6,5]])</code> → <code>{{2,1},{2,4},{6,5}}</code></td>
+      </tr>
+      <tr>
+        <td><code>array_shuffle(A)</code></td>
+        <td>Randomly permutes the first dimension — every element kept, order randomized</td>
+        <td><code>array_shuffle(ARRAY[1,2,3])</code> → some permutation of <code>{1,2,3}</code></td>
+      </tr>
+      <tr>
+        <td><code>array_sample(A, n)</code></td>
+        <td>Returns \(n\) entries drawn at random without repetition; \(n\) may not exceed the first dimension's length</td>
+        <td><code>array_sample(ARRAY[1,2,3,4,5,6], 3)</code> → e.g. <code>{2,6,1}</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Worked check: <code>array_fill(11, ARRAY[2,3])</code> returns <code>{{11,11,11},{11,11,11}}</code> — two rows of three, because the dimensions array \([2,3]\) sizes dimension 1 as 2 and dimension 2 as 3. Passing <code>ARRAY[2]</code> as the third argument instead would number that single dimension from 2 to 4, illustrating the non-default lower bounds from 20.1. Two cautions close the family: <code>array_shuffle</code> and <code>array_sample</code> are non-deterministic, so never assert their exact output in a test — assert length and set membership instead; and <code>trim_array</code> removes from the <em>end</em> only, so dropping from the front still needs a slice such as \(A[2:]\) (20.1) or an <code>array_remove</code> pass.</p>
+</div>
 <p>Picture an editor's desk: glue two strips together, tape a card to either end, lift every red card off the strip, or swap every red card for a blue one. The takeaway is that cat, append, and prepend grow the list while remove and replace clean it in full.</p>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> Calling <code>array_prepend</code> array-first is the first trap — it errors because the element must come first. Expecting <code>array_remove</code> to drop only one copy is the second trap — every copy leaves. Swapping argument order in <code>array_replace</code> is the third trap — old value first, new value second.</p>
@@ -1182,6 +1277,46 @@ flowchart LR
 <div class="important-note">
   <p><strong>Q:</strong> How does NULL inside an ANY array change the answer? <strong>A:</strong> One real hit still carries. In <code>25 = ANY(ARRAY[1,2,25,NULL])</code>, the 25-against-25 hit outweighs the NULL, so the result stays true. With no real hit at all, the answer would be <code>NULL</code> rather than false.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Formalize: quantified comparisons under three-valued logic.</strong> The examples above show single cases; the complete rule for the array forms is a small truth table. For a strict comparison operator \(\oplus\), \(e \oplus \text{ANY}(R)\) is \(true\) the moment any one comparison is \(true\); it is <code>NULL</code> when no comparison is \(true\) but at least one is <code>NULL</code> — a <code>NULL</code> element with no hit, a <code>NULL</code> left-hand value, or a <code>NULL</code> array; only when every comparison is \(false\) is it \(false\), the empty array included. Dually, \(e \oplus \text{ALL}(R)\) is \(false\) the moment any comparison is \(false\); <code>NULL</code> when no comparison is \(false\) but at least one is <code>NULL</code>; and \(true\) otherwise, the empty array included. \(\text{IN}\) is exactly \(= \text{ANY}\) over a scalar list, and \(\text{NOT IN}\) its negation, so the same table explains why a <code>NULL</code> anywhere in a <code>NOT IN</code> list poisons the answer away from \(true\) (noted in 20.10.3).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Situation over \(R\)</th>
+        <th>\(e \oplus\) ANY\((R)\)</th>
+        <th>\(e \oplus\) ALL\((R)\)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>at least one \(true\) comparison</td>
+        <td>\(true\)</td>
+        <td>\(false\) if any \(false\) also present, else <code>NULL</code> if any <code>NULL</code> present, else \(true\)</td>
+      </tr>
+      <tr>
+        <td>no \(true\), at least one <code>NULL</code></td>
+        <td><code>NULL</code></td>
+        <td><code>NULL</code> (no \(false\) witness, but not unanimous \(true\))</td>
+      </tr>
+      <tr>
+        <td>every comparison \(false\)</td>
+        <td>\(false\)</td>
+        <td>\(false\)</td>
+      </tr>
+      <tr>
+        <td>empty array \(R = []\)</td>
+        <td>\(false\) — no hit exists</td>
+        <td>\(true\) — no counterexample exists</td>
+      </tr>
+      <tr>
+        <td>\(R\) itself <code>NULL</code>, or \(e\) is <code>NULL</code></td>
+        <td><code>NULL</code></td>
+        <td><code>NULL</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Read the empty-array row as vacuous quantification: \(\exists\) over nothing is false, \(\forall\) over nothing is true — the same convention as the empty-<code>ALL</code> case in 20.10.4. Worked check: <code>25 = ANY(ARRAY[1,2,NULL])</code> has no \(true\) comparison and one <code>NULL</code> comparison, so it returns <code>NULL</code>, not \(false\); adding 25 to that array flips it to \(true\) because a real hit outranks <code>NULL</code>. In a <code>WHERE</code> clause both \(false\) and <code>NULL</code> filter the row out, so the distinction bites mainly in the <code>SELECT</code> list, in <code>CHECK</code> constraints, and under negation — <code>NOT (… = ANY …)</code> of a <code>NULL</code> result stays <code>NULL</code>, never \(true\).</p>
+</div>
 
 <h2 id="20.11-formatting-and-converting-arrays">20.11 Formatting and Converting Arrays</h2>
 <h3 id="20.11.1-splitting-text-with-string-to-array">20.11.1 Splitting text with string_to_array</h3>
@@ -1196,6 +1331,40 @@ flowchart LR
   <p><strong>Scope:</strong> <code>string_to_array</code> with a null-string third argument is PostgreSQL. Ports split text but handle the null mapping differently, so verify the third-argument behavior before porting a feed loader.</p>
 </div>
 <p>Picture scissors cutting a ribbon at every marked line, with flagged segments dropped into a "missing" bin instead of the pile. The takeaway is that the delimiter sets the cuts and the null string sets the bin.</p>
+<div class="warning-box">
+  <p><strong>Edge semantics — what the delimiter argument really accepts:</strong> The second argument has two special values that invert each other, and both are classic feed-loader traps. A <code>NULL</code> delimiter does <em>not</em> mean “no splitting”: it splits at every character, so <code>string_to_array('abc', NULL)</code> returns <code>{a,b,c}</code>. An empty-string delimiter <code>''</code> does the opposite of character-splitting: the whole text is one field, so <code>string_to_array('a,b,c', '')</code> returns a one-element array holding <code>a,b,c</code> unsplit.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Delimiter</th>
+        <th>Meaning</th>
+        <th>Example call</th>
+        <th>Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>','</code> (ordinary text)</td>
+        <td>cut at every occurrence</td>
+        <td><code>string_to_array('1,2,3', ',')</code></td>
+        <td><code>{1,2,3}</code></td>
+      </tr>
+      <tr>
+        <td><code>NULL</code></td>
+        <td>cut between every character</td>
+        <td><code>string_to_array('abc', NULL)</code></td>
+        <td><code>{a,b,c}</code></td>
+      </tr>
+      <tr>
+        <td><code>''</code> (empty string)</td>
+        <td>no cuts — one field</td>
+        <td><code>string_to_array('a,b,c', '')</code></td>
+        <td><code>{a,b,c}</code> as a single element</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Worked check: <code>string_to_array('xx~~yy~~zz', '~~', 'yy')</code> returns <code>{xx,NULL,zz}</code> — a multi-character delimiter works exactly like a one-character one, and the null-string rule from above still applies per field. The row-returning twin <code>string_to_table(string, delimiter [, null_string])</code> applies identical delimiter and null-string rules but emits one <em>row</em> per field instead of packing fields into an array, which pairs with the <code>unnest</code> family in 20.17: <code>string_to_array</code> when the list must stay in one cell, <code>string_to_table</code> when it should land as rows immediately. NULL beats empty here too — <code>string_to_table('a~~b', '~~', 'b')</code> yields rows <code>a</code> and <code>NULL</code>, keeping “missing” distinct from a blank row.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> Passing the wrong delimiter and getting one giant element is the first trap — the split mark must match the feed. Forgetting that an empty field and a <code>NULL</code> field differ is the second trap — only the null string creates <code>NULL</code>. Expecting the function to trim spaces is the third trap — spaces ride along into the slots.</p>
 </div>
@@ -1358,6 +1527,41 @@ flowchart LR
 <div class="key-concept">
   <p><strong>Formalize: packed rows to row sets.</strong> For a row \((id, name, [p_1, p_2])\), <code>unnest(phones)</code> yields two rows: \((id, name, p_1)\) and \((id, name, p_2)\). Non-array columns repeat per element; each array element gets its own row. Pairing the unpack with <code>DISTINCT</code> exposes duplicate numbers shared across people, and <code>ORDER BY</code> on the unpacked column lines them for review. Snowflake unpacks with <code>TABLE(FLATTEN(...))</code>, Databricks with <code>explode(phones)</code>, and MySQL unpacks JSON arrays with <code>JSON_TABLE</code>.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — unpacking several arrays in lockstep, and keeping the slot number:</strong> The bare <code>unnest(phones)</code> above discards <em>where</em> each element sat. Two companions repair that loss. First, <code>unnest</code> accepts several arrays at once — <code>SELECT * FROM unnest(ARRAY[1,2], ARRAY['a','b','c']) AS x(n, tag);</code> — walking them in lockstep and padding the shorter ones with <code>NULL</code>, giving rows \((1,a)\), \((2,b)\), \((\text{NULL},c)\). This multi-array form is only legal in the <code>FROM</code> clause, and it is the direct replacement for the two parallel columns that a pair array (20.18) would otherwise store. Second, suffixing any set-returning function in <code>FROM</code> with <code>WITH ORDINALITY</code> appends a <code>bigint</code> counter starting at 1 and incrementing per output row, written against a table, <code>SELECT t.name, u.phone, u.ord FROM teachers t, unnest(t.phones) WITH ORDINALITY AS u(phone, ord);</code> — keeps each phone's original slot as <code>ord</code>, which <code>ORDER BY 3</code> in 20.17.2 cannot do, since that sorts by phone <em>value</em>.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Form</th>
+        <th>What it yields</th>
+        <th>When to reach for it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>unnest(A)</code> in the select list</td>
+        <td>one row per element, slot number lost</td>
+        <td>flat review lists and dedup audits (20.17)</td>
+      </tr>
+      <tr>
+        <td><code>FROM unnest(A, B) AS x(a, b)</code></td>
+        <td>lockstep pairs; shorter array padded with <code>NULL</code></td>
+        <td>parallel arrays — scores with years, codes with labels</td>
+      </tr>
+      <tr>
+        <td><code>FROM unnest(A) WITH ORDINALITY AS x(v, ord)</code></td>
+        <td>element plus its 1-based slot number <code>ord</code></td>
+        <td>primary vs backup distinction: <code>ord = 1</code> is the first phone</td>
+      </tr>
+      <tr>
+        <td><code>generate_subscripts(A, dim [, reverse])</code></td>
+        <td>the valid slot numbers of one dimension, as rows</td>
+        <td>index–value pairs, and arrays with non-default lower bounds (20.1)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace.</strong> For Linda with <code>phones = {'111-222-3333'}</code> and Adam with two phones, <code>SELECT name, phone, ord FROM teachers, unnest(phones) WITH ORDINALITY AS u(phone, ord) WHERE ord = 2;</code> returns exactly the backup numbers — Adam's and Jeff's slot-2 phones, never Linda's single phone — the slot-numbered twin of the <code>phones[2] IS NULL</code> gap hunt in 20.14, expressed without naming a subscript. <code>generate_subscripts</code> complements it from the index side: <code>SELECT a[s] AS value, s FROM (SELECT phones AS a FROM teachers) foo, generate_subscripts(a, 1) AS s;</code> emits every (value, slot) pair, works on arrays numbered from 0 or −2 as well as from 1, returns zero rows for a missing dimension or <code>NULL</code> input, and reverses its series when the optional third argument is \(true\).</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> <code>unnest(array_col)</code> in the select list is the PostgreSQL spelling here. Ports return similar row sets but need lateral or table-function syntax (<code>FLATTEN</code>, <code>explode</code>, <code>JSON_TABLE</code>), so carry the idea across with fresh syntax.</p>
 </div>
@@ -1386,6 +1590,11 @@ flowchart LR
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> True multi-dimensional <code>int[][]</code> arrays with axis subscripts are PostgreSQL. Snowflake nests arrays inside <code>VARIANT</code> and reaches elements with zero-based <code>[0]</code> paths; Databricks nests <code>ARRAY&lt;ARRAY&lt;INT&gt;&gt;</code>; MySQL nests JSON arrays with path expressions. Port the pairing idea with each engine's nesting syntax.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Formalize: a one-dimensional pair array is not a two-dimensional array.</strong> The <code>'{90,2020}'</code> stored above is a <em>one-dimensional</em> array of two integers: \(\text{array\_ndims} = 1\), \(\text{cardinality} = 2\), and <code>student_grade[2]</code> reads the year simply because the year is the second element. A genuinely <em>two-dimensional</em> array nests one brace level deeper — <code>'{{90,2020},{80,2019},{70,2019},{60,2020}}'</code> or <code>ARRAY[[90,2020],[80,2019],[70,2019],[60,2020]]</code> — and then \(\text{array\_ndims} = 2\), \(\text{cardinality} = 8\), <code>array_dims</code> prints <code>[1:4][1:2]</code>, and cells are addressed with two subscripts: row 1, column 2 is <code>A[1][2] = 2020</code>, while <code>A[1]</code> alone returns the whole first row <code>{90,2020}</code> as a one-dimensional slice.</p>
+  <p>The governing constraint is <em>rectangularity</em>: every row of a multi-dimensional array must have exactly the same extents. <code>ARRAY[[90,2020],[80]]</code> is rejected — the engine reports a malformed array literal because the sub-arrays do not match. There is no ragged “list of pairs of whatever length” inside one PostgreSQL array; students with different numbers of graded years cannot share one two-dimensional value. That is precisely why the 20.18 model uses one pair <em>per row</em> of the students table (a 1-D array), or else a child grades table: each row's array stays rectangular by construction.</p>
+  <p><strong>Worked check.</strong> Build the true grid <code>ARRAY[[90,2020],[80,2019]]</code>: <code>array_dims</code> gives <code>[1:2][1:2]</code>, <code>A[2][1]</code> is 80 (second row, grade column), and the slice <code>A[1:1][2:2]</code> returns <code>{{2020}}</code> — a 1×1 two-dimensional array, not the scalar 2020, because any colon makes every dimension a slice (20.1). Reading all years as one list needs a slice over the second axis with the first axis fully open, <code>A[:][2:2]</code>, giving <code>{{2020},{2019}}</code>; flattening that grid back into plain rows is the <code>unnest</code> job of 20.17, applied per row. Choose deliberately: 1-D pair per table row when pairs belong to different students, one rectangular 2-D array when a single student’s whole grade-by-year grid must travel as one value.</p>
 </div>
 <div class="diagram-container my-6 text-center">
   <table>

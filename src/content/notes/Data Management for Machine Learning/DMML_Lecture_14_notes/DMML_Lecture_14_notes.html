@@ -508,6 +508,13 @@
     <li><strong>Tag</strong> with governance labels (personal data, copyright, sensitivity) and route to quarantine if needed.</li>
   </ol>
 </div>
+<div class="important-note">
+  <p><strong>How near-duplicate detection works — MinHash signatures and LSH banding:</strong> Exact hashing catches only byte-identical copies, so near-duplicate detection treats each document as a set of shingles (word \(n\)-grams) and compares sets by Jaccard similarity \(J(A,B) = |A \cap B| \,/\, |A \cup B|\). A MinHash sketch applies \(m\) independent random permutations to the shingle set and keeps the minimum hashed value under each permutation. For any one permutation, the probability that two documents share the same minimum equals their Jaccard similarity:</p>
+  <p>\[ P\big(\min\nolimits_{\pi} h(A) = \min\nolimits_{\pi} h(B)\big) = J(A,B) \]</p>
+  <p>Counting the fraction of signature slots that match therefore estimates \(J(A,B)\) with standard error approximately \(\sqrt{J(1-J)/m}\): more permutations mean a tighter estimate but a longer signature. Comparing full signatures against every other document is still quadratic, so locality-sensitive hashing (LSH) banding indexes the sketch instead: split the \(m = r \times b\) signature into \(b\) bands of \(r\) rows, hash each band, and declare two documents <em>candidates</em> when any whole band matches. The candidate probability is</p>
+  <p>\[ P(\text{candidate} \mid s) = 1 - (1 - s^{r})^{b} \]</p>
+  <p>which is a steep S-curve in the true similarity \(s\), centred near the threshold \((1/b)^{1/r}\). <strong>Worked trace:</strong> with \(m = 100\) permutations and 80 matching slots, \(\hat{J} = 0.80\). With bands \(r = 4\), \(b = 20\) (threshold \(\approx 0.47\)): a pair at \(s = 0.8\) becomes a candidate with probability \(\approx 1.00\), a pair at \(s = 0.5\) with probability \(\approx 0.72\), and a pair at \(s = 0.3\) with probability \(\approx 0.15\). Raising \(r\) sharpens the curve (fewer false candidates, more missed borderline pairs); lowering \(r\) recalls more near-duplicates at the cost of verifying more false candidates. Candidates must still be confirmed with the exact Jaccard before a document is dropped — the sketch finds pairs, it does not convict them.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Cleaning rules are task dependent. Aggressive stop-word removal helps TF-IDF style retrieval but harms tasks that need function words, such as grammar-sensitive entity extraction. Near-duplicate thresholds must be tuned: too strict and you keep near-copies that bias the model; too loose and you drop useful paraphrases. Always keep the raw copy and the cleaned copy with a version tag so you can audit what was removed and why.</p>
 </div>
@@ -543,6 +550,58 @@
 <p>Concretely, given the utterance "I was at the auditorium, I was singing", a word-level tokenization produces \["I", "was", "at", "the", "auditorium", "I", "was", "singing"\]. After lowercasing, punctuation stripping, and stop-word removal (dropping "I", "was", "at", "the"), a filtered token set might be \["auditorium", "singing"\]. Subword tokenizers used by transformers (for example byte-pair encoding) would further split rare words into pieces, but the principle is the same: map text to a sequence of vocabulary ids.</p>
 <p>Alongside tokenization we do <em>named entity recognition</em> (identifying spans that denote real-world entities such as persons, organizations, locations, dates), in the session abbreviated as NEN or NER, with the tag NER rendered as NENNER in the session. This is the step where the language model learns which spans are named entities — for example tagging "Sachin Tendulkar" as a person or "Delhi airport" as a location.</p>
 <p>We also do <em>chunking</em>, meaning we create partitions such as chunk one, chunk two, chunk three. Each chunk is a manageable piece of text, roughly 256 to 512 tokens per chunk. This range balances context preservation against embedding quality and retrieval precision: too small and a chunk loses surrounding meaning; too large and the embedding dilutes and retrieval returns overly broad context. Tables were used as an analogy: think of a customer table, a product table, different groups of chunks stored separately before embedding, each partition holding a coherent topic slice.</p>
+<div class="important-note">
+  <p><strong>Beyond fixed-size chunking — the missing strategies:</strong> The fixed 256–512-token split with sliding overlap (see the pitfalls below) is only the baseline. Production pipelines choose among finer strategies, each trading a different cost for boundary quality:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>How It Works</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Recursive / structure-aware</strong></td>
+        <td>Split on a separator hierarchy (paragraphs, then lines, then sentences, then words) and merge pieces back up to the size limit, respecting headings, lists, and code fences where possible</td>
+        <td>Boundaries fall at natural breaks of the document's own structure; no embedding pass needed</td>
+        <td>Hierarchy must be chosen per source format; merges can still join unrelated neighbours</td>
+      </tr>
+      <tr>
+        <td><strong>Semantic</strong></td>
+        <td>Embed individual sentences and start a new chunk where cosine similarity between adjacent sentences drops below a threshold</td>
+        <td>Chunks are topically coherent even when paragraphs mix topics</td>
+        <td>Needs an embedding pass over every sentence plus threshold tuning; slow-changing topics merge into oversized chunks</td>
+      </tr>
+      <tr>
+        <td><strong>Sentence-window / parent-document (small-to-big)</strong></td>
+        <td>Index small units (single sentences or short child chunks) for precise matching, but pass the surrounding \(\pm k\) sentences — or the whole parent passage — to the language model when a child matches</td>
+        <td>Sharp retrieval precision with intact local context at prompt time</td>
+        <td>Requires parent/neighbour lookup metadata and larger prompt payloads</td>
+      </tr>
+      <tr>
+        <td><strong>Proposition-based</strong></td>
+        <td>Rewrite the text into atomic, self-contained propositions, each stating exactly one factoid with its entities named explicitly, then index the propositions</td>
+        <td>Finest retrieval granularity; pronouns and implicit subjects are resolved before embedding</td>
+        <td>Needs a generation pass to extract propositions, and many small units must be deduplicated and reassembled for the prompt</td>
+      </tr>
+      <tr>
+        <td><strong>Contextual Retrieval</strong></td>
+        <td>Generate a short (roughly 50–100 token) chunk-specific context situating the chunk in its whole document, prepend it to the chunk, and only then embed it and build the BM25 index</td>
+        <td>Repairs the "company's revenue grew 3%" failure, where the chunk alone names neither the company nor the period; reported to cut failed retrievals by about half, and by about two-thirds when combined with reranking</td>
+        <td>One context-generation call per chunk at index time; the prepended text must be marked distinguishable from the chunk itself</td>
+      </tr>
+      <tr>
+        <td><strong>Late chunking</strong></td>
+        <td>Run the long-context embedding model over the whole document first, apply the chunk boundaries to the token embeddings afterwards, and mean-pool each chunk's span</td>
+        <td>Chunk vectors keep full cross-chunk context with no extra generation step and no retraining</td>
+        <td>Requires a long-context embedding model; the whole document must fit its context window in one pass</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Choosing rule:</strong> match granularity to the query. Exact-code or identifier questions favour small indexed units plus parent expansion; multi-hop synthesis favours larger or late/contextual chunks; straddled answers favour overlap or sentence-window expansion. Chunk size, overlap, and strategy must be evaluated together with the retriever, never tuned in isolation.</p>
+</div>
 <div class="important-note">
   <p><strong>Q:</strong> What do you mean by tokenization? What do we do in tokenization?</p>
   <p><strong>A:</strong> We split the sentence into various parts into words and then we tokenize it. We process tokens based on type such as verb or determiner. In practice we take an utterance like "I was at the auditorium, I was singing", remove stop words, and keep the tokens that carry meaning. Subword tokenizers extend this by splitting rare words into pieces so the vocabulary stays bounded, and the resulting token ids are what the embedding model actually sees.</p>
@@ -581,6 +640,40 @@
 <h3 id="14.1.5-engineering-considerations">14.1.5 Engineering Considerations</h3>
 <p>When choosing or developing a language model and its pipeline we look at scalability, performance, and data quality, including bias and hallucination risk. Proper data pipeline practice includes deduplication, handling large volumes, observability for model drift and data drift, vulnerability awareness, versioning, and monitoring of unpredictable behavior over time. Without proper monitoring and versioning we cannot operate the system. Governance and privacy checks run across the pipeline: personal profile handling, API information protection, copyright checks, and building properly labelled data sets.</p>
 <p>Vector data operations are crucial here. The phrase used is "we do not want to put garbage in the database," the same principle as for structured databases such as Oracle, Sybase, Informix, and DB2 which need order, but here for every token and word we generate vectors efficiently and keep indexes properly updated, because the index is the heart of the system. That means maintaining approximate nearest-neighbour indexes (such as HNSW or IVF) with tuned recall-latency trade-offs, rebuilding or incrementally updating the index as data arrives, and versioning both the embedding model and the index so a rollback is possible.</p>
+<div class="important-note">
+  <p><strong>Inside the ANN index — HNSW, IVF, and product quantization:</strong> "Approximate nearest neighbour" hides two different mechanisms for skipping most vectors, plus a compression scheme that shrinks what remains. They fail in different ways, so the recall–latency knob is not interchangeable between them:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>How It Works</th>
+        <th>Recall–Latency Knobs</th>
+        <th>Failure Mode / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>HNSW (graph)</strong></td>
+        <td>Builds a layered proximity graph (each element appears in randomly sampled upper layers with exponentially decaying probability, skip-list style). Search starts coarse on the top layer, greedily walks each layer toward the query, and refines layer by layer down to the base layer</td>
+        <td>\(M\): links per node per layer — larger \(M\) is more accurate but uses more memory. <code>efConstruction</code>: exploration depth at insert time (index quality). <code>efSearch</code>: exploration depth at query time — larger means higher recall, slower queries</td>
+        <td>Graph memory overhead on top of the vectors; deleting a node breaks edges, so erasure usually needs tombstoning plus periodic rebuild rather than a clean remove</td>
+      </tr>
+      <tr>
+        <td><strong>IVF (inverted file)</strong></td>
+        <td>Cluster all vectors into <code>nlist</code> cells with k-means and file each vector under its nearest centroid. At query time only the <code>nprobe</code> cells nearest the query are scanned, so roughly the fraction <code>nprobe</code>/<code>nlist</code> of the corpus is compared</td>
+        <td><code>nlist</code> (cells) and <code>nprobe</code> (cells scanned per query): raising <code>nprobe</code> toward <code>nlist</code> approaches exact search at proportional cost</td>
+        <td>If the true nearest neighbour sits in a cell that was not probed, it is missed no matter how good the vectors are — boundary queries between cells are the systematic loss</td>
+      </tr>
+      <tr>
+        <td><strong>PQ / IVF-PQ (compression)</strong></td>
+        <td>Product quantization splits each \(d\)-dimensional vector into \(M\) sub-vectors and replaces each with an 8-bit code naming its nearest sub-centroid among 256. IVF-PQ additionally encodes only the residual against the coarse cell centroid, and distances are estimated from precomputed code tables instead of the original vectors</td>
+        <td>\(M\) sub-vectors per code (more sub-vectors = finer approximation, larger codes); <code>nprobe</code> as above when combined with IVF</td>
+        <td>Codes are lossy: ranking on codes alone can reorder neighbours, so high-precision systems rerank a shortlist against the exact vectors — which must then also be stored</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked sizing:</strong> a \(d = 768\) float32 vector occupies \(768 \times 4 = 3072\) bytes. PQ with \(M = 96\) sub-vectors at 8 bits each stores a 96-byte code — a 32-fold reduction in code size before ids — which is what makes billion-vector indexes feasible at all, at the price of the approximation above. <strong>Selection rule:</strong> HNSW when memory allows the graph plus exact vectors and deletion is rare; IVF-PQ when the corpus outgrows RAM and a reranked shortlist absorbs the quantization error; in both cases the recall knob (<code>efSearch</code> or <code>nprobe</code>) belongs in the monitoring dashboard, because an index silently retuned for speed is a retrieval-quality regression.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -616,6 +709,17 @@
   <p>Every symbol on first use: \(t\) is a term or token, \(d\) is a document, \(N\) is the number of documents in the corpus, \(\mathrm{df}(t)\) is document frequency count, and \(\log\) is the natural logarithm unless stated. Standard practice uses natural log; base 10 or base 2 only rescales all scores by a constant and does not change ranking. \(N\) counts documents, not tokens. If \(\mathrm{df}(t)=N\) the term appears everywhere and \(\mathrm{idf}(t)=\log 1 = 0\); if \(\mathrm{df}(t)=1\) the term is rare and \(\mathrm{idf}(t)=\log N\) is large.</p>
 </div>
 <p>Why this form: \(\mathrm{tf}(t,d)\) rewards terms frequent in this document; \(\mathrm{idf}(t)\) penalises terms frequent across the corpus. Their product is high only when a term is frequent here and rare elsewhere — a strong topical signal.</p>
+<div class="key-concept">
+  <p><strong>BM25 — saturation and length normalization added to TF-IDF:</strong> The raw count form above has two defects: \(\mathrm{tf}\) grows without bound, so keyword stuffing wins, and a long document gets the same term score as a short one at the same count. BM25 (the Okapi ranking function used by Lucene/Elasticsearch-class engines) repairs both. Write \(f(t,d)\) for the raw count of \(t\) in \(d\), \(|d|\) for the document length in tokens, and \(\mathrm{avgdl}\) for the corpus-average length. The TF component becomes</p>
+  <p>\[ \frac{f(t,d)\,(k_{1}+1)}{f(t,d) + k_{1}\left(1 - b + b\,\dfrac{|d|}{\mathrm{avgdl}}\right)} \]</p>
+  <p>multiplied by a smoothed, always-non-negative inverse document frequency and summed over the query terms:</p>
+  <p>\[ \mathrm{idf}_{\mathrm{BM25}}(t) = \log\left(1 + \frac{N - \mathrm{df}(t) + 0.5}{\mathrm{df}(t) + 0.5}\right) \]</p>
+  <ul>
+    <li>\(k_{1}\) controls <em>saturation</em>: each extra occurrence counts less, and the component approaches the ceiling \(k_{1}+1\) instead of growing linearly. Larger \(k_{1}\) saturates more slowly. Lucene's default is \(k_{1} = 1.2\).</li>
+    <li>\(b \in [0,1]\) controls <em>length normalization</em>: \(b = 0\) ignores document length, \(b = 1\) normalizes fully against \(\mathrm{avgdl}\). Lucene's default is \(b = 0.75\).</li>
+  </ul>
+  <p><strong>Worked trace (\(k_{1} = 1.2\), \(b = 0.75\)), TF component only:</strong> in a document of average length, counts \(f = 1, 10, 100\) give components \(1.00\), \(1.96\), \(2.17\) — the count grows 100-fold while the component barely doubles, where raw TF-IDF would grow to \(1, 10, 100\). Holding \(f = 1\) fixed but placing the term in a document four times the average length drops the component to \(2.2 / (1 + 1.2 \times 3.25) \approx 0.45\): the same single mention is weaker evidence in a long document, which is exactly the length bias the plain count form cannot express.</p>
+</div>
 <p>Other techniques named verbatim are: bag of vectors (bag of words vectors), GloVe, Count vector, co-occurrence matrix, cosine word similarity, continuous bag of words, Word2Vec, FastText, global vectors for word representation, GPT as generative pre-trained transformer, Transformer, Doc2Vec, and latent Dirichlet allocation for topic modelling. We unpack each family below.</p>
 <p>For similarity, the phrase "cosine word similarity" is reconstructed as:</p>
 <div class="key-concept">
@@ -681,9 +785,19 @@
 </table>
 <p><em>Frequency-based embeddings</em> look at counts and co-occurrence. TFIDF weighs a term by its local frequency and its global rarity. Count vectors and co-occurrence matrices record how often terms appear together. Bag of vectors is the same family. These are the workhorses when you need a baseline in minutes and can tolerate sparsity.</p>
 <p><em>Prediction-based embeddings</em> include continuous bag of words and Word2Vec. FastText extends this with subword information — a word is the sum of its character n-grams — so "playing" shares pieces with "play" and even an unseen word gets a reasonable vector. These models learn to predict a word from context or context from a word, producing dense vectors that capture similarity and even analogy directions.</p>
+<div class="key-concept">
+  <p><strong>The two Word2Vec objectives — CBOW and Skip-gram with negative sampling:</strong> "Predicting from context" names one direction only. Word2Vec has two mirror objectives: <em>continuous bag of words (CBOW)</em> predicts the centre word from its surrounding window, while <em>Skip-gram</em> predicts each surrounding word from the centre word. Skip-gram is usually trained with negative sampling instead of a full softmax over the vocabulary: for a true centre–context pair \((\mathbf{v}_{c}, \mathbf{u}_{o})\), maximize the probability of the real context word while pushing down \(k\) noise words \(w_{i}\) drawn from a unigram-based noise distribution:</p>
+  <p>\[ \log \sigma\!\left(\mathbf{u}_{o}^{\top}\mathbf{v}_{c}\right) + \sum_{i=1}^{k} \mathbb{E}_{w_{i} \sim P_{n}} \left[ \log \sigma\!\left(-\mathbf{u}_{w_{i}}^{\top}\mathbf{v}_{c}\right) \right] \]</p>
+  <p>where \(\sigma(x) = 1/(1+e^{-x})\), \(\mathbf{v}_{c}\) is the centre-word vector, \(\mathbf{u}_{o}\) the true context-word vector, and \(\mathbf{u}_{w_{i}}\) the vectors of the \(k\) negative samples. The intuition: dot products with genuinely co-occurring words are driven up across many windows, dot products with random words are driven down, and the resulting geometry places words with similar contexts near each other — the distributional hypothesis made into an optimization problem. CBOW instead averages the context vectors to predict the centre word, which trains faster on large corpora but represents rare words less sharply; Skip-gram does the reverse, at higher cost. Frequent-word subsampling during training (discarding very common words with some probability) further speeds both variants and reduces the pull of words like "the" on every vector.</p>
+</div>
 <p><em>Global vectors</em> — GloVe — is named as global vector for word representation and is described as very popular alongside the above. It trains so that \(\mathbf{w}_{i}^{\top}\tilde{\mathbf{w}}_{j} + b_{i} + \tilde{b}_{j} \approx \log X_{ij}\), where \(X_{ij}\) is how often word \(i\) co-occurs with word \(j\); the dot product directly encodes how surprising a co-occurrence is.</p>
 <p><em>Transformer and GPT family</em> — generative pre-trained transformer, Transformer, and Doc2Vec, both noted as very good for embedding, shift the field from static word vectors to contextual vectors. The same word "bank" gets different vectors in "river bank" versus "bank loan" because self-attention mixes surrounding context into each position. Doc2Vec adds a paragraph vector that participates in predicting surrounding words, giving a single vector per document.</p>
 <p><em>Topic-model family</em> — <em>latent Dirichlet allocation</em> (a generative model that explains each document as a mixture of topics and each topic as a distribution over words) is described as topic modelling. The intuition given: instead of generating vectors for every tiny piece, we generate a vector for the topic. Garden can be under greeneries, flower as part of garden, flower as part of a spiritual place or a marriage, so how we create the topic matters. Teaching natural language processing, large language models, and retrieval-augmented generation all fall under topics that then hold keywords. ChatGPT and GPT-3 style systems do summarization and extraction by creating topics or headings and then using words, keeping an index of topic and then keywords. So we have an index of topic and keywords, and the topic vector makes later retrieval easier — one topic vector can stand in for many keyword vectors.</p>
+<div class="key-concept">
+  <p><strong>LDA as a generative process — what the priors control:</strong> Latent Dirichlet allocation explains how a corpus could have been <em>generated</em>: each topic \(k\) is a distribution \(\boldsymbol{\phi}_{k}\) over the vocabulary, and each document \(d\) is a mixture \(\boldsymbol{\theta}_{d}\) over the \(K\) topics. For every word token in a document, LDA draws a topic and then a word:</p>
+  <p>\[ \boldsymbol{\phi}_{k} \sim \mathrm{Dirichlet}(\boldsymbol{\beta}), \qquad \boldsymbol{\theta}_{d} \sim \mathrm{Dirichlet}(\boldsymbol{\alpha}), \qquad z_{dn} \sim \mathrm{Categorical}(\boldsymbol{\theta}_{d}), \qquad w_{dn} \sim \mathrm{Categorical}(\boldsymbol{\phi}_{z_{dn}}) \]</p>
+  <p>Here \(\boldsymbol{\alpha}\) is the document–topic prior and \(\boldsymbol{\beta}\) (called \(\boldsymbol{\eta}\) in some implementations) the topic–word prior; \(z_{dn}\) is the latent topic assigned to token \(n\) of document \(d\), and \(w_{dn}\) the observed word. Smaller prior values (\(< 1\)) concentrate each distribution on fewer components: small \(\boldsymbol{\alpha}\) makes documents use few topics, small \(\boldsymbol{\beta}\) makes topics use few words — the crisp, interpretable "beds" of the garden analogy. Large values spread documents and topics diffusely. Fitting LDA reverses the process: given only the observed word counts, infer the posterior over \(\boldsymbol{\theta}_{d}\) and \(\boldsymbol{\phi}_{k}\) (by variational Bayes or Gibbs sampling), which is why the discovered topics are distributions to inspect rather than labels anyone supplied. A document's topic vector \(\boldsymbol{\theta}_{d}\) is then a \(K\)-dimensional embedding in its own right, far lower-dimensional than a word-count vector, and documents can be compared by cosine over \(\boldsymbol{\theta}\) — at the cost of losing every distinction the topic bottleneck cannot express.</p>
+</div>
 <div class="important-note">
   <p><strong>Everyday analogy — garden topics:</strong> Imagine sorting a large botanical garden. You could label every single plant individually (word vectors for every token), or you could first create beds — "greeneries", "flowers", "spiritual garden", "wedding garden" — and place each plant in the right bed. A "flower" in the "wedding garden" bed means something different from a "flower" in the "spiritual garden" bed. Topic modelling builds the beds; word embeddings label the plants. Retrieval then searches beds first, then plants within the bed.</p>
 </div>
@@ -757,6 +871,61 @@
   <p>\[ \text{prompt} = [\text{system instruction} \;||\; \text{chunk}_{i_{1}} \;||\; \cdots \;||\; \text{chunk}_{i_{k}} \;||\; \text{user query}] \]</p>
   <p>Every symbol: \(\mathbf{q} \in \mathbb{R}^{d}\) is the embedded query, \(\mathbf{c}_{i} \in \mathbb{R}^{d}\) is the \(i\)-th stored chunk vector, \(M\) is the number of chunks, \(k\) is how many to retrieve, \(||\) denotes concatenation of text, and \(s_{i} \in [-1,1]\) is the similarity score.</p>
   <p>In practice the vector store uses an approximate nearest-neighbour index (for example HNSW or IVF) to return the top-\(k\) without scoring all \(M\) vectors, trading a small recall loss for large speed gains. The index is the heart of the system — stale or poorly tuned indexes return the wrong context.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond dense cosine — the missing retrieval paradigms:</strong> Ranking by cosine over one vector per chunk is only the dense bi-encoder baseline. Production retrieval composes several paradigms, because each fails differently: dense search misses exact identifiers ("error code TS-999"), lexical search misses paraphrases, and a single pooled vector per chunk blurs token-level evidence. Two composition mechanisms recur throughout the table. <em>Hybrid fusion</em> merges ranked lists from independent retrievers by reciprocal rank fusion (RRF), which needs only ranks, never comparable scores:</p>
+  <p>\[ \mathrm{RRF}(d) = \sum_{q} \frac{1}{k + \mathrm{rank}_{q}(d)} \]</p>
+  <p>with rank constant commonly \(k = 60\): a document ranked 1st by either retriever scores \(\approx 1/61\) from that list alone, so agreement across lists dominates. <em>Late interaction</em> (ColBERT) instead keeps one vector per token and scores by MaxSim — for every query token, its best-matching document token:</p>
+  <p>\[ S(q, d) = \sum_{i=1}^{|q|} \max_{j} \; \mathbf{E}^{q}_{i}{}^{\top} \mathbf{E}^{d}_{j} \]</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Paradigm</th>
+        <th>How It Works</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Sparse BM25 (lexical)</strong></td>
+        <td>Inverted-index scoring with the saturation and length-normalized TF component derived in the TF-IDF section above; exact term matching only</td>
+        <td>Precise on identifiers, codes, and rare terms; cheap, interpretable, no encoder to version</td>
+        <td>Zero score for paraphrases with no shared tokens ("car" vs "automobile")</td>
+      </tr>
+      <tr>
+        <td><strong>Hybrid sparse + dense</strong></td>
+        <td>Run BM25 and dense cosine in parallel and fuse with RRF (formula above) or a normalized score blend</td>
+        <td>Covers exact-match and semantic queries in one retrieval; the standard production default, and each leg compensates the other's blind spot</td>
+        <td>Two indexes to maintain; rank-window size and fusion constant need tuning on judged queries</td>
+      </tr>
+      <tr>
+        <td><strong>SPLADE (learned sparse)</strong></td>
+        <td>A transformer emits a sparse, vocabulary-sized weight vector for query and document — including expansion terms that do not literally occur — trained end-to-end with log-saturation on term weights and an explicit sparsity penalty</td>
+        <td>Learned expansion effect inside an inverted index: lexical efficiency with some semantic matching</td>
+        <td>Expansion inflates postings lists; sparsity penalty trades recall against index size and latency</td>
+      </tr>
+      <tr>
+        <td><strong>ColBERT (late interaction)</strong></td>
+        <td>Encode query and document independently token-by-token (document encodings precomputed offline), then apply the MaxSim formula above</td>
+        <td>Finer evidence than one pooled vector — each query term must find its own match — while staying far cheaper than a cross-encoder</td>
+        <td>Stores many token vectors per chunk, so memory and index size grow steeply with chunk length</td>
+      </tr>
+      <tr>
+        <td><strong>Cross-encoder reranking (two-stage)</strong></td>
+        <td>Stage one (any retriever above) recalls a shortlist of roughly 100–1000 chunks; stage two encodes each (query, chunk) pair jointly with self-attention and rescores it, keeping only the top few for the prompt</td>
+        <td>Highest precision of the families here, because query and chunk interact token-by-token before scoring</td>
+        <td>Nothing can be precomputed for a future query, so reranking is paid per request and must stay on a shortlist</td>
+      </tr>
+      <tr>
+        <td><strong>HyDE (query transformation)</strong></td>
+        <td>An instruction-following model drafts a hypothetical answer document for the query, the draft is embedded, and real chunks nearest to the draft embedding are retrieved</td>
+        <td>Turns a short, vocabulary-poor question into a dense query with the shape of an answer — strong zero-shot retrieval with no relevance labels</td>
+        <td>One extra generation call per query; the draft's false details are filtered only by the encoder's bottleneck, not removed</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Assembly rule:</strong> the standard production stack is hybrid first-stage retrieval (dense + BM25 fused by RRF) followed by cross-encoder reranking of the shortlist, with metadata or access-policy filters applied before — never after — chunks enter the prompt. Late interaction and learned-sparse retrievers replace the first stage where their storage or expansion costs are acceptable; HyDE replaces the raw query embedding where queries are short and abstract. Each added stage buys precision with latency, so stages are added only while judged-query evaluation keeps improving.</p>
 </div>
 <div class="example-box">
   <p><strong>Worked example — ranking three cricket chunks for "who are all the other people like Sachin Tendulkar?":</strong></p>

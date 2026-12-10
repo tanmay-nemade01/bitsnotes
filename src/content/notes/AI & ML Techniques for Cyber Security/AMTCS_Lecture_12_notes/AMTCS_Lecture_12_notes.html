@@ -261,6 +261,18 @@
   </ul>
   <p>These features are aggregated (often as distributions: mean, variance, percentiles) over a time window (e.g., 5 minutes, 1 hour) to form a <em>profile</em> for that window. The profile becomes the baseline against which future windows are compared.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Formalize — Scoring a window against its profile:</strong> A profile is only useful once deviation is expressed as a comparable score. For feature \(x\) in a new window, with seasonal baseline mean \(\mu\) and standard deviation \(\sigma\) estimated from matching historical windows, the standardized deviation is:</p>
+  <p>\[ z = \frac{x - \mu}{\sigma} \]</p>
+  <p>Three choices decide whether \(z\) is meaningful in practice:</p>
+  <ul>
+    <li><strong>Seasonal baselines, not one global average:</strong> 2 AM outbound volume must be compared with <em>previous 2 AM windows</em> (hour-of-week profiling), not with the all-day mean — otherwise every night looks anomalous and every lunch peak looks normal. The same applies per user, per host, and per destination port.</li>
+    <li><strong>Adaptive updating:</strong> Baselines drift as projects, staffing, and applications change. An exponentially weighted moving average, \(\mu_{t+1} = \alpha x_t + (1-\alpha)\mu_t\) with small \(\alpha\) (for example 0.05–0.2), tracks slow drift while still reacting to a sustained shift; \(\sigma\) is updated the same way. A static baseline guarantees eventual false alarms after any legitimate change.</li>
+    <li><strong>Robust estimates for skewed features:</strong> Byte volumes and flow counts are heavy-tailed, so a few large windows inflate \(\mu\) and \(\sigma\) until \(z\) can no longer fire. Median and median absolute deviation (or interquartile range) resist those outliers better than mean/standard deviation when the baseline itself may contain undetected incidents.</li>
+  </ul>
+  <p><strong>Worked trace (distinct from the office example below):</strong> For the 02:00–03:00 seasonal slot, historical new-flow counts have \(\mu = 12\) and \(\sigma = 4\) per hour. Tonight the count is \(x = 38\), so \(z = (38-12)/4 = 6.5\) — six and a half baseline standard deviations, a strong deviation even before byte volume is considered. By contrast \(x = 20\) gives \(z = 2.0\): worth logging, not by itself an incident.</p>
+  <p><strong>Sense-check:</strong> \(z\) measures <em>surprise relative to that slot's own history</em>, not maliciousness. A legitimate release, backup job, or month-end batch also produces large \(z\) — which is why profile scores rank windows for investigation rather than convicting them.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked Example:</strong> Consider a small office with 50 employees. Over a typical workday (9 AM–6 PM), the network profile might look like:</p>
   <table>
@@ -408,6 +420,46 @@
   <p>In TLS 1.3, the handshake includes a <code>CertificateVerify</code> message that proves possession of the private key corresponding to the client certificate. A proxy that does not have the legitimate client's private key cannot forge this proof. This is why mutual authentication defeats man-in-the-middle proxies.</p>
 </div>
 <div class="important-note">
+  <p><strong>Beyond the Lecture — What each protocol generation actually hides:</strong> The proxy story above is one instance of a general visibility question: <em>which</em> handshake and transport fields remain observable to an on-path sensor? Client authentication in TLS 1.3 is still <em>optional</em> — the server sends <code>CertificateRequest</code> only when it wants a client certificate, and the client sends <code>Certificate</code>/<code>CertificateVerify</code> only in that case (mutual TLS). Ordinary web browsing normally authenticates only the server. What TLS 1.3 does hide by default is everything after <code>ServerHello</code>:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Observable</th>
+        <th>TLS 1.2 over TCP</th>
+        <th>TLS 1.3 over TCP</th>
+        <th>QUIC (HTTP/3) over UDP</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>SNI / ALPN in ClientHello</strong></td>
+        <td>Plaintext</td>
+        <td>Still plaintext (without ECH)</td>
+        <td>Recoverable from the Initial packet: Initial keys are derived from the public destination connection ID, so capture of the opening exchange exposes the ClientHello until ECH is used</td>
+      </tr>
+      <tr>
+        <td><strong>Server certificate</strong></td>
+        <td>Plaintext — passive sensors can inventory certificates</td>
+        <td>Encrypted, with EncryptedExtensions and CertificateVerify</td>
+        <td>Encrypted as in TLS 1.3</td>
+      </tr>
+      <tr>
+        <td><strong>Transport state</strong></td>
+        <td>Sequence numbers, ACKs, flags, windows visible</td>
+        <td>Visible (TLS does not encrypt TCP)</td>
+        <td>Packet numbers, ACKs, and stream data encrypted; only connection IDs, packet sizes, and timing remain in short headers</td>
+      </tr>
+      <tr>
+        <td><strong>Flow shape</strong></td>
+        <td>Sizes, direction, timing, duration</td>
+        <td>Unchanged</td>
+        <td>Unchanged — and QUIC connection migration can move the flow to a new IP/port mid-connection, complicating 5-tuple tracking</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Encrypted Client Hello (ECH)</strong> closes the last plaintext handshake leak: the client builds a private <code>ClientHelloInner</code> (true SNI, ALPN) and sends a public <code>ClientHelloOuter</code> for a client-facing server sharing an <em>anonymity set</em> of co-located names, carrying the inner hello encrypted under a key published in DNS HTTPS/SVCB records. The sensor then learns only the provider/anonymity set, not which backend name was requested — unless DNS lookups (DoH/DoT/DoQ), destination IP, or timing side-channels leak it separately. Flow sizes and timing survive ECH, which is why metadata profiling remains necessary rather than optional.</p>
+</div>
+<div class="important-note">
   <p><strong>Student Q&amp;A — Privacy and home networks:</strong></p>
   <p><strong>Q:</strong> If the email was sent from a private home connection, then we don't have this intermediate SSL proxy layer?</p>
   <p><strong>A:</strong> Correct. When working from home without a VPN, you connect directly to the cloud or Gmail server. However, if your organization uses an endpoint agent like Zscaler or a cloud access security broker, all traffic may still route through the company's security infrastructure even from home. The agent connects to your office account in the cloud, where company policies are applied before traffic reaches its destination.</p>
@@ -548,6 +600,57 @@
   <li><strong>Traffic classification</strong> — feed fingerprints into ML models for binary or multi-class classification (malware vs. benign, application type, etc.)</li>
   <li><strong>Network policy enforcement</strong> — block traffic from unauthorized applications based on their fingerprint</li>
 </ul>
+<div class="important-note">
+  <p><strong>Completing the JA4+ family — JA4 is one member, not the whole standard:</strong> The lecture covered JA4 (TLS <em>client</em>) in detail. The JA4+ suite defined by FoxIO applies the same locality-preserving <code>a_b_c</code> idea to other layers, each fingerprinting a different peer or protocol:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>Fingerprints</th>
+        <th>Analyst use / caveat</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>JA4S</strong></td>
+        <td>TLS server <code>ServerHello</code> response/session</td>
+        <td>Group servers/CDNs and detect impersonating or misconfigured endpoints; chosen cipher and extension set are server-controlled, hence spoofable</td>
+      </tr>
+      <tr>
+        <td><strong>JA4H</strong></td>
+        <td>HTTP client request (method, version, header/cookie structure)</td>
+        <td>Distinguishes browsers from scripted clients <em>where HTTP is visible</em> — at the server, proxy, or endpoint — not passively on encrypted HTTP/2 or HTTP/3</td>
+      </tr>
+      <tr>
+        <td><strong>JA4X</strong></td>
+        <td>X.509 certificate (issuer/subject and extension OIDs only)</td>
+        <td>Clusters certificate families without storing names/values; complements Certificate Transparency monitoring in 12.6.1</td>
+      </tr>
+      <tr>
+        <td><strong>JA4SSH</strong></td>
+        <td>SSH traffic sample (modal packet lengths and counts)</td>
+        <td>Groups SSH implementations when only packet statistics are observable</td>
+      </tr>
+      <tr>
+        <td><strong>JA4T / JA4TS</strong></td>
+        <td>TCP SYN (client) / SYN-ACK (server): window, options, MSS, scaling</td>
+        <td>OS/stack grouping at connection setup, before any TLS exists</td>
+      </tr>
+      <tr>
+        <td><strong>JA4L / JA4LS</strong></td>
+        <td>One-way latency (“light distance”) plus observed TTL, both directions</td>
+        <td>Approximate client–server distance and path anomalies</td>
+      </tr>
+      <tr>
+        <td><strong>JA4D / JA4D6</strong></td>
+        <td>DHCP / DHCPv6 client messages</td>
+        <td>Device-class identification on access networks</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Two JA4 rules the lecture example does not show, and why they matter:</strong> (1) <em>GREASE is ignored everywhere</em> — clients deliberately inject fake cipher suites, extensions, and groups (values following a repeating pattern such as <code>0x0A0A</code>, <code>0x1A1A</code>) to prevent protocol ossification; counting them would make the same client fingerprint differently at random (RFC 8701). (2) <em>Ciphers and extensions are sorted before hashing</em>, counts are capped at two digits (99), SNI/ALPN extensions are excluded from the extension hash because they are already encoded in segment <code>a</code>, and each hash is truncated to the first 12 hex characters of SHA-256. Sorting makes JA4 robust to clients that randomize wire order, at the cost of hiding that order — a deliberate trade-off opposite to JA3, which preserved it.</p>
+  <p><strong>Pitfall — grouping, not authentication:</strong> Every JA4+ value is built from fields the fingerprinted peer controls, so malware can imitate a browser fingerprint exactly. Use JA4+ to cluster, hunt, and prioritize — never as proof of identity.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -586,6 +689,22 @@
     <li><strong>Active/Idle times</strong> — periods of activity and silence</li>
   </ul>
   <p>These features are computed separately for forward (source→destination) and backward (destination→source) directions, producing a rich feature vector for each flow.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Deriving the features — pairing, closure, and formulas:</strong> Direction is fixed by the <em>first packet seen</em>: that sender is “forward” for the life of the flow. A flow closes on connection teardown (for TCP, a FIN; RST handling and idle/active timeouts vary by CICFlowMeter version and configuration and must be checked before comparing datasets), on inactivity timeout (the usual UDP closure), or on a maximum-duration timeout — so the <em>same</em> 5-tuple reused quickly can be split into two rows or merged into one depending on those settings. With \(t_{\text{first}}\) and \(t_{\text{last}}\) the first/last packet timestamps, \(B_F, B_B\) the forward/backward byte totals, and \(N_F, N_B\) the packet counts:</p>
+  <p>\[ \text{Duration} = t_{\text{last}} - t_{\text{first}}, \qquad \text{Flow Bytes/s} = \frac{B_F + B_B}{\text{Duration}}, \qquad \text{Flow Packets/s} = \frac{N_F + N_B}{\text{Duration}} \]</p>
+  <p>\[ \text{Fwd Packet Length Mean} = \frac{B_F}{N_F}, \qquad \text{Fwd IAT Mean} = \frac{1}{N_F - 1} \sum_{i=2}^{N_F} (t_i - t_{i-1}) \]</p>
+  <p>Inter-arrival time (IAT) statistics are computed <em>within</em> each direction for Fwd/Bwd IAT, and over the interleaved packet stream for Flow IAT. Rate features need a zero-duration guard: a single-packet flow has Duration \(= 0\), so implementations must define the rate (often 0) rather than divide by zero — a silent source of dataset differences.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — computing a row from packets (not a finished table):</strong> Four packets of one bidirectional flow: forward at \(t=0.00\) s (500 bytes) and \(t=0.10\) s (1500 bytes) and \(t=0.40\) s (600 bytes); backward at \(t=0.15\) s (1400 bytes).</p>
+  <ul>
+    <li>Duration \(= 0.40 - 0.00 = 0.40\) s; \(N_F = 3\), \(N_B = 1\), \(B_F = 2600\), \(B_B = 1400\) bytes.</li>
+    <li>Fwd Packet Length Mean \(= 2600/3 \approx 866.7\) bytes; Bwd Packet Length Mean \(= 1400/1 = 1400\) bytes.</li>
+    <li>Fwd IATs are \(0.10\) s and \(0.30\) s, so Fwd IAT Mean \(= 0.20\) s. Interleaved Flow IATs are \(0.10, 0.05, 0.25\) s, so Flow IAT Mean \(\approx 0.133\) s.</li>
+    <li>Flow Bytes/s \(= 4000/0.40 = 10{,}000\) bytes/s; Flow Packets/s \(= 4/0.40 = 10\) packets/s.</li>
+  </ul>
+  <p><strong>Sense-check:</strong> Every other CICFlowMeter column (min/max/std of lengths and IATs, header lengths, flag counts, active/idle periods split by an inactivity timeout) is the same operation — aggregate the packets of each direction between flow open and close — applied per statistic. If two extractors disagree on pairing or timeout, they disagree on every derived column at once.</p>
 </div>
 <div class="example-box">
   <p><strong>Worked Example:</strong> Consider a pcap file containing a TCP session to a web server. After processing with CIC Flow Meter, one flow might produce:</p>
@@ -721,6 +840,42 @@
   </ol>
   <p><strong>Sense-check:</strong> This catches insider threats and compromised accounts that behave normally within their own group but abnormally across groups.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Formalize — impossible travel as a speed constraint, and its softer sibling:</strong> For consecutive sign-ins at locations distance \(d\) apart with time gap \(\Delta t\), the required travel speed is \(v = d/\Delta t\). <em>Impossible travel</em> fires when \(v\) exceeds any physically achievable speed for that pair (a practical threshold is far above commercial cruise speed, to absorb geolocation error). <em>Atypical travel</em> is the weaker, probabilistic detection: the locations are distant and at least one is atypical <em>for that user</em>, even if the journey was physically possible — for example a first-ever sign-in from a new country at an unusual hour on an unrecognized device. Production UEBA (for example Microsoft Entra ID Protection) separates the two because they warrant different responses: impossible travel implies two actors or a hijacked session; atypical travel implies elevated scrutiny.</p>
+  <p><strong>Suppression and learning are part of the detection, not afterthoughts:</strong> IP geolocation is country/region-granular and wrong for VPN, proxy, and cloud egress addresses, so systems learn each user's normal locations/devices first (a learning period of days), suppress known VPN/corporate egress ranges and locations the whole organization commonly uses, and only then score speed. Skipping suppression converts every VPN user into a permanent impossible-travel alert — the false-positive mechanism behind the baseline-drift pitfall above.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing UEBA variant</th>
+        <th>Signal</th>
+        <th>Why the three lecture cases miss it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Unfamiliar sign-in properties</strong></td>
+        <td>New IP/ASN, device, browser, or tenant subnet for this user, scored jointly</td>
+        <td>Same city and plausible speed can still be an attacker on a new device</td>
+      </tr>
+      <tr>
+        <td><strong>New country / dormant account</strong></td>
+        <td>First sign-in from a country, or activity after long inactivity</td>
+        <td>No second location is needed; history absence is itself the signal</td>
+      </tr>
+      <tr>
+        <td><strong>Privilege and group change</strong></td>
+        <td>Group-membership or role changes followed by unusual resource access</td>
+        <td>Peer-group ratio stays normal while entitlements silently widen</td>
+      </tr>
+      <tr>
+        <td><strong>Internal threat staging</strong></td>
+        <td>Mass file access, inbox-rule creation, or outbound volume vs. peer percentile</td>
+        <td>Communication graph is unchanged; the anomaly is in data actions, not contacts</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Peer-group scoring itself is usually a percentile, not a raw ratio: flag the user when an action (for example inter-group communication share, or files accessed per day) sits beyond a high percentile of same-role peers <em>and</em> deviates from the user's own baseline — either condition alone produces unusable alert volume in large organizations.</p>
+</div>
 <p><strong>Brute force detection:</strong> Discussed in detail in the class exercise below.</p>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
@@ -753,6 +908,46 @@
     <li><strong>Lateral movement:</strong> If one machine is quarantined, move to another machine on the network.</li>
     <li><strong>Motivation shift:</strong> The attacker's goal may not be to gain access — simply locking out legitimate users disrupts productivity (denial of service through brute force).</li>
   </ol>
+</div>
+<div class="important-note">
+  <p><strong>Naming the attacks the exercise mixes together — taxonomy and the throttle dimension that stops each:</strong> The defender strategies above (per-account lockout, CAPTCHA, device quarantine) assume one attack shape. Standard references (OWASP Credential Stuffing Prevention; NIST SP 800-63B) distinguish four, and a control keyed to the wrong dimension fails silently against the others:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Attack</th>
+        <th>Shape</th>
+        <th>Why per-account lockout alone fails</th>
+        <th>Control dimension that works</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Brute force</strong></td>
+        <td>Many candidate passwords × one account</td>
+        <td>It does not fail — this is the shape lockout was designed for, at the cost of lockout-as-DoS noted above</td>
+        <td>Per-account throttling with progressive delay; NIST SP 800-63B requires limiting consecutive failures (an upper bound of 100, with lower local limits permitted)</td>
+      </tr>
+      <tr>
+        <td><strong>Password spraying</strong></td>
+        <td>One or few very common passwords × many accounts, one try each</td>
+        <td>Every account stays below its lockout threshold; the aggregate failure rate is the signal</td>
+        <td>Per-IP/subnet/device velocity across accounts, breached/common-password blocklists at enrolment, MFA</td>
+      </tr>
+      <tr>
+        <td><strong>Credential stuffing</strong></td>
+        <td>Breached username:password pairs replayed at scale, exploiting password reuse</td>
+        <td>Pairs are often correct-format and tried once per account; no guessing pattern exists to lock out</td>
+        <td>Breached-password screening, MFA (even correct passwords lack a second factor), bot detection</td>
+      </tr>
+      <tr>
+        <td><strong>Distributed / low-and-slow</strong></td>
+        <td>Any of the above spread over many IPs/proxies and long windows</td>
+        <td>Per-IP and per-account rates both look benign</td>
+        <td>Long-window aggregate analytics, IP/proxy intelligence, hosting-range challenges — plus accepting that throttling raises attacker cost rather than eliminating it</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sense-check:</strong> The exercise's attacker counters — distributing across user IDs, changing source network, waiting out lockouts — are precisely the moves from brute force toward spraying and distributed shapes. Defences must therefore throttle <em>jointly</em> per account, per source, and per source-across-accounts, or the attacker simply rotates to the unmonitored dimension.</p>
 </div>
 <div class="warning-box">
   <p><strong>Key insight from the exercise:</strong> Brute force detection is not a solved problem. It involves ongoing trade-offs between security and usability. Locking accounts after failures protects against attackers but also enables denial-of-service — an attacker can lock out every user simply by triggering failures. The defender must balance thresholds, monitoring, and response mechanisms.</p>
@@ -811,6 +1006,16 @@
 <p><strong>High-speed networks:</strong> Deep packet inspection is too slow for 100 Gbps+ lines, further motivating metadata-based approaches. At 100 Gbps, a single link carries approximately 148 million packets per second — inspecting each packet's payload in real time is computationally infeasible. This is another reason why metadata-based approaches (profiling, fingerprinting, flow features) are essential for modern network security.</p>
 <p><strong>Export controls on encryption:</strong> Historically, encryption algorithms required export licenses. Some governments debated banning encryption because criminals were using it — analogous to banning physics research because it could lead to nuclear weapons. Encryption is a tool that can be used for good (privacy, security) or bad (hiding criminal activity). Banning it would harm legitimate users while criminals would simply use illegal implementations.</p>
 <p><strong>Certificate transparency logs:</strong> Public logs of all issued SSL certificates. You can subscribe to these logs and perform analysis (e.g., n-gram analysis on domain names) to detect phishing sites or suspicious certificate registrations. The tool crt.sh was mentioned for searching these logs, though it was down at the time of the lecture. Certificate transparency is a critical defense against certificate misissuance and man-in-the-middle attacks using fraudulent certificates.</p>
+<div class="key-concept">
+  <p><strong>Mechanism — Certificate Transparency (RFC 9162):</strong> CT does not prevent misissuance; it makes misissuance <em>detectable and attributable</em>. A log is an append-only Merkle tree of certificate (and precertificate) entries, hash-chained with domain separation so leaves and internal nodes cannot be confused:</p>
+  <p>\[ \text{Leaf} = \mathrm{HASH}(0x00 \Vert \text{entry}), \qquad \text{Node} = \mathrm{HASH}(0x01 \Vert \text{left} \Vert \text{right}) \]</p>
+  <ul>
+    <li><strong>Submission and SCT:</strong> A CA submits each precertificate/certificate chain ending at an accepted trust anchor. The log returns a Signed Certificate Timestamp (SCT) — a signed promise to append the entry within a committed Maximum Merge Delay. SCTs reach clients embedded in the certificate, via OCSP, or in the TLS handshake, and browsers require valid SCTs from qualified logs — which is what forces CAs to log publicly.</li>
+    <li><strong>Monitors:</strong> Domain owners (and anyone, via services such as crt.sh) continuously watch logs for <em>their</em> names and lookalikes. An unexpected certificate for your domain is visible within the merge delay, while it is still revocable — the early-warning property the lecture's phishing-detection use relies on.</li>
+    <li><strong>Auditors and proofs:</strong> Inclusion proofs show a given entry is in the tree for a signed tree head; consistency proofs show the tree only ever grew by appending. A log that quietly deletes or rewrites history, or shows different views to different clients, fails these proofs — accountability for the log itself, not just for CAs.</li>
+  </ul>
+  <p><strong>Sense-check:</strong> CT's guarantee is transparency, not trustworthiness of any single entry — a fraudulently issued phishing certificate can be perfectly logged. The defence is that it cannot be issued <em>secretly</em>, and secret issuance is what made undetected MITM with a rogue certificate practical.</p>
+</div>
 <p><strong>Squid proxy:</strong> An open-source proxy server that can be used for traffic inspection and access control. Squid is still used today in enterprise environments for web filtering, caching, and access control.</p>
 <p><strong>Zscaler and cloud access security brokers:</strong> Commercial solutions that act as web application proxies, applying company policies to all traffic even when employees work from home. These solutions route all traffic through the provider's cloud, where security policies are applied before traffic reaches its destination. This is the modern evolution of the enterprise proxy — moving from on-premises (Squid) to cloud-based (Zscaler).</p>
 <div class="warning-box">

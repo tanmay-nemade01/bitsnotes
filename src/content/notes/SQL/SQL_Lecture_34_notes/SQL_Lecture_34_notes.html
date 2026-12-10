@@ -393,6 +393,46 @@ END;
 LANGUAGE plpgsql;</code></pre>
 <p>Read it line by line. CREATE OR REPLACE PROCEDURE names the routine and lists its parameters. AS followed by a pair of dollar-quote markers opens the body string. LANGUAGE plpgsql picks the procedural language. DECLARE holds locals when they exist. BEGIN and END wrap the statements that do the work. The beauty of this layout is how little new syntax it asks for: anyone who has written a function already knows nearly every line.</p>
 <p>Parameter modes differ by system, and that is worth naming once. The lecture uses plain INT and DECIMAL inputs plus INOUT for answers back. MySQL spells the mode in front of each name — IN for values going in, OUT for values coming out, INOUT for both — such as <code>IN p_sender INT</code>. Snowflake leans on bind variables with a colon prefix inside SQL text, such as <code>WHERE region_name = :p_region_name</code>, and tracks changed rows with SQLROWCOUNT. Keep the lecture header as written and read the colon prefix and SQLROWCOUNT as Snowflake-only extras.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the full parameter-mode family:</strong> the lecture builds with implicit IN inputs and one INOUT receipt, but the standard family has four modes. In PostgreSQL the mode list is IN, OUT, INOUT, or VARIADIC, and IN is the default when the mode is omitted — which is why the lecture headers can stay silent. PostgreSQL procedures can also return data to callers via output parameters, so OUT is a first-class procedure mode, not a function-only idea.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mode</th>
+        <th>Caller supplies?</th>
+        <th>Procedure may</th>
+        <th>Caller reads back</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>IN</strong> (default when omitted)</td>
+        <td>Yes — a value per call</td>
+        <td>Read the value; assignment to it stays local</td>
+        <td>Nothing extra; the input is consumed</td>
+      </tr>
+      <tr>
+        <td><strong>OUT</strong></td>
+        <td>No — starts unset</td>
+        <td>Write the answer into it inside the body</td>
+        <td>The filled output value after CALL</td>
+      </tr>
+      <tr>
+        <td><strong>INOUT</strong></td>
+        <td>Optionally — or a DEFAULT fills it (the lecture count)</td>
+        <td>Read the incoming value, then replace it</td>
+        <td>The replaced value after CALL</td>
+      </tr>
+      <tr>
+        <td><strong>VARIADIC</strong></td>
+        <td>Zero or more trailing values in one list</td>
+        <td>Treat the tail as one array of inputs</td>
+        <td>Nothing extra; one call absorbs many values</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Cross-engine spelling:</strong> MySQL requires one of IN, OUT, or INOUT before each procedure parameter name, and a MySQL procedure can only pass values back using output variables — there is no RETURNS clause to lean on. Snowflake Scripting procedures accept an explicit IN, INPUT, OUT, or OUTPUT tag after the argument name; other Snowflake handler languages take plain inputs and hand answers back through the mandatory RETURNS type instead. Read the mode by its direction of travel — in only, out only, both ways, or one-or-many trailing values — and the spelling differences stop mattering.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> (1) writing COMMIT inside a function and wondering why it is rejected — BEGIN there is only grouping; (2) writing <code>RETURN total_count;</code> inside a procedure — use an INOUT parameter plus SELECT ... INTO instead; (3) placing CALL inside a SELECT list — CALL must stand alone; (4) mixing up static versus dynamic — no arguments means fixed work, not faster storage.</p>
 </div>
@@ -492,6 +532,62 @@ WHERE rec_id = receiver;</code></pre>
   WHERE rec_id = receiver;
 COMMIT;</code></pre>
 <p>That BEGIN-plus-COMMIT pair is the heart of the whole segment. Data integrity — the promise that stored data always tells a true story — rests on it. A separate in-depth treatment of transactions exists for locking modes and failure paths, and it is worth reading next. The one-line version here is enough to build on: wrap grouped writes, then commit once.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — hardening the transfer before the seal:</strong> the lecture body trusts its three inputs. Production transfers must reject five silent failures first, because each one passes the joint-total check while still being wrong: a <em>negative</em> amount quietly reverses the direction (money flows receiver-to-sender), a <em>zero</em> amount commits a no-op that looks like success, a <em>self-transfer</em> (sender = receiver) debits then credits the same row, a <em>ghost account</em> makes an UPDATE match zero rows so money vanishes from one side only, and an <em>overdraft</em> drives a balance negative. The guards below run inside the procedure, before either UPDATE, using two PL/pgSQL status tools: after a SELECT … INTO, the special variable FOUND is true only when a row was assigned; after an UPDATE, GET DIAGNOSTICS … ROW_COUNT reports how many rows the last command actually touched.</p>
+  <pre><code>-- guards at the head of the transfer body (illustrative excerpts)
+IF amount IS NULL OR amount &lt;= 0 THEN
+  RAISE EXCEPTION 'transfer amount must be positive, got %', amount;
+END IF;
+IF sender = receiver THEN
+  RAISE EXCEPTION 'sender and receiver must differ (both %)', sender;
+END IF;
+SELECT balance INTO v_sender_balance
+FROM t_accounts WHERE rec_id = sender FOR UPDATE;
+IF NOT FOUND THEN
+  RAISE EXCEPTION 'sender account % not found', sender;
+END IF;
+IF v_sender_balance &lt; amount THEN
+  RAISE EXCEPTION 'insufficient funds: sender % holds %, needs %',
+    sender, v_sender_balance, amount;
+END IF;</code></pre>
+  <table>
+    <thead>
+      <tr>
+        <th>Bad call</th>
+        <th>What the bare lecture body does</th>
+        <th>Guard that stops it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>CALL pr_money_transfer(1, 2, -100);</code></td>
+        <td>Sender gains 100, receiver loses 100 — a reversed transfer that still totals 200</td>
+        <td><code>amount &lt;= 0</code> check rejects before any write</td>
+      </tr>
+      <tr>
+        <td><code>CALL pr_money_transfer(1, 1, 100);</code></td>
+        <td>Debit then credit on the same row — net zero, logged as a real transfer</td>
+        <td><code>sender = receiver</code> check rejects the self-move</td>
+      </tr>
+      <tr>
+        <td><code>CALL pr_money_transfer(99, 2, 100);</code></td>
+        <td>First UPDATE touches 0 rows; receiver still gains 100 — money created from nowhere</td>
+        <td>SELECT … INTO + <code>IF NOT FOUND</code> (or ROW_COUNT ≠ 1) aborts</td>
+      </tr>
+      <tr>
+        <td><code>CALL pr_money_transfer(1, 2, 500);</code> with Adam at 100</td>
+        <td>Sender falls to −400.00; the seal commits happily</td>
+        <td>Balance read under lock, compared before the debit</td>
+      </tr>
+      <tr>
+        <td><code>CALL pr_money_transfer(1, 2, 0);</code></td>
+        <td>Two wasted writes and a green COMMIT for moving nothing</td>
+        <td>The same positivity check rejects zero</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Full guard-order trace:</strong> amount and self-transfer checks cost nothing and run first; the sender row is then locked with FOR UPDATE so a parallel session cannot drain it between the check and the debit; only after every guard passes do the lecture's two opposite-sign UPDATEs run under the COMMIT seal. FOUND after an UPDATE (equivalently ROW_COUNT) gives the same protection on the write side: if either UPDATE reports 0 rows touched, raise and let the transaction abort instead of committing a one-sided move.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> the BEGIN-plus-COMMIT seal covers grouped writes that must move together. <strong>Assumption:</strong> either all steps succeed or the unit rolls back. Bare updates without the seal pass a solo test yet fail under parallel sessions through dirty reads and lost writes. Snowflake adds the house rule that an inner transaction must close in the same procedure that opened it, often paired with an EXCEPTION block that runs ROLLBACK and re-raises the error — a useful production extra around the same seal.</p>
 </div>
@@ -526,6 +622,9 @@ COMMIT;</code></pre>
   <p><strong>Worked transfer — CALL and verify:</strong> start from Adam 100.00 and Linda 100.00. Run <code>CALL pr_money_transfer(1, 2, 100);</code>. Then run <code>SELECT rec_id, name, balance FROM t_accounts ORDER BY rec_id;</code>. You must see Adam 0.00 and Linda 200.00. Check the math: sender \(100 - 100 = 0\), receiver \(100 + 100 = 200\), joint \(0 + 200 = 200\). <strong>Sense-check:</strong> total still 200, so money moved without appearing or vanishing. Any other total means a sign slip or a missing WHERE filter.</p>
 </div>
 <div class="warning-box">
+  <p><strong>Beyond the Lecture — two placement rules the seal still needs:</strong> (1) <em>Where CALL sits.</em> A PostgreSQL procedure can commit or roll back during execution only so long as the invoking CALL is <strong>not</strong> part of an explicit transaction block. If an application wraps the call in its own BEGIN … COMMIT — or one caller opens a transaction and then invokes several procedures inside it — the inner COMMIT is rejected, because the outer block owns the transaction boundary. The fix is a layering choice: either the procedure owns the boundary (standalone CALL, procedure commits), or the caller owns it (procedure only contributes writes and never issues COMMIT). Mixing both owners in one call chain is the failure. A SECURITY DEFINER procedure, or one carrying a SET clause, likewise cannot execute transaction control at all. (2) <em>Lock order.</em> The lecture updates sender-then-receiver, so two opposite transfers started together — CALL 1→2 in session A and CALL 2→1 in session B — each lock the row they debit first, then wait forever for the row the other session holds: a deadlock cycle. PostgreSQL detects the cycle and aborts one transaction, whose caller must retry. The standard defense is to acquire locks on multiple rows in one consistent order in every transfer: lock both accounts first with <code>SELECT … FROM t_accounts WHERE rec_id IN (sender, receiver) ORDER BY rec_id FOR UPDATE;</code> (always lowest rec_id first), then run the two UPDATEs. Same lock order in every direction means the second session simply waits instead of deadlocking.</p>
+</div>
+<div class="warning-box">
   <p><strong>Pitfalls:</strong> (1) dropping the WHERE filter and updating every row; (2) copying the minus sign onto the receiver line — the receiver must use plus; (3) testing solo without the seal and shipping that form to a live system with parallel readers; (4) reading the seed table in 34.2.1 as Adam 100 and Linda 200 — Linda starts at 100, and 200 is the after-state.</p>
 </div>
 <div class="key-takeaway">
@@ -550,6 +649,40 @@ COMMIT;</code></pre>
 <p>Third, and this one is large, procedures simplify change management. Columns get renamed. Business rules shift. Tax logic updates. Without procedures, every script, report, and application that touches the changed table needs its own edit. With procedures, only the procedure body changes. Every caller keeps working untouched. For that reason procedures are the best seat for database-level change handling: one edit point, many safe callers.</p>
 <p>Fourth, procedures tighten security by sitting between callers and raw tables. Grant callers the right to run the procedure while withholding direct write rights on the tables underneath. Fewer hands touch raw rows, so the chance of corrupt data and breached access drops. The procedure checks the inputs, applies the rules, and writes in the approved shape. Direct table access can not promise any of that.</p>
 <p>Picture change management as rewiring behind a wall socket. Users keep plugging into the same socket shape while an electrician swaps the wires behind it. The CALL signature is the socket face; the body is the wiring. Security adds a locked cabinet around the wiring: callers get a key to the socket, not a key to the cabinet. Snowflake and MySQL teams use the same socket idea — share the procedure, hide the base tables, hand out EXECUTE or CALL rights only.</p>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — execution identity decides whether that cabinet actually locks:</strong> granting EXECUTE while withholding table rights only hides the tables when the procedure runs with its <em>owner's</em> privileges. An <em>invoker's-rights</em> (caller's-rights) procedure instead checks the caller's own table privileges, so a caller with no write rights is simply refused — the cabinet metaphor fails silently until someone names the mode. The three engines set the default differently, which is why ported code surprises people:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Engine</th>
+        <th>Owner-execution spelling</th>
+        <th>Caller-execution spelling</th>
+        <th>Default when unspecified</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>PostgreSQL</td>
+        <td><code>SECURITY DEFINER</code></td>
+        <td><code>SECURITY INVOKER</code></td>
+        <td><strong>INVOKER</strong> — runs with the caller's privileges; DEFINER runs with the owner's and cannot execute transaction control (no COMMIT/ROLLBACK inside)</td>
+      </tr>
+      <tr>
+        <td>MySQL</td>
+        <td><code>SQL SECURITY DEFINER</code></td>
+        <td><code>SQL SECURITY INVOKER</code></td>
+        <td><strong>DEFINER</strong> — the routine's default characteristic; EXECUTE privilege is still required to call it at all</td>
+      </tr>
+      <tr>
+        <td>Snowflake</td>
+        <td><code>EXECUTE AS OWNER</code></td>
+        <td><code>EXECUTE AS CALLER</code></td>
+        <td><strong>OWNER</strong> — an owner's-rights procedure, which also sees less of the caller's session environment</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked consequence:</strong> port the lecture's controller pattern — grant the app role EXECUTE on <code>pr_money_transfer</code>, revoke UPDATE on <code>t_accounts</code> — from Snowflake to PostgreSQL unchanged and the transfer breaks with permission denied, because the PostgreSQL default is INVOKER. The portable habit is to choose deliberately: DEFINER/OWNER when the procedure is the approved write path (plus the discipline that owner-executed code must validate its own inputs, since it now acts with owner power), INVOKER/CALLER when callers should keep acting only within their own rights. Note the PostgreSQL twist tying back to 34.2: a DEFINER procedure cannot COMMIT, so a sealed transfer that must commit inside needs INVOKER execution with the caller's table rights granted — identity mode and transaction ownership must be designed together, never independently.</p>
+</div>
 <h3 id="34.3.3-speed-from-compiled-server-objects">34.3.3 Speed From Compiled Server Objects</h3>
 <p>Fifth, procedures put transactions to full use. The accounts transfer in the prior segment showed the pattern: grouped writes sealed by COMMIT so integrity holds even under parallel use. Skipping the transaction leaves users staring at half-updated views with no way to know what is true. Sealing grouped writes is treated here as a correctness duty, not a speed trick.</p>
 <p>Sixth, procedures run fast because they are compiled objects stored on the server. Two facts combine. They live on the server, so no source text travels at call time. They compile once at creation, so the parsing and planning work happens a single time. Later calls run the stored compiled form directly. A procedure compiled a month ago runs today with no fresh compile, unless the program text itself changed — in which case one recompile refreshes it, and later calls are fast again. Functions, by contrast, pay compile work at run time on each call. Call something thousands of times and the gap shows.</p>
@@ -564,6 +697,43 @@ COMMIT;</code></pre>
   <p><strong>Pitfalls:</strong> (1) trusting parameters as clean — always validate type, range, and length inside the body; (2) building SQL by gluing input text into a query string — this reopens the injection hole that precompiled bodies close, and Snowflake EXECUTE IMMEDIATE strings need the same care; (3) pasting the same long query in many tools instead of folding it into one CALL; (4) treating the transaction seal as a speed trick — it is a correctness seal first.</p>
 </div>
 <p>Snowflake adds two modularity extras that fit the same idea without changing the lecture base. Overloaded procedures let one name serve two caller habits — for example one copy taking a region name and a second copy taking a region key, with the second copy looking up the name and calling the first copy to avoid duplicate code. Dynamic SQL through EXECUTE IMMEDIATE lets one procedure serve many tables by building a query string for key and name columns found in INFORMATION_SCHEMA. Keep the lecture CALL shape and read overloading plus dynamic SQL as ways to reuse even more.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — dynamic SQL has two safe channels, and values vs identifiers travel in different ones:</strong> 34.3.4 warns that gluing input text into SQL strings reopens the injection hole, but procedures that genuinely need runtime-built commands (a caller-chosen table or column, as in the Snowflake key/name survey above) still must build them somehow. PostgreSQL PL/pgSQL EXECUTE separates the channels cleanly: <em>data values</em> are never spliced into the string at all — they ride the USING clause as bound parameters <code>\$1, \$2, …</code>, arriving typed and unparseable as code — while <em>identifiers</em> (table and column names) cannot be bound, so they are spliced only through quoting helpers: <code>format()</code> with <code>%I</code> for identifiers and <code>%L</code> for literal values, or the direct equivalents <code>quote_ident()</code> and <code>quote_literal()</code>/<code>quote_nullable()</code>. The preferred form combines both channels — %I splices the quoted identifier, USING binds the values:</p>
+  <pre><code>-- PostgreSQL: bound values via USING, quoted identifier via %I
+EXECUTE format('UPDATE %I SET balance = balance - \$1 WHERE rec_id = \$2', p_table)
+  USING amount, sender;
+
+-- the same shape with a caller-chosen column name
+EXECUTE format('UPDATE t_accounts SET %I = \$1 WHERE rec_id = \$2', colname)
+  USING newvalue, sender;</code></pre>
+  <table>
+    <thead>
+      <tr>
+        <th>What varies at runtime</th>
+        <th>Safe channel</th>
+        <th>Why</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>A data value (amount, key, name text)</td>
+        <td>Bound parameter: PL/pgSQL variable substitution, or EXECUTE … USING <code>\$1</code></td>
+        <td>Never parsed as SQL text; quotes and semicolons inside the value stay inert data</td>
+      </tr>
+      <tr>
+        <td>A table or column name</td>
+        <td><code>format()</code> %I / <code>quote_ident()</code> splice — plus a whitelist check</td>
+        <td>Identifiers cannot be bound; quoting neutralizes stray characters, and an explicit allow-list (the five key/name tables in the Snowflake survey) rejects names outside the intended set</td>
+      </tr>
+      <tr>
+        <td>Anything into a utility command (DDL, etc.)</td>
+        <td>Textual splice only, via the quoting helpers</td>
+        <td>Bound parameters exist only inside optimizable commands (SELECT/INSERT/UPDATE/DELETE/MERGE); utility statements accept no parameters</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Snowflake mirror:</strong> EXECUTE IMMEDIATE takes the same split — bind data with its USING clause where the statement shape allows, and treat every spliced identifier as untrusted until whitelisted against INFORMATION_SCHEMA, exactly as the column-discovery procedure in the lecture's survey does before building its query string. The rule that survives every engine: <em>bind values, quote identifiers, whitelist names — never concatenate raw input into command text.</em> One cost note: EXECUTE replans its command on every run (no plan caching), so dynamic SQL belongs on the correctness path, not the hot path of 34.3.3.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap and bridge:</strong> one shared copy keeps callers in step, one edit point eases change, a locked cabinet tightens access, a compiled seal keeps writes true and hot paths fast, and short CALLs plus strict input checks keep code tidy and hostile input out — and the INOUT pattern next shows how such a sealed unit still hands an answer back.</p>
 </div>
@@ -652,6 +822,9 @@ LANGUAGE plpgsql;</code></pre>
   <p><strong>Overload map:</strong> an <em>overload</em> (two routines sharing one name with different parameter types) needs a signature to drop safely. <code>DROP PROCEDURE pr_calc(INT);</code> names both the routine and its type list, so only the integer copy falls. Without the type list, the database cannot tell which copy you mean. Snowflake procedures use this overload habit often — for example a sales loader with a name-based copy and a key-based copy — so the signature form is the portable habit to keep.</p>
 </div>
 <p>Across databases the base stays put. PostgreSQL uses <code>DROP PROCEDURE name;</code> with IF EXISTS, signature, RESTRICT, and CASCADE exactly as above. Snowflake uses the same DROP shape for its procedures. MySQL uses <code>DROP PROCEDURE IF EXISTS name;</code> in the same spirit. Keep the lecture line as written and read IF EXISTS as the repeat-safe extra every system shares.</p>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — DROP identity rules when overloads and OUT parameters are present:</strong> the lecture drops one named routine at a time, but PostgreSQL DROP PROCEDURE also accepts a comma-separated list dropping several routines in one statement (a PostgreSQL extension — the SQL standard allows only one per command), and still requires the dropper to <em>own</em> each procedure. Two lookup subtleties matter for the overloaded <code>pr_calc</code> family. First, identity is the <em>input</em> argument list: listing the IN and INOUT types is sufficient to select the overload, argument names are ignored, and types written for OUT arguments are not actually checked under the mode-marked form — writing them is recommended only for consistency with the CREATE header. Second, writing plain types with no mode markers at all flips to the standard interpretation that <em>verifies</em> OUT types too, and the command then tries both readings; if two different procedures match, the DROP errors as ambiguous instead of guessing. The safe habit follows directly: write modes explicitly (<code>DROP PROCEDURE pr_calc(IN int, OUT numeric);</code>), schema-qualify the name when same-named routines may exist in several schemas (<code>public.pr_calc</code>), and reserve the bare-name form for the verified single-routine case the lecture works. RESTRICT remains the default throughout — a multi-routine DROP with any dependent still refuses until the dependents are cleared by hand, exactly as in 34.5.2.</p>
+</div>
 <h3 id="34.5.2-the-cascade-warning">34.5.2 The CASCADE Warning</h3>
 <p>CASCADE deserves a frank warning. It is quick, and it is dangerous. Dependent views, triggers, or routines vanish without a second prompt, and rebuilding them from memory after the fact is painful. The working rule stated here is firm: never CASCADE a drop and hope for the best. Walk to each child object, remove or repoint it by hand, confirm nothing important is lost, and only then drop the procedure itself. Anything starting with the word DROP gets slow, deliberate attention.</p>
 <div class="diagram-container my-6 text-center">

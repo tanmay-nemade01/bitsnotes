@@ -412,8 +412,84 @@ spark = SparkSession.builder \
     <li><strong>Treating the port as an application property.</strong> The port is a number agreed between the two sides — netcat must listen on the same port (9999) that the Spark read uses. A mismatch silently produces no data.</li>
   </ul>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Spark's built-in streaming sources.</strong> The socket above is only one of the built-in sources, and the choice matters because it decides whether a failed batch can be replayed at all (section 11.2.1). Spark's programming guide lists five built-in sources:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Source</th>
+        <th>What it reads</th>
+        <th>Fault-tolerant (replayable)?</th>
+        <th>Use it for</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>File source</strong></td>
+        <td>Files atomically placed in a directory (text, CSV, JSON, ORC, Parquet), processed in modification-time order</td>
+        <td>Yes — completed files are tracked in the checkpoint</td>
+        <td>Production ingestion from landing directories</td>
+      </tr>
+      <tr>
+        <td><strong>Kafka source</strong></td>
+        <td>Records from Kafka topics, positioned by partition offsets</td>
+        <td>Yes — offsets are replayable after a failure</td>
+        <td>Production streaming from the data flow layer (Lecture 7)</td>
+      </tr>
+      <tr>
+        <td><strong>Socket source</strong></td>
+        <td>UTF-8 text lines from a TCP socket (this demo)</td>
+        <td><strong>No</strong> — no replay, no end-to-end fault-tolerance guarantees</td>
+        <td>Testing and teaching only</td>
+      </tr>
+      <tr>
+        <td><strong>Rate source</strong></td>
+        <td>Synthetic rows generated at a stated rows-per-second rate</td>
+        <td>Yes</td>
+        <td>Testing and benchmarking load behaviour</td>
+      </tr>
+      <tr>
+        <td><strong>Rate-per-micro-batch source</strong></td>
+        <td>Synthetic rows generated per trigger (batch 0: rows \(0\)–\(999\), batch 1: \(1000\)–\(1999\), …)</td>
+        <td>Yes — deterministic regardless of trigger timing</td>
+        <td>Reproducible tests of trigger and watermark behaviour</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the table:</strong> "fault-tolerant" here means the source can re-emit exactly the offset range a failed micro-batch consumed, so the idempotent state update of section 11.2.1 can recover. The socket fails that test, which is the deeper reason it stays a classroom tool even though the pipeline shape — source, micro-batches, state, output modes — is identical to production.</p>
+</div>
 <h3 id="11.1.4-what-the-application-does-end-to-end">11.1.4 What the Application Does End to End</h3>
 <p>Putting the pieces together: the netcat listener runs in one window; the Spark word count application runs in another. With the listener active but no messages typed yet, the application sits idle and prints counts of zero. The moment you type a line and press Enter, that line becomes a unit of stream data — a <strong>micro-batch</strong> — that Spark picks up, splits into words, counts, and prints.</p>
+<div class="example-box">
+  <p><strong>The demo as code — the whole pipeline in one listing.</strong> The tables in section 11.2 come from one PySpark program. Stripped to its skeleton (the same shape as Spark's own network word count example, with this lecture's <em>update</em> mode and a checkpoint location added), it is:</p>
+  <pre><code>from pyspark.sql import SparkSession
+from pyspark.sql.functions import explode, split
+
+spark = SparkSession.builder.appName("StreamingWordCount").getOrCreate()
+
+# 1. Source: lines from the netcat socket on localhost:9999 (section 11.1.3)
+lines = spark.readStream.format("socket") \
+    .option("host", "localhost").option("port", 9999).load()
+
+# 2. Transformations (lazy — nothing has run yet): split each line into words
+words = lines.select(explode(split(lines.value, " ")).alias("word"))
+
+# 3. Stateful aggregation: running count per word (the state of section 11.2)
+wordCounts = words.groupBy("word").count()
+
+# 4. The action: start() launches the query; awaitTermination() blocks on it
+query = wordCounts.writeStream \
+    .outputMode("update") \
+    .format("console") \
+    .trigger(processingTime="5 seconds") \
+    .option("checkpointLocation", "checkpoints/wordcount") \
+    .start()
+
+query.awaitTermination()</code></pre>
+  <p><strong>How to read it against the prose:</strong> steps 1–3 only <em>describe</em> the computation — the recipe of section 11.1.1. No socket is contacted and no word is counted yet. The cooking starts at step 4: <code>start()</code> is the action that launches the streaming query in the background, and <code>awaitTermination()</code> keeps the process alive while batches run. Each trigger (here, every 5 seconds of processing time) runs one micro-batch: the engine reads the new lines since the last batch, applies steps 2–3 incrementally against the stored per-word state, and writes the batch's output rows to the console sink in the chosen output mode.</p>
+  <p><strong>Two details the tables hide.</strong> First, <code>outputMode("update")</code> is what makes section 11.2's tables show only the current batch's words — swap it for <code>"complete"</code> and you get section 11.3.2's full-history tables from identical transformations. Second, <code>checkpointLocation</code> is where progress (consumed offsets, state, metadata) is recorded, which is why deleting that directory in section 11.3.2 forced a genuinely fresh start: without it, a restarted query resumes instead of recounting from zero. <em>Sense-check:</em> the whitespace gotcha of section 11.2.2 lives in step 2 — <code>split(value, " ")</code> breaks on spaces only, so <code>Java,</code> and <code>Java</code> are still different tokens until a normalizing expression (lowercase, strip punctuation) is inserted between the split and the count.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge.</strong> The streaming word count is a complete miniature pipeline: netcat on a TCP socket produces the stream, a singleton SparkSession owns the application, and each typed line becomes a micro-batch that the engine transforms and counts. Handoff: section 11.2 runs the demo batch by batch and watches the counts — and the surprises — roll in.</p>
 </div>
@@ -729,6 +805,89 @@ spark = SparkSession.builder \
 <div class="warning-box">
   <p><strong>Assumptions & scope.</strong> The rule to remember: append mode is fine for plain new rows (a stream without aggregations, where every record is independent and emitted once as it arrives). But once you add streaming aggregations, you must supply a watermark or the query is rejected. The reason: with an aggregation, the engine cannot know that a row is complete — a late event could still change an earlier window's result — so "append once and never touch again" is only safe when a watermark marks the point after which no late events for that window are expected.</p>
 </div>
+<div class="important-note">
+  <p><strong>The fix the demo stopped short of — <code>withWatermark()</code> in code.</strong> Section 11.4.2 gives the watermark rule \(w = t_{\max} - \Delta\); Spark exposes exactly that rule as one call placed <em>before</em> the aggregation it protects:</p>
+  <pre><code># rows carry an event-time column "timestamp" plus a "word" column
+windowedCounts = words \
+    .withWatermark("timestamp", "10 minutes") \
+    .groupBy(window(words.timestamp, "10 minutes", "5 minutes"), words.word) \
+    .count()</code></pre>
+  <p>The two arguments are the two ingredients of the rule: the event-time column the watermark tracks (\(t_{\max}\) is the maximum value seen in that column), and the late threshold \(\Delta\) ("10 minutes" here, playing the role of \(\Delta\) in section 11.4.2). Placement is not cosmetic: the watermark must be defined on the stream <em>before</em> the <code>groupBy</code>, because it governs how long the aggregation may keep — and later drop — per-window state. With it in place, append mode becomes legal for windowed aggregations: each window's row is emitted once, only after the watermark passes the window's end and the row can never change again.</p>
+  <p><strong>Caveat the demo makes inevitable:</strong> the netcat socket delivers one column, <code>value</code>, holding the raw line — there is no event-time column to watermark on. So the append-mode word count cannot be repaired by adding <code>withWatermark</code> alone; the input records themselves must carry an embedded event timestamp (as Kafka or file records with a time column do), or the text must be parsed to produce one. That is a second, quieter reason the socket stays a testing source.</p>
+  <p><strong>Which queries may use which mode.</strong> The mode rules of this section are one half of the contract; the query shape is the other half:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Query shape</th>
+        <th>Append</th>
+        <th>Update</th>
+        <th>Complete</th>
+        <th>Why</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Aggregation on event time <strong>with</strong> watermark</td>
+        <td>Yes</td>
+        <td>Yes</td>
+        <td>Yes</td>
+        <td>Watermark finalizes windows for append and drops state for update; complete keeps all state (section 11.4.2)</td>
+      </tr>
+      <tr>
+        <td>Aggregation <strong>without</strong> watermark</td>
+        <td><strong>No</strong></td>
+        <td>Yes</td>
+        <td>Yes</td>
+        <td>Rows can still be revised by late data — the demo's error</td>
+      </tr>
+      <tr>
+        <td>No aggregation (select / filter / map only)</td>
+        <td>Yes</td>
+        <td>Yes</td>
+        <td><strong>No</strong></td>
+        <td>Unaggregated rows never change, so append/update suffice; complete would need all history retained</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The sink gets a vote too.</strong> Not every sink accepts every mode — the file sink, for example, supports append only, while the console sink accepts all three but retains nothing across a restart:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Sink</th>
+        <th>Modes supported</th>
+        <th>Fault-tolerant?</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>File sink</td>
+        <td>Append</td>
+        <td>Yes (exactly-once)</td>
+      </tr>
+      <tr>
+        <td>Kafka sink</td>
+        <td>Append, Update, Complete</td>
+        <td>Yes (at-least-once)</td>
+      </tr>
+      <tr>
+        <td>Foreach / ForeachBatch sink</td>
+        <td>Append, Update, Complete</td>
+        <td>Yes / depends on the implementation</td>
+      </tr>
+      <tr>
+        <td>Console sink</td>
+        <td>Append, Update, Complete</td>
+        <td>No — debugging only</td>
+      </tr>
+      <tr>
+        <td>Memory sink</td>
+        <td>Append, Complete</td>
+        <td>No — debugging only</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Takeaway:</strong> a streaming query runs only when three choices agree — the query shape permits the mode, a watermark finalizes any aggregated rows the mode will never revise, and the sink accepts that mode. The demo's failure was the second choice missing, not the first or third.</p>
+</div>
 <h3 id="11.3.5-student-questions-and-answers">11.3.5 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> In complete mode I expected every word to be counted once — why does the output show more than one?</p>
@@ -873,6 +1032,46 @@ spark = SparkSession.builder \
 </div>
 <p>Why this matters for windows: when you group events into time windows, you must decide which timestamp the window reads. The events carry their own timestamps, so a window can be keyed to event time even when the records arrive late — and handling that late-ness is the job of the watermark.</p>
 <div class="key-concept">
+  <p><strong>Formalize — three clocks, not two.</strong> Sections 11.4.1–11.4.2 named event time and stream time. Production systems run on a third clock as well, and Spark's triggers (section 11.5.3) run on it — keeping the three apart is what makes trigger, watermark, and window behaviour stop blurring together:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Clock</th>
+        <th>Value assigned when</th>
+        <th>Assigned by</th>
+        <th>What it drives</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Event time</strong> \(t_{\text{event}}\)</td>
+        <td>The event occurs in the world</td>
+        <td>The producing device; embedded in the record</td>
+        <td>Window assignment and watermark progress (\(t_{\max}\), section 11.4.2)</td>
+      </tr>
+      <tr>
+        <td><strong>Stream / ingestion time</strong> \(t_{\text{stream}}\)</td>
+        <td>The record enters the streaming platform</td>
+        <td>The platform, as the record arrives</td>
+        <td>Arrival-rate measurements; the skew of section 11.4.2 is measured against this clock</td>
+      </tr>
+      <tr>
+        <td><strong>Processing time</strong></td>
+        <td>The engine executes an operation</td>
+        <td>The wall clock of the machine running the operator</td>
+        <td>Trigger scheduling — when micro-batches fire (sections 11.5.3, 11.7.4)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Processing time is the simplest clock — no coordination between machines is needed, and it gives the lowest latency — but it is not deterministic: it depends on arrival bursts, queueing, and outages. Event time is the opposite trade: deterministic and replay-safe, but progress must be <em>inferred</em> from the data (that inference is the watermark). Stream time sits between them: platform-assigned at ingestion, so it is trustworthy as a clock but says when the platform <em>saw</em> the record, not when anything happened. A query typically mixes all three: windows read event time, the trigger that fires the batch reads processing time, and any report about ingestion backlog reads stream time.</p>
+  <p><strong>Estimating true event time when the device clock lies.</strong> The pitfall list above warns that event timestamps are only as good as the producing device's clock. The standard remedy is to log <em>three</em> timestamps per event: \(\tau_1\), when it occurred (device clock); \(\tau_2\), when the device sent it (device clock); and \(\tau_3\), when the server received it (server clock). Assuming network transit is negligible compared with the accuracy needed, and assuming the device's clock offset does not change between occurrence and sending, the corrected event time is:</p>
+  \[
+  \hat{t}_{\text{event}} = \tau_1 + (\tau_3 - \tau_2)
+  \]
+  <p><strong>Worked estimate.</strong> A device clock runs 5 minutes fast. An event occurs at true time 12:00:00, so the device stamps \(\tau_1 = \) 12:05:00; it is sent at device time \(\tau_2 = \) 12:05:02 (true 12:00:02) and received by the (correct) server at \(\tau_3 = \) 12:00:03, after 1 second in transit. The estimate is \(\hat{t}_{\text{event}} = 12{:}05{:}00 + (12{:}00{:}03 - 12{:}05{:}02) = 12{:}00{:}01\) — the true event time plus exactly the 1-second transit time, which is the error the "negligible transit" assumption sweeps away. Use the uncorrected \(\tau_1\) for window assignment and the event lands 5 minutes late in the wrong window; use \(\hat{t}_{\text{event}}\) and it lands correctly, to within transit error.</p>
+  <p><strong>Where the estimate breaks:</strong> if the device buffers events offline for hours (a phone without signal), the offset may drift between occurrence and sending, violating the second assumption — the estimate then inherits that drift as error. That is why the three-timestamp log is kept rather than a single corrected value: the raw stamps let later analysis re-estimate the offset as clock models improve.</p>
+</div>
+<div class="key-concept">
   <p><strong>Formal definition — the watermark as a window-finalization boundary.</strong> An event-time window can never know that it has seen every event belonging to it: a straggler buffered elsewhere may arrive after the window has been declared complete. Broadly there are two responses — ignore stragglers (and track how many are dropped), or recompute the window and publish a corrected value. A <em>low watermark</em> is the common compromise: a statement that no further messages with timestamp earlier than \(t\) are expected, which lets the engine treat a window as ready. With client-generated timestamps this remains a promise rather than a certainty, because buffered events older than the watermark can still appear later.</p>
   <p><strong>The rule.</strong> With a late threshold \(\Delta\) and the maximum event time observed so far \(t_{\max}\), the watermark \(w\) is:</p>
   \[
@@ -950,6 +1149,48 @@ spark = SparkSession.builder \
 <p>Once you have windowed the stream, you still need to decide <strong>when</strong> the processing runs. The <strong>trigger policy</strong> defines the rules for when the code should be executed: you have collected the events, and you want to process them; the decision that "I am going to process this window now" is the trigger. You trigger the algorithm on the window data, and the algorithm is run on the processing engine — potentially across the executors that do the distributed work. So the trigger policy is the schedule of when each window gets processed, while the window defines what data gets processed.</p>
 <div class="important-note">
   <p><strong>Intuition — an alarm clock.</strong> The window is the cup of coffee to drink; the trigger is the alarm that says "drink it now." A tumbling window's alarm rings every window length (fixed schedule); a sliding window's alarm rings every slide interval; a count-based window's alarm rings when the window is full. Whatever the rule, the trigger is a <em>when</em> decision — it never changes what data is in the window, only when the engine looks at it.</p>
+</div>
+<div class="important-note">
+  <p><strong>Spark's trigger settings — the generic policy made concrete.</strong> In Spark Structured Streaming the trigger policy above is chosen with one setting on the <code>writeStream</code> chain (see the listing in section 11.1.4). All five settings run on the <em>processing-time</em> clock of section 11.4.2 — never on event time:</p>
+  <pre><code>query = wordCounts.writeStream.outputMode("update").format("console") \
+    .trigger(processingTime="5 seconds").start()   # fixed-interval micro-batches</code></pre>
+  <table>
+    <thead>
+      <tr>
+        <th>Trigger setting</th>
+        <th>When batches run</th>
+        <th>Typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Unspecified (default)</strong></td>
+        <td>Micro-batch mode with no fixed interval: the next batch starts as soon as the previous one completes</td>
+        <td>Lowest-latency micro-batch behaviour; the demo's implicit setting before section 11.1.4's listing</td>
+      </tr>
+      <tr>
+        <td><strong><code>processingTime="interval"</code></strong></td>
+        <td>Micro-batches kicked off at the stated processing-time interval. If a batch overruns its interval, the next starts immediately on completion (no waiting for the next boundary); if no new data is available, no batch runs</td>
+        <td>Predictable emission cadence for dashboards — "fresh numbers every 5 seconds"</td>
+      </tr>
+      <tr>
+        <td><strong><code>once=True</code></strong> (deprecated)</td>
+        <td>Exactly one micro-batch over all currently available data, then the query stops by itself</td>
+        <td>Superseded by AvailableNow; kept here because older tutorials still show it</td>
+      </tr>
+      <tr>
+        <td><strong><code>availableNow=True</code></strong></td>
+        <td>Processes <em>all</em> available data (in possibly several micro-batches, bounded by source options such as <code>maxFilesPerTrigger</code>), advancing the watermark per batch, then stops</td>
+        <td>Spin up, drain everything available, shut down — batch-style jobs on streaming sources</td>
+      </tr>
+      <tr>
+        <td><strong><code>continuous="interval"</code></strong> (experimental)</td>
+        <td>Leaves micro-batch mode entirely: long-running tasks process records one at a time and checkpoint progress at the stated interval, for latencies around 1 ms instead of micro-batch's ~100 ms best case — at the price of at-least-once (not exactly-once) guarantees</td>
+        <td>Only map-like operations (select/map/filter) on Kafka or rate sources with Kafka/console/memory sinks. <strong>Aggregations such as this lecture's word count are not supported</strong> — the word count must stay in micro-batch mode</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the table against section 11.2:</strong> the demo's "one typed line = one micro-batch" was a teaching simplification — with a processing-time trigger, a batch collects whatever arrived during the interval (and the engine is never obliged to wait out the interval when it is busy). The trigger schedule and the window length remain independent knobs: a 5-second processing-time trigger can emit updates for 10-minute tumbling windows, because the trigger decides <em>when state is written out</em> while the window decides <em>which event times are grouped</em>.</p>
 </div>
 <h3 id="11.5.4-eviction-policy">11.5.4 Eviction Policy</h3>
 <p>The flip side of the trigger is the <strong>eviction policy</strong>: what happens to the window's data after processing. The picture used here was a water sampling trip on a river. You dip a mug into the stream, collect one mug of water, and analyze it — what salts are in it, what the pollution levels are. Then you throw the water away. Throwing it away is the eviction policy: you clean up your window to make room for the next set of records, or events. You take the same mug to a slightly different position in the water, collect another mug of water, and analyze that.</p>
@@ -1165,6 +1406,50 @@ spark = SparkSession.builder \
     <li>\(T_{\text{window}}\) — the window interval: how much history each run processes. It answers "how far back does the window look?"</li>
   </ul>
   <p>The inequality \(T_{\text{window}} > T_{\text{slide}}\) is the entire recipe: the engine moves forward a little (\(T_{\text{slide}}\)) while looking back a lot (\(T_{\text{window}}\)). The overlap between two consecutive windows is \(T_{\text{window}} - T_{\text{slide}}\), and events inside that overlap are processed in both runs. The special case \(T_{\text{window}} = T_{\text{slide}}\) reduces the sliding window to a tumbling window — one event, one window again — which is the cleanest way to see the two types as one family.</p>
+</div>
+<div class="important-note">
+  <p><strong>Saying it in Spark — the <code>window()</code> function.</strong> In code, both window types of sections 11.6–11.7 are one function, <code>window(eventTimeColumn, windowDuration[, slideDuration])</code>, used inside <code>groupBy</code> exactly like an ordinary grouping key. Omitting the slide gives a tumbling window; adding it gives a sliding window:</p>
+  <pre><code>from pyspark.sql.functions import window
+
+# Tumbling: 5-minute windows, slide defaults to the window length
+perFiveMin = records.groupBy(window(records.timestamp, "5 minutes"), records.word).count()
+
+# Sliding: 10-minute windows advancing every 5 minutes (section 11.7.3's example)
+perTenMin = records.groupBy(window(records.timestamp, "10 minutes", "5 minutes"), records.word).count()</code></pre>
+  <p>The <code>window</code> expression produces a struct with <code>start</code> and <code>end</code> columns, so the result is indexed by <em>(window, key)</em> — Spark maintains one partial aggregate per window per key, which is why the state of section 11.2.1 grows with the number of live windows. Note the slide need not divide the window (section 11.7.4): <code>window(ts, "7 minutes", "5 minutes")</code> is legal — the membership formula below is what changes. As in section 11.3.4's caveat, this presupposes rows carrying an event-time column such as <code>timestamp</code>; the netcat socket's bare <code>value</code> column has none.</p>
+  <p><strong>How many windows does one event land in?</strong> For fixed-boundary (tumbling/sliding) windows aligned to a grid starting every \(T_{\text{slide}}\), an event at event time \(t\) falls in every window \([s, s + T_{\text{window}})\) with \(s \le t < s + T_{\text{window}}\) and \(s\) on the slide grid. The number of such windows is:</p>
+  \[
+  N(t) \in \left\{ \left\lfloor \frac{T_{\text{window}}}{T_{\text{slide}}} \right\rfloor,\ \left\lceil \frac{T_{\text{window}}}{T_{\text{slide}}} \right\rceil \right\}
+  \]
+  <p>When \(T_{\text{window}} / T_{\text{slide}}\) is a whole number — the lecture's \(10 / 5\) — the count is exactly that number: an event at 12:07 lands in \([12{:}00, 12{:}10)\) and \([12{:}05, 12{:}15)\), twice. When it is not — \(7 / 5\) — some events land in one window and some in two, depending on where \(t\) falls inside the slide grid; only the bounds above are guaranteed. The total input the aggregation must process is therefore multiplied by roughly \(T_{\text{window}} / T_{\text{slide}}\) relative to the raw stream: overlap is never free, and shrinking the slide for a smoother moving average buys smoothness with state and compute.</p>
+  <p><strong>A naming trap worth one table:</strong> this lecture (following Spark) calls the fixed-boundary overlapping window <em>sliding</em>. Kleppmann's <em>Designing Data-Intensive Applications</em> (chapter 11, a course companion text) calls the same fixed-boundary overlapping window a <em>hopping window</em>, and reserves <em>sliding window</em> for a per-event notion — grouping events that fall within some interval <em>of each other</em>, implemented with a time-sorted buffer that expires old events. Same word, different assignment rule:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Term here / in Spark</th>
+        <th>Term in DDIA ch. 11</th>
+        <th>Assignment rule</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Tumbling window</td>
+        <td>Tumbling window</td>
+        <td>Fixed, non-overlapping grid; each event in exactly one window (\(T_{\text{window}} / T_{\text{slide}} = 1\))</td>
+      </tr>
+      <tr>
+        <td>Sliding window (lecture's 10-over-5)</td>
+        <td><strong>Hopping window</strong></td>
+        <td>Fixed, overlapping grid; starts every \(T_{\text{slide}}\), each of length \(T_{\text{window}}\); membership count given by the formula above</td>
+      </tr>
+      <tr>
+        <td>— (not Spark's <code>window()</code> slide)</td>
+        <td>Sliding window</td>
+        <td>Per-event: an event joins all events within a fixed interval of <em>it</em>; no fixed grid boundaries</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Session windows — windows delimited by inactivity gaps rather than fixed lengths — are the remaining standard type and are covered in Lecture 12 (12.4); they are deliberately not developed here. When reading other texts, translate by the <em>assignment rule</em> column, never by the name alone.</p>
 </div>
 <h3 id="11.7.3-worked-example-a-five-minute-slide-over-a-ten-minute-window">11.7.3 Worked Example: A Five-Minute Slide over a Ten-Minute Window</h3>
 <div class="example-box">

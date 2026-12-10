@@ -822,6 +822,30 @@ Repeat forever:
         </tbody>
       </table>
 
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — Two Estimator Families Missing from the Taxonomy Above:</strong> Ordinary and weighted IS both weight a <em>whole trajectory</em> by the product \(\rho_{t:T-1}\). Two further families, standard in modern off-policy evaluation (OPE), change <em>what</em> is weighted or <em>cap</em> the weight:</p>
+        <table>
+          <thead>
+            <tr><th>Missing Family</th><th>How It Works</th><th>Strength</th><th>Trade-Off / Cost</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Marginalized Importance Sampling (MIS)</strong></td>
+              <td>Replaces the trajectory product with a <em>state(-action) density ratio</em> \(w_t(S_t) = d_t^{\pi}(S_t) / d_t^{b}(S_t)\), where \(d_t^{\pi}\) and \(d_t^{b}\) are the marginal state distributions under \(\pi\) and \(b\) at step \(t\) (for action values, multiply by the single-step ratio \(\pi(A_t \mid S_t) / b(A_t \mid S_t)\)). The ratios are estimated <em>recursively, step by step</em>, e.g. by fitting them to satisfy the Bellman flow equations for the marginals, or by a reward-free model — they are <strong>not</strong> formed by multiplying per-step ratios along each logged trajectory</td>
+              <td>Variance no longer grows exponentially with horizon: trajectory-IS error can depend exponentially on \(T\), whereas MIS estimation error is polynomial in the horizon \(H\)</td>
+              <td>The density ratio must itself be <em>estimated</em> from data (a second learning problem, with its own approximation error), and ratio estimation is statistically harder than plugging in known \(\pi/b\)</td>
+            </tr>
+            <tr>
+              <td><strong>Clipped / Truncated IS</strong></td>
+              <td>Cap each weight before averaging: \(\bar{\rho}_i = \min(\rho_i, c)\) for a threshold \(c\), then apply the ordinary or weighted formula with \(\bar{\rho}_i\) (the Top-K variant used in production recommenders keeps only the \(K\) largest corrections). Self-normalization (weighted IS) is the smooth special case \(c \to\) data-driven</td>
+              <td>Direct bias–variance dial: one dominant ratio can no longer dictate the estimate, so finite-sample error collapses just as with weighted IS</td>
+              <td>Deliberately <em>biased</em> whenever clipping is active; \(c\) must be chosen or cross-validated, and too small a cap distorts the target policy being evaluated. This is weight clipping for <em>evaluation</em> — not the clipped surrogate objective used to update a policy in PPO</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Reading the taxonomy together:</strong> trajectory IS (ordinary/weighted, §9.6.2) is exact but exponential in horizon; per-decision and discounting-aware IS (§9.11) remove <em>irrelevant</em> later ratios; marginalized IS removes the <em>product structure</em> itself; clipping trades a controlled bias for stability. Doubly robust estimation (§9.11.3) attacks the same variance from the model side.</p>
+      </div>
+
       <h3 class="subsection-title">9.8.3 Formal Mathematical Proof of Infinite Variance</h3>
 
       <div class="key-concept">
@@ -857,6 +881,19 @@ Repeat forever:
         Because the second moment diverges to infinity, the variance \(\text{Var}(\rho G) = \mathbb{E}_b[(\rho G)^2] - (\mathbb{E}_b[\rho G])^2 = \infty - 1 = \mathbf{\infty}\).
         <br><br>
         <em>Conclusion:</em> Ordinary importance sampling has <strong>infinite variance</strong> in this simple MDP. This formally proves why ordinary IS can fail to converge in finite time, necessitating Weighted Importance Sampling.
+      </div>
+
+      <div class="key-concept">
+        <p><strong>Diagnostic — Effective Sample Size (ESS) for Weight Degeneracy:</strong> Infinite variance is a worst case; in finite data the practical symptom is <em>weight degeneracy</em>: a few trajectories carry almost all the weight, so the estimate is effectively based on one or two episodes no matter how many were collected. The standard diagnostic is the effective sample size, \(\widehat{\mathrm{ESS}} = 1 \big/ \sum_i \tilde{\rho}_i^2\), where \(\tilde{\rho}_i = \rho_i / \sum_j \rho_j\) are the <em>normalized</em> weights:</p>
+        \[
+        \widehat{\mathrm{ESS}} = \frac{\left(\sum_{i=1}^{N} \rho_i\right)^2}{\sum_{i=1}^{N} \rho_i^2}, \qquad 1 \le \widehat{\mathrm{ESS}} \le N.
+        \]
+        <p>Equal weights give \(\widehat{\mathrm{ESS}} = N\); one dominant weight gives \(\widehat{\mathrm{ESS}} \approx 1\).</p>
+        <p><strong>Worked check on §9.7.1:</strong> the two ratios were \(\rho^{(1)} = 8.3333\) and \(\rho^{(2)} = 0.4167\), so normalized weights are \((0.952, 0.048)\) and</p>
+        \[
+        \widehat{\mathrm{ESS}} = \frac{(8.3333 + 0.4167)^2}{8.3333^2 + 0.4167^2} = \frac{76.56}{69.62} \approx 1.10 \quad \text{out of } N = 2.
+        \]
+        <p>The §9.7.3 grid-world weights \((3.9204, 0.02)\) are worse still: \(\widehat{\mathrm{ESS}} \approx (3.9404)^2 / (3.9204^2 + 0.02^2) \approx 1.01\). Both datasets are, statistically, single-trajectory estimates — exactly why ordinary IS produced \(24.75\) and \(39.20\)-contaminated values there. <strong>Practical rule:</strong> report ESS (and the largest normalized weight) alongside every IS estimate; if ESS is a small fraction of \(N\), the remedy is not more decimal places but a different estimator — weighted/clipped IS, per-decision IS, or marginalized IS — or behavior data closer to \(\pi\). ESS is a widely used rule-of-thumb diagnostic, not an exact count of independent samples.</p>
       </div>
 
       <h2 class="section-title">9.9 Incremental Implementation of Weighted Importance Sampling</h2>
@@ -934,6 +971,12 @@ Loop forever (for each episode):
         If A_t &ne; &pi;(S_t) then exit inner loop
         W &larr; W * (1 / b(A_t | S_t))</code></pre>
 
+      <div class="important-note">
+        <p><strong>Why \(1 / b\) and Not \(\pi / b\) — and the Tail-Only Limitation:</strong> The pseudocode above multiplies \(W\) by \(1 / b(A_t \mid S_t)\), which looks like a missing \(\pi(A_t \mid S_t)\) factor. It is correct because of the break: the scan only <em>continues past</em> step \(t\) when \(A_t = \pi(S_t)\), and on that event \(\pi(A_t \mid S_t) = 1\), so \(\pi(A_t \mid S_t) / b(A_t \mid S_t) = 1 / b(A_t \mid S_t)\). The step at which the scan breaks is first updated with the \(W\) accumulated from the greedy tail behind it, and only then exits — earlier steps would have carried a factor \(\pi(A_t \mid S_t) = 0\), zeroing their weights.</p>
+        <p><strong>Consequence (the method's known weakness):</strong> an early state in a long episode is updated only when <em>every</em> subsequent behavior action in that episode happens to be greedy. Learning therefore proceeds from the <em>tails</em> of episodes backward, and states early in long episodes — or states where non-greedy behavior actions are common — are updated rarely and learn slowly. This is the price of the deterministic target policy, and it motivates both remedies developed around this lecture: discounting-aware/truncated weights that let partially-greedy tails contribute (§9.11.1, convertible to action values for control), and bootstrapping methods that update every step without waiting for a fully greedy suffix (temporal-difference learning, §9.14).</p>
+        <p><strong>Generalization — \(\varepsilon\)-soft target policy:</strong> if \(\pi\) is kept \(\varepsilon\)-greedy with respect to \(Q\) instead of deterministic, there is no break at all: every step is updated with \(W \leftarrow W \times \pi(A_t \mid S_t) / b(A_t \mid S_t)\) using the general ratio of §9.5.2. More of each episode contributes, but \(\pi\) is then only \(\varepsilon\)-optimal rather than greedy-optimal, and the tail-only failure mode is traded for weight decay along non-greedy stretches. The deterministic version above is the limiting case \(\varepsilon = 0\), where the general ratio collapses to \(1 / b\) on surviving steps and \(0\) at the break.</p>
+      </div>
+
       <h3 class="subsection-title">9.10.3 Worked Walkthrough: Line World Control</h3>
 
       <div class="example-box">
@@ -1007,6 +1050,20 @@ Loop forever (for each episode):
         By avoiding multiplying early rewards by later action ratios, per-decision IS significantly reduces variance in long episodes.
       </div>
 
+      <div class="example-box">
+        <p><strong>Worked Calculation — Trajectory IS vs. Per-Decision IS on the Same Episode:</strong> Take a 3-step episode with rewards \(R_{t+1} = 1\), \(R_{t+2} = 2\), \(R_{t+3} = 4\), discount \(\gamma = 0.9\), and per-step ratios \(\pi(A_t \mid S_t) / b(A_t \mid S_t) = 2\), \(\pi(A_{t+1} \mid S_{t+1}) / b(A_{t+1} \mid S_{t+1}) = 0.5\), \(\pi(A_{t+2} \mid S_{t+2}) / b(A_{t+2} \mid S_{t+2}) = 3\). Cumulative ratios are therefore \(\rho_{t:t} = 2\), \(\rho_{t:t+1} = 2 \times 0.5 = 1\), and \(\rho_{t:T-1} = 1 \times 3 = 3\).</p>
+        <p><strong>Step 1 — Unweighted return:</strong> \(G_t = 1 + 0.9(2) + 0.9^2(4) = 1 + 1.8 + 3.24 = 6.04\).</p>
+        <p><strong>Step 2 — Trajectory IS</strong> multiplies the <em>entire</em> return by the full product, including ratios from actions taken after each reward:</p>
+        \[
+        \rho_{t:T-1} G_t = 3 \times 6.04 = 18.12.
+        \]
+        <p><strong>Step 3 — Per-decision IS</strong> truncates each ratio at its own reward:</p>
+        \[
+        \tilde{G}_t = \underbrace{2 \times 1}_{R_{t+1}} + \gamma \underbrace{(2 \times 0.5)}_{=\,1} \times 2 + \gamma^2 \underbrace{(2 \times 0.5 \times 3)}_{=\,3} \times 4 = 2 + 1.8 + 9.72 = 13.52.
+        \]
+        <p><strong>Reading the difference:</strong> the first reward contributes \(2\) instead of \(3 \times 1 = 3\), and the second contributes \(1.8\) instead of \(0.9 \times 3 \times 2 = 5.4\) — the later ratio \(3\) no longer amplifies rewards that were already determined before it was sampled. The two numbers differ on this single episode (they coincide only in expectation, per §9.11.2 above, and coincide as estimators only if the later ratios happen to equal 1); per-decision IS removes exactly the multiplicative noise that later actions inject into earlier rewards, which is why its variance is lower, sharply so as \(T\) grows.</p>
+      </div>
+
       <div class="key-concept">
         <strong>Why Truncation Preserves Unbiasedness — Formal Justification:</strong> The per-decision return \(\tilde{G}_t\) has the same expectation as the full trajectory-weighted return \(G_t\). The argument rests on two facts.
         <br><br>
@@ -1025,6 +1082,29 @@ Loop forever (for each episode):
         <strong>Interpretation:</strong> Ratios for actions taken <em>after</em> a reward are independent of that reward and have expectation \(1\) — they add no bias but inflate the variance of every earlier reward. Truncating them at the reward's own step removes exactly that extraneous variance.
         <br><br>
         <strong>Caveat:</strong> No consistent per-decision variant of <em>weighted</em> importance sampling is known: every estimator proposed so far fails to converge to the true value even with infinite data.
+      </div>
+
+      <h3 id="9.11.3-doubly-robust-importance-sampling" class="subsection-title">9.11.3 Doubly Robust Importance Sampling</h3>
+
+      <div class="key-concept">
+        <p><strong>Mechanism — a Model as Control Variate:</strong> Importance sampling needs a correct behavior model \(b\); direct methods instead fit a reward/value model \(\hat{Q}\) and trust it. Doubly robust (DR) estimation combines the two so that <em>either one being correct is enough</em>. For a single decision with context/state \(s\), logged action \(a \sim b\), and reward \(r\), write \(\hat{V}^{\pi}(s) = \sum_a \pi(a \mid s)\,\hat{Q}(s, a)\). The DR estimate averages model predictions plus an importance-weighted <em>residual</em>:</p>
+        \[
+        \hat{V}^{DR} = \frac{1}{N} \sum_{i=1}^{N} \left[ \hat{V}^{\pi}(s_i) + \rho_i \left( r_i - \hat{Q}(s_i, a_i) \right) \right], \qquad \rho_i = \frac{\pi(a_i \mid s_i)}{b(a_i \mid s_i)}.
+        \]
+        <p><strong>Why it is doubly robust:</strong> if \(b\) is correct, taking expectations shows the estimator equals \(v_{\pi}\) for <em>any</em> \(\hat{Q}\), because the weighted residual corrects the model's bias. If instead \(\hat{Q} = Q^{\pi}\) is correct, the residual has conditional mean zero given \((s_i, a_i)\) for <em>any</em> weights, so the weights cannot bias the estimate — the model term \(\hat{V}^{\pi}(s_i) = v_{\pi}(s_i)\) carries it. When \(\hat{Q}\) is merely <em>good</em>, residuals are small, so the noisy \(\rho_i\) multiplies a small quantity and variance drops sharply compared with plain IS; this is the control-variate idea applied to the return, and is distinct from centering a policy gradient with a baseline.</p>
+        <p><strong>Sequential (MDP) form:</strong> along a trajectory, the same construction applied step-by-step — model residuals weighted only up to their own step, exactly the per-decision truncation of §9.11.2 — gives</p>
+        \[
+        \tilde{V}^{DR}_t = \hat{V}(S_t) + \sum_{k=t}^{T-1} \gamma^{k-t} \rho_{t:k} \Big[ R_{k+1} + \gamma \hat{V}(S_{k+1}) - \hat{Q}(S_k, A_k) \Big],
+        \]
+        <p>with \(\hat{V}(s) = \sum_a \pi(a \mid s)\,\hat{Q}(s, a)\) and \(\hat{V}(S_T) = 0\) at termination. Averaging \(\tilde{V}^{DR}_t\) over logged episodes estimates \(v_{\pi}(s)\); if \(\hat{Q} = Q^{\pi}\) every bracket has conditional mean zero (a TD error at the true values), and if the ratios \(\rho_{t:k}\) are correct the sum telescopes to the importance-weighted return regardless of \(\hat{Q}\).</p>
+      </div>
+
+      <div class="example-box">
+        <p><strong>Worked Calculation — DR on Three Logged Decisions:</strong> One fixed state \(s\) with actions \(a_1, a_2\); target \(\pi(a_1 \mid s) = 0.9\), \(\pi(a_2 \mid s) = 0.1\); behavior \(b\) uniform. A fitted model gives \(\hat{Q}(s, a_1) = 8\), \(\hat{Q}(s, a_2) = 2\), hence \(\hat{V}^{\pi}(s) = 0.9(8) + 0.1(2) = 7.4\). Logged samples: \((a_1, r = 10)\), \((a_2, r = 4)\), \((a_1, r = 6)\), with ratios \(1.8\), \(0.2\), \(1.8\).</p>
+        \[
+        \text{terms} = \big[7.4 + 1.8(10 - 8),\; 7.4 + 0.2(4 - 2),\; 7.4 + 1.8(6 - 8)\big] = [11.0,\; 7.8,\; 3.8], \qquad \hat{V}^{DR} = \frac{11.0 + 7.8 + 3.8}{3} \approx 7.53.
+        \]
+        <p><strong>Reading it:</strong> the rare-under-\(\pi\) action \(a_2\) barely moves the estimate (residual \(4 - 2 = 2\) scaled by \(0.2\)), because the model already prices it at \(2\); plain ordinary IS on the same samples gives \(\frac{1.8(10) + 0.2(4) + 1.8(6)}{3} \approx 9.87\), swinging far more with the two \(a_1\) rewards. DR stays anchored to the model where the data are uninformative about \(\pi\) and corrects the model only where logged actions actually occur under \(\pi\) — the variance reduction that makes DR the standard choice for logged bandit feedback (§9.12.2).</p>
       </div>
 
       <h2 class="section-title">9.12 Real-World Applications of Off-Policy Learning</h2>

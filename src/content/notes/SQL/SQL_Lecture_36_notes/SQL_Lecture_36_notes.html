@@ -1260,6 +1260,53 @@ MOVE RELATIVE -1 FROM cur_all_movies;
 -- Skip four rows ahead from current position (p &lt;- p + 4)
 MOVE FORWARD 4 FROM cur_all_movies;</code></pre>
 <p>Because <code>MOVE</code> omits the <code>INTO</code> clause, no string copies or memory allocations occur on the client or procedural stack.</p>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Testing Whether a Move or Fetch Actually Landed:</strong> The lecture so far checks <code>FOUND</code> only after <code>FETCH</code>. In PL/pgSQL, <code>MOVE</code> also sets the special variable <code>FOUND</code>: it is <code>TRUE</code> if the cursor was successfully repositioned onto a row and <code>FALSE</code> otherwise. A companion diagnostic, <code>GET DIAGNOSTICS</code>, reports how many rows the most recent SQL command processed as <code>ROW_COUNT</code>. The two mechanisms answer different questions:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Statement Just Executed</th>
+        <th><code>FOUND</code> After It</th>
+        <th><code>ROW_COUNT</code> After It</th>
+        <th>Typical Use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>FETCH NEXT ... INTO rec;</code> on a valid row</td>
+        <td><code>TRUE</code></td>
+        <td>\(1\)</td>
+        <td>Loop guard: <code>EXIT WHEN NOT FOUND</code></td>
+      </tr>
+      <tr>
+        <td><code>FETCH NEXT ... INTO rec;</code> past the last row</td>
+        <td><code>FALSE</code></td>
+        <td>\(0\)</td>
+        <td>Detect end of set; targets are reset to <code>NULL</code></td>
+      </tr>
+      <tr>
+        <td><code>MOVE FORWARD 4 FROM c;</code> staying in bounds</td>
+        <td><code>TRUE</code></td>
+        <td>\(4\)</td>
+        <td>Skip a header block, then confirm the landing row exists</td>
+      </tr>
+      <tr>
+        <td><code>MOVE ABSOLUTE 999 FROM c;</code> beyond \(n\) rows</td>
+        <td><code>FALSE</code></td>
+        <td>Rows actually traversed before stopping</td>
+        <td>Fail fast instead of reading a stale record afterwards</td>
+      </tr>
+      <tr>
+        <td><code>UPDATE ... WHERE CURRENT OF c;</code></td>
+        <td><code>TRUE</code> if at least one row was affected</td>
+        <td>Rows affected (\(0\) or \(1\) for a positioned update)</td>
+        <td>Confirm a positioned mutation was not a silent no-op</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> over a \(53\)-row scrollable cursor parked at \(p = 1\), <code>MOVE FORWARD 4 FROM c;</code> applies \(p \leftarrow 1 + 4 = 5\), sets <code>FOUND</code> to <code>TRUE</code>, and no target variables change because <code>MOVE</code> has no <code>INTO</code> clause. Immediately afterwards, <code>GET DIAGNOSTICS moved = ROW_COUNT;</code> stores \(4\) — the number of rows traversed, not the landing index \(p = 5\). Reading <code>ROW_COUNT</code> as a pointer position is a common off-by-one error: it counts rows <em>processed by that one statement</em>, while \(p\) is the absolute coordinate in \(L = [r_1, \dots, r_n]\). Note also the asymmetry with <code>EXECUTE</code>: a dynamic <code>EXECUTE</code> updates <code>ROW_COUNT</code> via <code>GET DIAGNOSTICS</code> but does <em>not</em> change <code>FOUND</code>, so mixing the two checks inside dynamic-SQL code silently reads a stale boolean.</p>
+</div>
 <h3 id="36.6.4-the-scrollability-requirement-matrix">36.6.4 The Scrollability Requirement Matrix</h3>
 <p>A frequent source of errors in PL/pgSQL is invoking a non-forward directional fetch on a cursor declared without <code>SCROLL</code>. The table below outlines the exact requirements:</p>
 <table>
@@ -1423,6 +1470,56 @@ END FOR;</code></pre>
   <p><strong>Fix:</strong> remove the redundant <code>FETCH</code> and read fields from the row variable directly (<code>total := total + rec.price;</code>), or drop the <code>FOR</code> loop and drive an explicit cursor with <code>OPEN</code>/<code>FETCH</code>/<code>CLOSE</code> and an explicit end-of-set guard.</p>
 </div>
 <p>Understanding directional movement allows developers to position the cursor at arbitrary records, setting up row-specific mutations.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Three Ways to Iterate a Cursor:</strong> The explicit <code>OPEN</code>/<code>FETCH</code>/<code>LOOP</code>/<code>CLOSE</code> pattern is only one of three iteration forms PL/pgSQL offers. Choosing the wrong form — or mixing forms, as in the redundant-<code>FETCH</code> pitfall above — either leaks a portal or skips every other row. The complete taxonomy is:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Iteration Form</th>
+        <th>Who Manages OPEN / FETCH / CLOSE</th>
+        <th>When to Prefer It</th>
+        <th>Cost / Constraint</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Explicit loop</strong><br /><code>OPEN c; LOOP FETCH c INTO rec; EXIT WHEN NOT FOUND; ... END LOOP; CLOSE c;</code></td>
+        <td>The programmer writes all four lifecycle steps</td>
+        <td>Directional navigation (<code>PRIOR</code>, <code>ABSOLUTE</code>), interleaved <code>MOVE</code>, positioned updates, early custom termination</td>
+        <td>Must guard <code>NOT FOUND</code> immediately after <code>FETCH</code> and guarantee <code>CLOSE</code> on every path</td>
+      </tr>
+      <tr>
+        <td><strong>Cursor <code>FOR</code> loop</strong><br /><code>FOR rec IN c(v) LOOP ... END LOOP;</code></td>
+        <td>The <code>FOR</code> statement automatically opens the bound cursor (passing arguments exactly as <code>OPEN</code> would) and closes it when the loop exits</td>
+        <td>Simple forward pass over a bound or parameterized cursor with no pointer gymnastics</td>
+        <td>Requires a bound cursor variable; the cursor must not already be open; no explicit <code>FETCH</code> may be added inside the body</td>
+      </tr>
+      <tr>
+        <td><strong>Query <code>FOR</code> loop</strong><br /><code>FOR rec IN SELECT ... LOOP ... END LOOP;</code> (including <code>FOR rec IN EXECUTE ... USING ... LOOP</code>)</td>
+        <td>PL/pgSQL opens an internal cursor for the query behind the scenes</td>
+        <td>One-off scans where no named cursor, scroll, or reuse is needed; <code>EXECUTE</code> form for runtime-built queries</td>
+        <td>No portal handle escapes the loop, so no <code>WHERE CURRENT OF</code> and no backward navigation are available</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked contrast — same movie scan, three forms:</strong></p>
+  <pre><code>-- Form 2: cursor FOR loop (bound, parameterized)
+DECLARE
+  cur_by_year CURSOR (p_year integer) FOR
+    SELECT movie_name FROM movies
+    WHERE EXTRACT(YEAR FROM release_date) = p_year
+    ORDER BY movie_name;
+  rec RECORD;
+BEGIN
+  FOR rec IN cur_by_year(2010) LOOP
+    RAISE NOTICE '2010 film: %', rec.movie_name;
+  END LOOP;  -- OPEN and CLOSE happened implicitly
+END;</code></pre>
+  <p>Execution trace: entering the loop performs the equivalent of <code>OPEN cur_by_year(2010)</code> with \(p \leftarrow 0\); each iteration assigns the next row to the loop-local <code>rec</code> (which exists only inside the loop, shadowing any outer variable of the same name) and executes the body once. When the set is exhausted the loop closes the portal itself — there is no <code>FETCH</code> statement and no <code>EXIT WHEN NOT FOUND</code> guard to misplace, which is precisely why this form cannot suffer the every-other-row defect traced above. After any <code>FOR</code> loop exits, <code>FOUND</code> is <code>TRUE</code> if the loop iterated at least once and <code>FALSE</code> if the query returned zero rows, so an empty year cohort is detectable without a separate counter. Reserve Form 1 for cases needing the pointer — <code>MOVE</code>, <code>FETCH PRIOR</code>, <code>WHERE CURRENT OF</code> — which Forms 2 and 3 deliberately hide.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap & Bridge:</strong> <code>FETCH</code> shifts the pointer and copies data into target variables, whereas <code>MOVE</code> shifts the pointer with zero data copy. Once positioned on a specific row, a cursor can execute positioned updates and deletions directly through <code>WHERE CURRENT OF</code>.</p>
 </div>
@@ -1559,6 +1656,47 @@ END LOOP;</code></pre>
     <li>The cursor is opened within an active transaction block and declared with <code>FOR UPDATE</code>.</li>
   </ol>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Full Locking-Clause Family:</strong> Those updatable-criteria rules only mention <code>FOR UPDATE</code>. A cursor (or plain <code>SELECT</code>) ends with one of four locking strengths, optionally restricted to named tables with <code>OF</code> and optionally given a conflict policy with <code>NOWAIT</code> or <code>SKIP LOCKED</code>:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Locking Clause</th>
+        <th>Conflict With Concurrent Transactions</th>
+        <th>Suited to Positioned Update?</th>
+        <th>Notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>FOR UPDATE</code></td>
+        <td>Blocks other <code>FOR UPDATE</code>/<code>FOR NO KEY UPDATE</code>/<code>FOR SHARE</code> lockers until this transaction ends</td>
+        <td><strong>Yes</strong> — the default choice; guarantees the cursor is updatable even for some otherwise non-updatable queries</td>
+        <td>Strongest lock; row is locked when first fetched. The lock is held to transaction end, not to <code>CLOSE</code></td>
+      </tr>
+      <tr>
+        <td><code>FOR NO KEY UPDATE</code></td>
+        <td>Blocks weaker lockers, but is itself blocked only by <code>UPDATE</code>/<code>FOR UPDATE</code>, not by <code>FOR KEY SHARE</code></td>
+        <td><strong>Yes</strong></td>
+        <td>Weaker than <code>FOR UPDATE</code>; still serialises against concurrent key-column updates. Prefer it when the cursor only changes non-key columns</td>
+      </tr>
+      <tr>
+        <td><code>FOR SHARE</code></td>
+        <td>Shared lock: blocks <code>FOR UPDATE</code> lockers, allows other <code>FOR SHARE</code> lockers</td>
+        <td><strong>No</strong> — read-protection only</td>
+        <td>Guards a row against concurrent modification while this transaction reads it; cannot be combined with <code>WHERE CURRENT OF</code> updates</td>
+      </tr>
+      <tr>
+        <td><code>FOR KEY SHARE</code></td>
+        <td>Weakest lock; blocks only <code>FOR UPDATE</code></td>
+        <td><strong>No</strong></td>
+        <td>Used internally for foreign-key checks; a cursor declared this way is read-only for practical purposes</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Conflict policy and incompatibilities:</strong> Appending <code>NOWAIT</code> makes the statement fail immediately with a lock-not-available error instead of queueing; appending <code>SKIP LOCKED</code> silently omits every row another transaction has locked. That second policy turns a cursor into a work-stealing queue: several workers can each run <code>FOR UPDATE SKIP LOCKED LIMIT 500</code> over the same job table and receive disjoint batches, because already-claimed rows are invisible to the others. Two hard restrictions follow from locking: backward fetches are disallowed, so <code>SCROLL</code> may not be specified together with <code>FOR UPDATE</code> or <code>FOR SHARE</code>; and <code>WITH HOLD</code> may not be specified either, because a row lock cannot outlive the transaction that holds it. The <code>OF table_name</code> qualifier (for example <code>FOR UPDATE OF movies</code>) restricts locking to one table of a join, so sibling tables stay unlocked and remain concurrently updatable.</p>
+</div>
 <h3 id="36.7.4-visualizing-tuple-locators-on-storage-blocks">36.7.4 Visualizing Tuple Locators on Storage Blocks</h3>
 <p>The diagram below shows how <code>WHERE CURRENT OF</code> maps directly to physical disk pages:</p>
 <pre><code>[ Cursor Pointer p = 3 ]
@@ -1694,6 +1832,41 @@ END;</code></pre>
 <div class="warning-box">
   <p><strong>Scope & Assumptions:</strong> In PostgreSQL, all standard cursors are automatically closed when the surrounding transaction commits or aborts (<code>COMMIT</code> or <code>ROLLBACK</code>). If you require a cursor to remain navigable across multiple transactions, you must declare it with the <code>WITH HOLD</code> clause (<code>DECLARE cur CURSOR WITH HOLD FOR SELECT ...</code>). However, held cursors persist until explicit closure or session disconnect, amplifying the danger of connection memory leaks.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Two Cursor APIs Share One Portal:</strong> This lecture works almost entirely inside PL/pgSQL, where <code>DECLARE</code> only names a <code>refcursor</code> variable and the portal is created by <code>OPEN</code>. At the SQL command level the same words mean something different: <code>DECLARE name CURSOR FOR query</code> creates <em>and opens</em> the portal immediately — PostgreSQL has no SQL-level <code>OPEN</code> statement, a cursor is considered open when declared. Both forms drive the identical server-side portal, but their lifecycles and options differ:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Aspect</th>
+        <th>SQL-Level Named Cursor</th>
+        <th>PL/pgSQL <code>refcursor</code> Variable</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Opening</td>
+        <td><code>DECLARE liahona SCROLL CURSOR FOR SELECT ...;</code> opens at declaration; requires an explicit transaction block unless <code>WITH HOLD</code></td>
+        <td><code>OPEN c FOR SELECT ...;</code> creates the portal inside the function or block</td>
+      </tr>
+      <tr>
+        <td>Reading rows</td>
+        <td><code>FETCH FORWARD 5 FROM liahona;</code> returns rows to the client as a query result, command tag <code>FETCH count</code></td>
+        <td><code>FETCH c INTO rec;</code> copies one row into variables; <code>FOUND</code> reports success</td>
+      </tr>
+      <tr>
+        <td>Extra options</td>
+        <td><code>BINARY</code> (binary-format results), <code>[WITH | WITHOUT] HOLD</code>, <code>SENSITIVE</code>/<code>INSENSITIVE</code> accepted from the SQL standard</td>
+        <td>Only <code>[NO] SCROLL</code> at declaration/open; holdability is not offered to PL/pgSQL variables, whose portals all close at transaction end</td>
+      </tr>
+      <tr>
+        <td>Inspection</td>
+        <td colspan="2"><code>SELECT * FROM pg_cursors;</code> lists every portal in the session — name, query text, position — and is the first diagnostic when a <code>CLOSE</code> was missed</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sensitivity, in one rule:</strong> PostgreSQL cursors are always <em>insensitive</em>: changes made by the same transaction after the cursor was opened are not visible through it, and <code>UPDATE ... WHERE CURRENT OF</code> changes are likewise invisible inside the cursor that performed them. The <code>SENSITIVE</code> behaviour standard SQL allows is simply not implemented, and <code>INSENSITIVE</code> combined with <code>FOR UPDATE</code> is an error rather than a hint. <strong>Holdable cost:</strong> a <code>WITH HOLD</code> cursor that survives <code>COMMIT</code> has all its rows copied into temporary storage (memory or a temp file) at commit time, so the full result \(R\) is materialised whether or not it is ever fully read — the price of crossing the transaction boundary, and the reason holdable cursors are reserved for genuinely multi-transaction consumers. A related trap: with a scrollable cursor, re-fetching a row re-evaluates volatile functions in the query (such as <code>random()</code>), so the same row can return different values on the second visit; declaring such a query <code>WITH HOLD</code> and committing before reading forces one-time materialisation and removes the inconsistency.</p>
+</div>
 <h3 id="36.8.4-visualizing-the-memory-allocation-and-deallocation-cycle">36.8.4 Visualizing the Memory Allocation and Deallocation Cycle</h3>
 <p>The diagram below maps server memory allocation over time during cursor execution:</p>
 <pre><code>Memory (MB)
@@ -1717,6 +1890,24 @@ END;</code></pre>
     <li><strong>Missing Deallocate in T-SQL:</strong> Migrating PL/pgSQL code to Microsoft SQL Server and writing <code>CLOSE cur;</code> while forgetting <code>DEALLOCATE cur;</code>, which causes persistent server resource leaks.</li>
     <li><strong>Closing Non-Existent Cursors:</strong> Issuing <code>CLOSE</code> on a cursor variable that was never opened, triggering a cursor does not exist exception.</li>
   </ol>
+</div>
+
+<div class="warning-box">
+  <p><strong>Pitfall — The Leak on the Error Path:</strong> The pitfalls above warn against forgetting <code>CLOSE</code>, but the most common production leak is structural: an exception raised mid-loop jumps straight to the handler, skipping the <code>CLOSE</code> written after the loop. The portal then survives until transaction end (or indefinitely for a holdable cursor), holding its spool and any row locks. PL/pgSQL has no <code>FINALLY</code> block, so the guaranteed-cleanup pattern is an inner block whose <code>EXCEPTION</code> handler closes the cursor before re-raising:</p>
+  <pre><code>BEGIN
+  OPEN cur_movies;
+  LOOP
+    FETCH cur_movies INTO rec_movie;
+    EXIT WHEN NOT FOUND;
+    -- per-row work that can raise (division, cast, external call surrogate)
+  END LOOP;
+  CLOSE cur_movies;
+EXCEPTION
+  WHEN OTHERS THEN
+    CLOSE cur_movies;   -- release portal before the subtransaction unwinds
+    RAISE;              -- re-raise: cleanup must not swallow the failure
+END;</code></pre>
+  <p><strong>Why the handler placement matters:</strong> catching the error rolls back to the subtransaction created by the inner <code>BEGIN</code>, undoing data changes made by earlier iterations — usually desirable, but it means rows already processed and updated inside the block are also undone, so batch jobs must either commit per batch (in a procedure, via <code>COMMIT</code> between batches) or accept all-or-nothing semantics. Two further invalidation edges belong in the same checklist. First, <code>ABSOLUTE k</code> fetches are not shortcuts: the engine must traverse every intermediate row to reach row \(k\), and a negative absolute fetch first reads to the end of the result — rewinding with <code>ABSOLUTE 0</code> is the only cheap absolute jump. Second, insensitivity cuts both ways: if the same transaction updates a row through <code>WHERE CURRENT OF</code> and later re-fetches it, the cursor still shows the pre-update image, so verification must go through a fresh query, not a backward <code>FETCH</code>.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap & Bridge:</strong> <code>CLOSE cursor_name</code> releases server portal memory and drops temporary buffers while leaving the query definition intact for future reopenings. With the complete lifecycle mastered, we now assemble our first full end-to-end PL/pgSQL program.</p>
@@ -2012,6 +2203,28 @@ SELECT get_movie_names_by_year(1980);
 </table>
 <div class="warning-box">
   <p><strong>Scope & Assumptions:</strong> Stored functions that execute read-only queries should be marked <code>STABLE</code> in PostgreSQL to enable the optimizer to cache query plans across repetitive invocations. Functions that modify tables via cursors must execute in procedures (<code>CREATE PROCEDURE</code>) rather than functions, as PostgreSQL functions are restricted from managing independent transactional commits.</p>
+</div>
+
+<div class="example-box">
+  <p><strong>Beyond the Lecture — Returning a Cursor Instead of a String:</strong> The function above accumulates titles into one <code>text</code> buffer and returns a single string. For a large result set that buffer forces the entire output into memory (and, in a set-returning function, onto disk past <code>work_mem</code>) before the caller sees row one. PL/pgSQL offers a streaming alternative: open a cursor inside the function and <strong>return the cursor name itself</strong>. Internally a <code>refcursor</code> value is just the string name of the portal, so returning it hands the caller a live handle to rows the server has not yet sent:</p>
+  <pre><code>CREATE OR REPLACE FUNCTION movies_by_year_cursor(p_year integer)
+RETURNS refcursor AS
+DECLARE
+  cur refcursor;
+BEGIN
+  OPEN cur FOR
+    SELECT movie_name, EXTRACT(YEAR FROM release_date) AS release_year
+    FROM movies
+    WHERE EXTRACT(YEAR FROM release_date) = p_year
+    ORDER BY movie_name;
+  RETURN cur;
+END;
+LANGUAGE plpgsql;</code></pre>
+  <pre><code>BEGIN;
+SELECT movies_by_year_cursor(1977);
+FETCH ALL IN "&lt;unnamed cursor 1&gt;";
+COMMIT;</code></pre>
+  <p><strong>Execution trace and rules:</strong> the function opens the portal and returns immediately — no rows are copied into a buffer. The portal name is auto-generated (<code>&lt;unnamed cursor 1&gt;</code>) unless the caller supplies one, either by assigning a string to the <code>refcursor</code> variable before <code>OPEN</code> or by passing a <code>refcursor</code> argument into the function, which makes multi-cursor functions (declare the function <code>RETURNS SETOF refcursor</code> and <code>RETURN NEXT</code> each opened cursor) addressable by memorable names. Three constraints govern the pattern. First, <strong>the caller must already be inside a transaction</strong>: every portal closes at transaction end, so the <code>BEGIN; ... FETCH ...; COMMIT;</code> bracketing above is mandatory, not ceremonial — outside a transaction the returned name is already dead. Second, the <em>caller</em> owns closure: it may <code>CLOSE</code> early or fetch in batches of any size, and rows never fetched cost nothing beyond the portal spool. Third, because the plan is evaluated lazily by the portal, a caller that fetches slowly interleaves with other work on the same session — long-lived returned cursors therefore pin their snapshot for as long as they stay open, trading the string buffer's memory for snapshot lifetime. Choose string accumulation (as in <code>get_movie_names_by_year</code>) for small formatted reports, and a returned <code>refcursor</code> when the caller should stream, page, or abandon the result set.</p>
 </div>
 <h3 id="36.10.6-visualizing-the-two-stage-filtering-pipeline">36.10.6 Visualizing the Two-Stage Filtering Pipeline</h3>
 <p>The diagram below tracks how raw database records flow through the two-stage filter:</p>

@@ -735,6 +735,26 @@ predictions = model.predict(training_data)</code></pre>
 <p><strong>Why this follows profiling, not precedes it.</strong> Each option trades portability, warm-up cost, and C-extension compatibility for speed — PyPy's own site reports PyPy 3.12 is about 4× faster than CPython 3.11 on average, but C-backed libraries may not behave identically. Compilation is a later-stage lever: first use the tools in sections 9.4–9.8 to confirm the hot loop is genuinely Python-bound. Compiling a function that already spends nearly all its time inside scikit-learn's C code (recall <code>model.fit</code> at 62.7% in section 9.7) yields no benefit.</p>
 </div>
 
+<div class="key-concept">
+<p><strong>Mechanism — asynchronous, threaded and parallel are three different execution models.</strong> Items 4 and 5 in the list above are often conflated, but in standard CPython builds they interact with the Global Interpreter Lock (GIL) — the lock that allows only one thread to execute Python bytecode at a time within a process:</p>
+<table>
+<thead>
+<tr><th>Mechanism</th><th>Execution model</th><th>Speeds up CPU-bound Python?</th><th>Cost / constraint</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Asynchronous (<code>asyncio</code>)</strong></td><td>One thread, one event loop; tasks cooperate by suspending only at <code>await</code> points (network, disk, timers)</td><td>No — pure computation never yields, so nothing overlaps it</td><td>Only helps where code actually waits; blocking calls must be offloaded</td></tr>
+<tr><td><strong>Threads (<code>ThreadPoolExecutor</code>)</strong></td><td>Multiple threads sharing one interpreter and its GIL</td><td>Not for pure-Python bytecode; yes when the work waits on I/O or runs in C code that releases the GIL (much of NumPy and scikit-learn does)</td><td>Shared memory means race conditions; the pool default deliberately preserves extra workers for I/O-bound tasks</td></tr>
+<tr><td><strong>Processes (<code>ProcessPoolExecutor</code>)</strong></td><td>Separate processes, each with its own interpreter — this side-steps the GIL entirely</td><td>Yes — true multi-core parallelism for CPU-bound Python</td><td>Only picklable objects can be sent and returned; serialisation and inter-process communication cost grows with payload size</td></tr>
+<tr><td><strong>Distributed / GPU</strong></td><td>Work spread over machines or an accelerator device</td><td>Yes, if the parallel fraction is large enough (see below)</td><td>Data movement over the network or PCIe can dominate the compute saved</td></tr>
+</tbody>
+</table>
+<p><strong>How much speedup is even possible — Amdahl's bound.</strong> Let \( p \) be the fraction of the original runtime that can be parallelised, so \( 1-p \) is inherently serial. Running the parallel part on \( N \) workers gives:</p>
+\[
+S(N) = \frac{1}{(1-p) + p/N}
+\]
+<p><strong>Worked consequences.</strong> With \( p = 0.95 \) on \( N = 8 \) cores: \( S(8) = 1/(0.05 + 0.95/8) = 1/0.16875 \approx 5.9\times \) — not \( 8\times \). With only \( p = 0.50 \) parallel: \( S(8) = 1/(0.5 + 0.0625) \approx 1.8\times \). And no number of cores beats the ceiling \( \lim_{N\to\infty} S(N) = 1/(1-p) \) (\( 20\times \) at \( p=0.95 \), but only \( 2\times \) at \( p=0.50 \)). <strong>Diagnostic use:</strong> read \( p \) off a profiler first (the share of <code>cumtime</code> inside the parallelisable calls), <em>then</em> decide whether more cores, processes or a GPU can pay off — otherwise the serial remainder silently caps the gain.</p>
+</div>
+
 <div class="warning-box">
 <p><strong>Scope & Assumptions.</strong> The measurement tools in sections 9.4–9.8 are <em>development-time</em> tools. They help you find bottlenecks during coding and testing. In production, you use separate monitoring systems (MLOps, LLMOps, AgentOps) — these are designed for live environments with minimal overhead. Remove all profiling code before deploying.</p>
 </div>
@@ -768,6 +788,23 @@ end_time = time.time()
 execution_time = end_time - start_time</code></pre>
 
 <p>It gives the wall-clock time for one execution. This is useful for measuring a single activity — training a model, preprocessing data, or the entire script.</p>
+
+<div class="key-concept">
+<p><strong>Mechanism — not all clocks measure the same thing.</strong> The pattern above uses <code>time.time()</code>, but the <code>time</code> module exposes several clocks with different guarantees. Choosing the wrong one is a silent source of wrong conclusions:</p>
+<table>
+<thead>
+<tr><th>Clock</th><th>What it counts</th><th>Can it go backwards?</th><th>Includes sleep / waiting?</th><th>Use it for</th></tr>
+</thead>
+<tbody>
+<tr><td><code>time.time()</code></td><td>System wall clock (seconds since the epoch)</td><td>Yes — it can return a lower value than a previous call if the system clock is set back between calls</td><td>Yes — it is elapsed wall time</td><td>Timestamps and logging dates, not interval measurement</td></tr>
+<tr><td><code>time.monotonic()</code></td><td>A monotonic clock, not affected by system-clock updates</td><td>No — it cannot go backwards</td><td>Yes</td><td>Measuring an elapsed interval</td></tr>
+<tr><td><code>time.perf_counter()</code></td><td>The performance counter with the highest available resolution for short durations</td><td>No on CPython — it uses the same clock as <code>monotonic()</code></td><td>Yes — it explicitly includes time elapsed during sleep</td><td>Short-duration benchmarking; this is <code>timeit</code>'s default timer (section 9.5)</td></tr>
+<tr><td><code>time.process_time()</code></td><td>User + system CPU time of the current process</td><td>Differences only are valid</td><td>No — sleep is excluded</td><td>CPU cost of a process, excluding I/O waiting</td></tr>
+<tr><td><code>time.thread_time()</code></td><td>User + system CPU time of the current thread</td><td>Differences only are valid</td><td>No — sleep is excluded</td><td>CPU cost attributed to one thread</td></tr>
+</tbody>
+</table>
+<p><strong>Diagnostic rule.</strong> For <code>monotonic()</code>, <code>perf_counter()</code>, <code>process_time()</code> and <code>thread_time()</code> only the <em>difference</em> between two calls is meaningful — the reference point is undefined. Comparing the two families separates the cases: if \( \Delta t_{\text{wall}} \) from <code>perf_counter()</code> is much larger than \( \Delta t_{\text{CPU}} \) from <code>process_time()</code>, the process spent the difference waiting (sleep, I/O, lock contention), not computing. If they are nearly equal, the work is CPU-bound. A single <code>time.time()</code> delta cannot make this distinction — and can even go negative after a system-clock adjustment.</p>
+</div>
 
 <h3 class="subsection-title">9.4.2 Worked Example — Iris Dataset with Decision Tree</h3>
 
@@ -919,6 +956,20 @@ model.fit(X, y)</code></pre>
 <tr><td>Colab syntax</td><td><code>import time</code></td><td><code>%%timeit</code> cell magic</td></tr>
 </tbody>
 </table>
+
+<div class="example-box">
+<p><strong>Choosing an estimator — why mean ± std is not the whole story.</strong> The table above reports the mean and standard deviation of the per-repeat averages. The Python <code>timeit</code> documentation warns that this summary can mislead: higher values in the result vector are typically not caused by variability in Python's speed, but by other processes interfering with timing, so the <em>lowest</em> value gives a lower bound on how fast the machine can run the snippet — the least-interfered repeat. Interference only ever <em>adds</em> time; it cannot subtract it. That asymmetry is why the command-line interface reports "best of 5" (the minimum) rather than the mean:</p>
+\[
+\bar{t} = \frac{1}{n}\sum_{i=1}^{n} t_i \qquad s = \sqrt{\frac{\sum_{i=1}^{n}(t_i-\bar{t})^2}{n-1}} \qquad \mathrm{CV} = \frac{s}{\bar{t}}
+\]
+<p><strong>Worked trace.</strong> Suppose five repeats (already divided by <code>number</code>) give per-call times in milliseconds: \( [1.80,\ 1.82,\ 1.79,\ 3.40,\ 1.81] \). Four repeats cluster tightly; one repeat was interrupted.</p>
+<ul>
+<li><strong>Mean:</strong> \( \bar{t} = 10.62/5 = 2.124 \) ms — inflated by \( (2.124-1.79)/1.79 \approx 18.7\% \) relative to the fastest repeat, purely by one disturbed run.</li>
+<li><strong>Sample std dev:</strong> \( s \approx 0.713 \) ms, so <strong>CV</strong> \( = 0.713/2.124 \approx 33.6\% \). The coefficient of variation is scale-free: unlike the raw std dev, it can be compared across snippets of different durations.</li>
+<li><strong>Minimum / median:</strong> \( t_{\min} = 1.79 \) ms and median \( = 1.81 \) ms — both describe the undisturbed repeats, and they nearly coincide.</li>
+</ul>
+<p><strong>Decision rule.</strong> Report the minimum (or median) as the least-interfered estimate of achievable speed, and use CV as a trust check on the benchmark itself: a small CV (the 2.3% in section 9.5.3) means the mean is trustworthy; a large CV means the <em>environment</em> is untrustworthy — fix load, thermals or background jobs and re-measure before comparing implementations. When neither estimate can be trusted, no statistic rescues the benchmark.</p>
+</div>
 
 <div class="key-takeaway">
 <p><strong>Recap.</strong> <code>timeit</code> gives you statistical confidence — mean and standard deviation over many runs. Use it when you need reliable benchmarks, not just rough estimates.</p>
@@ -1236,6 +1287,28 @@ train_model()</code></pre>
 <p><strong>Pitfall — Python interpreter overhead.</strong> The baseline memory usage (118 MiB in our example) includes Python itself and all imported libraries. Do not panic at the absolute number — focus on the <em>increments</em> each line adds. A line with +0.0 MiB increment is not your problem even if the total is high.</p>
 </div>
 
+<div class="important-note">
+<p><strong>Diagnosing growth and leaks — <code>tracemalloc</code> snapshots from the standard library.</strong> The tools above report resident memory (RSS) per line. They do not answer the student question in section 9.10 — <em>which line's allocations are being retained?</em> The standard-library <code>tracemalloc</code> module fills that gap differently: it hooks Python's memory allocators and records, for every traced block, the traceback of where it was allocated, with statistics per file and per line (total size, block count, average size). Two snapshots can then be diffed to detect leaks:</p>
+<pre><code class="language-python">import tracemalloc
+
+tracemalloc.start(25)  # keep 25 traceback frames (the default stores only 1)
+
+snapshot_before = tracemalloc.take_snapshot()
+# ... process one bounded unit of work: one batch, one request window ...
+snapshot_after = tracemalloc.take_snapshot()
+
+for stat in snapshot_after.compare_to(snapshot_before, "lineno")[:10]:
+    print(stat)  # per line: size_diff and count_diff since the first snapshot</code></pre>
+<p><strong>How to read the diff.</strong></p>
+<ul>
+<li><strong>Repeated positive <code>size_diff</code> at the same line</strong> across successive windows means blocks allocated there are being retained — a leak candidate. Grouping by <code>"traceback"</code> instead of <code>"lineno"</code> shows the full allocation path, not just the deepest frame.</li>
+<li><strong>Start tracing early.</strong> A snapshot does not include blocks allocated before tracing started, so start at program entry (or via the <code>PYTHONTRACEMALLOC</code> environment variable / <code>-X tracemalloc</code> option) — otherwise the leaking allocation site is invisible.</li>
+<li><strong>Current vs peak is a different signal.</strong> <code>tracemalloc.get_traced_memory()</code> returns (current, peak): high peak with low current is a transient spike that was freed, not a leak; steadily rising current across windows is retention.</li>
+<li><strong>Scope limit.</strong> <code>tracemalloc</code> traces blocks from Python's allocators (domain 0). For native-heavy paths, pair it with the allocation flame graphs of <code>memray</code> (section 9.8.1) or the Python-vs-native memory split of <code>Scalene</code> (section 9.9.1).</li>
+</ul>
+<p>This complements, rather than repeats, the RSS increments above: RSS says how much resident memory a line added at that moment; a snapshot diff says whether the objects behind that growth are still alive at all.</p>
+</div>
+
 <div class="key-takeaway">
 <p><strong>Recap.</strong> <code>memory_profiler</code> (Windows) and <code>memray</code> (Mac/Linux) show you exactly which lines consume the most memory. Use this data to choose algorithms and data structures that fit your deployment environment's constraints.</p>
 <p><strong>Bridge.</strong> We now have five profiling tools. Section 9.9 summarizes them all and gives you a recommended workflow for putting them together.</p>
@@ -1268,6 +1341,20 @@ train_model()</code></pre>
 <li><code>line_profiler</code>: "Which <em>line</em> is slow?" (narrow)</li>
 <li><code>memory_profiler</code> / <code>memray</code>: "How much <em>memory</em> does each line use?" (orthogonal dimension)</li>
 </ul>
+</div>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — a second profiler family: sampling profilers.</strong> Every tool above is a <em>deterministic</em> (tracing) profiler: it instruments the program and records every function call, return, or line event with precise timings — which is why <code>line_profiler</code> can distort runtime by 10–100× (section 9.7). The missing family works oppositely: a <em>statistical/sampling</em> profiler periodically samples where the program's instruction pointer is, without instrumenting it, and deduces hotspots from sample counts. Overhead is far lower, counts are relative rather than exact, and — critically — sampling can see <em>inside</em> native code and attach to a process that is already running:</p>
+<table>
+<thead>
+<tr><th>Missing tool</th><th>Mechanism</th><th>Overhead / attachment</th><th>Reveals what sections 9.6–9.8 cannot</th><th>Limit</th></tr>
+</thead>
+<tbody>
+<tr><td><strong><code>py-spy</code></strong></td><td>An external Rust process reads the target's memory (via OS calls such as <code>process_vm_readv</code> on Linux) and reconstructs each thread's call stack; <code>record</code> emits flame graphs, <code>top</code> shows a live view, <code>dump</code> prints one stack</td><td>Extremely low overhead; it does not run inside the profiled process, so it is safe against production code</td><td>Attach by PID with no restart and no code change — e.g. <code>py-spy record -o profile.svg --pid 12345</code>; optional <code>--native</code> mode profiles C/C++/Cython extensions, and <code>--subprocesses</code> follows multiprocessing worker pools</td><td>Sampled, hence relative; attaching to another process may need elevated permissions; native line numbers need compiled symbols</td></tr>
+<tr><td><strong><code>Scalene</code></strong></td><td>Sampling-based CPU profiling (not instrumentation or Python tracing), plus a specialised allocator for per-line memory attribution</td><td>Typically no more than 10–20% overhead; the program is launched under Scalene rather than attached to</td><td>Line- <em>and</em> function-level attribution that separately breaks out time in Python, in native libraries, and in system/I/O time; per-line memory growth, likely-leak lines, and optional NVIDIA GPU time</td><td>Still a development-time tool to remove afterwards; exact call counts (<code>ncalls</code>) are not produced</td></tr>
+</tbody>
+</table>
+<p><strong>When sampling is the right tool.</strong> Use deterministic profilers first for exact accounting on code you control and can restart. Reach for a sampler when (a) the bottleneck sits inside a C library call such as <code>model.fit</code> and you need to know <em>which</em> native frames dominate, (b) the process is a long-running service you cannot restart to instrument, or (c) tracing overhead itself would distort the measurement. The complementarity is the point: <code>cProfile</code> says a call happened 5 times costing 2 ms; a sampler says where wall-clock samples actually piled up inside those calls.</p>
 </div>
 
 <h3 class="subsection-title">9.9.2 Recommended Profiling Workflow</h3>

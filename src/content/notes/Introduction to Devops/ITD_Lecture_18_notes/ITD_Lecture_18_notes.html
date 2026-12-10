@@ -230,6 +230,41 @@ flowchart TD
 <p>While a pod is running, it sends updates to the kubelet — whether it is running or not, whether it has a problem, whether it hung, whether it needs more memory. The kubelet passes everything to the controller. Based on that, the controller speaks to the node, and the node can get more memory from the cluster if needed — it can extend the memory allocated to pods. The full integration loop is:</p>
 <p>\[ \text{pod} \rightarrow \text{kubelet} \rightarrow \text{controller} \rightarrow \text{node} \rightarrow \text{cluster resources} \]</p>
 <p>with kube-proxy feeding networking information in the other direction toward etcd. Every health signal from a pod travels up this chain, and every decision about resources travels back down it.</p>
+<div class="key-concept">
+  <p><strong>Pod anatomy beyond the app container — init, native sidecar, and ephemeral containers:</strong> the bean-pod picture above shows one app container plus volumes, but a real Pod spec can hold four kinds of container, and each kind answers a different "when does this run?" question. All of them share the Pod's network namespace (one IP address, one <code>localhost</code> — §18.5.2 note) and can exchange files through shared volumes such as <code>emptyDir</code>, but their lifecycles do not overlap in the same way:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Container kind</th>
+        <th>When it runs</th>
+        <th>What it is for</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Init container</strong> (<code>initContainers</code>)</td>
+        <td>Before any app container starts. Multiple init containers run <em>sequentially</em>, and each must complete successfully before the next one starts; the app containers start only when every init container has succeeded.</td>
+        <td>Setup that should not bloat the app image: waiting for a database or Service DNS name to become reachable, fetching a config file, cloning/migrating a schema. Because it is a separate image, it can carry tools like <code>nslookup</code> or <code>curl</code> that the app image rightly omits. A Pod stuck here shows as <code>Init:0/1</code> in <code>kubectl get pods</code> — Pending phase, but with the fault localized to setup.</td>
+      </tr>
+      <tr>
+        <td><strong>Native sidecar container</strong> (an <code>initContainers</code> entry with <code>restartPolicy: Always</code>)</td>
+        <td>Starts before the app container (optionally gated by its <code>startupProbe</code>), then <em>keeps running for the whole Pod lifetime</em> and is restarted if it exits — unlike a true init container, which runs to completion and stops.</td>
+        <td>Helper processes that must already be up when the app starts: a log shipper, a proxy (e.g. a service-mesh sidecar), a config watcher. Declaring it this way guarantees start ordering and start-up <em>and</em> shutdown ordering, which a plain second app container cannot promise.</td>
+      </tr>
+      <tr>
+        <td><strong>App container</strong> (<code>containers</code>)</td>
+        <td>Starts after init containers complete (and after any sidecar's startup probe passes); all app containers in the Pod start in parallel.</td>
+        <td>The workload itself — the <code>authentication-service:v15</code> container of §18.4. Only app containers receive Service traffic endpoints and the probes of §18.7.1.</td>
+      </tr>
+      <tr>
+        <td><strong>Ephemeral container</strong></td>
+        <td>Added <em>after</em> the Pod is already running, via <code>kubectl debug</code>; it cannot be part of the original Pod spec and cannot be removed once added.</td>
+        <td>Interactive troubleshooting when <code>kubectl exec</code> is not enough: injecting a shell with debugging utilities into a crashed or stripped-down distroless container that has no shell of its own. It shares the Pod's namespaces and process view but runs no probes and gets no Service endpoints — it is a debugging tool, never a deployment mechanism.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Precision points:</strong> regular init containers support resources, volumes and security settings like app containers, but <em>not</em> the <code>lifecycle</code>, liveness, readiness or startup probe fields — they have no "ready to serve" state because they never serve. If an init container fails, the kubelet restarts it (per the Pod's restart policy) until it succeeds, so a Pod whose database never comes up sits in <code>Init:CrashLoopBackOff</code> rather than failing visibly — reading that STATUS (§18.7.1) is how you tell "setup is looping" apart from "the app is looping".</p>
+</div>
 <h3 id="18.2.6-pools-and-multiple-master-nodes">18.2.6 Pools and Multiple Master Nodes</h3>
 <p>Worker nodes can be grouped into <em>pools</em> — a pool is a group of entities, a group of nodes running in parallel. You can create multiple nodes inside a single pool, or one single node in its own pool; both work. Similarly, you can keep a single master node across a cluster, or multiple master nodes across multiple clusters. The recommended setup is one individual master node for each individual cluster; only when resources are tight do you share a common master.</p>
 <p>The summary picture: a microservice is bundled into a container, the container is bundled into Kubernetes, and alongside them a job (a cron job) runs. Inside a namespace there is a cluster — the physical memory — and inside the cluster a node, which is the virtual memory where you allocate fewer resources than the physical box has. The control command-line tool, kubectl — the "kube controller" — is the controller for the entire node, connected to the kubelet.</p>
@@ -336,6 +371,76 @@ flowchart TD
 <p>On top of that, Kubernetes creates its own wrapper port, so there are three ports total: when you hit the Kubernetes port, the API server hits the Docker port, which hits the original application port. The request path from the Kubernetes service port through 35350 to 2300 is:</p>
 <p>\[ P_{\text{kubernetes}} \rightarrow 35350 \rightarrow 2300 \]</p>
 <p>The file also requests a load balancer, for the reason of keeping multiple instances of the service available — the load balancer spreads incoming traffic across whatever instances exist.</p>
+<div class="important-note">
+  <p><strong>Completing the Service taxonomy — the four types, and where Ingress fits:</strong> this lesson uses ClusterIP internally (§18.7.2) and a LoadBalancer externally, but a Service can be published four standard ways. Behind every type sits the same mechanism: the Service's <code>selector</code> label set is matched against Pod labels, and kube-proxy programs the node networking rules (iptables, IPVS or nftables depending on mode) from the resulting EndpointSlice objects — the live list of Pod IP&nbsp;:&nbsp;targetPort pairs — so traffic to the Service's stable virtual IP is forwarded to a healthy backend Pod.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Who can reach it</th>
+        <th>Mechanism / notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>ClusterIP</strong> (default)</td>
+        <td>Only from inside the cluster, at a stable virtual IP and a DNS name (<code>authentication-service</code>).</td>
+        <td>No physical port is opened on any node; if <code>type</code> is omitted, this is what you get.</td>
+      </tr>
+      <tr>
+        <td><strong>NodePort</strong></td>
+        <td>From outside, at <code>&lt;node-IP&gt;:&lt;static port&gt;</code> on <em>every</em> node (default range 30000–32767).</td>
+        <td>Builds on ClusterIP and adds the static per-node door; handy for local clusters and debugging, rarely the final production exposure.</td>
+      </tr>
+      <tr>
+        <td><strong>LoadBalancer</strong></td>
+        <td>From outside, at a cloud-provider load balancer's external IP/DNS.</td>
+        <td>Builds on NodePort: the cloud provisions a real load balancer in front of the node ports. On a laptop cluster there is no cloud to provision one, which is why local demos use tunnels instead.</td>
+      </tr>
+      <tr>
+        <td><strong>ExternalName</strong></td>
+        <td>Inside the cluster, by DNS name only.</td>
+        <td>A pure DNS CNAME mapping to an external name (e.g. a database endpoint in another system). No selector, no proxying, no endpoints — Kubernetes only publishes the alias.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Ingress is not a fifth Service type.</strong> An Ingress is a separate, cluster-level API object for HTTP(S) routing (host and path rules, TLS termination) that an Ingress controller — installed software such as NGINX or Traefik — implements by programming a reverse proxy in front of ordinary ClusterIP Services. One Ingress can front many Services and route <code>/auth</code> and <code>/profile</code> to different backends; the Service types above decide only <em>where the door is</em>, Ingress decides <em>how HTTP requests are routed once inside</em>. A headless Service (<code>clusterIP: None</code>) is the remaining useful variant: it skips the virtual IP so DNS returns each Pod's own address, which StatefulSets (§18.5.3 note) rely on for per-member discovery.</p>
+</div>
+<div class="important-note">
+  <p><strong>Where Pod IPs, DNS names and traffic rules actually come from — the networking model under the Service:</strong> the Service note above explains how a stable virtual IP reaches healthy Pods, but it assumes two things the cluster must first make true: every Pod owns a real, routable IP address, and Pods can find each other by name. Four mechanisms provide that, and none of them is the API server:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>What it does</th>
+        <th>Consequence to remember</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>CNI network plugin</strong> (e.g. Calico, Cilium, Flannel — chosen when the cluster is built, not by the workload)</td>
+        <td>On each node, the container runtime uses a CNI plugin to create the Pod's network namespace and assign it an IP from a non-overlapping Pod CIDR range, and to wire Pod-to-Pod routing across nodes without NAT between Pods. Minikube bundles a basic CNI; cloud clusters and production distributions usually install a fuller one.</td>
+        <td>Every Pod gets its own IP, so two replicas on one node never fight over a port the way two processes on one laptop do — the port is scoped to the Pod, and containers <em>within</em> one Pod share <code>localhost</code> and must still coordinate ports among themselves.</td>
+      </tr>
+      <tr>
+        <td><strong>Cluster DNS</strong> (CoreDNS, running as Pods in <code>kube-system</code>)</td>
+        <td>Resolves Service names in the form <code>&lt;service&gt;.&lt;namespace&gt;.svc.cluster.local</code>; inside the same namespace the short form <code>authentication-service</code> works. A headless Service (§18.5.2 note above) instead resolves to each backend Pod's own IP&nbsp;:&nbsp;port.</td>
+        <td>Pods address each other by Service name, never by Pod IP — Pod IPs are recycled on recreation, Service names are not. This is the DNS half of the same stability the virtual IP provides at the data-plane level.</td>
+      </tr>
+      <tr>
+        <td><strong>kube-proxy data plane</strong> (already described above)</td>
+        <td>Programs node networking rules (iptables, IPVS or nftables) from EndpointSlice objects so the Service's virtual IP forwards to a healthy backend Pod.</td>
+        <td>Reaching a Pod <em>through its Service</em> and reaching a Pod <em>directly by IP</em> are different paths: the second bypasses load balancing entirely, which is why it is a debugging shortcut, not an application design.</td>
+      </tr>
+      <tr>
+        <td><strong>NetworkPolicy</strong> (optional, enforced only if the CNI supports it)</td>
+        <td>A namespaced object that selects Pods by label and declares, per direction (<code>policyTypes: [Ingress]</code>, <code>[Egress]</code>, or both), which sources/destinations and ports may talk to them. Rules from all policies selecting a Pod combine additively (union).</td>
+        <td>The default is <em>flat</em>: with no policy selecting a Pod, it is non-isolated in both directions — all inbound and outbound connections allowed, so any compromised Pod can reach any other. A Pod becomes isolated for a direction only when some policy selects it <em>and</em> lists that direction; from then on, only listed traffic passes (reply traffic for allowed connections is implicit). The classic first policy is a default-deny for a namespace, followed by narrow allows (e.g. only the frontend namespace may reach <code>app=authentication-service</code> on 2300, and the auth Pods may egress only to the database).</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Failure mode this explains:</strong> a Service that "works on Minikube but not in production" is very often this stack, not the YAML: Minikube's bundled networking is permissive and single-node-ish, while a production CNI with NetworkPolicies enforced will silently drop traffic that no policy allows — and <code>kubectl get services/pods</code> will show everything Running. The diagnostic order is CNI present → DNS resolves the Service name from inside a Pod → policy allows the flow.</p>
+</div>
 <h3 id="18.5.3-the-deployment-yaml">18.5.3 The Deployment YAML</h3>
 <p>The service describes the door; the deployment says where the container physically goes. The deployment YAML uses <code>apps/v1</code> as the apiVersion and <code>kind: Deployment</code>. It has metadata with a name — you can reuse the service name or add something like a <code>deployment-</code> prefix; the label part is mainly for your own understanding. But the next part is very important: the <strong>selector</strong> with the app label, which is what tells Kubernetes which Docker service to pick up.</p>
 <p>Below that comes the <strong>template</strong> — again the same structure — and inside it the container part: which container to deploy. The container already exists in Docker; the deployment gives the image name (v15), states it runs on 2300, and creates a container from it. So read the file from bottom to top: this is the container → the container gets deployed → and then it runs as a service. Three steps.</p>
@@ -345,6 +450,66 @@ flowchart TD
   <li>requests: maximum half a CPU and a maximum request of 64 MB.</li>
 </ul>
 <p>The limits say "never let this instance exceed this budget"; the requests say "reserve at least this much for it". Both protect the machine the cluster runs on.</p>
+<div class="important-note">
+  <p><strong>Getting configuration into the container — ConfigMaps and Secrets, three injection styles:</strong> the Deployment above says <em>which image</em> runs and <em>how much it may consume</em>, but nothing yet says how the authentication service learns, for example, which port or credential to use in this environment — baking such values into the image would force a rebuild (and a new version, per §18.8.1) for every environment. Kubernetes instead keeps them in two small API objects and injects them at Pod creation. A <strong>ConfigMap</strong> stores non-confidential key–value data; a <strong>Secret</strong> stores sensitive data (passwords, tokens, TLS keys) with tighter handling — but note the precision point: a Secret's <code>data</code> values are merely <strong>base64-encoded, not encrypted</strong>. Base64 is a transport encoding anyone can decode; confidentiality at rest requires the cluster's etcd encryption/KMS configuration and, in the Pod, restricting which ServiceAccounts may read the Secret via RBAC (§18.11.2).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Injection style (Pod spec)</th>
+        <th>How it appears inside the container</th>
+        <th>Update behaviour / trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Single env var</strong> — <code>env: [{name: PORT, valueFrom: {configMapKeyRef: {name: auth-config, key: port}}}]</code> (or <code>secretKeyRef</code>)</td>
+        <td>One named environment variable, set before the process starts.</td>
+        <td>Values are frozen at Pod creation: editing the ConfigMap does <em>not</em> update env vars in running Pods — the Pod must be restarted (a Deployment rolling update triggered by a template change, not by the ConfigMap edit itself) to pick new values up.</td>
+      </tr>
+      <tr>
+        <td><strong>Bulk env vars</strong> — <code>envFrom: [{configMapRef: {name: auth-config}}]</code></td>
+        <td>Every key in the ConfigMap becomes an environment variable; keys that are not valid env-var names are skipped.</td>
+        <td>Convenient for mirroring a whole config set, with the same restart-to-update behaviour as above.</td>
+      </tr>
+      <tr>
+        <td><strong>Volume mount</strong> — a <code>volumes: [{name: cfg, configMap: {name: auth-config}}]</code> entry mounted with <code>volumeMounts</code> at, say, <code>/etc/auth/</code></td>
+        <td>Each key becomes a file (key <code>app.properties</code> → file <code>/etc/auth/app.properties</code> with its content) that the program reads from disk; <code>items</code>/<code>subPath</code> can select/rename individual keys.</td>
+        <td>Mounted files <em>are</em> refreshed in place when the ConfigMap changes (kubelet updates the mount, though symlink swaps make a brief in-between state possible). Programs that only read config at startup still need a restart or a reload trigger — the mount being fresh does not make the process re-read it. This style suits whole config files; env styles suit single values the code reads from its environment.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Two operational rules:</strong> (1) both objects are <em>namespaced</em> — a Pod can only consume ConfigMaps/Secrets from its own namespace, which is one more reason the namespace (§18.2.1) is an isolation boundary and not just a label. (2) Either object can be marked <code>immutable: true</code>, after which its data can never be edited in place (only deleted and recreated) — clusters that mount tens of thousands of ConfigMaps use this to stop kube-apiserver watch load, and it enforces the "new version, don't mutate" discipline of §18.8.1 at the configuration level. For the demo service the minimal form is one ConfigMap key (e.g. the advertised service name) injected with <code>envFrom</code>, and — when the service grows a real credential — one Secret injected the same way, granted only to the auth Pod's ServiceAccount.</p>
+</div>
+<div class="important-note">
+  <p><strong>Workload controllers beyond this demo — choosing the right owner for a Pod:</strong> the Deployment above is the correct owner for this lesson's stateless, interchangeable authentication replicas, but it is only one member of the workload-controller family. Each controller exists because it guarantees something a Deployment does not:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Controller</th>
+        <th>Guarantee it adds</th>
+        <th>Typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>StatefulSet</strong></td>
+        <td>Pods are created in order with <em>stable identity</em>: a recreated Pod keeps the same name (e.g. <code>web-0</code>, <code>web-1</code>) and is reattached to its own per-Pod PersistentVolume claim, so storage and identity stick to the member, not to the slot.</td>
+        <td>Databases, queues and clustered systems where <em>which</em> member a Pod is matters — the opposite assumption from this demo's interchangeable replicas.</td>
+      </tr>
+      <tr>
+        <td><strong>DaemonSet</strong></td>
+        <td>Ensures exactly one copy of a Pod runs on every eligible node (all nodes by default; <code>nodeSelector</code> and tolerations can restrict placement). As nodes are added, new copies appear automatically; there is no replica count to manage.</td>
+        <td>Node-local agents: kube-proxy itself, log and metrics collectors, storage daemons. When <code>minikube-m02</code> joins in 18.10, a DaemonSet Pod appears on it with no extra command.</td>
+      </tr>
+      <tr>
+        <td><strong>Bare Pod / ReplicaSet</strong></td>
+        <td>A bare Pod has no self-healing: if it dies, nothing recreates it. A ReplicaSet maintains a counted number of identical Pods but performs no rolling updates on its own — it is normally owned by a Deployment (the ReplicaSet seen in the dashboard in 18.5.5), which is why Pods are reached through the Deployment, not managed directly.</td>
+        <td>ReplicaSets as the Deployment's mechanism; bare Pods only for one-off debugging.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Rule of thumb:</strong> interchangeable copies plus rolling updates → Deployment; stable per-member identity and storage → StatefulSet; one copy per node → DaemonSet; run-to-completion work → Job (and CronJob, §18.6). Picking the controller is picking which guarantee Kubernetes will enforce for you.</p>
+</div>
 <h3 id="18.5.4-applying-the-files-with-kubectl">18.5.4 Applying the Files with kubectl</h3>
 <p>Applying means creating the Kubernetes objects: <code>kubectl apply -f &lt;path&gt;</code> — the <code>-f</code> flag means file or folder. The demo has a folder (<code>kube</code>) holding all the YAML files, so the apply command points at the folder:</p>
 <pre><code>kubectl apply -f kube</code></pre>
@@ -383,6 +548,41 @@ flowchart TD
   <li><strong>command:</strong> run a shell and give it parameters: print the date and print the present working directory (<code>pwd</code>).</li>
   <li><strong>restartPolicy:</strong> OnFailure — if the job fails, restart it. If you kill the cron job, it will automatically start again.</li>
 </ul>
+<div class="important-note">
+  <p><strong>CronJob guardrails — overlap, missed runs, cleanup, and clock:</strong> the demo's every-minute <code>busybox</code> job finishes in a second, so several CronJob failure modes never appear. The CronJob object created by that schedule is a <em>Job</em>, and its controller has four spec fields that decide what happens when reality stops matching the demo — overlapping runs, a controller that was down, a job that runs long, and finished Jobs accumulating forever:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Field</th>
+        <th>Values / default</th>
+        <th>What it prevents or decides</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>concurrencyPolicy</code></strong></td>
+        <td><code>Allow</code> (default) · <code>Forbid</code> · <code>Replace</code></td>
+        <td>What to do when the previous Job is <em>still running</em> at the next scheduled time. <code>Allow</code> launches a second concurrent Job (two backups writing the same destination can corrupt it). <code>Forbid</code> skips the new run — the skipped occurrence counts as <em>missed</em>. <code>Replace</code> cancels the still-running Job and starts the new one. The demo's one-second job never triggers any of them; a nightly report that occasionally runs past midnight is exactly where <code>Forbid</code> earns its keep.</td>
+      </tr>
+      <tr>
+        <td><strong><code>startingDeadlineSeconds</code></strong></td>
+        <td>Whole seconds; unset = no deadline</td>
+        <td>The latest a missed Job may still start. If the CronJob controller itself was down (or the cluster was stopped) past the deadline, the missed occurrences are <em>skipped, not queued</em> — on recovery the controller starts at most the most recent in-deadline schedule and logs <code>TooManyMissedTimes</code>. Without this field, a controller returning after a long outage can fire a burst of stale work; a small value (note: values under ~10 s may never schedule, since the controller polls every 10 s) says "old runs are worthless, drop them".</td>
+      </tr>
+      <tr>
+        <td><strong><code>successfulJobsHistoryLimit</code></strong> / <strong><code>failedJobsHistoryLimit</code></strong></td>
+        <td>Defaults <strong>3</strong> successful / <strong>1</strong> failed; <code>0</code> keeps none</td>
+        <td>How many finished Job objects (and their Pods/logs) the controller retains before deleting the older ones. Our every-minute demo would otherwise accumulate 1,440 Job objects per day in etcd and the dashboard. Raising the failed limit keeps evidence for debugging; lowering the successful limit to <code>1</code> still shows "the last run worked" without the clutter.</td>
+      </tr>
+      <tr>
+        <td><strong><code>timeZone</code></strong> (CronJob-level, since v1.25)</td>
+        <td>IANA zone name, e.g. <code>Asia/Kolkata</code>; unset = controller's local (usually UTC)</td>
+        <td>Which clock the five-star schedule is read on. A CronJob documented as "2 a.m. nightly" that silently runs at 2 a.m. UTC is a classic production surprise; pinning <code>timeZone</code> makes the schedule mean the wall-clock time the team thinks it means, independent of where the controller runs.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Job-level companions inside <code>jobTemplate</code>:</strong> <code>backoffLimit</code> caps how many times a failed Pod is retried before the Job is marked Failed (the Job-level partner of the Pod's <code>restartPolicy: OnFailure</code> above — the Pod restarts, the Job counts); <code>ttlSecondsAfterFinished</code> deletes a finished Job (with its Pod) a set number of seconds after completion, doing per-Job what the history limits do in aggregate; and <code>completions</code>/<code>parallelism</code> split one scheduled run into N Pods that must all (or any, with <code>completionMode: Indexed</code>) succeed. The demo needs none of these because its run is one Pod, one second, no overlap — the fields exist for the runs that are not.</p>
+</div>
 <h3 id="18.6.2-watching-the-cron-job-in-the-dashboard">18.6.2 Watching the Cron Job in the Dashboard</h3>
 <p>In the dashboard the cron job appears under its given name with the busybox 1.28 image and the schedule displayed. It is not suspended — it is still running; the last run was 23 seconds ago, and since it schedules every minute it will start again after one minute. From the UI you can trigger it now, edit the YAML directly, or delete it. The manually started run ("cron-manual") shows as running from 40 seconds ago, with the details a student needs to read: which namespace it runs in, the job ID, which controller it is connected to, and the job name.</p>
 <h3 id="18.6.3-logs-and-the-job-lifecycle">18.6.3 Logs and the Job Lifecycle</h3>
@@ -444,6 +644,36 @@ flowchart TD
     <li><strong>Check the backend:</strong> the backend service is running one out of one.</li>
   </ol>
   <p><strong>Result: reading a pod list comes down to four statuses — running, completed, failed, and pending.</strong> Sense-check: each status answers one question — "is it up?", "did it finish?", "did it break?", "is it still waiting?" — and a healthy cluster shows mostly Running and Completed.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Reading a Pod precisely — phases, STATUS reasons, probes, and where files actually live:</strong> the four names above are what <code>kubectl get pods</code> prints in its STATUS column, but that column mixes two different things. A Pod's <em>phase</em> is one of five values: <strong>Pending</strong> (accepted by the cluster, still waiting for scheduling, image pull, or init containers), <strong>Running</strong> (at least one primary container has started), <strong>Succeeded</strong> (every container terminated successfully and will not be restarted — the phase behind the displayed "Completed"), <strong>Failed</strong> (every container terminated in failure), and <strong>Unknown</strong> (the Pod's state cannot be determined, typically because contact with its node was lost). The warning names you will meet in STATUS — <code>CrashLoopBackOff</code> (the container keeps exiting and kubelet backs off between restarts), <code>ImagePullBackOff</code> / <code>ErrImagePull</code> (the image could not be fetched), <code>ContainerCreating</code> — are not phases; they are container-level waiting <em>reasons</em> attached to a Pending or Running Pod, and they localize the fault (image, startup crash, or volume setup) far better than the phase alone.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Probe</th>
+        <th>Question it asks</th>
+        <th>On failure, Kubernetes…</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>startupProbe</strong></td>
+        <td>Has the container finished starting up? (Gates the other two probes until it first passes.)</td>
+        <td>Waits — protects slow starters (a JVM warming up) from being killed by liveness checks too early.</td>
+      </tr>
+      <tr>
+        <td><strong>livenessProbe</strong></td>
+        <td>Is the process still alive and not deadlocked?</td>
+        <td>Restarts the container (kubelet kills and recreates it, per the Pod's restart policy).</td>
+      </tr>
+      <tr>
+        <td><strong>readinessProbe</strong></td>
+        <td>Is the container ready to receive traffic right now?</td>
+        <td>Removes the Pod from its Service's endpoints — no restart; the container keeps running but gets no traffic until it passes again.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>All three probes run the same handler types — <code>httpGet</code>, <code>exec</code> inside the container, or <code>tcpSocket</code> — with configurable <code>initialDelaySeconds</code>, <code>periodSeconds</code>, and <code>failureThreshold</code>. Two precision points complete the picture. First, <em>termination is graceful, not instant</em>: on deletion the kubelet sends SIGTERM, waits up to <code>terminationGracePeriodSeconds</code> (default 30&nbsp;s, during which a <code>preStop</code> hook can drain connections), then SIGKILLs — which is why a scaling-down replica shows as Terminating (§18.9.4) instead of vanishing. Second, <em>files written to a container's own writable layer are ephemeral</em>: they survive a container restart inside the same Pod, but die with that container once the Pod is deleted or replaced. Data that must survive Pod replacement has to live on a volume — an <code>emptyDir</code> volume shared by the Pod's containers, or the PersistentVolume of §18.11.1 — never in the container filesystem itself.</p>
 </div>
 <h3 id="18.7.2-nodes-and-services">18.7.2 Nodes and Services</h3>
 <p><code>kubectl get nodes</code> shows one node, named minikube, ready, acting as the control plane — the control plane is the master node, the one controlling all these things. It has been up for 58 minutes, with the Minikube version number attached. Kubernetes containers themselves do not show here — they are part of Docker, so the node list shows the machine, not the containers inside it.</p>
@@ -531,6 +761,10 @@ flowchart TD
 </div>
 <h3 id="18.8.5-how-the-two-communicate-the-docker-daemon-and-kubernetes-in-docker">18.8.5 How the Two Communicate: The Docker Daemon and Kubernetes-in-Docker</h3>
 <p>The direct connection between Docker and Kubernetes works through the Docker daemon: Kubernetes interacts directly with it, once, based on the Linux processes involved. The proof is visible in Docker Desktop itself — the Kubernetes services appear inside Docker: the Kubernetes etcd service, the Kubernetes scheduler, the Kubernetes controller, core DNS, kube-proxy, and storage provisioning all run as part of your Docker installation. The entire Kubernetes control plane runs inside Docker. Docker ships a Kubernetes extension, and with it enabled the two are directly connected, which is why no extra wiring is needed. If you ran Kubernetes on one machine and Docker on another (different versions, different hosts), you would connect them by giving the IP and port of one to the other.</p>
+<div class="important-note">
+  <p><strong>Modern form of that connection — the Container Runtime Interface (CRI):</strong> the "direct connection to the Docker daemon" described above is the pre-2022 architecture. Early Kubernetes reached Docker Engine through an adapter built into the kubelet called <em>dockershim</em>, and Docker was effectively mandatory on every node. That shim was deprecated and then <strong>removed in Kubernetes v1.24</strong>: since then the kubelet talks to the node's container runtime through a standard plugin interface, the CRI (currently the <code>v1</code> CRI API over gRPC), and a runtime that does not implement it cannot run Pods at all.</p>
+  <p>In a modern cluster the chain on each worker node is: <strong>kubelet → CRI → container runtime → OCI runtime</strong>. The two runtimes in wide use are <code>containerd</code> (the most common default) and CRI-O; the kubelet asks the runtime, via CRI, to pull the image, create the Pod sandbox (the shared network namespace and its pause infrastructure container), create and start each container, and report logs and exit state — the low-level process creation itself is delegated to a small OCI runtime such as <code>runc</code>. Three consequences follow. First, <strong>Docker Engine is no longer required on cluster nodes</strong>: what is required is any CRI-compliant runtime, and Docker remains fully useful on the <em>developer</em> side for building, tagging and pushing images to a registry (§18.8.6), because those images follow the same OCI image format either way. Second, Docker Desktop's built-in Kubernetes is a packaged distribution that bundles its own kubelet and runtime — the services visible inside Docker Desktop (§18.8.5) are that distribution's control plane, not your Docker containers being orchestrated directly. Third, the inspection tool on a real node is therefore <code>crictl</code> (<code>crictl ps</code>, <code>crictl images</code>, <code>crictl logs</code>) rather than <code>docker ps</code>: <code>docker ps</code> on a cluster node typically shows nothing, even while Pods are running happily under containerd.</p>
+</div>
 <h3 id="18.8.6-registries-and-managed-services-docker-hub-and-amazon-eks">18.8.6 Registries and Managed Services: Docker Hub and Amazon EKS</h3>
 <p>Docker Hub is Docker's remote repository — a store of images living on a remote server at hub.docker.com. An image in Docker Hub is referenced directly in the Kubernetes YAML by its image name.</p>
 <div class="example-box">
@@ -543,6 +777,46 @@ flowchart TD
   <p><strong>Result: Kubernetes pulls the image from Docker Hub, no local Docker build involved.</strong> Sense-check: the image name in the YAML is the address Kubernetes uses — name it, apply it, and the pull state confirms the registry is doing the serving.</p>
 </div>
 <p>This is the <em>registry</em> — that is the exact word for the store. Two consequences follow. You do not need Docker itself running to deploy an image from a registry — you only need the container image existing somewhere reachable. And a registry is how real teams share images: build once, push to the registry, deploy from there.</p>
+<div class="key-concept">
+  <p><strong>Which image bytes actually run — <code>imagePullPolicy</code>, tag vs digest, and <code>imagePullSecrets</code>:</strong> naming <code>authentication-service:v15</code> in the YAML (§18.8.6 above) leaves two decisions unstated: <em>when</em> the kubelet asks the registry for the image, and <em>whether that name still points at the same bytes</em> as when the Deployment was created. The Pod spec answers both, and getting them wrong produces the classic "I pushed v15 again but the cluster is still running the old one" confusion:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>Behaviour</th>
+        <th>Pitfall it creates or prevents</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>imagePullPolicy: IfNotPresent</code></strong></td>
+        <td>Pull only if the image is absent from the node's local cache; otherwise run the cached copy.</td>
+        <td>This is the <em>default</em> when the image carries a non-<code>:latest</code> tag (like <code>:v15</code>) or a digest. Re-pushing different bytes under the same tag <code>v15</code> therefore changes nothing on nodes that already cached v15 — each node can silently run a different build under one name. (This is also why §18.8.1's "never overwrite a version" rule exists.)</td>
+      </tr>
+      <tr>
+        <td><strong><code>imagePullPolicy: Always</code></strong></td>
+        <td>Ask the runtime to pull on every Pod start; the runtime resolves the tag to a digest and downloads only missing layers, so unchanged images cost a registry round-trip, not a re-download.</td>
+        <td>The <em>default</em> when the tag is <code>:latest</code> or omitted entirely — which is why the lesson's warning about silent <code>:latest</code> (§18.4.3) cuts both ways: <code>:latest</code> Pods really do pick up re-pushes, at the price of unrepeatable versions. If you omit the policy field, you get the policy the tag implies; the field is fixed at object creation and does not re-derive itself if you later edit the tag.</td>
+      </tr>
+      <tr>
+        <td><strong><code>imagePullPolicy: Never</code></strong></td>
+        <td>Use only a locally cached image; fail (ImagePullBackOff) if absent.</td>
+        <td>For air-gapped/local-image workflows (e.g. Minikube load of a locally built image). Dangerous by accident: a fresh node can never start the Pod.</td>
+      </tr>
+      <tr>
+        <td><strong>Tag vs digest</strong> — <code>authentication-service:v15</code> vs <code>authentication-service@sha256:45b23dee…</code></td>
+        <td>A tag is a movable label: the registry can re-point <code>v15</code> at new bytes at any time. A digest is a hash of the image content — immutable by construction; if both tag and digest are written, only the digest is used for pulling.</td>
+        <td>Pinning by digest is how a Deployment guarantees <em>every</em> replica on <em>every</em> node runs byte-identical code, and how an audit can prove which image a past incident ran. Tags are for humans finding versions; digests are for the cluster guaranteeing them.</td>
+      </tr>
+      <tr>
+        <td><strong><code>imagePullSecrets</code></strong></td>
+        <td>Names a Secret (in the Pod's namespace) holding registry credentials; the kubelet presents them to the registry when pulling, and may cache the credential for the image's host.</td>
+        <td>Distinct from the Pod's ServiceAccount token (§18.11.2): that identity authorizes Kubernetes API calls by the <em>workload</em>; an image-pull secret authorizes the <em>kubelet</em> to fetch a private-registry image. A private image with no pull secret shows as <code>ErrImagePull</code>/<code>ImagePullBackOff</code> (§18.7.1) even though the YAML is perfectly valid — the Pod was never refused by the scheduler, it was refused by the registry.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked check on this lesson's numbers:</strong> <code>authentication-service:v15</code> with no pull policy ⇒ <code>IfNotPresent</code>. Rebuilding and re-pushing <code>v15</code> with a code fix, then watching new Pods start, will still serve the <em>cached</em> v15 on Minikube — the visible symptom is "my fix did nothing". The fixes are exactly §18.8.1's discipline (build <code>v16</code>, reference <code>v16</code>) or pinning/asking explicitly (<code>@sha256:…</code> digest, or <code>imagePullPolicy: Always</code>) — never silently reusing a tag.</p>
+</div>
 <div class="important-note">
   <p><strong>Q:</strong> Where does Kubernetes get the image when Docker is not running?</p>
   <p><strong>A:</strong> From a registry like Docker Hub, which Kubernetes pulls the image from. The image exists somewhere reachable — a remote server at hub.docker.com — and Kubernetes fetches it by the name written in the YAML. The local Docker engine is not needed for that step.</p>
@@ -569,6 +843,17 @@ flowchart TD
 <p>\[ 500\text{m} = 0.5 \]</p>
 <p>half a CPU, written either as the milli-unit form 500m (the kind of presentation used for RAM-style resources) or as the decimal 0.5. Both are the same value — the "m" simply means milli, so 500m means 500 thousandths of a CPU.</p>
 <p>The contrast with no limits: previously, if you did not give the replica rule and the pod got very heavy, it crashed. With replicas, the pod does not crash — Kubernetes creates one more pod and hands it part of the load; the load gets balanced and scaling happens. If the CPU crosses the target, pods get closed automatically.</p>
+<div class="example-box">
+  <p><strong>How the autoscaler computes the replica count — formula, metrics pipeline, and a worked trace on this lesson's numbers.</strong> The horizontal pod autoscaler controller (in kube-controller-manager) runs every sync period — 15 seconds by default — and sets the Deployment's replica count from the ratio of observed load to target load:</p>
+  <p>\[ \text{desiredReplicas} = \left\lceil \text{currentReplicas} \times \frac{\text{currentMetricValue}}{\text{desiredMetricValue}} \right\rceil \]</p>
+  <ol>
+    <li><strong>Where the metric comes from.</strong> For CPU/memory the controller reads the resource metrics API (<code>metrics.k8s.io</code>), normally served by the <strong>Metrics Server</strong> add-on, which scrapes per-node usage from each kubelet (cAdvisor) and aggregates it per Pod. No Metrics Server installed, no CPU-based scaling — the metrics simply do not exist yet.</li>
+    <li><strong>Utilization is relative to requests, not limits.</strong> A Pod's CPU utilization is its summed container CPU usage divided by its summed CPU <em>requests</em>. This lesson's Deployment requests 500m (§18.5.3), so the 50% target means an average usage of \(0.50 \times 500\text{m} = 250\text{m}\) per Pod. A Pod with no CPU request has undefined utilization, and the controller takes no CPU-based action for it.</li>
+    <li><strong>Worked trace — scale up.</strong> One replica is averaging 400m (80% of its request): \(\text{desired} = \lceil 1 \times 400/250 \rceil = \lceil 1.6 \rceil = 2\). Three replicas averaging 80%: \(\lceil 3 \times 400/250 \rceil = \lceil 4.8 \rceil = 5\). The result is then clamped to \([ \text{minReplicas}, \text{maxReplicas} ] = [1, 10]\) from the YAML above.</li>
+    <li><strong>Worked trace — scale down, gently.</strong> Four replicas averaging 125m (25%): \(\lceil 4 \times 125/250 \rceil = 2\). But scale-down is deliberately conservative: the controller takes the <em>highest</em> recommendation from a stabilization window (5 minutes by default) and ignores ratios within a tolerance of 1.0 (0.1 by default), so replicas are retired gradually rather than flapping with every metric sample — the calm behaviour watched in 18.9.4.</li>
+  </ol>
+  <p><strong>Result: the autoscaler is arithmetic on requests</strong> — double the load per Pod relative to target, double the replicas, rounded up. Beyond CPU/memory <em>Resource</em> metrics, <code>autoscaling/v2</code> also supports <em>Object</em>, <em>Pods</em>, and <em>External</em> metrics (e.g. queue depth), evaluating each and taking the largest recommended replica count; and note the interaction with §18.9.5: while an HPA manages a Deployment, re-applying a YAML that pins <code>spec.replicas</code> will fight the autoscaler, because the HPA owns that field.</p>
+</div>
 <h3 id="18.9.3-scaling-from-the-dashboard-and-the-command-line">18.9.3 Scaling from the Dashboard and the Command Line</h3>
 <p>In the dashboard, a deployment shows desired replicas versus actual replicas, and a scale control increments them. The same thing runs on the command line, in the default namespace (default is nothing but the namespace name), targeting the replica set of the specific service:</p>
 <pre><code>kubectl scale deployment authentication-service --replicas=8</code></pre>
@@ -623,6 +908,36 @@ flowchart TD
 </div>
 <h3 id="18.10.3-scheduling-pods-across-nodes">18.10.3 Scheduling Pods Across Nodes</h3>
 <p>The dashboard's node view now shows two nodes: minikube and minikube-m02. When many processes are spawned, the new node gets used — pods that were sitting pending get allocated to a node, and the workload spreads: some pods land on minikube, some on minikube-02. Spawning processes showed the new node come to life in real time. One thing cannot be shown on this hardware: multiple clusters, because there is only one machine — but nodes and pods across them are exactly as shown.</p>
+<div class="key-concept">
+  <p><strong>How a Pod actually reaches a node — the scheduler's filter, score, and bind cycle:</strong> when §18.10.3's pending Pods "get allocated to a node", a specific control-plane component made that choice: <em>kube-scheduler</em>. It continuously watches for Pods with no node assigned (<code>spec.nodeName</code> empty) and, for each one, runs two phases before binding. Note first what it is <em>not</em>: despite the "batch-job clock" nickname in §18.2.3, kube-scheduler knows nothing about wall-clock schedules — the CronJob controller creates Job objects at the scheduled time (§18.6), and the scheduler's only job is deciding <em>where</em> each resulting Pod runs.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Phase</th>
+        <th>What happens</th>
+        <th>Examples that matter in this lesson</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Filtering</strong></td>
+        <td>Eliminates every node where the Pod <em>cannot</em> run, leaving only feasible nodes.</td>
+        <td><strong>NodeResourcesFit:</strong> the sum of <em>requests</em> already allocated on the node plus this Pod's requests must fit the node's allocatable CPU/memory — requests, from §18.5.3, are what placement is computed from, not limits. <strong>Taints/tolerations:</strong> a node tainted <code>NoSchedule</code> rejects Pods unless the Pod tolerates the taint. <strong>Node selectors/affinity</strong> and volume topology constraints likewise veto nodes.</td>
+      </tr>
+      <tr>
+        <td><strong>2. Scoring</strong></td>
+        <td>Ranks the surviving nodes and picks the highest score; ties are broken arbitrarily.</td>
+        <td><strong>LeastAllocated / BalancedAllocation</strong> spread Pods onto emptier or more balanced nodes (why work visibly spreads across <code>minikube</code> and <code>minikube-m02</code>); <strong>ImageLocality</strong> prefers a node that already has the image cached, skipping a pull.</td>
+      </tr>
+      <tr>
+        <td><strong>3. Binding</strong></td>
+        <td>The scheduler writes the chosen node into the Pod (<code>spec.nodeName</code>) through the API server. Nothing has started yet.</td>
+        <td>The kubelet on that node (§18.2.4) observes the assignment, pulls the image via its CRI runtime (§18.8.5 note), starts the containers, and reports status back — executing the scheduler's decision, not making it.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>QoS classes complete the resource story:</strong> a settled Pod's quality of service is <strong>Guaranteed</strong> if every container's requests equal its limits, <strong>Burstable</strong> if some request or limit is set, and <strong>BestEffort</strong> if neither is set. Under node memory pressure the kubelet evicts BestEffort Pods first and Guaranteed Pods last — so the requests/limits chosen "by trial and error" in §18.5.6 silently also decide which Pods survive a squeezed laptop node, with CPU limits acting as a throttle ceiling while memory limits act as a hard cap (exceeding them kills the container).</p>
+</div>
 
 <h2 id="18.11-advanced-topics-persistent-volumes-and-service-accounts">18.11 Advanced Topics: Persistent Volumes and Service Accounts</h2>
 <h3 id="18.11.1-persistent-volumes">18.11.1 Persistent Volumes</h3>
@@ -638,8 +953,108 @@ flowchart TD
   <p><strong>Result: 500 MB of the 1 GB volume is claimed, and the HTML file survives on physical disk.</strong> Sense-check: the file is visible through the mounted path after the pod restarts — that is exactly what "persistent" means, storage independent of any single pod.</p>
 </div>
 <p>You can create your own files and point them at the volume the same way.</p>
+<div class="important-note">
+  <p><strong>How the volume got there — provisioning, binding, access modes, and reclaim:</strong> the demo pre-created a 1&nbsp;GB PersistentVolume (PV) and claimed 500&nbsp;MB of it; the full lifecycle behind those two objects has four stages. <strong>(1) Provisioning:</strong> a PV is either <em>statically</em> provisioned by an administrator (the demo's case) or <em>dynamically</em> provisioned — the claim names a <code>StorageClass</code> and a CSI provisioner creates a right-sized PV on demand, which is how cloud disks are normally obtained. <strong>(2) Binding:</strong> the binder matches each Pending PersistentVolumeClaim (PVC) to a PV with at least the requested capacity, a compatible access mode and storage class; a matched pair becomes <strong>Bound</strong> (a 500&nbsp;MB claim binds a whole 1&nbsp;GB PV — claims bind entire volumes, they do not carve slices out of one), while an unmatched claim stays Pending, the same status seen for unschedulable Pods in §18.7.1. <strong>(3) Use:</strong> only the namespaced PVC travels into a Pod spec; the cluster-scoped PV itself is mounted by the kubelet on the chosen node. <strong>(4) Reclaim:</strong> when the PVC is deleted, the PV's <code>persistentVolumeReclaimPolicy</code> decides its fate — <code>Retain</code> keeps the data (PV moves to <strong>Released</strong> until an admin manually reclaims or wipes it), <code>Delete</code> destroys the backing volume with it (the default for dynamically provisioned volumes), and <code>Recycle</code> is a legacy scrub-and-reuse option for simple NFS-style backends.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Access mode</th>
+        <th>Meaning</th>
+        <th>Constraint to remember</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>ReadWriteOnce (RWO)</strong></td>
+        <td>Mounted read-write by Pods on a <em>single node</em> (several Pods on that one node is fine).</td>
+        <td>The usual mode for block storage; a second replica on another node cannot mount it — interaction with the §18.5.3 scheduler note.</td>
+      </tr>
+      <tr>
+        <td><strong>ReadWriteOncePod (RWOP)</strong></td>
+        <td>Read-write by exactly one Pod, even if other Pods share its node.</td>
+        <td>For stateful workloads where even same-node sharing is unsafe; needs a volume plugin that supports it.</td>
+      </tr>
+      <tr>
+        <td><strong>ReadOnlyMany (ROX)</strong></td>
+        <td>Mounted read-only by Pods on many nodes.</td>
+        <td>Suited to serving static content — the read side of the demo's Nginx mount.</td>
+      </tr>
+      <tr>
+        <td><strong>ReadWriteMany (RWX)</strong></td>
+        <td>Mounted read-write by Pods on many nodes.</td>
+        <td>Requires a backing system that genuinely supports shared writers (e.g. NFS, some CSI drivers); not every storage type offers it.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Phase vocabulary:</strong> a PV moves Available → Bound → (Released on Retain, or gone on Delete), or Lost if its backing storage disappears; a PVC is Pending until Bound. The governing rule is that a PV and its claim are matched on <em>capacity, access modes, and storage class together</em> — a 500&nbsp;MB claim with RWX will never bind a 1&nbsp;GB RWO volume, which is exactly the kind of silent Pending state §18.7.3's <code>describe</code> output exists to diagnose.</p>
+</div>
 <h3 id="18.11.2-service-accounts">18.11.2 Service Accounts</h3>
 <p>Service accounts are third-party integrations for doing more things. Examples: a Docker service or a mailing service — say you want to mail someone whenever something goes down or some event happens in the cluster. That is configured through the YAML file: declare "this is my mailing service, mail me when something goes down." Service accounts are third-party accounts you attach to workloads; you can create your own (the mailing account is the running example). In the demo cluster the list of service accounts was empty — nothing had been created yet, but the mechanism is ready.</p>
+<div class="important-note">
+  <p><strong>What a ServiceAccount actually is — Pod identity for the Kubernetes API, governed by RBAC:</strong> a ServiceAccount is the identity the API server associates with a Pod's processes — the workload's analogue of a user account. Every namespace automatically gets a <code>default</code> ServiceAccount; a Pod selects one with <code>spec.serviceAccountName</code>, and unless <code>automountServiceAccountToken: false</code> is set, the kubelet mounts a projected, audience-scoped, expiring token into the Pod (under <code>/var/run/secrets/kubernetes.io/serviceaccount/</code>) that the application presents when it calls the Kubernetes API — for example to read a ConfigMap or publish an event. Precision on the mailing example above: the ServiceAccount does not itself send mail. It authorizes <em>cluster</em> actions by the Pod; an external mailing integration is application code holding its own credentials (an SMTP account, a cloud IAM key) inside the container, while the ServiceAccount beside it governs only what that Pod may do to Kubernetes objects. Granting those permissions is the job of the RBAC objects named in the §18.5.4 apply folder:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Object</th>
+        <th>Scope</th>
+        <th>Content</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Role</strong></td>
+        <td>One namespace</td>
+        <td>A set of rules: <em>verbs × resources</em> (e.g. <code>get/list/watch</code> on <code>configmaps</code>), optionally restricted by resource names.</td>
+      </tr>
+      <tr>
+        <td><strong>ClusterRole</strong></td>
+        <td>Whole cluster</td>
+        <td>Same rule format, but can cover cluster-scoped resources (nodes, namespaces) or grant the same permissions in every namespace.</td>
+      </tr>
+      <tr>
+        <td><strong>RoleBinding</strong></td>
+        <td>One namespace</td>
+        <td>Binds a Role (or ClusterRole) to a ServiceAccount, user, or group <em>within that namespace only</em>.</td>
+      </tr>
+      <tr>
+        <td><strong>ClusterRoleBinding</strong></td>
+        <td>Whole cluster</td>
+        <td>Binds a ClusterRole to subjects cluster-wide — powerful, and the object to grant most cautiously.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Least-privilege pattern:</strong> create a dedicated ServiceAccount for the authentication Pod, grant it a Role permitting only the ConfigMap reads it actually performs in its own namespace (no Secrets, no <code>delete</code>), and bind them with a RoleBinding — then set <code>automountServiceAccountToken: false</code> on any Pod that never calls the API at all. The demo's empty ServiceAccount list is the risky default this pattern replaces: every Pod silently runs as the shared <code>default</code> identity, so a compromised container inherits whatever that identity can do.</p>
+</div>
+<div class="important-note">
+  <p><strong>The other half of Pod security — <code>securityContext</code> and Pod Security Standards:</strong> the ServiceAccount/RBAC note above governs <em>identity toward the API server</em> — what the Pod's processes may ask Kubernetes to do. It says nothing about <em>privilege on the node</em>: whether the container process runs as root, may escalate privileges, holds host-network access, or can use dangerous kernel capabilities. That second half is declared per-Pod and per-container in <code>securityContext</code> (Pod-level defaults under <code>spec.securityContext</code>, container-level under each container's <code>securityContext</code>), and clusters enforce baselines for it through three standard profiles, <strong>Pod Security Standards</strong>, usually applied per namespace by the built-in Pod Security admission controller (<code>pod-security.kubernetes.io/enforce: baseline|restricted</code> labels):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Profile</th>
+        <th>Stance</th>
+        <th>Representative controls</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Privileged</strong></td>
+        <td>Unrestricted — known privilege escalations allowed. For trusted system/infrastructure workloads only (e.g. node agents).</td>
+        <td>No restrictions: host namespaces, privileged containers, any capability. A namespace enforcing Privileged has effectively opted out of Pod-level hardening.</td>
+      </tr>
+      <tr>
+        <td><strong>Baseline</strong></td>
+        <td>Minimally restrictive — blocks <em>known</em> privilege-escalation paths while allowing the default Pod configuration. The usual starting point for general workloads.</td>
+        <td>Forbids <code>hostNetwork/hostPID/hostIPC</code> sharing, privileged containers, adding capabilities beyond a small safe set, <code>hostPath</code> volumes and host ports, and disallows <code>Unconfined</code> seccomp/AppArmor overrides.</td>
+      </tr>
+      <tr>
+        <td><strong>Restricted</strong></td>
+        <td>Heavily restricted — current hardening best practice, at some compatibility cost. For applications and lower-trust users.</td>
+        <td>Everything in Baseline, plus: <code>runAsNonRoot: true</code> (v1.23+: also <code>runAsUser ≠ 0</code>), <code>allowPrivilegeEscalation: false</code>, capabilities must <strong>drop <code>ALL</code></strong> (only <code>NET_BIND_SERVICE</code> may be added back), an explicit seccomp profile (<code>RuntimeDefault</code>/<code>Localhost</code> — absence is not allowed), and only a permitted list of volume types.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the two halves together:</strong> a compromised authentication container is contained by <em>both</em> — RBAC limits what its ServiceAccount token can do to cluster objects (hopefully: read one ConfigMap), while a Restricted <code>securityContext</code> (<code>runAsNonRoot: true</code>, <code>allowPrivilegeEscalation: false</code>, drop <code>ALL</code>, <code>seccompProfile: {type: RuntimeDefault}</code>, read-only root filesystem where the app allows it) limits what its process can do to the node even if it achieves code execution. The demo's Deployment sets neither half — as §18.5.6 noted for resources, "not mandatory" is not the same as "safe to omit in production": enforcement labels make the omission visible, because a namespace that <em>enforces</em> Restricted will reject the Pod at admission time with the exact field named, instead of running it with full privileges by default.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> persistent volumes give the cluster physical memory that outlives any pod — 1 GB on disk, claimed in slices (500 MB in the demo), mounted into pods like the Nginx HTML folder. Service accounts attach third-party identities — a mailing service that mails you when something goes down — to workloads through the YAML. Together they close the two gaps the demo showed: state that survives, and identity for outside integrations.</p>
 </div>

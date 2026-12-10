@@ -831,6 +831,37 @@ END;
 <pre><code>SELECT my_function(customer_id) FROM customers;</code></pre>
 <p>A stored procedure cannot be invoked using <code>SELECT</code>. Attempting to write <code>SELECT my_procedure();</code> results in a syntax error because stored procedures do not produce expression values and must be invoked using CALL. Instead, PostgreSQL invokes stored procedures using the dedicated <code>CALL</code> command:</p>
 <pre><code>CALL my_procedure(parameter_value);</code></pre>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Legal Invocation Contexts and Routine Identity in <code>pg_proc</code>:</strong> <code>SELECT</code> versus <code>CALL</code> is only the top-level symptom. The deeper rule is <em>where</em> each routine kind may legally appear:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Routine Kind</th>
+        <th>Legal Invocation Contexts</th>
+        <th>What Comes Back</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Function</strong> (<code>prokind = 'f'</code>)</td>
+        <td>Any expression context — the <code>SELECT</code> list, <code>WHERE</code>, <code>HAVING</code>, <code>ORDER BY</code> — and the <code>FROM</code> clause when it returns a set or table (index expressions additionally require the volatility rules of Section 31.4)</td>
+        <td>One value, composite record, or set of rows per evaluation, consumed directly by the calling query</td>
+      </tr>
+      <tr>
+        <td><strong>Procedure</strong> (<code>prokind = 'p'</code>)</td>
+        <td>Only as a standalone statement: a top-level <code>CALL</code>, or a <code>CALL</code> statement inside a PL/pgSQL or <code>DO</code> block. Never inside an expression</td>
+        <td>No expression value; if the procedure declares <code>OUT</code> or <code>INOUT</code> parameters, the <code>CALL</code> returns a single result row carrying their final values</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Both kinds live in the same catalog — which is why the <code>pg_proc</code> parity of Section 31.4.4 holds — but the <code>prokind</code> column tells them apart: <code>f</code> for a normal function, <code>p</code> for a procedure, <code>a</code> for an aggregate function, and <code>w</code> for a window function. Because <code>CREATE PROCEDURE</code> has no <code>RETURNS</code> clause, a procedure row carries <code>prorettype = void</code>:</p>
+  <pre><code>SELECT proname, prokind, prorettype::regtype
+FROM pg_proc
+WHERE proname IN ('my_max', 'purge_expired_sessions')
+ORDER BY proname;</code></pre>
+  <p>Functions and procedures are collectively called <em>routines</em>: <code>ALTER ROUTINE</code> and <code>DROP ROUTINE</code> operate on either kind without naming which it is — although there is no <code>CREATE ROUTINE</code>, so each kind still needs its own <code>CREATE FUNCTION</code> or <code>CREATE PROCEDURE</code>.</p>
+</div>
 <h3 id="31.3.4-historical-evolution-stored-procedures-in-postgresql-11">31.3.4 Historical Evolution: Stored Procedures in PostgreSQL 11+</h3>
 <p>From its earliest architectural roots, PostgreSQL supported robust user-defined functions. Developers used functions to implement procedural logic, but they lacked native server-side transaction control. When enterprise workflows required batch operations with intermediate commits, developers had to orchestrate transactions through external client scripts (e.g., Python or Bash drivers opening connections, issuing chunked queries, and calling client-side <code>conn.commit()</code>).</p>
 <p>PostgreSQL 11 resolved this architectural gap by introducing true native stored procedures alongside the <code>CALL</code> syntax. This enhancement enabled database engineers to write autonomous server-side workflows that commit intermediate steps, significantly enhancing PostgreSQL's enterprise capabilities.</p>
@@ -897,6 +928,16 @@ END;
     <li><strong>Intermediate Commit Permanence:</strong> Commits issued inside a stored procedure are final. If a procedure executes 10 iterations with a <code>COMMIT</code> after each, and an unhandled exception strikes on iteration 11, the first 10 committed iterations remain in the database. They cannot be automatically undone by the database engine.</li>
     <li><strong>Connection Environment:</strong> Procedures with transaction control cannot be executed inside an externally opened transaction block (e.g., if a client application has already sent an uncommitted <code>BEGIN</code> over the socket).</li>
   </ul>
+</div>
+
+<div class="key-concept">
+  <p><strong>Transaction-Control Mechanics Behind the Batch Example:</strong> The purge procedure of Section 31.3.2 relies on three finer rules:</p>
+  <ul>
+    <li><strong>Plain <code>COMMIT</code> resets characteristics:</strong> after a plain <code>COMMIT</code> or <code>ROLLBACK</code>, the automatically started next transaction carries <em>default</em> characteristics (isolation level, read-only mode, deferrability). <code>COMMIT AND CHAIN</code> and <code>ROLLBACK AND CHAIN</code> instead start the next transaction <em>with the same characteristics</em> as the one just ended — what a long batch loop wants when every chunk must run under identical settings.</li>
+    <li><strong>Direct-nesting rule:</strong> transaction control is legal only when the call stack is an unbroken chain such as <code>CALL proc1() → CALL proc2() → CALL proc3()</code>, including <code>DO</code> blocks in place of a <code>CALL</code>. Interpose a query — <code>CALL proc1() → SELECT func2() → CALL proc3()</code> — and the innermost procedure loses transaction control, because it now runs inside <code>func2</code>'s expression evaluation.</li>
+    <li><strong>No savepoints in PL/pgSQL:</strong> there are no <code>SAVEPOINT</code> / <code>ROLLBACK TO SAVEPOINT</code> commands; their role is played by exception-handler blocks, which form subtransactions — and a transaction cannot be ended from inside a subtransaction block.</li>
+  </ul>
+  <p><strong>Sense-check:</strong> the batch loop's plain <code>COMMIT;</code> therefore re-defaults the transaction characteristics at every chunk boundary. When those settings must survive across chunks, <code>COMMIT AND CHAIN;</code> is the one-word fix.</p>
 </div>
 <h4>Visual Intuition: Query Snapshot Lifecycle vs Procedural Step Transitions</h4>
 <div class="diagram-container my-6 text-center">
@@ -977,6 +1018,53 @@ END;
 <p>PostgreSQL establishes a rigorous security distinction between trusted and untrusted procedural languages.</p>
 <p>A trusted language, such as PL/pgSQL or trusted Perl, runs inside a secure sandbox. Code written in a trusted language cannot access the host operating system file system, cannot open raw network sockets, and cannot invoke external system processes. Standard database users can create and execute trusted functions safely.</p>
 <p>An untrusted language, denoted by a trailing <code>u</code> such as <code>plpython3u</code>, bypasses sandbox restrictions. Functions written in untrusted languages execute with the full operating system permissions of the PostgreSQL server daemon process. An untrusted Python function can read and write files on the host disk, connect to external REST application programming interfaces over the network, and import third-party numerical packages like NumPy. Because untrusted languages can perform any operation available to the PostgreSQL server process, PostgreSQL restricts the creation of untrusted functions strictly to database superusers.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Complete Trust Taxonomy of Shipped Languages:</strong> Section 31.4.2 listed the polyglot languages and Section 31.4.3 contrasted one trusted and one untrusted example. The full shipped taxonomy splits several languages into a trusted and an untrusted variant, and trust is enforced by a single catalog boolean, <code>pg_language.lanpltrusted</code>:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Language</th>
+        <th>Trust Class</th>
+        <th>Creation Rule and Restriction Mechanism</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>sql</code>, <code>plpgsql</code> (plus the built-in <code>internal</code> language behind the shipped C functions)</td>
+        <td><strong>Trusted</strong> (built-in; the internal languages carry <code>lanispl = false</code> in <code>pg_language</code>)</td>
+        <td>Any user holding <code>USAGE</code> on the language may create functions; execution stays inside the normal SQL environment</td>
+      </tr>
+      <tr>
+        <td><code>plperl</code></td>
+        <td><strong>Trusted</strong></td>
+        <td>Environment operations (file handles, <code>require</code>, <code>use</code> of external modules) are disabled; the language validator rejects forbidden operations already at <code>CREATE FUNCTION</code> time</td>
+      </tr>
+      <tr>
+        <td><code>pltcl</code></td>
+        <td><strong>Trusted</strong></td>
+        <td>Runs in a safe-Tcl interpreter with only the database-access and message commands exposed — no operating-system access path</td>
+      </tr>
+      <tr>
+        <td><code>c</code></td>
+        <td><strong>Untrusted</strong></td>
+        <td>Registered without the <code>TRUSTED</code> keyword; native code executes in the server process itself, so only superusers may create C functions</td>
+      </tr>
+      <tr>
+        <td><code>plperlu</code>, <code>pltclu</code></td>
+        <td><strong>Untrusted</strong></td>
+        <td>Full interpreter variants (full Perl; full Tcl, e.g. to send mail). The database system allows only superusers to create functions in them</td>
+      </tr>
+      <tr>
+        <td><code>plpython3u</code></td>
+        <td><strong>Untrusted only</strong></td>
+        <td>No trusted variant exists: there is currently no secure Python execution mechanism, so the trailing <code>u</code> is mandatory and creation is superuser-only</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Mechanism:</strong> <code>CREATE LANGUAGE … TRUSTED</code> sets <code>lanpltrusted = true</code>; omitting <code>TRUSTED</code> leaves the language untrusted, in which case only superusers may create functions in it. For trusted languages, <code>USAGE</code> on the language is granted to <code>PUBLIC</code> by default (and can be revoked) — which is the precise sense in which the earlier sandbox statement holds. Verify the current installation directly:</p>
+  <pre><code>SELECT lanname, lanpltrusted FROM pg_language ORDER BY lanname;</code></pre>
+</div>
 <div class="key-concept">
   <p><strong>Formal Function Mapping and Catalog Parity Formulation:</strong> Formally, let a user-defined function \(f\) map a Cartesian product of input parameter domains to an output return domain: \[ f: \mathcal{D}_1 \times \mathcal{D}_2 \times \dots \times \mathcal{D}_k \to \mathcal{R} \] where \(\mathcal{D}_i\) represents the domain of input parameter \(p_i\) for \(i \in \{1, 2, \dots, k\}\), and \(\mathcal{R}\) represents the output domain, which may consist of a primitive scalar type, a composite relation, or a set-returning relation (\(\mathcal{P}(\mathcal{R})\)).</p>
   <p>When defined, PostgreSQL registers the function into the system catalog <code>pg_proc</code> as a tuple: \[ \mathcal{C}_{\text{proc}} = \langle \text{oid}, \text{proname}, \text{prolang}, \text{procost}, \text{prorows}, \text{proargtypes}, \text{prorettype}, \text{provolatile} \rangle \] The query planner estimates overall query execution cost by summing function costs across rows: \[ \text{Cost}_{\text{query}} = \text{Cost}_{\text{scan}}(R) + \sum_{r \in R} \text{Cost}(f(r)) \] Because the query parser and optimizer look up user functions and built-in functions in the exact same <code>pg_proc</code> catalog table, user functions possess full first-class citizen parity.</p>
@@ -1076,6 +1164,41 @@ FROM sales_payroll;</code></pre>
     <li><code>STABLE</code>: Does not modify the database and produces consistent results within a single query scan.</li>
     <li><code>VOLATILE</code>: Can modify database state or return different values on successive calls (e.g., <code>random()</code>). Default is <code>VOLATILE</code>.</li>
   </ul>
+</div>
+
+<div class="key-concept">
+  <p><strong>Volatility Consequences — Snapshot Visibility and the Constant-Folding Hazard:</strong> The warning box above defines the three categories. What it does not state is <em>which snapshot a function sees</em> and <em>when its result may be baked into a cached plan</em>. Formally, with \(S_{\text{caller}}\) the snapshot of the calling query and \(S_{\text{fresh}}\) a snapshot taken when the function issues its own query: \[ \text{result}_{\text{stable/immutable}} = f(a, S_{\text{caller}}), \qquad \text{result}_{\text{volatile}} = f(a, S_{\text{fresh}}) \]</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Consequence</th>
+        <th><code>VOLATILE</code> (default)</th>
+        <th><code>STABLE</code></th>
+        <th><code>IMMUTABLE</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Re-evaluation within one statement</td>
+        <td>Re-evaluated at every row where its value is needed; no assumptions permitted</td>
+        <td>Same arguments yield the same result throughout one statement, so repeated calls may be collapsed to a single call — safe in an index-scan condition, which evaluates the comparison value only once</td>
+        <td>Constant arguments may be pre-evaluated (folded) during planning, e.g. <code>2 + 2</code> becomes <code>4</code> on sight</td>
+      </tr>
+      <tr>
+        <td>Snapshot seen inside SQL / PL functions</td>
+        <td>A fresh snapshot at the start of each internal query — <em>sees</em> changes already made by the calling command</td>
+        <td>The calling query's snapshot \(S_{\text{caller}}\) — <em>blind</em> to those changes for the whole statement</td>
+        <td>Same calling-query snapshot; selecting from tables at all normally breaks the immutability promise, though the engine does not prevent it</td>
+      </tr>
+      <tr>
+        <td>Allowed commands (SQL and standard PLs)</td>
+        <td>Anything, including data modification</td>
+        <td><code>SELECT</code> only — enforced by the engine for these languages</td>
+        <td><code>SELECT</code> only — enforced by the engine for these languages</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Trace:</strong> inside one <code>UPDATE … SET x = writer(…), y = reader(x)</code> statement, a <code>VOLATILE</code> <code>reader</code> observes the row as already rewritten by <code>writer</code>, while a <code>STABLE</code> <code>reader</code> still observes the pre-statement row — neither answer is a bug; each follows from the snapshot column above. <strong>Hazard:</strong> labelling a function <code>IMMUTABLE</code> when its result actually depends on a setting such as <code>TimeZone</code> (or on table contents) lets the planner fold it to a constant inside a <em>saved</em> plan — a prepared statement, or a PL/pgSQL statement cache (Section 31.5.3) — and then reuse that stale constant long after the setting changed. The rule is to declare the strictest category that is <em>valid</em>: in doubt, <code>STABLE</code> over <code>IMMUTABLE</code>, and anything with side effects must be <code>VOLATILE</code> so its calls cannot be optimized away.</p>
 </div>
 <h4>Visual Intuition: Catalog Parity and the Security Wall</h4>
 <div class="diagram-container my-6 text-center">
@@ -1193,6 +1316,72 @@ RETURNS NULL ON NULL INPUT
 AS $$ SELECT original_price * (1.0 - discount_rate); $$;</code></pre>
   <p><strong>Sense-check:</strong> <code>STRICT</code> is a declarative replacement for scattered <code>IF arg IS NULL</code> guards, and it lets the planner skip evaluation entirely for null-bearing rows (relevant to the per-row function-cost model of Section 31.4.3). One subtlety: for a <code>STRICT</code> function with a <code>VARIADIC</code> argument, strictness tests whether the whole variadic array is <code>NULL</code>, not whether any individual element is.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond Volatility, STRICT, and COST — The Remaining <code>CREATE FUNCTION</code> Attributes:</strong> Sections 31.4 and 31.5.1 have covered volatility, cost, and null-input semantics. The rest of the attribute grammar is:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Attribute</th>
+        <th>Options and Default</th>
+        <th>Planner / Execution Consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>SECURITY INVOKER</code> / <code>SECURITY DEFINER</code></td>
+        <td>Default is <code>INVOKER</code>: the function runs with the <em>caller's</em> privileges. <code>DEFINER</code> runs it with the <em>owner's</em> privileges (catalog flag <code>prosecdef</code>)</td>
+        <td>Changes whose permission checks the body runs under — and, for procedures, a <code>SECURITY DEFINER</code> procedure <em>cannot</em> execute transaction-control statements at all (worked trap below)</td>
+      </tr>
+      <tr>
+        <td><code>[NOT] LEAKPROOF</code></td>
+        <td>Default <code>NOT LEAKPROOF</code>; only a superuser may set <code>LEAKPROOF</code></td>
+        <td>Promises: no side effects, and no information about arguments revealed except through the return value — so a function that throws value-dependent errors, or embeds argument values in error messages, is <em>not</em> leakproof. The planner may then evaluate it <em>before</em> security-barrier-view and row-level-security conditions instead of after them, preventing predicate push-down from leaking hidden rows through error/timing channels</td>
+      </tr>
+      <tr>
+        <td><code>PARALLEL SAFE | RESTRICTED | UNSAFE</code></td>
+        <td>Default <code>UNSAFE</code></td>
+        <td><code>UNSAFE</code> forces a serial plan for any statement using the function; <code>RESTRICTED</code> allows parallel execution only in the group-leader process; <code>SAFE</code> allows worker processes too. Labelling a function safer than it is (e.g. it touches backend-local state a worker cannot see) yields errors or wrong answers in parallel queries — when in doubt, declare <code>UNSAFE</code></td>
+      </tr>
+      <tr>
+        <td><code>SET parameter = value</code> / <code>SET … FROM CURRENT</code></td>
+        <td>Stored per-function in <code>proconfig</code></td>
+        <td>The setting is applied on entry and the prior value restored on exit; a <code>SET LOCAL</code> inside the function stays confined to the function, while a plain <code>SET</code> inside overrides the clause and persists. The security use of this clause is traced below</td>
+      </tr>
+      <tr>
+        <td><code>ROWS n</code></td>
+        <td>Set-returning functions only; default estimate 1000 rows</td>
+        <td>Feeds <code>prorows</code>, the planner's expected cardinality of the function's output — the row-count counterpart of the per-row <code>COST</code></td>
+      </tr>
+      <tr>
+        <td><code>SUPPORT support_function</code></td>
+        <td>A C-language planner support function; superuser required</td>
+        <td>Lets the support function simplify calls, estimate selectivity or cost, or derive indexable clauses during planning — the programmatic escape hatch when constant <code>COST</code>/<code>ROWS</code> estimates are inadequate</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="example-box">
+  <p><strong>Worked Trap — SECURITY DEFINER and the <code>search_path</code> Hijack:</strong></p>
+  <ol>
+    <li><strong>The vulnerable routine:</strong> an administrator owns <code>check_password(uname text, pass text)</code> declared <code>SECURITY DEFINER</code>, whose body looks up the submitted password in an <em>unqualified</em> relation named <code>pwds</code>, intended to resolve to <code>admin.pwds</code> through the caller's <code>search_path</code>.</li>
+    <li><strong>The hijack:</strong> any user who can create temporary objects — that is, any user — runs <code>CREATE TEMP TABLE pwds …</code> in their own session and inserts a row whose stored password equals the attacker's chosen value. The temporary schema <code>pg_temp</code> is searched <em>first</em> by default, ahead of <code>admin</code>.</li>
+    <li><strong>The escalation:</strong> the attacker now calls <code>check_password('admin', 'chosen')</code>. Name resolution finds the attacker's <code>pg_temp.pwds</code> first, so the true/false verdict is computed from attacker-controlled rows — but the function body executes with the <em>owner's</em> privileges, so a surrounding application that trusts the verdict has just been authenticated as the victim.</li>
+    <li><strong>The fix:</strong> pin the path inside the definition and push <code>pg_temp</code> last (merely omitting it from <code>search_path</code> still leaves it searched first):</li>
+  </ol>
+  <pre><code>CREATE FUNCTION check_password(uname text, pass text)
+RETURNS boolean AS $$
+BEGIN
+    RETURN EXISTS (
+        SELECT 1 FROM admin.pwds
+        WHERE username = uname AND pwd = pass);
+END;
+$$ LANGUAGE plpgsql
+   SECURITY DEFINER
+   SET search_path = admin, pg_temp;</code></pre>
+  <p>Schema-qualifying <code>admin.pwds</code> is defence in depth on top of the pinned path. Two corollaries complete the picture: newly created functions grant <code>EXECUTE</code> to <code>PUBLIC</code> by default, so revoke it and grant selectively <em>in the same transaction</em> as the <code>CREATE FUNCTION</code>; and a procedure that carries a <code>SET</code> clause (or is <code>SECURITY DEFINER</code>) cannot execute <code>COMMIT</code>/<code>ROLLBACK</code> — securing a batch procedure's <code>search_path</code> this way silently costs it the intermediate commits of Section 31.3.2, which is why schema-qualification is usually the right fix there.</p>
+</div>
 <h3 id="31.5.2-return-types-and-result-signatures">31.5.2 Return Types and Result Signatures</h3>
 <p>The <code>RETURNS</code> keyword defines the data type of the result produced by the function. PostgreSQL supports a wide spectrum of signatures:</p>
 <ul>
@@ -1271,6 +1460,37 @@ END;
     </tbody>
   </table>
   <p><em>Sense-check:</em> Both implementations produce identical numerical outputs (\(\mathbf{85.0}\)). The SQL version is inlined directly by the planner, while the PL/pgSQL version allows adding conditional branching (e.g., verifying <code>discount_rate >= 0.0</code>).</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>PL/pgSQL Under the Hood — SPI Statement and Plan Caching:</strong> Section 31.5.1 noted only that PL/pgSQL "caches prepared execution plans via the SPI after the first execution." The actual lifecycle, per session, is:</p>
+  <ol>
+    <li><strong>First call:</strong> the interpreter parses the function source into an internal instruction tree. The SQL commands <em>inside</em> the function are not yet analyzed.</li>
+    <li><strong>First execution of each statement:</strong> that expression or command is parsed, analyzed, and turned into a prepared statement via <code>SPI_prepare</code>; every later visit reuses it. A branch that never executes in a session is never analyzed — deep errors in it surface only when execution finally reaches it.</li>
+    <li><strong>Plan choice (custom, then possibly generic):</strong> a prepared statement may be planned afresh per execution (a <em>custom</em> plan, using the current PL/pgSQL variable values), or the server may cache one parameter-independent <em>generic</em> plan. Under the default <code>plan_cache_mode = auto</code>, the first five executions use custom plans; their average estimated cost is then compared with a generic plan's estimated cost, and later executions adopt the generic plan only if its cost is not so much higher that replanning would win.</li>
+  </ol>
+  <table>
+    <thead>
+      <tr>
+        <th>Execution</th>
+        <th>Plan Used (auto mode)</th>
+        <th>Why</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>1–5</td>
+        <td>Custom plan per execution, built with that call's parameter values</td>
+        <td>The server first learns whether plan choice is actually sensitive to the parameter values</td>
+      </tr>
+      <tr>
+        <td>6 onward</td>
+        <td>Generic plan, if its estimated cost is comparable; otherwise custom plans continue</td>
+        <td>Skips replanning overhead when one plan serves all parameter values nearly as well</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Consequences:</strong> because statements are cached, a directly written SQL command must reference the same tables and columns on every execution — PL/pgSQL variables substitute only as <em>data values</em>, never as object names. To vary the objects themselves, build the command string and run it with <code>EXECUTE</code>, paying full parse analysis and replanning on every execution. The cache is also keyed more finely than the function alone: separate statement caches exist per (trigger function, table) pair and per combination of actual argument types for polymorphic functions, so differing column types across invocations do not collide.</p>
 </div>
 <h3 id="31.5.4-language-handler-clauses-sql-pl-pgsql-c-and-python">31.5.4 Language Handler Clauses: SQL, PL/pgSQL, C, and Python</h3>
 <p>The concluding component of the declaration is the <code>LANGUAGE</code> clause. This clause instructs the PostgreSQL call handler which language execution engine must compile and execute the body string. Common language specifications include <code>LANGUAGE sql</code>, <code>LANGUAGE plpgsql</code>, <code>LANGUAGE c</code>, and <code>LANGUAGE plpython3u</code>.</p>

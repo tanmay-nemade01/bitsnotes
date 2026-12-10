@@ -654,6 +654,26 @@
   <p><strong>Recap + bridge:</strong> Every ML program follows four stages (load/clean, feature engineering, training with tuning, evaluation), and Spark names them transformers, estimators, evaluators, and pipelines; features travel as dense or sparse vectors, and the canonical program is <code>fit</code> on training data then <code>transform</code> on test data. The next section zooms into the two workhorses of the pipeline — transformers and estimators — and the exact rule for telling them apart.</p>
 </div>
 
+<h3 id="16.2.7-assembling-a-pipeline-and-the-pipelinemodel-freeze">16.2.7 Assembling a Pipeline and the PipelineModel Freeze</h3>
+<div class="key-concept">
+  <p><strong>Mechanism — a Pipeline is itself an estimator.</strong> Section 16.2.2 names the Pipeline abstraction but never builds one. A <code>Pipeline</code> is an ordered list of stages, each a transformer or an estimator. Calling <code>pipeline.fit(trainingData)</code> runs the stages in order: a transformer stage calls <code>transform</code>, an estimator stage calls <code>fit</code> to produce a fitted transformer, whose <code>transform</code> is then applied before the next stage receives the DataFrame. The output is a <code>PipelineModel</code> — the same stage list with every estimator replaced by its fitted transformer. From that moment the learned statistics (a scaler's mean, an indexer's category mapping, a vocabulary) are frozen inside the model.</p>
+  <p><strong>Why the freeze matters:</strong> test data passes through <code>PipelineModel.transform(testData)</code>, in which every stage is now a pure transformer applying the training-time statistics. Training and test data therefore go through identical feature processing, which is exactly the guarantee that prevents the most common Spark ML leak: fitting a scaler or indexer on the full dataset before splitting, so test-set minima, categories, or document frequencies silently contaminate the features the model is evaluated on.</p>
+</div>
+<pre><code>from pyspark.ml import Pipeline
+from pyspark.ml.classification import LogisticRegression
+from pyspark.ml.feature import HashingTF, Tokenizer
+
+tokenizer = Tokenizer(inputCol="text", outputCol="words")       # transformer
+hashingTF = HashingTF(inputCol="words", outputCol="features")   # transformer
+lr = LogisticRegression(maxIter=10, regParam=0.001)             # estimator
+pipeline = Pipeline(stages=[tokenizer, hashingTF, lr])
+
+model = pipeline.fit(training)        # Pipeline -> PipelineModel (statistics frozen)
+prediction = model.transform(test)    # every stage now only transforms</code></pre>
+<div class="warning-box">
+  <p><strong>Pitfall — fit the pipeline, never the pieces on test data:</strong> fitting <code>StringIndexer</code>, <code>StandardScaler</code>, <code>IDF</code>, or <code>CountVectorizer</code> on the pre-split DataFrame and only then splitting leaks held-out information into every feature. The correct order is always <em>split first, fit the whole pipeline on the training part only</em> — the frozen <code>PipelineModel</code> then applies those training statistics unchanged to any future data, and can be saved and reloaded as a single artefact for production scoring.</p>
+</div>
+
 <h2 id="16.3-transformers-and-estimators-the-core-of-spark-ml">16.3 Transformers and Estimators: The Core of Spark ML</h2>
 <div class="important-note">
   <p><strong>Hook — how does Spark decide whether a step must look at your data first?</strong> Some transformations can run the moment you configure them: "split this sentence into words" needs no information about any other row. Others cannot: "scale these numbers to fit between 0 and 10" is impossible until you know the data's own minimum and maximum. That single distinction — fixed rule versus learned-from-data — is the entire difference between Spark's two core objects, the <em>transformer</em> and the <em>estimator</em>.</p>
@@ -901,6 +921,46 @@ val scaled = scalerModel.transform(scaleDF) // pass 2: apply the learned statist
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Beyond the eight — additional fixed-rule transformers.</strong> The eight above are the most-taught, not the complete Spark ML transformer family. Four further transformers complete the thresholding, row-normalization, and feature-expansion groups and need no data scan:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Transformer</th>
+        <th>How it works</th>
+        <th>Strength / use case</th>
+        <th>Trade-off / cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Binarizer</strong></td>
+        <td>Thresholds each value: \(x > \theta \Rightarrow 1.0\), otherwise \(0.0\); supports scalar and vector columns</td>
+        <td>Turns click counts or scores into presence flags for Bernoulli-style models</td>
+        <td>Destroys magnitude; threshold choice is a modelling decision, not learned</td>
+      </tr>
+      <tr>
+        <td><strong>Normalizer</strong></td>
+        <td>Scales each row vector to unit \(p\)-norm, \(\mathbf{x} / \lVert\mathbf{x}\rVert_p\) with \(p = 2\) by default (\(p = 1\) gives unit sum of absolute values)</td>
+        <td>Row-wise remedy when document length or scale varies but direction matters</td>
+        <td>Per-row, not per-column: does not centre features the way StandardScaler does</td>
+      </tr>
+      <tr>
+        <td><strong>PolynomialExpansion</strong></td>
+        <td>Expands features into a degree-\(d\) polynomial space of original dimensions and their products</td>
+        <td>Lets a linear model fit simple interactions and curvature</td>
+        <td>Feature count grows combinatorially; sparse inputs become dense</td>
+      </tr>
+      <tr>
+        <td><strong>DCT</strong></td>
+        <td>Applies the discrete cosine transform per vector, converting values into frequency-domain coefficients</td>
+        <td>Useful when locality/frequency structure matters more than raw values</td>
+        <td>Output coefficients lose direct feature interpretability</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — Normalizer:</strong> for \(\mathbf{x} = (3,\ 4)\) with \(p = 2\), \(\lVert\mathbf{x}\rVert_2 = \sqrt{3^2 + 4^2} = 5\), so the normalized vector is \((3/5,\ 4/5) = (0.6,\ 0.8)\). With \(p = 1\) the divisor is \(|3| + |4| = 7\), giving \((3/7,\ 4/7)\). <strong>Sense-check:</strong> unlike StandardScaler (16.5.2), which learns column statistics with <code>fit</code>, the Normalizer's divisor comes from the row itself — hence it is a transformer.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -947,6 +1007,10 @@ val scaled = scalerModel.transform(scaleDF) // pass 2: apply the learned statist
 <div class="example-box">
   <p><strong>Worked example — good and bad become doubles.</strong> A column holds the strings <code>"good"</code> and <code>"bad"</code>. The StringIndexer's <code>fit</code> pass scans the column and discovers exactly two categories; it assigns, say, 1.0 to <code>"good"</code> and 0.0 to <code>"bad"</code>, and records that mapping as column metadata. The <code>transform</code> pass then rewrites the values: every <code>"good"</code> becomes 1.0 and every <code>"bad"</code> becomes 0.0. Note the types: the outputs are the doubles 1.0 and 0.0, never the integers 1 and 0 — Spark accepts doubles only. <strong>Sense-check:</strong> the number assigned to each category is arbitrary but fixed, and the metadata carries the mapping so a later IndexToString can reverse it.</p>
 </div>
+<div class="warning-box">
+  <p><strong>Edge case — unseen categories at inference time.</strong> The fitted <code>StringIndexerModel</code> knows only the categories seen during <code>fit</code>. When scoring production data contains a new category (a new city, a new product code), behaviour depends on the <code>handleInvalid</code> parameter, which defaults to <code>error</code> — an exception is thrown and the scoring job fails. The alternatives are <code>skip</code>, which silently drops every row carrying an unseen label, and <code>keep</code>, which maps all unseen labels to one extra index (for training categories a, b, c indexed 0.0, 2.0, 1.0, unseen values map to 3.0). <code>OneHotEncoder</code> offers the same choice between <code>keep</code> (assign the invalid input an extra categorical index) and <code>error</code>.</p>
+  <p><strong>Diagnostic rule:</strong> never leave the default unexamined in a scoring pipeline. <code>error</code> is correct only when a crash is preferable to a wrong answer; <code>skip</code> corrupts aggregates by vanishing rows without a trace; <code>keep</code> preserves row counts but collapses every novelty into a single bucket the model may treat as one familiar category. Because the pipeline freeze of 16.2.7 means the fitted stages cannot learn new categories without a refit, unseen-label handling must be decided before deployment, not discovered from a failed job.</p>
+</div>
 <h3 id="16.5.5-onehotencoder-categorical-data-as-sparse-vectors">16.5.5 OneHotEncoder: Categorical Data as Sparse Vectors</h3>
 <p>Plain integer labels for categories carry a problem: the numbers imply an ordering that does not exist. If green is 1, blue is 2, and red is 3, what does the difference between 2 and 1 mean? Nothing. For pure categories, the standard technique is <strong>one-hot encoding</strong>, where each category becomes a binary vector with a single position turned on. In the example, green is encoded as (0, 1, 0), red as (1, 0, 0), and blue as (0, 0, 0).</p>
 <p>The <strong>OneHotEncoder</strong> is an estimator because it must scan the column to find all unique categories before it can build the encoding. You set the input column and output column — the code example encodes the already-indexed <code>colorIndex</code> column into a <code>colorIndicator</code> column. The encoder output does not appear as separate columns; it appears as a <strong>sparse vector</strong> for space efficiency. For a three-category variable, the sparse representation records the size (3, i.e., positions 0, 1, 2) and the single position that holds a 1.0. For example, a category whose 1.0 sits at position 1 is stored as a sparse vector with value 1.0 at index 1 and zeros elsewhere:</p>
@@ -970,6 +1034,13 @@ val scaled = scalerModel.transform(scaleDF) // pass 2: apply the learned statist
 <p>You use a <strong>PCA</strong> transformer, set the number of important components you want with <code>setK</code>, and it returns the top features. In the example, the dataset has three features and <code>setK(2)</code> produces the top two features most useful for that dataset. PCA is also one of the algorithms you can use with MLlib purely for preprocessing, before handing the compressed data to a traditional framework.</p>
 <div class="example-box">
   <p><strong>Worked example — the net-worth rule with setK(2).</strong> Suppose a dataset has three features, and you want the two that matter most. You set <code>setK(2)</code> on the PCA estimator. The <code>fit</code> pass examines all three features and ranks them by how much variance (information) each contributes — the big assets of the dataset. The <code>transform</code> pass then projects the data onto the top two, producing a compressed representation that drops the third, near-irrelevant feature — the wallet change. <strong>Sense-check:</strong> with \(d\) original features and <code>setK(k)</code>, the output has \(k\) components; here 3 features shrink to 2, and the two kept are the ones that would change the answer least if the third were deleted.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Formal mechanism — what "most important" means mathematically.</strong> Let the training vectors form a matrix \(\mathbf{X} \in \mathbb{R}^{n \times d}\) (\(n\) rows, \(d\) features). PCA first centres each column: \(\tilde{\mathbf{X}} = \mathbf{X} - \mathbf{1}\boldsymbol{\mu}^{\top}\), where \(\boldsymbol{\mu}\) is the per-feature mean vector learned during <code>fit</code>. It then forms the covariance matrix</p>
+  <p>\[ \mathbf{C} = \frac{1}{n-1}\tilde{\mathbf{X}}^{\top}\tilde{\mathbf{X}} \]</p>
+  <p>and eigendecomposes it, \(\mathbf{C} = \mathbf{V}\boldsymbol{\Lambda}\mathbf{V}^{\top}\), with orthonormal eigenvectors \(\mathbf{v}_1, \dots, \mathbf{v}_d\) sorted by descending eigenvalue \(\lambda_1 \ge \lambda_2 \ge \cdots\). Each eigenvector is a direction in feature space; its eigenvalue is the variance of the data along that direction. The <code>setK(k)</code> choice keeps the top \(k\) eigenvectors \(\mathbf{W}_k = [\mathbf{v}_1 \cdots \mathbf{v}_k]\), and <code>transform</code> projects every row onto them:</p>
+  <p>\[ \mathbf{Z} = \tilde{\mathbf{X}}\,\mathbf{W}_k \in \mathbb{R}^{n \times k} \]</p>
+  <p>The output components are linearly uncorrelated, and the fraction of total variance retained is \(\sum_{i=1}^{k}\lambda_i \,/\, \sum_{i=1}^{d}\lambda_i\) — the principled replacement for the wallet analogy: choose \(k\) so this ratio reaches a target such as 0.95, rather than by guessing. Two consequences follow: the components are <em>new linear combinations</em> of the original features (original column names do not survive, as warned above), and PCA must be fit after any scaling decision, because unscaled large-magnitude features dominate \(\mathbf{C}\) regardless of their information content.</p>
 </div>
 <table>
   <thead>
@@ -1048,6 +1119,68 @@ val scaled = scalerModel.transform(scaleDF) // pass 2: apply the learned statist
 </div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> (1) Because <code>HashingTF</code> indexes terms with a hash function, two different terms can collide into the same bucket; increase <code>numFeatures</code> (a power of two maps features evenly across indices) to reduce collisions. (2) Spark's <code>.ml</code> does not segment raw text into words, so the <code>Tokenizer</code> of 16.4.6 must run before TF-IDF — never apply it to a raw string column. (3) Fit <code>IDF</code> on training data only; fitting it on the full corpus leaks test-set document frequencies into the features.</p>
+</div>
+
+<h3 id="16.5.9-additional-estimators-selectors-and-extractors">16.5.9 Additional Estimators, Selectors, and Extractors</h3>
+<div class="important-note">
+  <p><strong>Beyond the seven — completing the estimator landscape.</strong> The toolkit in 16.5 covers discretization, two scalers, indexing, one-hot encoding, counting, and PCA. Standard Spark ML pipelines also rely on estimators for missing values, categoricity detection, outlier-robust scaling, and feature selection, plus two extractors that replace manual counting:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>Object</th>
+        <th>What <code>fit</code> learns</th>
+        <th>When to reach for it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Missing values</td>
+        <td><strong>Imputer</strong></td>
+        <td>Per-column surrogate: mean (default), median, or mode</td>
+        <td>Numeric columns with NaN/null before VectorAssembler; custom sentinel via <code>setMissingValue</code></td>
+      </tr>
+      <tr>
+        <td>Categoricity</td>
+        <td><strong>VectorIndexer</strong></td>
+        <td>Which vector positions are categorical (at most <code>maxCategories</code> distinct values) and their 0-based indices</td>
+        <td>Before tree ensembles, so categorical features are treated as categories, not ordered numbers</td>
+      </tr>
+      <tr>
+        <td>Robust scaling</td>
+        <td><strong>RobustScaler</strong></td>
+        <td>Median and quantile range (default IQR, 1st–3rd quartile)</td>
+        <td>Outlier-heavy features where mean/standard deviation are themselves distorted</td>
+      </tr>
+      <tr>
+        <td>Sparsity-preserving scaling</td>
+        <td><strong>MaxAbsScaler</strong></td>
+        <td>Per-feature maximum absolute value</td>
+        <td>Rescales to \([-1, 1]\) by dividing through that maximum without shifting/centring, so zeros stay zero and sparse vectors stay sparse</td>
+      </tr>
+      <tr>
+        <td>Feature selection</td>
+        <td><strong>ChiSqSelector</strong>, <strong>UnivariateFeatureSelector</strong>, <strong>VarianceThresholdSelector</strong></td>
+        <td>Association/variance scores per feature against the label</td>
+        <td>Keep the top-\(k\) or above-threshold features before training on very wide vectors</td>
+      </tr>
+      <tr>
+        <td>Embedding extraction</td>
+        <td><strong>Word2Vec</strong></td>
+        <td>A fixed-size vector per word (<code>vectorSize</code>, <code>minCount</code>)</td>
+        <td>Document vectors as the average of word vectors, when raw counts waste semantic similarity</td>
+      </tr>
+      <tr>
+        <td>Hashing extraction</td>
+        <td><strong>FeatureHasher</strong></td>
+        <td>Nothing — a transformer using MurmurHash 3 over column names / <code>column=value</code> strings</td>
+        <td>Many mixed numeric/categorical columns mapped to one fixed-width sparse vector with no vocabulary scan</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — Imputer surrogates.</strong> Consider columns \(a = (1.0,\ 2.0,\ \mathrm{NaN},\ 4.0,\ 5.0)\) and \(b = (\mathrm{NaN},\ \mathrm{NaN},\ 3.0,\ 4.0,\ 5.0)\). The Imputer's <code>fit</code> computes each column's mean over observed values: column \(a\) averages \((1 + 2 + 4 + 5)/4 = 3.0\) and column \(b\) averages \((3 + 4 + 5)/3 = 4.0\). <code>Transform</code> then replaces every NaN (and every null, which is treated as missing) with its column surrogate, so the third row's \(a\) becomes 3.0 and the first two rows' \(b\) become 4.0. <strong>Sense-check:</strong> the surrogates are training statistics — like every estimator above they must be fit on training data only (16.2.7), and they apply to numeric columns: categorical features are unsupported and can receive meaningless values.</p>
 </div>
 
 <h2 id="16.6-model-training-hyperparameter-tuning-and-evaluation">16.6 Model Training, Hyperparameter Tuning, and Evaluation</h2>
@@ -1132,6 +1265,53 @@ val scaled = scalerModel.transform(scaleDF) // pass 2: apply the learned statist
   <p><strong>Recap:</strong> Modeling is the same estimator flow you already know — create the object, <code>fit</code> on training data to get a model, <code>transform</code> or <code>evaluate</code> on test data, and score with an evaluator. <code>ParamGridBuilder</code> automates hyperparameter trials as a cartesian product, and classification swaps in <code>RandomForestClassifier</code>/<code>NaiveBayes</code> with <code>BinaryClassificationEvaluator</code>'s <code>areaUnderROC</code>. With transformers, estimators, and models all following one shape, the whole of Spark ML is now a single mental model.</p>
 </div>
 <p>Real-world: This fixed pipeline shape — vector-assemble features, split, fit, evaluate — is what makes Spark ML projects maintainable in industry. New team members can read any model code and immediately find the training, prediction, and evaluation pieces.</p>
+
+<h3 id="16.6.5-crossvalidator-vs-trainvalidationsplit">16.6.5 CrossValidator vs. TrainValidationSplit: Running the Search</h3>
+<div class="key-concept">
+  <p><strong>Mechanism — ParamGridBuilder only declares the search.</strong> Section 16.6.3 builds a grid of six combinations, but a grid alone trains nothing. Three ingredients are required to execute model selection: an <em>estimator</em> (a single algorithm or a whole <code>Pipeline</code> from 16.2.7), the grid of <code>ParamMap</code>s, and an <em>evaluator</em> whose metric ranks the fitted models. Spark provides two executors that combine them, differing in how the data is split for scoring:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Executor</th>
+        <th>Splits evaluated per ParamMap</th>
+        <th>Selection rule</th>
+        <th>Cost with \(G\) grid points, \(k\) folds</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>CrossValidator</strong></td>
+        <td>\(k\) folds: each fold trains on \((k-1)/k\) and scores on the held-out fold</td>
+        <td>Highest <em>average</em> metric across folds; then refits the estimator with the best ParamMap on the entire dataset</td>
+        <td>\(G \times k\) search fits + 1 final refit</td>
+      </tr>
+      <tr>
+        <td><strong>TrainValidationSplit</strong></td>
+        <td>One split (<code>trainRatio</code>, e.g. 0.8)</td>
+        <td>Best metric on the single validation split; then refits on the entire dataset</td>
+        <td>\(G\) search fits + 1 final refit</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — counting the fits.</strong> Reuse the lecture's grid: 3 values of <code>elasticNetParam</code> times 2 values of <code>regParam</code> gives \(G = 6\) ParamMaps. With <code>CrossValidator</code> at the common \(k = 3\) folds, Spark trains \(6 \times 3 = 18\) models for the search, averages each ParamMap's three evaluator scores, selects the best, and trains one final model on all the data — 19 fits in total. <code>TrainValidationSplit</code> with <code>trainRatio = 0.8</code> trains only \(6 + 1 = 7\) models, but each ParamMap is judged on a single 20% validation split, so the choice is noisier and less reliable when the dataset is small — the explicit trade-off Spark documents. <strong>Sense-check:</strong> cross-validation multiplies cost by exactly \(k\); that multiplier is the price of a statistically sound comparison instead of a lucky split.</p>
+</div>
+<pre><code>from pyspark.ml.evaluation import BinaryClassificationEvaluator
+from pyspark.ml.tuning import CrossValidator, ParamGridBuilder
+
+paramGrid = ParamGridBuilder() \
+    .addGrid(lr.regParam, [0.1, 0.01]) \
+    .build()                                   # 2 ParamMaps
+cv = CrossValidator(estimator=pipeline,         # whole pipeline, tuned jointly
+                    estimatorParamMaps=paramGrid,
+                    evaluator=BinaryClassificationEvaluator(),
+                    numFolds=3)
+cvModel = cv.fit(training)                     # search fits + refit on all data
+prediction = cvModel.transform(test)           # score the winning pipeline</code></pre>
+<div class="warning-box">
+  <p><strong>Pitfall — tuning a bare estimator instead of the pipeline:</strong> wrapping only the classifier in a <code>CrossValidator</code> tunes its parameters while feature stages are fit once outside the search — reintroducing the leakage 16.2.7 warns against. Wrap the entire <code>Pipeline</code> as the estimator so every candidate ParamMap refits its scalers, indexers, and vocabularies on each training fold. Parameter evaluation can also run in parallel (<code>setParallelism</code>), but the value must respect cluster capacity; more parallelism than the cluster supports does not speed the search up.</p>
+</div>
 
 
 <h2 id="key-industry-applications">Key Industry Applications</h2>

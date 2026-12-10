@@ -436,6 +436,13 @@
 </div>
 <p>A <em>region proposal network</em> works differently. It detects different regions inside the image first. For each region it predicts whether a person is inside that region or not, and the surviving regions become bounding boxes. The R-CNN family and all of its variants follow this pattern: propose a few thousand candidate regions \(R_1, \ldots, R_M\), run a classifier \(f(R)\) on each one to score person against background, and keep the winners.</p>
 <p>Both approaches share one trait: they look at the image twice. First they look at the image and predict regions. Then they pass the image through a network again to check whether each predicted region is correct. DPM behaves the same way in spirit, with information never flowing in one single go. That double look, propose and then verify, is the cost the next method removes.</p>
+
+<div class="key-concept">
+  <p><strong>What a real DPM adds — root, parts, and learned geometry:</strong> The average-template picture above is only the starting point. A discriminatively trained deformable parts model keeps a coarse <em>root template</em> over the whole object and adds several higher-resolution <em>part templates</em> — for a person, roughly head, torso, and legs — each evaluated on HOG features at finer pyramid levels than the root. The model also learns a <em>spatial model</em>: where each part is expected to sit relative to the parent box.</p>
+  <p>Both the root position and every part position are <em>latent variables</em>: they are inferred during training and during recognition rather than supplied as labels. Schematically, the detection score combines appearance with geometry:</p>
+  <p>\[ \text{score} \approx \text{root match} + \sum_k \text{part match}_k - \sum_k \text{displacement cost}_k \]</p>
+  <p>A part that sits far from its learned anchor position pays a displacement cost, while a part that merely looks right at the expected place adds evidence. That is the deformable bargain: a bent arm still supports a person detection because the arm part can move — at a price — instead of breaking one rigid template. It is also why training needs only bounding-box labels: part locations are discovered as latent variables, so no part annotations are required.</p>
+</div>
 <p>One number from earlier scoring needed a fix. A grading mix-up had reported the average score as 63.4, and the corrected value is 69. For 20 different classes that <em>mean average precision</em>, the average of per-class precision scores, is good enough for our purposes, and further training and tuning can push it higher.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> Template matching assumes new objects look like the average template, so it holds for upright, front-facing people at a fixed scale and breaks on odd poses, heavy occlusion, or large scale shifts. <strong>Assumption:</strong> Region methods assume the proposal stage covers every true object, so any person the proposer never proposes can never be detected no matter how strong the classifier is.</p>
@@ -517,6 +524,13 @@
   <p>\[ \text{score} = P(\text{object}) \times P(\text{class} \mid \text{object}) \]</p>
   <p>Here \(P(\text{class} \mid \text{object})\) is the conditional probability of the class given that an object is present, the chance the object belongs to a given class assuming something is there, also between 0 and 1. The product rule of probability justifies the multiply: the joint chance of two things happening together equals the chance of the first times the chance of the second assuming the first happened.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Refinement — the confidence head is trained to predict fit, not just presence:</strong> The box confidence \(C\) has a precise training target: how well the predicted box overlaps the truth. Formally, with \(\mathrm{IoU}_{\text{pred}}^{\text{truth}}\) the intersection over union of this prediction against its ground-truth box:</p>
+  <p>\[ C = \Pr(\text{Object}) \times \mathrm{IoU}_{\text{pred}}^{\text{truth}} \]</p>
+  <p>If no object exists in the cell, the target is \(0\). Otherwise the target equals the IoU of that predicted box with the truth, so a well-placed box is trained toward a high \(C\) and a sloppy box toward a low one. At test time the true IoU is unknown — the network's \(C\) is its <em>estimate</em> of that overlap — and the reported class score becomes:</p>
+  <p>\[ \text{score}_c = \Pr(\text{class}_c \mid \text{Object}) \times C \]</p>
+  <p>so two boxes naming the same class can rank differently purely because one expects a tighter fit. The coordinate ranges are equally precise: \(x\) and \(y\) are the box centre <em>relative to the responsible cell's bounds</em>, each in \([0, 1]\) — so \(x = 0.3\) means 30 percent of the way across that cell — while \(w\) and \(h\) are relative to the <em>whole image</em>, also in \([0, 1]\). On a 448-pixel image a width of \(w = 0.38\) therefore means a box about \(0.38 \times 448 \approx 170\) pixels wide, wherever its centre cell sits.</p>
+</div>
 <p>For one cell the chance of a dog given an object might be 0.8. Multiplying gives the overall score:</p>
 <p>\[ 0.7 \times 0.8 = 0.56 \]</p>
 <p>So the cell reports 56 percent confidence that a dog sits there, and it attaches its bounding boxes to that claim. The same cell also scores other classes such as bicycle, car, and dining table, each with its own conditional probability.</p>
@@ -578,6 +592,41 @@
 <div class="warning-box">
   <p><strong>Pitfall — one global NMS threshold for close objects:</strong> A single IoU threshold \(A\) cannot tell a duplicate box from a genuinely adjacent object. With \(A = 0.4\), two neighboring objects of the same class are treated as one and the lower-confidence box is deleted even though both detections were correct; raise \(A\) and that case is fixed, but duplicate boxes of the same object may then fail to merge.</p>
   <p><strong>Soft-NMS variant:</strong> Rather than deleting overlapping boxes, soft NMS decays each neighbor's confidence by a Gaussian factor \(e^{-\mathrm{IoU}^2/\sigma}\) with \(\sigma \approx 0.5\), then prunes by a separate score threshold. Strongly overlapping boxes lose most of their score while non-overlapping ones keep it, so nearby same-class objects survive, at the cost of one extra tuning knob.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked NMS trace — the greedy loop run by hand:</strong> Suppose the score cutoff of 0.25 has already removed weak boxes, leaving three <em>dog</em> boxes and one <em>bicycle</em> box. NMS runs separately per class with threshold \(A = 0.5\):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Step</th>
+        <th>Action</th>
+        <th>Why</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>1. Sort dogs by score</td>
+        <td>\(A=0.92\), \(B=0.88\), \(C=0.85\); keep \(A\)</td>
+        <td>The highest-scoring box is always kept first</td>
+      </tr>
+      <tr>
+        <td>2. Test \(B\) against kept boxes</td>
+        <td>\(\mathrm{IoU}(A, B) = 0.71 > A = 0.5\): suppress \(B\)</td>
+        <td>\(B\) overlaps a better box too much, so it is the same dog twice</td>
+      </tr>
+      <tr>
+        <td>3. Test \(C\) against kept boxes</td>
+        <td>\(\mathrm{IoU}(A, C) = 0.12 \leq 0.5\): keep \(C\)</td>
+        <td>\(C\) is a neighbouring dog, not a duplicate of \(A\)</td>
+      </tr>
+      <tr>
+        <td>4. Run bicycle separately</td>
+        <td>\(E\) (bicycle, 0.80) kept, even if \(\mathrm{IoU}(A, E) = 0.83\)</td>
+        <td>NMS never compares boxes of different classes</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Final answer: keep \(A\), \(C\), and \(E\); suppress only \(B\).</strong> Sense-check the threshold: raising \(A\) to 0.75 would wrongly keep duplicate \(B\), while lowering it to 0.10 would wrongly delete genuine neighbour \(C\) — one threshold must serve both jobs at once.</p>
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Fixed thresholding assumes one global cutoff separates true boxes from junk, so it holds when scores split cleanly and breaks on cluttered scenes where true and false boxes score alike. <strong>Assumption:</strong> Each cell predicts one class mix shared by both its boxes, so the strongest class takes the cell and weaker classes in the same cell vanish even when their boxes fit well.</p>
@@ -756,7 +805,79 @@
   <p>\[ \mathrm{FL}(p_t) = -(1-p_t)^{\gamma}\log p_t \]</p>
   <p>with focusing parameter \(\gamma \ge 0\), found best at \(\gamma = 2\). Since \((1-p_t)^{\gamma} \to 0\) as \(p_t \to 1\), well-classified easy negatives contribute almost no loss, while misclassified examples with small \(p_t\) keep essentially the full cross-entropy. At \(\gamma = 0\) the focal loss reduces to ordinary cross-entropy. Applied over all anchors without hard-negative mining, this let a simple one-stage detector match two-stage accuracy.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — box regression losses that follow the v1 sum-squared error:</strong> The 14.6 loss regresses coordinates directly, which does not measure what detection is scored on. The IoU family optimises overlap itself, but each step exists because the previous one fails somewhere. Writing \(A\) and \(B\) for predicted and target boxes and \(C\) for the smallest box enclosing both:</p>
+  <p>\[ \mathrm{GIoU} = \mathrm{IoU} - \frac{|C \setminus (A \cup B)|}{|C|}, \qquad \mathcal{L}_{\mathrm{GIoU}} = 1 - \mathrm{GIoU} \]</p>
+  <p>\[ \mathcal{L}_{\mathrm{DIoU}} = 1 - \mathrm{IoU} + \frac{\rho^2(\mathbf{b}, \mathbf{b}^{gt})}{c^2} \]</p>
+  <p>\[ \mathcal{L}_{\mathrm{CIoU}} = \mathcal{L}_{\mathrm{DIoU}} + \alpha v, \qquad v = \frac{4}{\pi^2}\left(\arctan\frac{w^{gt}}{h^{gt}} - \arctan\frac{w}{h}\right)^2 \]</p>
+  <p>Here \(\rho(\mathbf{b}, \mathbf{b}^{gt})\) is the Euclidean distance between box centres, \(c\) is the diagonal length of the enclosing box \(C\), and \(\alpha = v / ((1 - \mathrm{IoU}) + v)\) weights the aspect-ratio term \(v\), which compares the angles \(\arctan(w/h)\) of target and prediction. Plain \(\mathcal{L}_{\mathrm{IoU}} = 1 - \mathrm{IoU}\) gives almost no usable gradient when the boxes do not overlap at all, since IoU sits at zero however far apart they are; the added terms restore a directional pull toward the target.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Loss</th>
+      <th>Extra Geometry Penalised</th>
+      <th>What It Fixes</th>
+      <th>Remaining Weakness</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>GIoU</strong></td>
+      <td>Enclosing-box area outside the union, \(|C \setminus (A \cup B)| / |C|\)</td>
+      <td>Disjoint boxes now get gradient: shrinking \(C\) pulls them together</td>
+      <td>Can converge slowly and waste effort enlarging the smaller box toward the enclosing shape</td>
+    </tr>
+    <tr>
+      <td><strong>DIoU</strong></td>
+      <td>Normalised centre distance, \(\rho^2 / c^2\)</td>
+      <td>Centres align directly and fast, which also speeds convergence</td>
+      <td>Ignores whether width and height proportions match</td>
+    </tr>
+    <tr>
+      <td><strong>CIoU</strong></td>
+      <td>Centre distance plus aspect-ratio consistency, \(\alpha v\)</td>
+      <td>All three geometric factors — overlap, centre, shape — are penalised together</td>
+      <td>Aspect term only compares the ratio \(w/h\), not absolute width and height</td>
+    </tr>
+  </tbody>
+</table>
 <p>Model sizes span a ladder. The YOLO 8 nano model is only about 6 MB, small enough for any edge device. Above it sit small, medium, large, and extra large models. Large and extra large are the most accurate but pay a speed cost, while the 8N nano is less accurate and much faster, with some variants reaching around 225 FPS. Training extras include bounding box loss curves and learning rate schedules, each variant tuned differently. There are YOLO builds for segmentation, classification, plain detection, and OBB, where OBB means oriented bounding boxes, tilted rectangles aimed at driver-assistance units.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how the box itself is parameterised, from anchors to anchor-free:</strong> Section 14.5 noted that anchor boxes fix the one-class-per-cell limit; here is the mechanism. In YOLOv2 each location predicts, <em>for every prior box</em>, its own class and objectness — so different priors in one cell can carry different classes. The prior widths and heights \(p_w, p_h\) are not hand-picked: they come from k-means clustering of training-box dimensions with distance \(d(\text{box}, \text{centroid}) = 1 - \mathrm{IoU}(\text{box}, \text{centroid})\), favouring priors that overlap real boxes well. Decoding is bounded: if the cell is offset from the image corner by \((c_x, c_y)\), the network's raw outputs \(t_x, t_y, t_w, t_h\) (with \(\sigma\) the logistic sigmoid) give</p>
+  <p>\[ b_x = \sigma(t_x) + c_x, \qquad b_y = \sigma(t_y) + c_y, \qquad b_w = p_w e^{t_w}, \qquad b_h = p_h e^{t_h} \]</p>
+  <p>The centre is squeezed into the predicting cell by the sigmoid, while size is a multiplicative correction of the prior — small network outputs near zero reproduce the prior almost unchanged, which makes early training far more stable than predicting absolute coordinates.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Family</th>
+      <th>Prediction Unit</th>
+      <th>Assignment / Matching</th>
+      <th>Post-Processing</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Anchor-based one-stage</strong> (SSD, YOLOv2–v7, RetinaNet)</td>
+      <td>Offsets from pre-defined prior boxes at each location</td>
+      <td>Priors matched to ground truth by IoU thresholds (e.g. positive above 0.5, background below 0.4 in RetinaNet-style training)</td>
+      <td>NMS still required</td>
+    </tr>
+    <tr>
+      <td><strong>Anchor-free one-stage</strong> (FCOS; YOLOv8 onward)</td>
+      <td>Per-point prediction: any feature point inside the object directly regresses its box edges, with no prior boxes at all</td>
+      <td>Points inside a ground-truth box become its predictors; YOLOv8 uses an anchor-free split head with separate classification and regression branches</td>
+      <td>NMS still required; anchor hyperparameters (scales, aspect ratios) eliminated</td>
+    </tr>
+    <tr>
+      <td><strong>Set prediction</strong> (DETR)</td>
+      <td>A fixed set of learned object queries outputs the full detection set in parallel</td>
+      <td>Bipartite (Hungarian) matching pairs each prediction one-to-one with a ground truth or a no-object slot at lowest cost</td>
+      <td>No anchors and no NMS — uniqueness is enforced by the matching loss</td>
+    </tr>
+  </tbody>
+</table>
 <div class="warning-box">
   <p><strong>Scope:</strong> Nano and small models hold where speed and size matter, as on edge devices, and break where fine detail decides, as in dense small-object scenes that want large or extra large builds. <strong>Assumption:</strong> The ladder assumes a GPU is available for the big rungs, so large-model accuracy numbers do not transfer to CPU-only boards.</p>
 </div>
@@ -843,6 +964,45 @@
   </tbody>
 </table>
 <p>When to pick which: pick a VLM when the task needs language queries or fast fine-tuned delivery at scale, and pick YOLO when the job is small, local, safety-critical, or must stay owned.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the third category the VLM-versus-YOLO binary misses:</strong> A closed-set YOLO can only report classes fixed at training time, while a generative VLM answers in free text. <em>Open-vocabulary grounding detectors</em> sit between them: they propose candidate regions and score each region against a <em>text embedding</em> of whatever category name or referring expression the user supplies at inference time, returning boxes with text labels and no retraining per new class. Grounding DINO, for example, marries a transformer detector with grounded pre-training and language-guided query selection, and detects arbitrary objects specified by category names or referring expressions — including zero-shot transfer to a benchmark it never trained on. OWL-ViT reaches the same capability by transferring an image-text pretrained vision transformer to detection, giving zero-shot text-conditioned boxes.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Dimension</th>
+      <th>Closed-Set YOLO</th>
+      <th>Open-Vocabulary Grounding Detector</th>
+      <th>Generative VLM</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>How a new class arrives</td>
+      <td>Only by annotating and fine-tuning</td>
+      <td>By typing its name or description at inference</td>
+      <td>By asking in a prompt</td>
+    </tr>
+    <tr>
+      <td>Output</td>
+      <td>Boxes plus fixed class labels</td>
+      <td>Boxes plus the supplied text label</td>
+      <td>Free-form text, boxes only if the interface is built to emit them</td>
+    </tr>
+    <tr>
+      <td>Vocabulary change cost</td>
+      <td>Hours of annotation per class</td>
+      <td>Zero retraining; vocabulary is an input</td>
+      <td>Zero retraining; vocabulary is a prompt</td>
+    </tr>
+    <tr>
+      <td>Typical best fit</td>
+      <td>Fixed, safety-critical, owned deployments (14.8)</td>
+      <td>Changing or long-tailed vocabularies where boxes, not prose, are the deliverable</td>
+      <td>Questions, reports, and reasoning over an image</td>
+    </tr>
+  </tbody>
+</table>
 <div class="warning-box">
   <p><strong>Scope:</strong> VLMs hold where queries arrive in words and mistakes cost little, while YOLO holds where latency, hardware, and safety rule. <strong>Assumption:</strong> The comparison assumes the team can either rent a giant model or own a tiny one, so it breaks for teams that need both reasoning and full ownership at once, which is why hybrids exist.</p>
 </div>
@@ -1043,6 +1203,42 @@
 <p>Two 3 by 3 ReLU convolutions with same padding and a chosen initializer, then dropout, then 2 by 2 max pooling, with the pre-pooling output saved for the skip. We verify the block immediately on a 96 by 128 by 3 random input before moving on, checking that space halves, channels match the filter count, and the skip shape equals the pre-pool shape.</p>
 <h3 id="14.11.3-decoder-and-full-assembly">14.11.3 Decoder and Full Assembly</h3>
 <p>Each decoder block runs transpose convolution, concatenates the matching skip, and convolves again. Encoder filters climb 32 to 64 to 128 to 256, the decoder mirrors back down, and the last convolution emits the mask. Convolution 9 in the demo is that final layer, collapsing channels to the class count per pixel.</p>
+<h3 id="14.11.4-upsampling-choices-and-imbalance-aware-losses" class="subsection-title">14.11.4 Upsampling Choices and Imbalance-Aware Segmentation Losses</h3>
+<div class="important-note">
+  <p><strong>Padding is a design choice, not part of the U:</strong> The demo builds blocks with same padding so encoder and decoder shapes match exactly. The original U-Net instead uses only valid (unpadded) convolutions, so border pixels are lost at every layer and each copied skip feature must be <em>cropped</em> to the decoder size before concatenation. Padding can be used as well — the choice trades exact shape bookkeeping against losing border context, and the tiling strategy for large images depends on it.</p>
+  <p><strong>Upsampling alternatives:</strong> The demo upsamples with learned transpose convolutions. An equally standard recipe is deterministic nearest-neighbour or bilinear resizing followed by an ordinary convolution at the new resolution, which learns refinement only at the target size. The diagnostic difference: transposed convolutions can generate checkerboard artifacts — periodic intensity patterns from uneven overlap of the upsampling kernel — whereas resize-then-convolve has no uneven-overlap mechanism and produces smoother expansions, at the cost of an extra convolution to learn the detail.</p>
+</div>
+<div class="key-concept">
+  <p><strong>When foreground is rare, plain sparse crossentropy is the wrong default:</strong> If 98 percent of pixels are background, a network can score well by favouring background everywhere. Two standard corrections target three different failure modes:</p>
+  <p>\[ \mathcal{L}_{\mathrm{Dice}} = 1 - \frac{2\sum_i p_i y_i + \epsilon}{\sum_i p_i + \sum_i y_i + \epsilon} \]</p>
+  <p>Here \(p_i\) is the predicted foreground probability and \(y_i \in \{0, 1\}\) the true label of pixel \(i\), with a small \(\epsilon\) keeping the denominator stable on empty masks. Because \(p_i\) is continuous, this soft Dice loss is differentiable and directly optimises region overlap, which is exactly the quantity a rare foreground needs — it was introduced for volumetric medical segmentation under strong foreground-background imbalance.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Objective</th>
+      <th>Mechanism</th>
+      <th>Watch Out For</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Weighted crossentropy</strong></td>
+      <td>Multiplies each pixel's loss by a weight \(w(\mathbf{x})\): a class-frequency term balances rare classes, and a border term (decaying with distance to the nearest two cells, with strength \(w_0 = 10\) in the original) forces the network to learn the thin separation borders between touching cells</td>
+      <td>Weights must be precomputed per mask and encode the right priorities; bad weights teach the wrong emphasis efficiently</td>
+    </tr>
+    <tr>
+      <td><strong>Soft Dice loss</strong></td>
+      <td>Optimises the overlap formula above directly on probabilities; for multiple classes it is computed per class and averaged</td>
+      <td>Needs the \(\epsilon\) stabiliser and can be unstable on batches where a class is entirely absent</td>
+    </tr>
+    <tr>
+      <td><strong>Crossentropy + Dice</strong></td>
+      <td>Sums a per-pixel log loss (stable gradients everywhere) with the overlap loss (region-level accuracy)</td>
+      <td>Two objectives can pull in opposite directions early in training; the mix ratio is another knob</td>
+    </tr>
+  </tbody>
+</table>
 
 <h2 id="14.12-edge-deployment-and-project-guidance">14.12 Edge Deployment and Project Guidance</h2>
 <p>Hardware questions closed the day, and the Raspberry Pi nano model edge device guidance is the practical send-off.</p>

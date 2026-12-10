@@ -860,6 +860,29 @@ flowchart TB
   </ul>
   <p><strong>Sense-check:</strong> the same trade-off appears in production assemblers, where an explicit <code>LTORG</code>-style directive exists precisely to keep a constant pool within the reach of the instructions that reference it; duplicate constants are folded into a single pool entry to avoid wasting space.</p>
 </div>
+<h3 id="13.4.8-addressing-mode-selection-and-the-base-directive">13.4.8 Addressing-Mode Selection and the BASE Directive</h3>
+<div class="key-concept">
+  <p><strong>Mechanism — how the assembler chooses \(p\) or \(b\).</strong> Section 13.4.6 showed the four formats, but a Format 3 instruction still leaves a choice: encode the operand as PC-relative (\(p=1\)), as base-relative (\(b=1\)), or not at all. The SIC/XE assembler resolves that choice in a fixed order:</p>
+  <ol>
+    <li><em>Try PC-relative first.</em> Compute \(\text{disp} = TA - (PC)\), where \((PC)\) is the address of the <em>next</em> instruction. If \(-2048 \le \text{disp} \le 2047\), set \(p=1\) and store the 12-bit two's-complement displacement. (Textbook note: trying PC first is an arbitrary assembler policy — the same source line could legally have been assembled base-relative.)</li>
+    <li><em>Fall back to base-relative.</em> If a <code>BASE</code> directive is currently in effect and \(0 \le TA - (B) \le 4095\), set \(b=1\) and store that displacement instead.</li>
+    <li><em>Otherwise require Format 4.</em> If neither displacement fits, the instruction can only be assembled in extended format with a <code>+</code> prefix. Without the prefix the assembler reports an error — it never silently truncates a 20-bit address into 12 bits.</li>
+  </ol>
+  <p><strong>The <code>BASE</code> contract.</strong> <code>BASE LENGTH</code> tells the assembler: "from this point on, assume register \(B\) will contain the address of <code>LENGTH</code> at execution time." That assumption holds until another <code>BASE</code> or a <code>NOBASE</code> directive. Two consequences are routinely missed:</p>
+  <ul>
+    <li><code>BASE</code> and <code>NOBASE</code> are directives — they emit <em>no</em> executable code. The programmer must separately load \(B\) (for example <code>LDB #LENGTH</code>) before any base-relative instruction executes.</li>
+    <li>If the program later reuses \(B\) as a scratch register without a <code>NOBASE</code>, the assembler keeps computing displacements from the stale assumed value. Assembly succeeds and execution computes the wrong target address — the assembler cannot detect a register it was told to trust.</li>
+  </ul>
+</div>
+<div class="example-box">
+  <p><strong>Worked selection trace — PC fails, base rescues.</strong> Suppose <code>BASE LENGTH</code> is in effect, so \((B) = 1036_{16}\) (the address of <code>LENGTH</code>), and the instruction <code>STX LENGTH</code> sits at \(2050_{16}\) inside a subroutine located after the 4096-byte <code>BUFFER</code> gap — the same gap that pushed <code>RDREC</code> to \(2039_{16}\).</p>
+  <ul>
+    <li><em>PC candidate:</em> \((PC) = 2053_{16}\) (next instruction), so \(\text{disp} = 1036_{16} - 2053_{16} = -101D_{16} = -4125_{10}\). This is below \(-2048\), so PC-relative assembly fails.</li>
+    <li><em>Base candidate:</em> \(\text{disp} = TA - (B) = 1036_{16} - 1036_{16} = 0\), which fits \(0\) to \(4095\). The assembler sets \(b=1,\; p=0\).</li>
+    <li><em>Object bytes:</em> <code>STX</code> has opcode \(10_{16}\) (6 bits, <code>000100</code>); with \(n=i=1\) the first byte is <code>00010011</code><sub>2</sub> \(= 13_{16}\), and with \(x=0,\; b=1,\; p=0,\; e=0\) plus displacement \(000\) the remaining bytes are \(40_{16}\;00_{16}\). Object word: <code>13 40 00</code>.</li>
+  </ul>
+  <p><strong>Sense-check:</strong> the identical source line <code>STX LENGTH</code> placed near <code>LENGTH</code> would assemble PC-relative with a small displacement, and placed far away assembles base-relative — the choice is made per instruction, from \((PC)\), \((B)\), and \(TA\), never from the mnemonic alone.</p>
+</div>
 
 <h2 id="13.5-core-functions-of-the-assembler-the-five-translation-steps">13.5 Core Functions of the Assembler — The Five Translation Steps</h2>
 <h3 id="13.5.1-overview">13.5.1 Overview</h3>
@@ -1326,6 +1349,72 @@ flowchart TD
   <p><strong>Recap + bridge.</strong> Directives are the assembler's control language: START/END frame the program, BYTE/WORD pre-fill data bytes, RESB/RESW reserve empty space, and all four advance LOCCTR while only the first two emit bytes. That emitted-versus-reserved split is exactly what shapes the object program's record structure next.</p>
 </div>
 <p>Real-world and domain placement: every ISA's assembler has the same directive family under different names (<code>.byte</code>, <code>.word</code>, <code>.space</code>, <code>.org</code> in GNU <code>as</code>; <code>DB</code>, <code>DW</code>, <code>RESB</code> in NASM). Recognizing "this line is a directive, not an instruction" is the first step to reading any disassembly or linker map in systems work.</p>
+<h3 id="13.7.7-symbol-defining-directives-equ-and-org">13.7.7 Symbol-Defining Directives — EQU and ORG</h3>
+<div class="key-concept">
+  <p><strong>Gap in the directive family — symbols without storage.</strong> Up to now every label took its value from LOCCTR on a line that also allocated or emitted bytes. Two SIC/XE directives define symbols <em>without</em> allocating storage, and the directive list is incomplete without them:</p>
+  <table>
+    <thead>
+      <tr><th>Directive</th><th>Form</th><th>Effect on SYMTAB</th><th>Effect on LOCCTR</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>EQU</code></td><td><code>symbol EQU expression</code></td><td>Enters <code>symbol</code> with the expression's value (and its absolute/relative type — see 13.7.8)</td><td>None — no bytes are reserved or emitted</td></tr>
+      <tr><td><code>ORG</code></td><td><code>ORG expression</code></td><td>No direct entry; labels on following storage lines receive values from the reset counter</td><td>Reset to the expression's value, affecting every label until the next <code>ORG</code></td></tr>
+    </tbody>
+  </table>
+  <p><strong>Restrictions that make both directives safe.</strong> Every symbol on the right-hand side of an <code>EQU</code> — every term of its defining expression — must already be defined; a forward <code>EQU</code> whose value depends on a later label is a <em>phase error</em>, because Pass 1 would record one value and Pass 2 might compute another. <code>ORG</code> carries the mirror-image duty: after using <code>ORG</code> to lay out a data structure (below), the programmer must restore LOCCTR with a final <code>ORG</code> to the next unassigned byte, or every subsequent label is assigned a wrong address. (Some assemblers remember the pre-<code>ORG</code> counter and allow a bare <code>ORG</code> to restore it; GNU <code>as</code> instead restricts <code>.org</code> to only advancing the counter — the reset-and-restore idiom here is the SIC/XE form.)</p>
+  <p><strong>Typical <code>EQU</code> uses.</strong> Naming a magic number once — <code>MAXLEN EQU 4096</code> turns <code>+LDT #4096</code> into <code>+LDT #MAXLEN</code>, so the buffer size lives in exactly one place — and naming register numbers or field offsets so source reads in terms of the program's own vocabulary.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked definition — laying out a symbol-table entry with <code>ORG</code>.</strong> Suppose <code>STAB</code> is a 100-entry table whose entry is a 6-byte <code>SYMBOL</code> field, a 1-word <code>VALUE</code> field, and a 2-byte <code>FLAGS</code> field (11 bytes per entry, \(100\times 11 = 1100\) bytes):</p>
+  <pre><code>STAB    RESB  1100
+        ORG   STAB
+SYMBOL  RESB  6
+VALUE   RESW  1
+FLAGS   RESB  2
+        ORG   STAB+1100</code></pre>
+  <ul>
+    <li><code>ORG STAB</code> resets LOCCTR to the table base, so <code>SYMBOL</code> is defined at <code>STAB</code> \(+0\).</li>
+    <li><code>VALUE RESW 1</code> defines <code>VALUE</code> at \(\text{STAB}+6\) and advances LOCCTR by one 3-byte word to \(\text{STAB}+9\).</li>
+    <li><code>FLAGS RESB 2</code> defines <code>FLAGS</code> at \(\text{STAB}+9\) — the same values the equivalent <code>EQU</code> chain (<code>VALUE EQU STAB+6</code>, <code>FLAGS EQU STAB+9</code>) would produce, but the storage layout is visible in the source order.</li>
+    <li>The final <code>ORG STAB+1100</code> restores LOCCTR to the first byte after the table, so labels defined after the table keep their correct relative addresses.</li>
+  </ul>
+  <p><strong>Sense-check:</strong> \(\text{outcome: SYMBOL} = \text{STAB}+0,\; \text{VALUE} = \text{STAB}+6,\; \text{FLAGS} = \text{STAB}+9\) — indexed access such as <code>LDA VALUE,X</code> (with \(X\) holding a multiple-of-11 entry offset) then reaches the intended field of the intended entry.</p>
+</div>
+<h3 id="13.7.8-expressions-absolute-and-relative-terms">13.7.8 Expressions — Absolute and Relative Terms</h3>
+<div class="key-concept">
+  <p><strong>Formalize — why operand expressions need types.</strong> Assembly operands are not always single symbols: <code>BUFFER+5</code>, <code>BUFEND-BUFFER</code>, and <code>MAXLEN EQU BUFEND-BUFFER</code> are expressions over symbols and constants. Every term is one of two kinds:</p>
+  <ul>
+    <li><em>Absolute term</em> \((A)\): a constant such as <code>4096</code>, or a symbol defined by an absolute expression. Its value does not change if the program is loaded elsewhere.</li>
+    <li><em>Relative term</em> \((R)\): a label on an instruction or data area, or the location-counter symbol <code>*</code>. If the program start \(S\) moves, the term moves with it: a relative term has value \((S + r)\), where \(r\) is its offset from the program start.</li>
+  </ul>
+  <p>SYMTAB therefore stores a <em>type flag</em> (\(A\) or \(R\)) beside each symbol's value — the same flag discipline as duplicate/undefined flags, extended to relocation. The legality rules follow from one requirement: <em>a legal expression's value must stay meaningful when the program is relocated</em>.</p>
+  <ul>
+    <li>An <em>absolute expression</em> contains only absolute terms, or relative terms that cancel in opposite-sign pairs (\((S+r) - (S+q) = r - q\), independent of \(S\)). No relative term may enter a multiplication or division.</li>
+    <li>A <em>relative expression</em> has exactly one unpaired relative term, with a positive sign, all others paired as above (\((S+r) + a = S + (r+a)\) — a location in the program).</li>
+    <li>Anything else is an assembler error: the value would depend on \(S\) in a way that is neither a constant nor a program location.</li>
+  </ul>
+</div>
+<table>
+  <thead>
+    <tr><th>Expression</th><th>Type</th><th>Reason</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>BUFEND-BUFFER</code></td><td>Absolute</td><td>Paired relative terms cancel \(S\): the buffer's length in bytes, wherever the program is loaded</td></tr>
+    <tr><td><code>BUFFER+5</code></td><td>Relative</td><td>One positive unpaired relative term: the location 5 bytes into the buffer</td></tr>
+    <tr><td><code>4096</code>, <code>MAXLEN</code> (defined <code>EQU 4096</code>)</td><td>Absolute</td><td>Constant terms only</td></tr>
+    <tr><td><code>BUFEND+BUFFER</code></td><td>Illegal</td><td>\((S+b)+(S+\beta) = 2S + b + \beta\) — neither a constant nor a program location</td></tr>
+    <tr><td><code>100-BUFFER</code></td><td>Illegal</td><td>Unpaired relative term with a negative sign</td></tr>
+    <tr><td><code>3*BUFFER</code></td><td>Illegal</td><td>Relative term inside a multiplication</td></tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked classification — a buffer-length definition.</strong> With <code>BUFFER</code> at \(1039_{16}\) and <code>BUFEND EQU BUFFER+4096</code> (first byte after the reservation, at \(2039_{16}\)):</p>
+  <ul>
+    <li><code>MAXLEN EQU BUFEND-BUFFER</code>: both terms carry type \(R\), so SYMTAB records <code>MAXLEN</code> as type \(A\) with value \(2039_{16} - 1039_{16} = 1000_{16} = 4096_{10}\) — usable as an immediate operand (<code>LDT #MAXLEN</code>) with no relocation.</li>
+    <li><code>LDA BUFFER+5</code>: one unpaired positive \(R\) term, recorded as type \(R\) at \(1039_{16}+5 = 103E_{16}\) — a program location, so relocation (or a relative displacement) must still be applied to it.</li>
+  </ul>
+  <p><strong>Sense-check:</strong> reload the program \(2000_{16}\) bytes higher and \(\text{BUFEND}-\text{BUFFER}\) is still \(4096\), while \(\text{BUFFER}+5\) becomes \(303E_{16}\) — exactly the absolute/relative distinction the type flag exists to track. Modern assemblers state the same rule in section terms: an expression evaluates to an absolute number or an offset within one section, and apart from \(+\) and \(-\) both arguments of an operator must be absolute.</p>
+</div>
 
 <h2 id="13.8-the-object-program-header-text-and-end-records">13.8 The Object Program — Header, Text, and End Records</h2>
 <h3 id="13.8.1-why-the-object-program-needs-records">13.8.1 Why the Object Program Needs Records</h3>
@@ -1446,6 +1535,31 @@ flowchart TD
   <p><strong>End-to-end sense-check — does the length field match the code?</strong></p>
   <p>Ten 3-byte instructions = 30 bytes → length \(1E_{16}\). The record starting at <code>001000</code> holds ten such instructions, so \(1E\) is correct. A record with seven instructions would be \(7\times3=21=15_{16}\) — matching the second record's \(15\). Ten indicators: count instructions, multiply by 3, convert to hex, compare with columns 8–9. If they disagree, either a BYTE/RESB length was miscounted or a gap was not skipped.</p>
   <p><strong>Result:</strong> field math closes; the dump is internally consistent.</p>
+</div>
+<h3 id="13.8.7-modification-records-and-relocatable-object-programs">13.8.7 Modification Records — Making an Object Program Relocatable</h3>
+<div class="key-concept">
+  <p><strong>Gap in the H/T/E contract — assembled at 0, loaded anywhere.</strong> The COPY object program above was assembled for the absolute start \(1000_{16}\), so its address fields are final. Assemble the same program with LOCCTR starting at \(0\) instead, and a Format 4 instruction such as <code>+JSUB RDREC</code> stores the <em>relative</em> address of <code>RDREC</code> (\(1036_{16}\) in the textbook's numbering). Loaded at \(5000_{16}\), that field must become \(6036_{16}\) — but the assembler does not know the load address, so it cannot patch the field itself. A <em>relocatable</em> object program therefore carries, beside H/T/E, instructions telling the loader exactly which fields to modify:</p>
+  <table>
+    <thead>
+      <tr><th>Columns</th><th>Field</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1</td><td><code>M</code></td><td>Modification record</td></tr>
+      <tr><td>2–7</td><td>Start</td><td>Location of the byte containing the field's leftmost bits, relative to program start (hex)</td></tr>
+      <tr><td>8–9</td><td>Length</td><td>Field length in <em>half-bytes</em> (hex) — half-bytes, not bytes, because a field such as the 20-bit Format 4 address is 5 half-bytes and starts mid-byte</td></tr>
+    </tbody>
+  </table>
+  <p>One Modification record is emitted per field needing change. For SIC/XE those are exactly the <em>direct</em> addresses in extended-format instructions: PC-relative and base-relative displacements are distances <em>within</em> the program, so they are correct at any load address (the advantage of relative addressing), while an immediate operand such as <code>LDA #3</code> is not an address at all. Relocating the plain absolute SIC COPY program of Sections 13.6–13.8 would instead need a Modification record for almost every instruction — which is precisely the cost SIC/XE's relative modes were designed to avoid.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Modification record — <code>+JSUB RDREC</code> relocated.</strong> In the relocatable assembly, the instruction's address field begins at relative byte \(000007_{16}\) and occupies 20 bits (5 half-bytes), so the assembler emits:</p>
+  <pre><code>M00000705</code></pre>
+  <ul>
+    <li>Object word as assembled: <code>4B 10 1036</code> — the first 12 bits <code>4B1</code> (opcode plus \(e=1\) flag) are untouched; the last 20 bits hold the relative address \(01036_{16}\).</li>
+    <li>Loaded at \(5000_{16}\): the loader adds the program start to the 20-bit field, \(05000 + 01036 = 06036_{16}\), producing <code>4B 10 6036</code> — <code>RDREC</code> is still \(1036_{16}\) bytes past the program start, now at \(6036_{16}\).</li>
+    <li>Loaded at \(7420_{16}\) instead, the same record adds \(07420\), giving field \(08456_{16}\) — one object program, any load address.</li>
+  </ul>
+  <p><strong>Sense-check:</strong> the modern descendant of this record is the ELF relocation entry, whose offset field names the storage unit to modify and whose symbol/type fields say what value to store there (with an explicit addend in RELA form); absolute symbols (ELF <code>SHN_ABS</code>) are the ones relocation leaves untouched — the same absolute/direct distinction as above.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge.</strong> An object program is a loader-readable contract: one H with name/start/length, a run of T's each with start/length/hex-bytes (max 30 bytes here, gap-aware), and a closing E with the entry point. Mastering the column widths and the hex length conversion (\(1E=30, 15=21, 1C=28\)) plus the start+length→next-start addition is the mechanics behind every "given listing, write object program" exam question. The next question is why that listing cannot be produced in a single left-to-right scan.</p>
@@ -1776,6 +1890,33 @@ flowchart TD
 <div class="important-note">
   <p><strong>Q:</strong> Is the operation table the same for every program, and how is it searched quickly?</p>
   <p><strong>A:</strong> OPTAB is a static table for the processor. It lists the mnemonic-to-machine-value mapping for that instruction set, for example STL to \(14_{16}\), LDA to \(00_{16}\), JSUB to \(48_{16}\), COMP to \(28_{16}\), JEQ to \(30_{16}\), J to \(3C_{16}\), and when needed the instruction length/format. It is organized as a hash table with the mnemonic as key. That lets the assembler find the opcode by hashing the mnemonic instead of comparing against every entry, which matters when the set contains hundreds of operation codes — \(O(1)\) expected versus \(O(n)\) linear. SYMTAB is the table that grows per program, holding label names with their assigned addresses and error flags, and it is also a hash table for fast insertion and retrieval. LOCCTR complements both: it is the running counter that is set by START to \(1000_{16}\) and then advanced by the per-line length (\(+3\) for each SIC instruction, \(+n\) for each BYTE/RESB block). Together: LOCCTR numbers the lots, OPTAB knows the house style, SYMTAB remembers who lives where.</p>
+</div>
+<h3 id="13.11.6-program-blocks-and-control-sections">13.11.6 Program Blocks and Control Sections — USE, CSECT, EXTDEF/EXTREF</h3>
+<div class="key-concept">
+  <p><strong>Gap — one program, one LOCCTR is only the simplest case.</strong> Everything above assumes a single block of source assembled in source order. Production assemblers let the programmer split a program into named parts, in two different ways:</p>
+  <table>
+    <thead>
+      <tr><th></th><th>Program blocks (<code>USE</code>)</th><th>Control sections (<code>CSECT</code>)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Unit</td><td>Segments of one object program, rearranged into block order (order of first <code>USE</code>)</td><td>Independent object-program units, each with its own H/T/E record set; sections need not be assembled at the same time</td></tr>
+      <tr><td>LOCCTR</td><td>One per block, saved on switching away and restored on resuming that block</td><td>One per section, each starting at 0</td></tr>
+      <tr><td>Cross-references</td><td>Direct — all symbols share one SYMTAB (entries gain a block number)</td><td>Only via <code>EXTDEF</code>/<code>EXTREF</code> (below); a direct cross-section reference is an error</td></tr>
+      <tr><td>Typical motive</td><td>Grouping code, small data (<code>CDATA</code>), and large reservations (<code>CBLKS</code>) so each lands contiguously</td><td>Separately assembled/loaded subroutines such as <code>RDREC</code> and <code>WRREC</code> as sections of their own</td></tr>
+    </tbody>
+  </table>
+  <p><strong>SYMTAB grows two fields.</strong> Each entry now records <em>which</em> block or section defines the symbol (so the same name, say <code>MAXLEN</code>, can legitimately hold different values in different control sections) and the symbol's type \(A/R\) from 13.7.8. In Pass 2 a block-relative address becomes program-relative by adding the block's assigned start: \(\text{TA} = \text{block start} + \text{relative address}\). In the textbook's block example the starts are default block \(0\) at \(0000_{16}\) (length \(0066_{16}\)), <code>CDATA</code> at \(0066_{16}\) (length \(000B_{16}\)), and <code>CBLKS</code> at \(0071_{16}\) (length \(1000_{16}\)); a symbol at relative \(0003_{16}\) in <code>CDATA</code> is therefore at \(0069_{16}\) in the object program.</p>
+  <p><strong>External symbols.</strong> <code>EXTDEF BUFFER,BUFEND,LENGTH</code> in the defining section declares symbols other sections may use; <code>EXTREF RDREC,WRREC</code> in a using section declares symbols defined elsewhere. Section names themselves (<code>COPY</code>, <code>RDREC</code>, <code>WRREC</code>) are external automatically. The assembler-side record contract for these is two new record types plus an extended Modification record: a <em>Define</em> record (<code>D</code>, then repeating name + section-relative address pairs for <code>EXTDEF</code> symbols), a <em>Refer</em> record (<code>R</code>, then the <code>EXTREF</code> names, with no addresses — the assembler does not have them), and a revised <code>M</code> record whose columns 10–16 add a \(+\)/\(−\) flag and the external symbol to add or subtract. (Modern assemblers expose the same visibility choice directly: a <code>.global</code> symbol is made visible to the linker, and ELF global symbols are visible to all object files being combined, while local symbols of the same name may coexist in different files.)</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked CSECT reference — <code>+JSUB RDREC</code> across sections.</strong> In the <code>COPY</code> control section, <code>RDREC</code> is an <code>EXTREF</code>, and its load address is unknowable at assembly time. The assembler therefore emits the address field as zero and leaves the value to the record:</p>
+  <pre><code>T... 4B100000 ...
+M00000405+RDREC</code></pre>
+  <ul>
+    <li>The <code>M</code> record names relative byte \(000004_{16}\), a 5-half-byte field, and instructs: add the address of external symbol <code>RDREC</code>. The <code>R</code> record of the <code>COPY</code> section lists <code>RDREC</code> and <code>WRREC</code>; the <code>D</code> record of the <code>RDREC</code> section defines its own section-relative symbols.</li>
+    <li>Because the same field could encode a <em>difference</em> of two externals, the sign in column 10 matters: assembling <code>BUFEND-BUFFER</code> from another section emits an initial zero word plus <code>+BUFEND</code> and <code>−BUFFER</code> records — the paired-relative cancellation of 13.7.8, performed at load time instead of assembly time.</li>
+  </ul>
+  <p><strong>Boundary of this section:</strong> the assembler <em>emits</em> D/R/M information; performing the linking itself (assigning section load addresses and applying the records) is the linker's job, treated separately. What assembly guarantees is that every external value is either present or explicitly deferred to a record — never silently guessed.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge.</strong> OPTAB is the per-processor static hash from mnemonic to opcode/length; SYMTAB is the per-program hash from label to address+flags built in Pass 1; LOCCTR is the integer that walks from START to END adding each line's size. Their interaction across two passes closes every forward reference and produces every hex byte in the H/T/E listing — the full two-pass machine in three structures.</p>

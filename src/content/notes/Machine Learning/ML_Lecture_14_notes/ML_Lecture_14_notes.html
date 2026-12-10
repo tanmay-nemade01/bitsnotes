@@ -416,6 +416,36 @@ Three broad families manipulate the training data in different ways:
 
 <strong>Parallel vs. sequential training:</strong> Bagging trains all models in parallel — they are independent. Boosting trains sequentially — each model depends on the errors of the previous one. Conceptually, boosting is slower, but implementations like XGBoost engage all CPU cores for internal parallel processing and run very fast in practice.
 
+<div class="important-note">
+<p><strong>Beyond the Lecture — Soft Voting and Stacking: two combiners the three families above do not cover.</strong> Bagging, random forest, and boosting all create diversity by manipulating <em>training data or features</em> and then combine with a fixed rule. Two further standard combiners learn, or average, in a different way:</p>
+<table>
+<thead>
+<tr><th>Combiner</th><th>How It Works</th><th>Strength</th><th>Trade-Off / Cost</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Soft voting</strong></td><td>Each base learner outputs class <em>probabilities</em> \(\hat{p}_i(y \mid x)\); the ensemble averages them (optionally with weights \(w_i\)) and predicts \(\arg\max_y \sum_i w_i \hat{p}_i(y \mid x)\). Hard voting is the special case where each probability vector is replaced by a one-hot vote.</td><td>A confident learner can outweigh two hesitant ones, and the output is a score, not just a label</td><td>Requires learners with meaningful probabilities; a badly calibrated learner can dominate the average</td></tr>
+<tr><td><strong>Stacking (stacked generalization)</strong></td><td>Level-0 learners of <em>different</em> types are trained on the data. A level-1 <em>meta-learner</em> is then trained on their predictions: \(z_j = \big(\hat{p}_1(x_j), \ldots, \hat{p}_L(x_j)\big) \mapsto y_j\). At prediction time the meta-learner maps the base learners' outputs to the final answer.</td><td>Learns <em>which</em> learner to trust, and where — e.g. a tree in one region, a linear model in another</td><td>Needs a second training stage and careful validation (below); more compute and more to go wrong</td></tr>
+</tbody>
+</table>
+<p><strong>The leakage mechanism that makes stacking valid:</strong> the meta-learner must be trained on <em>out-of-fold</em> predictions — for each training point \(x_j\), the level-0 predictions fed to the meta-learner must come from base learners that did <strong>not</strong> train on \(x_j\) (hence \(K\)-fold <code>cross_val_predict</code>). Only after the meta-learner is fitted are the level-0 learners retrained on the full data for use at prediction time. Training the meta-learner on in-sample predictions instead leaks: a flexible base learner's in-sample predictions are near-perfect, so the meta-learner learns weights that do not transfer to unseen data. A cheaper cousin, <em>blending</em>, replaces the \(K\) folds with a single held-out split — simpler, but the meta-learner sees less data.</p>
+</div>
+
+<figure class="visual-intuition">
+<pre class="mermaid">
+flowchart LR
+    D["Training data"] --> CV["K-fold split"]
+    CV --> B1["Level-0 learner 1<br/>(trained on K-1 folds)"]
+    CV --> B2["Level-0 learner 2<br/>(trained on K-1 folds)"]
+    B1 --> OOF["Out-of-fold<br/>predictions Z"]
+    B2 --> OOF
+    OOF --> M["Level-1 meta-learner"]
+    D --> FULL["Retrain level-0<br/>on full data"]
+    FULL --> PRED["Meta-learner on<br/>base predictions"]
+    M --> PRED
+</pre>
+<figcaption><strong>Figure 14.1 (supplement):</strong> Stacked generalization — the meta-learner is fitted only on out-of-fold level-0 predictions, then applied to base learners retrained on all data.</figcaption>
+</figure>
+
 <div class="warning-box">
 <strong>Pitfalls.</strong>
 
@@ -564,6 +594,16 @@ Some records may not be picked by <em>any</em> model at all (if the number of mo
 <strong>Trade-off:</strong> Increasing the number of estimators too much can cause overfitting. Individual models may start predicting exactly one or two records, skewing the final prediction. There is no fixed rule for the optimal number — it must be tried for each dataset.
 </div>
 
+<div class="key-concept">
+<p><strong>Out-of-Bag (OOB) estimation — the constructive use of the 36.8%.</strong> The complement of the inclusion probability above is a free validation set. For a given record \(x_j\), the trees whose bootstrap samples <em>excluded</em> \(x_j\) never saw it in training, so their predictions on \(x_j\) are honest, held-out predictions. Aggregating only those trees gives the OOB prediction \(\hat{y}_{\text{OOB}}(x_j)\), and scoring these over all \(j\) gives an estimate of generalization error <strong>without reserving a separate validation set</strong> — every record is used both for training (in \(\approx 63.2\%\) of trees) and for validation (in \(\approx 36.8\%\)).</p>
+<p>Plotting OOB error against the number of trees \(K\) also replaces guesswork about the optimal \(K\): the curve typically falls and then plateaus, and the plateau is the evidence that more trees will not help. In scikit-learn this is requested with <code>oob_score=True</code>, which requires <code>bootstrap=True</code>; it is unavailable when each tree is trained on the full data.</p>
+</div>
+
+<div class="example-box">
+<p><strong>Worked trace — how many OOB voters does each point get?</strong> With \(K\) bootstrap trees, the number of trees excluding a fixed record is Binomial\((K, (1-1/N)^N) \approx\) Binomial\((K, 0.368)\). For \(K = 500\) trees, each record's OOB prediction averages about \(500 \times 0.368 \approx 184\) trees (standard deviation \(\sqrt{500 \times 0.368 \times 0.632} \approx 10.8\)) — plenty for a stable per-record vote. For only \(K = 10\) trees the same calculation gives \(\approx 3.7 \pm 1.5\) voters, which is why OOB scores from tiny forests are unreliable.</p>
+<p><strong>Caveats:</strong> (i) OOB estimates are slightly <em>pessimistic</em> — each tree saw only \(\approx 63.2\%\) of the unique data, so the OOB-scored forest is a little weaker than the deployed one. (ii) OOB honesty collapses under leakage: if near-duplicate records, or multiple rows from the same patient/user, fall on both sides of the in-bag/out-of-bag split, the "held-out" trees have effectively seen the record — use grouped splits instead. (iii) OOB is a property of bootstrap resampling only; boosting's sequential reweighting has no comparable free validation set.</p>
+</div>
+
 <h3 class="subsection-title">14.2.5 Sensitivity to Base Classifier Stability</h3>
 
 <div class="key-concept">
@@ -593,6 +633,22 @@ If the errors are zero-mean and <em>uncorrelated</em> — \(\mathbb{E}_x[\epsilo
 E_{\text{COM}} = \frac{1}{M^2}\sum_{m=1}^{M}\mathbb{E}_x[\epsilon_m^2] = \frac{1}{M}E_{\text{AV}}.
 \]
 So averaging \(M\) independent models divides the expected squared error by \(M\). The catch: real base learners <em>are</em> correlated (their bootstrap samples overlap), so the cross terms do not vanish; in general only \(E_{\text{COM}} \leq E_{\text{AV}}\) can be guaranteed. This is exactly why random forest adds feature randomization — decorrelating the errors recovers more of the \(1/M\) gain than row bootstrapping alone.
+</div>
+
+<div class="key-concept">
+<p><strong>Completion of the derivation — the covariance floor.</strong> Drop the uncorrelated assumption and keep the off-diagonal terms. In the homogeneous simplification where every model has the same error variance \(\mathbb{E}_x[\epsilon_m^2] = V\) and every pair of distinct models has the same error covariance \(\mathbb{E}_x[\epsilon_m \epsilon_l] = C\) (\(m \neq l\)), the committee's expected squared error from the expansion above is</p>
+\[
+E_{\text{COM}} = \frac{1}{M^2}\Big(M \cdot V + M(M-1) \cdot C\Big) = \frac{1}{M}V + \Big(1 - \frac{1}{M}\Big)C.
+\]
+<p>Reinstating the bias and irreducible-noise terms of Section 14.2.5 gives the ensemble decomposition</p>
+\[
+\text{MSE}_{\text{ens}} = \text{Bias}^2 + \frac{1}{M}V + \Big(1 - \frac{1}{M}\Big)C + \text{Noise}.
+\]
+<p>The consequence is a hard floor: as \(M \to \infty\), the variance contribution tends to \(C\), not to \(0\). Adding more trees can only remove the \(\frac{1}{M}V\) part; the shared (correlated) error \(C\) survives averaging no matter how large the forest grows. This is the quantitative reason decorrelation — not merely more trees — is the limiting resource, and why random forest's feature randomization helps where pure bagging stalls.</p>
+</div>
+
+<div class="example-box">
+<p><strong>Worked numbers.</strong> Suppose \(\text{Bias}^2 = 0.02\), \(V = 0.10\), \(C = 0.06\), and noise is neglected. With \(M = 100\) trees: \(\text{MSE}_{\text{ens}} = 0.02 + 0.001 + 0.99 \times 0.06 = 0.0804\). The uncorrelated ideal would give \(0.02 + 0.001 = 0.021\); infinitely many trees still leave \(0.02 + 0.06 = 0.08\). Reducing correlation to \(C = 0.01\) instead (e.g. by lowering <code>max_features</code>) gives \(0.02 + 0.001 + 0.0099 = 0.0309\) — a far larger gain than any increase in \(M\) could.</p>
 </div>
 
 <strong>Key point:</strong> The accuracy of a bagging ensemble largely depends on the accuracy of the individual models. If the base learners are highly accurate, the ensemble will be highly accurate. If they are weak, bagging may not improve things much — it could even degrade performance because each training set is about 37% smaller.
@@ -689,6 +745,23 @@ The number of features \(p\) to sample at each split follows some standard heuri
 
 These are ballpark numbers — practical rules of thumb derived from empirical studies, not mathematical certainties. In scikit-learn, <code>max_features='sqrt'</code> and <code>max_features='auto'</code> apply these defaults automatically. The algorithm also supports <code>max_features='log2'</code> and explicit integer values.
 
+<div class="important-note">
+<p><strong>Beyond the Lecture — Extremely Randomized Trees (ExtraTrees): randomize the thresholds, not just the features.</strong> Random forest and ExtraTrees (Geurts, Ernst &amp; Wehenkel, 2006) are the two randomized-tree ensembles, and they differ in <em>where</em> randomness enters split selection:</p>
+<table>
+<thead>
+<tr><th>Dimension</th><th>Random Forest</th><th>Extremely Randomized Trees</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Feature subset</strong></td><td>Random subset of \(p\) features at each node</td><td>Random subset of \(p\) features at each node (same)</td></tr>
+<tr><td><strong>Split threshold</strong></td><td>For each candidate feature, evaluate the <em>best</em> threshold; split on the feature–threshold pair with the largest impurity decrease</td><td>For each candidate feature, draw <strong>one threshold uniformly at random</strong> within its observed range at the node; split on the best among these random cuts</td></tr>
+<tr><td><strong>Row sampling</strong></td><td>Bootstrap sample per tree by default</td><td>Whole training set per tree by default in scikit-learn (<code>bootstrap=False</code>); bootstrap optional</td></tr>
+<tr><td><strong>Bias–variance effect</strong></td><td>Lower correlation via rows + features; thresholds are optimal given the subset</td><td>Random cuts decorrelate trees further and cut training cost (no exhaustive threshold search), at the price of slightly higher bias — each individual split is weaker</td></tr>
+<tr><td><strong>OOB estimate</strong></td><td>Available (bootstrap)</td><td>Only if <code>bootstrap=True</code> is set explicitly</td></tr>
+</tbody>
+</table>
+<p><strong>Micro-trace:</strong> at a node, suppose the candidate features are <code>petal_length</code> \(\in [1.0, 7.0]\) and <code>petal_width</code> \(\in [0.1, 2.5]\). Random forest would scan every distinct threshold of both features and keep the impurity-optimal one. ExtraTrees instead draws, say, <code>petal_length &le; 3.71</code> and <code>petal_width &le; 1.63</code> at random, scores only those two cuts, and splits on the better one. The chosen cut is rarely optimal — but because it is chosen <em>differently in every tree</em>, the forest-average recovers accuracy while training much faster, since split search no longer requires sorting feature values at every node.</p>
+</div>
+
 <h3 class="subsection-title">14.3.4 Random Forest as Dimensionality Reduction</h3>
 
 <div class="diagram-container my-6 text-center">
@@ -723,6 +796,20 @@ Even though features are randomly selected at each split, the algorithm tracks <
 This means the forest naturally identifies which features matter and which do not, similar to how a dimensionality reduction technique prunes irrelevant dimensions.
 
 <strong>Important clarification:</strong> Although we say features are chosen "randomly," the selection is not completely blind. At each split, the algorithm picks the <em>best</em> feature among the \(p\) randomly chosen ones. Truly useless features are never selected as the best. So the "random" selection still operates within the set of useful features — this is why random forest works despite the apparent randomness.
+
+<div class="warning-box">
+<p><strong>Pitfall — impurity-based importance (MDI) is biased.</strong> The scores in the table of Section 14.3.5 are <em>mean decrease in impurity</em> (MDI): the total impurity reduction attributed to each feature, averaged over trees and normalized to sum to 1. Two flaws make MDI misleading as a measure of predictive importance. First, it is computed on the <em>training</em> data, so a feature the forest overfit to can score highly without helping on unseen data. Second, it favours <em>high-cardinality</em> features — features with many distinct values (identifiers, timestamps) offer trees more candidate thresholds and hence more chances to accumulate spurious impurity decreases. Correlated features split the credit between them arbitrarily, so a duplicated informative feature can make each copy look half as important.</p>
+</div>
+
+<div class="example-box">
+<p><strong>Permutation importance — importance measured by damage.</strong> Fit the forest once. On held-out data (a test set or OOB samples), record the baseline score \(s\). Then, for feature \(j\), randomly shuffle column \(j\) across records — destroying its relationship with the target while keeping every other column intact — and re-score, repeating the shuffle several times. The permutation importance is</p>
+\[
+I_j = s - \overline{s}_{\text{perm},j},
+\]
+<p>reported with the standard deviation across repeats. A large \(I_j\) means the model genuinely depends on feature \(j\); a near-zero \(I_j\) (the permuted score barely drops) means it does not, whatever the training-set MDI said.</p>
+<p><strong>Worked trace (illustrative):</strong> baseline accuracy \(s = 0.92\). Permuting <code>petal_length</code> gives accuracies \(\{0.58, 0.63, 0.60\}\), mean \(0.603\), so \(I = 0.92 - 0.603 = 0.317 \pm 0.021\). Permuting a constant/noise column gives \(\{0.92, 0.91, 0.92\}\), so \(I \approx 0.003\). Permuting an ID-like column that MDI ranked highly might give \(I \approx 0.001\) — exposing it as overfitting artefact.</p>
+<p><strong>Caveat:</strong> with strongly correlated features, permuting one column creates unrealistic records (e.g. height in cm inconsistent with height in inches), so importance is understated for each member of a correlated pair. Permute correlated features <em>as a group</em> to measure the group's joint importance instead.</p>
+</div>
 
 <h3 class="subsection-title">14.3.5 Code Example Walkthrough</h3>
 
@@ -1159,6 +1246,23 @@ The second term is independent of \(\alpha_i\), so minimizing the weighted error
 \alpha_i = \frac{1}{2}\ln\!\left(\frac{\sum_{T_i} w_n^{(i)}}{\sum_{M_i} w_n^{(i)}}\right) = \frac{1}{2}\ln\!\left(\frac{1-E_i}{E_i}\right).
 \]
 Finally, the same factorization gives the data weights after the round as \(w_n^{(i+1)} = w_n^{(i)} e^{-y_n \alpha_i C_i(x_n)}\): multiply by \(e^{-\alpha_i}\) when correct and \(e^{+\alpha_i}\) when wrong — exactly the update of Section 14.4.2. The \(\alpha_i\) formula and the multiplicative reweighting are therefore not two separate design choices but the two optimality conditions of one exponential-loss minimization.
+</div>
+
+<div class="key-concept">
+<p><strong>Beyond the Lecture — multiclass AdaBoost (SAMME).</strong> Everything above assumes \(y \in \{-1, +1\}\): the lecture's exponential loss \(\exp(-y f(x))\) is defined only for two classes, and the "\(E_i > 0.5\) is hopeless" rule comes from random guessing between two labels. For \(K > 2\) classes, random guessing is correct with probability \(1/K\), so a weak learner only needs weighted error</p>
+\[
+\epsilon_t &lt; 1 - \frac{1}{K}
+\]
+<p>Zhu, Zou, Rosset &amp; Hastie (2009) recast multiclass boosting as minimizing a multiclass exponential loss and obtained <strong>SAMME</strong> (Stagewise Additive Modeling using a Multiclass Exponential loss), the algorithm implemented in scikit-learn's <code>AdaBoostClassifier</code> (with learning-rate factor \(\eta\)). Each round computes the weighted error \(\epsilon_t\) and the classifier weight</p>
+\[
+\alpha_t = \eta\left[\ln\left(\frac{1-\epsilon_t}{\epsilon_t}\right) + \ln(K-1)\right],
+\]
+<p>then upweights only the misclassified records (\(w_j \leftarrow w_j e^{\alpha_t}\) if \(h_t(x_j) \neq y_j\), unchanged otherwise) and renormalizes. The final prediction is a weighted class vote, not a sign:</p>
+\[
+H(x) = \arg\max_{k} \sum_{t=1}^{T} \alpha_t \, \mathbb{1}\big[h_t(x) = k\big].
+\]
+<p><strong>Consistency check — reducing to Section 14.4.2:</strong> for \(K = 2\), \(\ln(K-1) = \ln 1 = 0\) and the admissibility condition \(\epsilon_t &lt; 1 - \tfrac{1}{2} = 0.5\) is exactly the lecture's \(E_i &lt; 0.5\); the \(\alpha_t\) formula reduces to the binary log-odds of the error (up to the factor-2 convention already flagged in the notation note of Section 14.4.2). The extra \(\ln(K-1)\) term is precisely the compensation for the easier random baseline: with more classes, the same error rate is stronger evidence of skill, so the vote weight is larger.</p>
+<p><strong>Worked check:</strong> with \(K = 3\) classes and \(\eta = 1\), a stump with weighted error \(\epsilon_t = 0.40\) — hopeless for binary boosting — is admissible here because \(0.40 &lt; 1 - \tfrac{1}{3} \approx 0.667\). Its weight is \(\alpha_t = \ln(0.60/0.40) + \ln 2 = 0.405 + 0.693 = 1.098\), and a round reaching \(\epsilon_t = 0.70\) would be rejected (terminated) as worse than random guessing for three classes.</p>
 </div>
 
 <h3 class="subsection-title">14.4.7 Code Example — Ensemble Methods Comparison</h3>

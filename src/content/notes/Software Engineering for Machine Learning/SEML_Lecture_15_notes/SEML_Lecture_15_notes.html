@@ -426,6 +426,37 @@
 <div class="warning-box">
   <p><strong>Scope:</strong> Ramped and canary assume the service is stateless or its state is externalized (database, cache) so old and new versions can coexist. If the new version introduces a breaking schema migration, you need additional patterns (expand-contract, dual writes) before any of these strategies is safe. Blue-green also assumes you can route cleanly at the edge (load balancer, service mesh) and that warming the green environment with realistic data is feasible.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked Trace — Expand–Migrate–Contract for a Breaking Schema Change</strong></p>
+  <p>The warning above names expand–contract but does not sequence it. Take a breaking change: split the <code>customers.full_name</code> column into <code>first_name</code> and <code>last_name</code>. Renaming or dropping <code>full_name</code> in one migration breaks every old pod still serving traffic during a ramped rollout, because old code reads a column that no longer exists. The safe sequence keeps old and new representations simultaneously valid:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Phase</th>
+        <th>Action</th>
+        <th>Safety invariant</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Expand</strong></td>
+        <td>Add nullable <code>first_name</code>, <code>last_name</code> columns. Deploy new code that <em>dual-writes</em>: writes the legacy <code>full_name</code> and the split columns on every insert/update. Old pods keep working because <code>full_name</code> is untouched.</td>
+        <td>Both versions can read and write the database at the same time; no pod depends on a column that is absent.</td>
+      </tr>
+      <tr>
+        <td><strong>2. Migrate</strong></td>
+        <td>Backfill historical rows in small batches (split <code>full_name</code> per row, <code>UPDATE … WHERE id BETWEEN …</code>) to avoid one long table lock. Then switch reads to the new columns behind a canary or feature flag, and compare dual-read results (old vs new representation) to measure mismatch rate before full promotion.</td>
+        <td>Backfill is resumable and rate-limited; cutover is preceded by measured agreement between representations, not by hope.</td>
+      </tr>
+      <tr>
+        <td><strong>3. Contract</strong></td>
+        <td>Only after zero old pods remain <em>and</em> lineage/query logs show no reads of <code>full_name</code> for an agreed retention window: drop <code>full_name</code>, remove dual-write code, and delete the compatibility shim.</td>
+        <td>Nothing in production still references the removed column; rollback window has been explicitly closed.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Rollback logic:</strong> phases 1–2 are backward-compatible, so a failed canary rolls back by routing traffic to the previous version while both representations still exist. Phase 3 is the point of no return — it is deliberately last and gated on observed, not assumed, migration completeness. This is why deployment strategy and schema strategy must be designed together: ramped/blue-green/canary move <em>code</em> safely only when the <em>data contract</em> underneath them tolerates coexisting versions.</p>
+</div>
 <div class="diagram-container my-6 text-center">
   <svg viewBox="0 0 720 220" class="diagram-svg" role="img" aria-label="Three deployment charts. Ramped: a stacked area chart where old pods descend as a staircase from 7 to 0 and new pods ascend from 0 to 7. Blue-green: two solid side-by-side rectangles, Blue and Green, separated by an instant vertical switch line. Canary: a thin 5 percent sliver held for a long observation period before expanding to 100 percent.">
     <text x="30" y="26" font-size="11" fill="#334155">Ramped (rolling)</text>
@@ -548,6 +579,47 @@
   <p>If instead you used the arithmetic mean \((P+R)/2 \approx 0.733\), the difference looks tiny here, but with \(P=0.95, R=0.10\) the arithmetic mean is \(0.525\) while \(F_1 \approx 0.18\), correctly flagging that high precision alone does not compensate for terrible recall.</p>
   <p><strong>Latency companion:</strong> If \(t_{\text{start}}=0.000\)s and \(t_{\text{end}}=0.085\)s, latency is \(85\)ms. For a fraud check, 85ms fits inside a payment authorization window; \(850\)ms would not. <strong>Sense-check:</strong> \(F_1\) always lies between \(P\) and \(R\) and is closer to the smaller of the two.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Completing the Predictive Dashboard — Regression, Multiclass Averaging, and the Operating Threshold</strong></p>
+  <p>The metrics above cover <em>binary</em> classification only, but 15.2.1 defined predictive AI as regression <em>plus</em> classification. A production dashboard needs the other two branches, or the regression service and the multiclass service are flying without instruments.</p>
+  <p><strong>Regression metrics</strong> compare a predicted number \(\hat{y}_i\) with the true number \(y_i\) over \(n\) cases; exact match is not expected, so distance-based error is measured:</p>
+  <p>\[ \text{MAE} = \frac{1}{n}\sum_{i=1}^{n} |y_i - \hat{y}_i|, \qquad \text{RMSE} = \sqrt{\frac{1}{n}\sum_{i=1}^{n} (y_i - \hat{y}_i)^2}, \qquad R^2 = 1 - \frac{\sum_i (y_i - \hat{y}_i)^2}{\sum_i (y_i - \bar{y})^2} \]</p>
+  <ul>
+    <li><em>MAE</em> is the average absolute distance, in target units; every error counts linearly, so it is comparatively robust to a few extreme outliers.</li>
+    <li><em>RMSE</em> squares errors before averaging, so one large miss dominates; choose it when large forecasting errors are disproportionately costly, and expect it to look worse than MAE exactly when outliers exist.</li>
+    <li>\(R^2\) benchmarks squared error against simply predicting the mean \(\bar{y}\) for every case: \(1\) is perfect, \(0\) means no better than the mean, and negative values mean <em>worse</em> than the mean baseline. Percentage-error variants such as MAPE break down when true values approach zero.</li>
+  </ul>
+  <p><strong>Worked check:</strong> for \(y=[10,20,30]\), \(\hat{y}=[12,18,33]\): errors are \(2,2,3\), so \(\text{MAE}=7/3\approx2.33\), \(\text{RMSE}=\sqrt{17/3}\approx2.38\), and with \(\sum(y_i-\bar{y})^2=200\), \(R^2 = 1-17/200 \approx 0.915\). Note RMSE \(&gt;\) MAE here because the squared term amplifies the largest error — the gap between the two is itself a diagnostic.</p>
+  <p><strong>Multiclass averaging:</strong> precision/recall/\(F_1\) are computed <em>per class</em> first, then combined. The combination rule decides whether a rare failing class is visible:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Averaging</th>
+        <th>How combined</th>
+        <th>Ops consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Macro</strong></td>
+        <td>Arithmetic mean of per-class scores; every class weights equally</td>
+        <td>Exposes rare-class failure; use when each class matters regardless of frequency</td>
+      </tr>
+      <tr>
+        <td><strong>Micro</strong></td>
+        <td>Pool \(TP, FP, FN\) over all classes, then compute one score</td>
+        <td>Dominated by frequent classes; in single-label multiclass, micro \(P=R=F_1=\) accuracy, so it can hide minority-class collapse</td>
+      </tr>
+      <tr>
+        <td><strong>Weighted</strong></td>
+        <td>Per-class scores weighted by class support (count in true data)</td>
+        <td>Reflects traffic-average quality, but a rare class can fail completely while the headline number stays healthy</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked check:</strong> class A (support 90) has \(F_1=0.99\), class B (support 10) has \(F_1=0.50\). Macro \(F_1=(0.99+0.50)/2\approx0.745\) sounds the alarm; weighted \(F_1=(90\times0.99+10\times0.50)/100\approx0.941\) does not. Same model, same predictions — the averaging choice is an alerting decision, not arithmetic decoration.</p>
+  <p><strong>Threshold and curve metrics:</strong> when the model emits a score, the deployed decision comes from a threshold, and moving that threshold trades precision against recall. ROC-AUC summarises ranking quality over <em>all</em> thresholds and can look optimistic under extreme class imbalance because it rewards correct ranking of the abundant negative class; precision–recall AUC (average precision) instead focuses on the positive class and is the safer alerting companion when positives are rare. AUC is useful for <em>comparing candidate models</em>; the production SLO should still be stated at the <em>chosen operating threshold</em> (e.g., recall at the deployed threshold), because that is the point users actually experience.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls</strong></p>
   <ul>
@@ -599,6 +671,41 @@
   <p>Where a language model is used it appears in two places: once as the <strong>embedding model</strong> and once as the <strong>final generation model</strong>. Either can be a small language model (SLM) or a large language model (LLM). Each call adds cost, latency, and a chance of <em>hallucination</em> (fluent but ungrounded text), which is why the metrics and knobs in the next two subsections matter.</p>
 </div>
 <div class="important-note">
+  <p><strong>Inside the Vector Database — Exact Scan versus Approximate Search as an Ops Knob</strong></p>
+  <p>"Retrieve the top-\(k\) chunks" hides a cost decision. Exact (flat) search scores the query against <em>every</em> stored vector: with \(N\) chunks of dimension \(d\), one query costs \(O(Nd)\) distance computations and returns the true nearest neighbours. That is affordable for a demo document and unaffordable at catalogue scale, so production vector databases use <em>approximate</em> nearest-neighbour (ANN) indexes that trade a controlled amount of recall for orders-of-magnitude less work.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>How it works</th>
+        <th>Strength</th>
+        <th>Trade-off / ops knob</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Exact flat scan</strong></td>
+        <td>Compute similarity to all \(N\) vectors, return the true top-\(k\)</td>
+        <td>Recall@\(k = 1.0\) by definition; trivially correct</td>
+        <td>Latency and memory bandwidth grow linearly in \(N\); only viable for small corpora</td>
+      </tr>
+      <tr>
+        <td><strong>HNSW graph index</strong></td>
+        <td>Vectors are nodes in a layered proximity graph; search starts at the sparse top layer and greedily descends layer by layer toward the query's neighbourhood, giving roughly logarithmic scaling in \(N\)</td>
+        <td>Very high recall at low latency on large corpora; no separate coarse structure needed</td>
+        <td>Approximate: result depends on graph quality and search effort; index consumes memory proportional to edges per node</td>
+      </tr>
+      <tr>
+        <td><strong>Quantized codes + rescoring</strong></td>
+        <td>Store compressed codes instead of full vectors (scalar: float32 \(\to\) int8 per component; product quantization: split the vector into chunks, replace each chunk by a centroid code), shortlist candidates with the codes, then re-score the shortlist with original vectors</td>
+        <td>Large memory compression (scalar \(\approx 4\times\); product quantization far more) and faster scans</td>
+        <td>Compression error can drop true neighbours before rescoring ever sees them; rescoring costs extra reads of original vectors</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Recall@\(k\)</strong> makes the trade-off measurable: \(\text{Recall@}k = |\text{retrieved}_k \cap \text{exact}_k| / k\), the fraction of the true top-\(k\) that the approximate index actually returned. The ops consequence is that index parameters (graph density/construction effort, quantization level, candidate oversampling factor before rescoring) are <em>latency–recall dials on the LLMOps dashboard</em>: raising search effort buys recall@\(k\) with milliseconds and memory; aggressive quantization buys memory with silent recall loss. Because a missed chunk becomes missing context — and then a hallucination the generator cannot be blamed for — the index configuration belongs in the pinned pipeline version (embedding model + index type + parameters), exactly as 15.5.5 later requires for the vector database. A retrieval-latency SLO without a recall@\(k\) floor is only half a contract.</p>
+</div>
+<div class="important-note">
   <p><strong>Analogy — Library with a Semantic Card Catalogue:</strong> Imagine a vast library where every paragraph is photocopied onto a card and filed not alphabetically but by meaning: cards about "feline diseases" sit next to "cat health" even if they share no words. A question walks in, you find the nearest cards by meaning, lay them on the table, and then ask a resident expert to write an answer using only what is on those cards. Embeddings are the filing rule, the vector database is the catalogue, retrieval is finding the nearest cards, and the LLM is the expert who must stay grounded in the cards you gave. The analogy breaks because embeddings compress meaning lossily — two paragraphs that feel synonymous to a human may still be far apart to a given embedding model.</p>
 </div>
 <div class="warning-box">
@@ -648,6 +755,22 @@
   <p>Together, temperature and top-p are the primary knobs for controlling hallucination: <strong>lower and narrower</strong> settings reduce hallucination on factual and RAG tasks. In the session's shorthand: temperature sets the "factual versus creative" dial, top-p sets the "how much breadth" dial.</p>
   <p><em>Visual — Sampling shape:</em> Imagine the next-token probability distribution as a hillside. Low \(T\) sharpens the peak — the tallest point dominates. High \(T\) flattens the hill — many tokens share probability. Low top-p cuts the hillside at a narrow contour and samples only within that summit; high top-p includes the lower slopes. Takeaway: to stay factual, sharpen and narrow; to be creative, flatten and widen.</p>
   <p><strong>Scope and nuance:</strong> In production APIs temperature often ranges up to 2.0 and top-p is defined strictly as a cumulative-probability cutoff, not a word-count limit. The lecture compresses both to \([0,1]\) and to "breadth" language for intuition; the textbook definition — sample from the smallest set whose cumulative probability exceeds \(p\) — is the precise form to carry into exams and docs.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Sampling Trace — From Logits to a Sampled Token</strong></p>
+  <p>At each generation step the model produces a raw score (logit) \(z_i\) for every candidate token \(i\). Temperature \(T &gt; 0\) rescales the logits <em>before</em> the softmax converts them to probabilities:</p>
+  <p>\[ p_i(T) = \frac{\exp(z_i / T)}{\sum_j \exp(z_j / T)} \]</p>
+  <p>Take three candidate tokens with logits \(z = [2.0,\ 1.0,\ 0.0]\). Applying the equation at three temperatures:</p>
+  <ul>
+    <li>\(T=1\): \(\exp\) values \(7.39, 2.72, 1.00\) give \(p \approx [0.665,\ 0.245,\ 0.090]\).</li>
+    <li>\(T=0.5\): logits double to \([4,2,0]\), giving \(p \approx [0.867,\ 0.117,\ 0.016]\) — the distribution sharpens toward the argmax token.</li>
+    <li>\(T=2\): logits halve to \([1,0.5,0]\), giving \(p \approx [0.506,\ 0.307,\ 0.186]\) — the distribution flattens and low-probability tokens become reachable.</li>
+  </ul>
+  <p>As \(T \to 0^{+}\) the probability mass collapses onto the single largest logit (greedy decoding; APIs special-case \(T=0\) because the equation divides by \(T\)). This is the mechanism behind the lecture's "sharpen the peak" picture: temperature never changes the <em>ranking</em> of tokens, only how concentrated the sampled choice is among them.</p>
+  <p><strong>Top-p then truncates the support.</strong> Sort tokens by descending probability and take the smallest prefix whose cumulative probability reaches at least \(p\) (the nucleus); sample uniformly from that set after renormalising:</p>
+  <p>\[ S_p = \text{smallest prefix (descending } p_i\text{) with } \sum_{i \in S_p} p_i \ge p, \qquad p'_i = \frac{p_i}{\sum_{j \in S_p} p_j}\ \text{for } i \in S_p \]</p>
+  <p><strong>Trace:</strong> probabilities \([0.50,\ 0.30,\ 0.12,\ 0.05,\ 0.03]\). At \(\text{top\_p}=0.9\): \(0.50+0.30=0.80 &lt; 0.9\), so the nucleus is the first three tokens (\(0.92\) cumulative); renormalised probabilities are \([0.543,\ 0.326,\ 0.130]\) and the two tail tokens can never be sampled. At \(\text{top\_p}=0.7\): the nucleus is the first two tokens (\(0.80\)), renormalised to \([0.625,\ 0.375]\). Note the order of operations: temperature first reshapes <em>all</em> probabilities, top-p then cuts the reshaped distribution — so the same top-p value admits a wider effective vocabulary at high \(T\) than at low \(T\).</p>
+  <p><strong>Ops discipline:</strong> because the two knobs interact this way, change one at a time during evaluation and hold the other fixed; otherwise a hallucination improvement cannot be attributed to either setting. For grounded RAG the combined prescription is the lecture's rule made precise — low \(T\) concentrates mass on the most likely (document-supported) continuation, and a narrowed nucleus excludes the unreliable tail tokens that nucleus sampling was designed to truncate.</p>
 </div>
 <div class="warning-box">
   <p><strong>Pitfalls</strong></p>
@@ -705,6 +828,16 @@
   </ol>
   <p>Port the same prompt to a production <strong>subword tokenizer</strong> (for example NLTK's wordpiece or a provider's tokenizer) and the count shifts: "virtual" might become one token, "virtualization" might become two or three, punctuation becomes its own token, and 8 can become 10–14. The session explicitly flagged this gap — the toy rule teaches the accounting, but real metering uses subword counts.</p>
   <p><strong>Sense-check:</strong> Context dominates the total here (\(548/841 \approx 65\%\)). In single-turn mode that cost is paid once per prompt. In multi-turn mode it is paid repeatedly and grows.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Splitting the Single Numbers — Streaming Latency Phases and Split-Price Cost</strong></p>
+  <p>The demo's \(2.58\)s latency and single per-token price are correct as <em>teaching</em> aggregates, but a production dashboard must decompose both, because the two expensive failure modes — a slow first token and a bill dominated by output tokens — are invisible inside one average.</p>
+  <p><strong>Latency decomposition (streaming).</strong> Let \(t_{\text{start}}\) be request arrival, \(t_{\text{first}}\) the first generated token, \(t_{\text{end}}\) the last token, and \(n_{\text{out}}\) the number of output tokens:</p>
+  <p>\[ \text{TTFT} = t_{\text{first}} - t_{\text{start}}, \qquad \text{TPOT} = \frac{t_{\text{end}} - t_{\text{first}}}{n_{\text{out}} - 1}, \qquad \text{e2e} = \text{TTFT} + (n_{\text{out}}-1)\times\text{TPOT} \]</p>
+  <p>TTFT (time to first token) bundles queueing plus prompt processing (prefill over input + context); TPOT/inter-token latency measures steady-state decode speed, equivalently throughput \(\approx 1/\text{TPOT}\) tokens per second. <strong>Worked split of the demo:</strong> if the same \(2.58\)s request streamed its first token at \(0.40\)s and generated \(100\) output tokens, then \(\text{TTFT}=0.40\)s and \(\text{TPOT}=(2.58-0.40)/99\approx0.022\)s/token (\(\approx 45\) tokens/s). Two requests can share the \(2.58\)s total with opposite pathologies — one queue-bound (high TTFT, fast decode), one decode-bound — and only the decomposition tells the operator whether to fix capacity/scheduling or model/sequence length. Each phase should be tracked as a <em>histogram</em> (\(p50/p95/p99\)), not a mean: serving stacks expose exactly these phase histograms (queue, prefill, decode, time-to-first-token, inter-token latency), and an SLO written on the mean passes while the \(p99\) tail breaches.</p>
+  <p><strong>Split-price cost.</strong> Providers do not charge one blended rate: fresh input, <em>cached</em> input (a reused prompt prefix whose intermediate KV state is served from cache instead of recomputed, at a provider-specific discounted rate), and output tokens carry different prices, so the billable quantity is</p>
+  <p>\[ \text{cost} = n_{\text{fresh}}\,c_{\text{in}} + n_{\text{cached}}\,c_{\text{cached}} + n_{\text{out}}\,c_{\text{out}} \qquad \left(\text{cache-hit rate} = \frac{n_{\text{cached}}}{n_{\text{fresh}}+n_{\text{cached}}}\right) \]</p>
+  <p><strong>Worked recalculation on demo-shaped counts</strong> (illustrative relative rates \(c_{\text{in}}=1\), \(c_{\text{cached}}=0.1\), \(c_{\text{out}}=4\) in arbitrary units, where \(4\times\) output pricing is typical of the <em>shape</em>, not a vendor price list): the fixed \(548\)-token document is sent as an unchanged prefix on every prompt, so on repeat prompts it is cache-served: \(\text{cost} = 8(1) + 548(0.1) + 285(4) = 1202.8\) units, versus \(8 + 548 + 285(4) = 1696\) units if the context were freshly processed every time — a \(\approx 29\%\) saving that the demo's single-price formula \(\text{total\_tokens}\times\text{price}\) cannot represent (it would report \(841\) undifferentiated units and misprice the output-heavy request). The cache only engages when the prefix matches <em>exactly</em> (same leading instructions, tools, and document, in the same order), which is why the demo's design — identical loaded document, question appended after — is accidentally cache-friendly, while reformatting the document per request silently destroys the hit rate. Track cache-hit rate on the dashboard next to tokens: it is the metric that converts LLMOps accounting into a cost-control action.</p>
 </div>
 <p><strong>System versus Application Metrics.</strong> <em>System metrics</em> (CPU, memory) are fairly constant across MLOps, LLMOps, and AgentOps — they depend on where the app runs (Kubernetes pod, VM, private cloud). <em>Application metrics</em> (token counts, cost, latency) are workload-specific. The LLMOps demo logged only the application family; the system family was flagged as a natural extension that would matter for large-document prompts.</p>
 <p><strong>Single-Turn versus Multi-Turn Conversations.</strong> The demo is <em>single-turn</em>: supply a document, ask a question, get an answer, end of transaction. No history is carried. This contrasts with ChatGPT-style <em>multi-turn</em> where turn two may say "summarize that answer" and context accumulates. In multi-turn, <code>context_tokens</code> grows over turns; in the demo it stays at \(548\). Concatenating <code>context = context + new_document</code> to grow the knowledge boundary within one conversation is an intentional design choice; the robust architecture for that growth is the full RAG pipeline (splitter plus embeddings plus vector database plus retriever).</p>
@@ -767,6 +900,49 @@
     <li>**<em>Tool call correctness</em> — did the agent call the right tool with the right arguments among the multiple tools it is allowed to invoke?** An agent may have tools such as <code>search_flights</code>, <code>book_flight</code>, <code>cancel_booking</code>, <code>check_budget</code>. Calling <code>search_flights</code> with <code>{from:"BLR", to:"DEL", date:"2026-08-23"}</code> when that matches intent is correct; calling <code>book_flight</code> before searching, or with a missing date, is incorrect even if the final answer sounds plausible.</li>
   </ul>
   <p>These three were flagged as representative, not exhaustive — expect additional metrics around cost per task (tokens plus tool fees), latency to goal, safety/permission violations, and reproducibility to appear as the field stabilizes.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Three Representative Metrics — Step Quality, Efficiency, and Reliability</strong></p>
+  <p>The lecture flags cost per task, latency to goal, safety violations, and reproducibility as forthcoming; they can be formalised now, along with the reliability distinction that single-run success rates hide:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing metric</th>
+        <th>How it is computed</th>
+        <th>Ops decision it drives</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Tool-call step precision / recall / \(F_1\)</strong></td>
+        <td>Score every step of every trajectory: a step counts correct only if tool <em>and</em> arguments <em>and</em> position in the sequence match the reference trajectory. Precision = correct steps / steps taken; recall = correct steps / steps required</td>
+        <td>Localises <em>where</em> trajectories go wrong (wrong tool vs wrong arguments vs wrong order) instead of only recording final failure</td>
+      </tr>
+      <tr>
+        <td><strong>Efficiency: cost and steps per success</strong></td>
+        <td>\(\text{cost per success} = \text{total spend (tokens + tool fees)} / \text{successful tasks}\); also mean steps and tokens per successful task, redundant-call rate (repeated identical searches)</td>
+        <td>Separates "accurate but extravagant" agents from efficient ones; cost per <em>attempt</em> understates the true unit economics of failures</td>
+      </tr>
+      <tr>
+        <td><strong>Latency to goal (\(p50/p95/p99\))</strong></td>
+        <td>Wall-clock from goal receipt to verified goal state, histogrammed over tasks — not per-token latency</td>
+        <td>User-facing SLO: an agent that eventually succeeds after minutes of looping fails the product even at high success rate</td>
+      </tr>
+      <tr>
+        <td><strong>Safety / permission violations</strong></td>
+        <td>Rate of trajectories breaching tool permissions, invoking irreversible actions without required confirmation, or exceeding step/token budgets (unbounded-loop guard)</td>
+        <td>Hard gate for autonomy level: violation rate, not success rate, decides how much unsupervised authority the agent may hold</td>
+      </tr>
+      <tr>
+        <td><strong>Human escalation rate</strong></td>
+        <td>Fraction of tasks handed to a human (by policy or by agent request), split by reason</td>
+        <td>Measures deployable autonomy honestly; a falling escalation rate with flat success rate means the agent is attempting tasks it cannot finish</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reliability: pass@\(k\) versus pass\(^k\).</strong> Run the <em>same</em> task \(k\) times. Pass@\(k\) asks whether it succeeded <em>at least once</em>; pass\(^k\) asks whether it succeeded <em>every</em> time, and is the metric that matches a customer's expectation that the same routine request works on every invocation. Under independent trials with per-run success probability \(p\):</p>
+  <p>\[ \text{pass@}k = 1 - (1-p)^k, \qquad \text{pass}^k = p^k \]</p>
+  <p><strong>Worked trace:</strong> an agent with \(p=0.8\) per run has \(\text{pass@}4 = 1 - 0.2^4 \approx 0.998\) — it <em>can</em> do the task — but \(\text{pass}^4 = 0.8^4 \approx 0.410\): asked four times, it is fully consistent only \(41\%\) of the time. Reporting only pass@\(k\) (or a single-run success rate) therefore certifies capability while hiding the inconsistency that τ-bench showed in state-of-the-art tool agents (high single-trial success, low multi-trial reliability). The AgentOps dashboard should report per-task pass\(^k\) alongside aggregate task success: pass@\(k\) is a research-capability number, pass\(^k\) is the production trust number.</p>
 </div>
 <div class="key-concept">
   <p><strong>Tooling for building and operating agents.</strong> Frameworks that were named for AgentOps orchestration all carry ops-side features (logging, tracing, evaluation):</p>

@@ -407,6 +407,17 @@ iptables --append INPUT --protocol tcp --dport 22 --jump DROP</code></pre>
   <li><strong>Statistical:</strong> Packet length statistics, payload size distributions</li>
 </ul>
 <p>The key is to match features to the problem. For video conferencing vs. file transfer classification, temporal features (jitter, inter-arrival times) matter more than raw byte counts. For detecting C2 beaconing, periodicity in inter-arrival times is the critical signal.</p>
+
+<div class="warning-box">
+  <p><strong>Validity checks before trusting a CICFlowMeter accuracy number — flow construction, leakage, and decision timing:</strong> A reported score such as "95% accuracy" is only meaningful if the unit called a <em>flow</em> and the train/test split are clean. Three diagnostics are routinely missing from headline results:</p>
+  <ul>
+    <li><strong>Flow-construction artefacts:</strong> In the widely used CICIDS2017 pipeline, an independent audit found that the original CICFlowMeter terminated a TCP flow on the <em>first</em> FIN packet, although a TCP connection is closed only after both sides exchange FIN. The leftover tail packets then formed extra flows — "TCP appendices" making up 25.9% of that dataset — which inherited the original flow's label. A timeout (120 seconds in that dataset) likewise splits one long connection into several samples sharing a 5-tuple. Audit the termination reasons (FIN exchange, RST, timeout) and the fraction of appendix/timed-out fragments before training.</li>
+    <li><strong>Split by connection, never by packet:</strong> Packets from one connection, host session, or capture window must not straddle the train/test split, and exact or near-duplicate flows must be removed. Remove identifier and labelling-key columns — flow ID, IP addresses, ports, and absolute timestamps — from the feature vector; otherwise the model can relearn the labelling rule (for example, "this destination port/IP was attack traffic in that window") instead of traffic behaviour.</li>
+    <li><strong>Labels need a content check:</strong> Labelling solely by attacker/victim IP pair plus time window also labels empty or failed connection attempts as attacks even when no payload transfer occurred. Separating <em>attempted</em> from <em>completed</em> malicious flows changes both class balance and what the classifier is actually credited with detecting.</li>
+    <li><strong>Decision timing:</strong> Completed-flow statistics (total duration, total bytes, active/idle times) exist only at flow termination or timeout, so an offline full-flow score is an upper bound, not a line-rate detection latency. Report an accuracy-versus-observation curve — accuracy after the first \(k\) packets or first \(T\) seconds — alongside the full-flow number; early-classification studies on real-time flow transformers, for example, report application F1 within the first 10 seconds of a flow.</li>
+  </ul>
+  <p><strong>Diagnostic habit:</strong> print the flow-termination breakdown, duplicate-flow rate, per-host split, and accuracy as a function of packets observed. If any of these is unavailable, treat the headline accuracy as unverified.</p>
+</div>
 <h3 id="13.4.2-random-forest-for-traffic-classification">13.4.2 Random Forest for Traffic Classification</h3>
 <p>Random Forest is highlighted as one of the best-performing algorithms for traffic classification, achieving 95 to 100% accuracy in general use cases. A <em>Random Forest</em> is an ensemble of decision trees — each tree votes on the classification, and the majority vote wins. The "random" part comes from two sources of randomness: each tree is trained on a random subset of the data (bootstrap sampling), and at each split, only a random subset of features is considered.</p>
 <div class="key-concept">
@@ -456,6 +467,41 @@ iptables --append INPUT --protocol tcp --dport 22 --jump DROP</code></pre>
     <li><strong>Temporal patterns</strong> (LSTM): How events unfold over time — network traffic analysis is primarily temporal</li>
     <li>The choice between CNN and LSTM depends on which type of pattern dominates your problem</li>
   </ul>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond CNN and LSTM — additional sequence families and the granularity choice:</strong> The CNN/LSTM pair above is a starting point, not the full landscape. Production traffic classifiers also use three further families, and the choice of <em>what one sequence element is</em> matters as much as the architecture: a <strong>packet-level</strong> sequence (packet length, direction, and time delta per packet), a <strong>burst-level</strong> sequence (a run of same-direction packets treated as one element), or a <strong>flow-level</strong> sequence (one aggregated element per flow, in time order).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Family</th>
+        <th>Mechanism on a Packet Sequence</th>
+        <th>Strength</th>
+        <th>Cost / Limitation</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>GRU (Gated Recurrent Unit)</strong></td>
+        <td>Gated recurrence with fewer parameters than an LSTM, processing packets in order</td>
+        <td>Lighter sequential model for short packet/burst sequences; often combined with convolution and attention (for example, a TCN + GRU + attention stack for encrypted-traffic sequence modelling)</td>
+        <td>Still sequential — packets must be processed in order, limiting parallelism on very long flows</td>
+      </tr>
+      <tr>
+        <td><strong>TCN (Temporal Convolutional Network)</strong></td>
+        <td>Causal convolutions with exponentially growing dilations over the packet-length/direction sequence</td>
+        <td>Trains in parallel across positions and captures multi-scale burst structure with a receptive field that grows exponentially in depth</td>
+        <td>Fixed receptive field — dependencies longer than the dilated span are invisible unless the network is deepened</td>
+      </tr>
+      <tr>
+        <td><strong>Transformer encoder</strong></td>
+        <td>Self-attention over packet, burst, or flow tokens, so any element can attend to any earlier element directly</td>
+        <td>Captures long-range dependencies (for example, a handshake pattern many packets earlier) without recurrent state; flow-transformer evaluations find the classification head and input encoding matter as much as the backbone</td>
+        <td>Attention cost grows as \(O(L^2 d)\) for sequence length \(L\) and width \(d\) — cheap for tens of packets, expensive for full-length flows, so tokenisation/pooling is required</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>One caution applies to every family above: encrypted payload bytes are effectively random, so models fed raw ciphertext bytes learn mainly from headers, lengths, directions, and timing — not from content semantics. Metadata sequences (length, direction, inter-arrival time) are therefore the robust input when payload bytes are unavailable.</p>
 </div>
 <h3 id="13.4.6-sdn-integration">13.4.6 SDN Integration</h3>
 <p>Software-Defined Networking (SDN) provides a deployment context for ML-based traffic classifiers. In SDN architectures, the <em>control plane</em> (which decides how to handle traffic) is separated from the <em>data plane</em> (which forwards traffic). This separation allows centralized traffic management and dynamic policy enforcement.</p>
@@ -551,6 +597,42 @@ iptables --append INPUT --protocol tcp --dport 22 --jump DROP</code></pre>
   <p>The distinction between these three patterns is visible without decryption. A simple classifier using packet size distribution and timing features can distinguish streaming from beaconing from file transfer with high accuracy.</p>
 </div>
 
+<div class="important-note">
+  <p><strong>The QUIC / HTTP-3 shift — side channels survive, but the unit of observation changes:</strong> Everything above assumes TCP carrying TLS records. QUIC instead runs over UDP and integrates the TLS 1.3 handshake into the transport: handshake messages are carried in CRYPTO frames inside QUIC packets, not in TLS records. A classifier built only for TCP/TLS therefore misses a growing share of port-443 traffic unless it handles the following differences:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Aspect</th>
+        <th>TCP + TLS Observables</th>
+        <th>QUIC Observables</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Flow key</strong></td>
+        <td>5-tuple (source/destination IP, ports, protocol) is stable for the connection</td>
+        <td>Connection ID in packet headers, not the 5-tuple — a connection can migrate to a new IP/port pair while keeping its Connection ID, so 5-tuple grouping fragments one application session into several "flows"</td>
+      </tr>
+      <tr>
+        <td><strong>Handshake visibility</strong></td>
+        <td>ClientHello/ServerHello travel as TLS records before encryption starts</td>
+        <td>Initial packets carry the ClientHello in CRYPTO frames; Initial keys are derived from the visible Destination Connection ID, so Initial packets have no effective confidentiality for a passive observer, while Handshake and 1-RTT packets have strong protection</td>
+      </tr>
+      <tr>
+        <td><strong>Header visibility</strong></td>
+        <td>TCP flags, sequence/acknowledgement numbers, and window sizes are observable</td>
+        <td>Header protection masks the packet number and the low bits of the first header byte; packet lengths, directions, and timings at the UDP-datagram level remain observable, but several QUIC packets can be coalesced into one datagram</td>
+      </tr>
+      <tr>
+        <td><strong>Streams</strong></td>
+        <td>One TCP connection is one ordered byte stream</td>
+        <td>Multiple application streams are multiplexed inside one QUIC connection, so connection-level features aggregate several logical exchanges at once</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>In short: packet-size, timing, and burst side channels still apply to QUIC, but the classifier must group by Connection ID (handling migration), expect coalesced datagrams instead of one packet per segment, and recover ClientHello fields from Initial packets rather than from a TLS record layer.</p>
+</div>
+
 <h2 id="13.6-tls-handshake-metadata-for-fingerprinting">13.6 TLS Handshake Metadata for Fingerprinting</h2>
 <h3 id="13.6.1-the-tls-handshake-process">13.6.1 The TLS Handshake Process</h3>
 <p>The TLS handshake is the negotiation that occurs before encrypted communication begins. Because the handshake itself is not encrypted (encryption has not started yet), its metadata is fully visible and extremely valuable for fingerprinting.</p>
@@ -565,6 +647,16 @@ iptables --append INPUT --protocol tcp --dport 22 --jump DROP</code></pre>
 </ol>
 <div class="important-note">
   <p>Think of it like two people who do not share a common language. They wave hands, then one opens a paper listing all the languages they speak. The other responds with their list. They find the common language and begin conversing. The TLS handshake works identically — the metadata exchanged before encryption starts is the "language negotiation." Just as you can guess a person's nationality from the list of languages they speak, you can guess the application (or malware family) from the list of cipher suites it supports.</p>
+</div>
+
+<div class="warning-box">
+  <p><strong>Scope update — TLS 1.3 encrypts most of the server handshake:</strong> The step-by-step handshake above describes the classic (TLS 1.2-style) picture, in which the server certificate and cipher choice are sent in the clear. TLS 1.3 changes what a passive observer can see:</p>
+  <ul>
+    <li><strong>EncryptedExtensions is the first encrypted message:</strong> Immediately after the plaintext ServerHello, the server sends EncryptedExtensions and then its Certificate under keys derived from the handshake traffic secret. A passive wire observer therefore cannot read the server certificate chain in TLS 1.3 — certificate-based checks (trusted CA versus self-signed) are available only at an endpoint or a TLS-terminating proxy, not from passive capture.</li>
+    <li><strong>ClientHello remains the fingerprinting surface:</strong> The client fields used by JA3 — version offered, cipher suites, extensions, supported groups, and point formats — are still sent in the plaintext ClientHello, which is why client fingerprinting survives TLS 1.3 even though server-certificate fingerprinting does not.</li>
+    <li><strong>SNI is the remaining plaintext leak — unless ECH is used:</strong> The server_name (SNI) extension in ClientHello is still plaintext in ordinary TLS 1.3 and reveals the target domain. Encrypted Client Hello (ECH) encrypts the inner ClientHello carrying SNI and ALPN inside an outer ClientHello addressed to a public-facing name shared by an anonymity set of servers, removing that leak for passive observers.</li>
+  </ul>
+  <p><strong>Analyst habit:</strong> record the negotiated TLS version and whether ECH is present before applying any fingerprint rule. A rule written against TLS 1.2 certificate visibility silently stops firing — without any error — once both sides negotiate TLS 1.3.</p>
 </div>
 <h3 id="13.6.2-fingerprinting-legitimate-vs.-malicious-traffic">13.6.2 Fingerprinting Legitimate vs. Malicious Traffic</h3>
 <p>The key premise: both legitimate websites (Facebook, YouTube, internal applications) and malware use TLS. Both go through the TLS handshake. But the metadata they expose differs — and this difference is what makes fingerprinting possible.</p>
@@ -597,6 +689,19 @@ iptables --append INPUT --protocol tcp --dport 22 --jump DROP</code></pre>
     <li>Unknown application: <code>a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6</code></li>
   </ul>
   <p>If the unknown fingerprint does not match any known browser or application, it is flagged for investigation. This is how security teams identify malware using custom TLS implementations.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>JA3 normalisation — GREASE stripping before hashing:</strong> Clients may insert deliberately meaningless <em>GREASE</em> values (Generate Random Extensions And Sustain Extensibility) at random positions in the cipher-suite list, extensions, supported groups, signature algorithms, supported versions, and ALPN identifiers. The GREASE code points follow a fixed pattern (for example, \(0x0A0A\), \(0x1A1A\), …, \(0xFAFA\) for 16-bit fields) and are never negotiated; a conforming server must ignore them. A fingerprinting pipeline must therefore drop every GREASE-valued entry <em>before</em> concatenating and MD5-hashing the five JA3 fields:</p>
+  <div class="example-box">
+    <p><strong>Worked trace:</strong> Suppose a ClientHello offers cipher suites \(2570, 4865, 4866, 4867\) in decimal, where \(2570 = 0x0A0A\) is a GREASE value. The raw list and the de-GREASEd list differ, but the fingerprint is computed only from the de-GREASEd remainder:</p>
+    <ul>
+      <li>Raw: <code>2570-4865-4866-4867</code> → after GREASE removal: <code>4865-4866-4867</code></li>
+      <li>The same removal is applied to extensions, curves, and point formats, the five fields are joined as <code>SSLVersion,Cipher,Extensions,Curves,PointFormats</code>, and the MD5 of that string is the JA3 hash.</li>
+    </ul>
+    <p>Producers of the JA3 method state this explicitly: JA3 ignores GREASE values completely so that programs using GREASE can still be identified with a single JA3 hash. Skipping this step makes one browser version fragment into many spurious "unknown" fingerprints.</p>
+  </div>
+  <p><strong>Two limits that remain after normalisation:</strong> (1) JA3 concatenates the fields <em>in the order sent</em>, so it is order-sensitive — the same client capabilities presented in a different order produce a different hash, and matching should treat JA3 as a grouping key, not a capability proof. (2) Every JA3 field is chosen by the client, so a client can parrot a browser's ClientHello byte-for-byte (this is exactly what browser-parroting TLS libraries do); a matching JA3 proves what the client <em>claimed</em> to be, not what it is. Combine JA3 with independent evidence — destination, flow behaviour, and endpoint process identity — before blocking or allow-listing anyone.</p>
 </div>
 <p><strong>Real-world:</strong> JA3 fingerprinting is widely used in production security tools. The JA3 fingerprint database contains known fingerprints for browsers, malware families, and applications. When new traffic is observed, its JA3 fingerprint is compared against the database for identification.</p>
 <p><strong>Zeek:</strong> A more recent, general-purpose network analysis framework that includes TLS fingerprinting capabilities among many other features. Zeek (formerly Bro) is deployed at network monitoring points and generates rich logs of network activity, including TLS metadata.</p>
@@ -668,6 +773,41 @@ iptables --append INPUT --protocol tcp --dport 22 --jump DROP</code></pre>
   <li><strong>Concept drift:</strong> Traffic patterns change over time as applications update, new applications emerge, and attackers evolve their techniques. Models trained on old labeled data degrade. Self-supervised models can continuously learn from new unlabeled data.</li>
   <li><strong>Zero-day detection:</strong> Self-supervised models learn the structure of normal traffic, making them potentially better at detecting novel anomalies that supervised models would miss (since supervised models only learn to distinguish classes present in the training data).</li>
 </ol>
+
+<div class="important-note">
+  <p><strong>How traffic self-supervised learning actually works — pretext tasks on bursts:</strong> "Learn representations from unlabeled traffic" becomes concrete once a flow is tokenised. A representative design (ET-BERT) first splits a flow into <em>bursts</em> — time-adjacent packet runs in one direction — encodes adjacent byte pairs as tokens, and then pre-trains a Transformer encoder with two label-free tasks:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pretext Task</th>
+        <th>Label-Free Training Signal</th>
+        <th>What It Teaches</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Masked BURST Model (MBM)</strong></td>
+        <td>Randomly mask about 15% of burst tokens and train the model to predict the masked tokens from context, minimising</td>
+        <td>Intra-burst byte/length dependencies — which header and length patterns co-occur inside one directional run</td>
+      </tr>
+      <tr>
+        <td><strong>Same-origin BURST Prediction (SBP)</strong></td>
+        <td>Present two sub-bursts: half the time they are consecutive parts of the same burst, half the time the second is drawn from another burst; predict same-origin or not</td>
+        <td>Inter-burst transmission structure — how request and response bursts follow each other across a flow</td>
+      </tr>
+      <tr>
+        <td><strong>Augmentation consistency (semi-supervised variants)</strong></td>
+        <td>Apply spatiotemporal augmentations (for example, packet dropping or timing jitter) to an unlabeled flow and require consistent predictions, as in Mean-Teacher style semi-supervised flow transformers</td>
+        <td>Invariance to harmless network variation, so the representation survives loss, reordering, and jitter</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The masked-token loss is the usual negative log-likelihood over the masked positions (\(k\) masked tokens of sequence \(\bar{X}\)):</p>
+  \[
+  L_{MBM} = -\sum_{i=1}^{k} \log P(\text{token}_i \mid \bar{X}; \theta)
+  \]
+  <p>After pre-training on large unlabeled captures, the encoder is fine-tuned with a small labelled set — at packet level for single-packet classification or at flow level using the pooled sequence representation. The fine-tuning set only has to teach the <em>classification head</em> what the pre-trained representation already separates, which is why a few hundred labelled flows per class can be sufficient where fully supervised training needs far more.</p>
+</div>
 <p>This will be explored in subsequent classes.</p>
 
 <h2 id="13.9-feature-categories-for-encrypted-traffic-analysis">13.9 Feature Categories for Encrypted Traffic Analysis</h2>

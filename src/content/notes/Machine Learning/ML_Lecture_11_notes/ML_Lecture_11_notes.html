@@ -598,6 +598,22 @@ KNN is suitable when:
 **Pitfall:** Axis-aligned kd-trees degrade toward \(O(DN)\) as \(D\) grows — one manifestation of the curse of dimensionality. Production libraries fall back to brute force when \(D>15\) or \(k\ge N/2\), and use a `leaf_size` (default 30) below which a leaf is scanned directly. These are the `algorithm` / `leaf_size` switches mentioned in the library note at the end of this lecture.
 </div>
 
+<div class="important-note">
+**Beyond exact search — approximate nearest neighbours (ANN):** When \(N\) is very large (millions of stored examples) or \(D\) is large enough that pruning rarely fires, even \(O(D\log N)\) exact search is too slow per query. Production systems therefore accept a controlled error: return neighbours that are *probably* among the true \(k\) nearest, in exchange for orders-of-magnitude speedups. Quality is measured by *recall@k* — the fraction of the true \(k\) nearest neighbours that the approximate search actually returns. Recall below \(1\) is the price; latency and memory are the gain. Three mechanism families dominate practice:
+
+- **Hierarchical Navigable Small World graphs (HNSW):** Stored points become nodes of a proximity graph with edges to nearby neighbours, replicated across layers like a skip list. Sparse upper layers use long-range links separated by large characteristic distance scales for coarse routing; dense lower layers use short links for fine descent. Search starts at the top layer, greedily hops to the current best node, descends layer by layer, and runs a bounded best-first search (\(ef\) candidates kept) at the bottom layer. Parameters trade recall against speed: more edges per node (\(M\)) and a larger search list (\(ef\)) raise recall at higher per-query cost. Expected query cost grows only logarithmically with \(N\) in practice — this is the default index in most modern vector stores.
+- **Inverted-file with product quantization (IVF-PQ):** First compress the space by clustering all points into \(n_{\text{list}}\) coarse cells (Voronoi regions around cluster centroids). A query probes only the \(n_{\text{probe}}\) nearest cells instead of all \(N\) points. Inside a cell, each vector is stored compressed: split into sub-vectors, each replaced by the index of its nearest sub-centroid from a learned codebook — so a \(D\)-dimensional float vector becomes \(M\) small byte codes. Distances are then approximated from precomputed tables between the query's sub-vectors and those codes, without ever reconstructing the full vectors. Memory shrinks by roughly \(D/M\) times versus raw floats; probing more cells and re-ranking top candidates with exact distances buys recall back.
+- **Locality-sensitive hashing (LSH):** Project points onto random hyperplanes (for cosine/Euclidean variants) and hash the projection signs into buckets: points that are close have a high probability of colliding in the same bucket, distant points a low probability. Querying means hashing the query and scanning only its bucket-mates. Search is sublinear but probabilistic — recall depends on choosing enough hash tables and bits so true neighbours collide at least once with high probability.
+
+| ANN family | Core mechanism | Recall–speed knob | Typical cost |
+|------------|---------------|-------------------|--------------|
+| HNSW graph | Multi-layer navigable small-world graph, greedy descent + bounded best-first search | Edges per node \(M\), search list \(ef\) | \(\approx O(\log N)\) hops; memory \(O(NM)\) |
+| IVF-PQ | Coarse cells + sub-vector codebooks; table-approximated distances | Cells probed \(n_{\text{probe}}\), sub-quantizers \(M\) | Scans only probed cells; memory \(\approx\) bytes per code |
+| LSH | Random-projection buckets; near points collide with high probability | Tables × bits per hash | Bucket scan only; recall is probabilistic |
+
+**Selection rule:** Use HNSW when vectors must stay exact in memory and recall must be high; use IVF-PQ when storage/bandwidth dominates (billions of vectors) and small recall loss is acceptable; use LSH when the similarity is angular/binary or a streaming, single-pass index is required. All three worsen as \(D\) grows — dimensionality reduction or a learned embedding is usually the real fix, which is why ANN indexes sit downstream of representation learning in production pipelines, not instead of it.
+</div>
+
 > **Q:** Are there scenarios where KNN is better suited for regression than other methods?
 > **A:** Yes — when the data does not follow a linear pattern. If the data is wavy or curvy, standard linear regression cannot fit a single straight line through all of it. Locally weighted regression (a form of KNN for continuous outputs) fits multiple local models, capturing the actual trend in the data.
 
@@ -723,6 +739,22 @@ where \(\sigma\) (or \(b\)) controls the *width* (bandwidth) of the kernel:
 The Gaussian kernel drops to near-zero very quickly because of the squared term. Only extremely close neighbors matter significantly.
 
 If the data roughly follows a Gaussian (bell-curve) distribution, the Gaussian kernel is a natural choice. The denominator (\(\sigma\) or \(\sqrt{2b}\)) determines the width — analogous to standard deviation.
+</div>
+
+<div class="important-note">
+**Beyond the lecture — compact-support weighting kernels:** The four kernels above (inverse, inverse-square, modified inverse-square, Gaussian) are the KNN-vote family. Locally weighted regression and nonparametric smoothing use a second family, written in bandwidth-normalized form \(u = d/h\), where \(h>0\) is the bandwidth (the analogue of \(\sigma\)). Normalization constants are omitted below (\(\propto\)) because only relative weights matter for voting and weighted fitting. The decisive property is *support*: these kernels are exactly zero beyond \(|u|>1\), unlike the Gaussian, which never reaches zero.
+
+| Kernel | Weight shape \(K(u)\) | Support | Behaviour |
+|--------|------------------------|---------|-----------|
+| Uniform (box) | \(1\) for \(|u|\le 1\), else \(0\) | \([-1,1]\) | Equal weights inside the window — this *is* Method 1 (hard window) from Section 11.3.3, with its jagged-fit pitfall |
+| Triangular | \(1-\lvert u\rvert\) for \(|u|\le 1\), else \(0\) | \([-1,1]\) | Weight falls linearly from the query point to the window edge |
+| Epanechnikov | \(1-u^2\) for \(|u|\le 1\), else \(0\) | \([-1,1]\) | Parabolic fall-off; the classical mean-squared-error-optimal kernel shape in nonparametric regression |
+| Bisquare (biweight) | \((1-u^2)^2\) for \(|u|\le 1\), else \(0\) | \([-1,1]\) | Flatter near \(u=0\), fades smoothly to zero at the edge; used to re-weight LOESS fits by residual size |
+| Tricube | \((1-\lvert u\rvert^3)^3\) for \(|u|\le 1\), else \(0\) | \([-1,1]\) | The LOESS kernel (Cleveland, 1979): very flat near the centre, drops steeply near \(|u|=1\) |
+
+**Why compact support matters in practice:** With a compact kernel, every training example beyond distance \(h\) receives weight *exactly* zero, so a local fit touches only a finite neighbourhood — per-query cost depends on how many points fall inside the window, not on \(N\). This is precisely Method 3 of Section 11.3.3 (k-nearest window *plus* kernel weights), with the kernel now supplying the within-window fade. The Gaussian, by contrast, has infinite support: distant points keep tiny non-zero weights, which smooths boundary behaviour but forces a choice between scanning all \(N\) points or truncating the tail by hand.
+
+**Bandwidth is the real hyperparameter:** For every kernel above, \(h\) plays the role \(\sigma\) played for the Gaussian — small \(h\) chases local detail (low bias, high variance, risk of an ill-conditioned local fit), large \(h\) averages over a wide region (high bias, approaches one global model). Kernel *shape* is a second-order choice compared with \(h\); cross-validation over \(h\) (Section 11.1.2, Method 3) matters far more than swapping triangular for Epanechnikov. Note the scope: these are *distance-weighting* kernels for KNN votes and local fits — a different topic from the SVM kernel trick studied later in the course.
 </div>
 
 <div class="diagram-container my-6 text-center">
@@ -927,6 +959,36 @@ The only difference from standard gradient descent: each training example's cont
 \]
 
 Moving in the negative gradient direction (gradient descent): \(w_j \leftarrow w_j - \eta \frac{\partial E}{\partial w_j} = w_j + \eta \sum (f(x) - \hat{f}(x)) a_j(x)\). For locally weighted regression, we simply multiply each term by the kernel weight \(K(d(x_q, x_i))\) and restrict the sum to the \(k\) nearest neighbors. The \(\frac{1}{2}\) in the error function cancels with the exponent 2 during differentiation, which is why it is there — pure mathematical convenience.
+
+<div class="key-concept">
+**Direct solve — weighted least squares replaces the iteration:** Gradient descent (above) walks toward the optimum of the *weighted* error
+
+\[
+E_w(\mathbf{w}) = \frac{1}{2}\sum_{i=1}^{k} K_i\left(f(x_i)-\hat{f}(x_i)\right)^2, \qquad K_i = K\left(d(x_q,x_i)\right),
+\]
+
+but for a *linear* local model the optimum has a closed form. Stack the \(k\) neighbours into a design matrix \(A\) whose rows are \(\langle 1, a_1(x_i), \ldots, a_n(x_i)\rangle\), collect targets in \(\mathbf{y}\), and let \(W = \mathrm{diag}(K_1, \ldots, K_k)\). Setting \(\partial E_w / \partial \mathbf{w} = 0\) gives the *weighted normal equations*
+
+\[
+A^{\mathsf{T}} W A\,\mathbf{w} = A^{\mathsf{T}} W \mathbf{y} \qquad\Longrightarrow\qquad \mathbf{w}^{*} = \left(A^{\mathsf{T}} W A\right)^{-1} A^{\mathsf{T}} W \mathbf{y}.
+\]
+
+Each query point gets its own \(W\) (weights depend on distance to \(x_q\)), so the solve is repeated per query — but it is exact in one step, where gradient descent needs many iterations and a well-tuned \(\eta\). This is the same normal-equation structure that Section 11.4.1 develops for RBF output weights, differing only in that \(W\) here is a *diagonal kernel-weight matrix* for one local neighbourhood rather than an unweighted global design. Mitchell (Ch. 8) notes precisely this point: for a fixed neighbour set, direct methods are much more efficient than gradient descent, and they remove the learning-rate fragility visible in Section 11.3.5.
+
+**Worked trace (exact):** Local linear fit \(\hat{f}(x)=w_0+w_1x\) at query \(x_q=2\), using three neighbours \((x,y) = (1,2), (2,3), (4,7)\) with kernel weights \(1, 2, 1\) (the middle point sits at the query, so it weighs most):
+
+\[
+A^{\mathsf{T}}WA = \begin{pmatrix} 4 & 9 \\ 9 & 25 \end{pmatrix}, \qquad A^{\mathsf{T}}W\mathbf{y} = \begin{pmatrix} 15 \\ 42 \end{pmatrix}, \qquad \det = 4\cdot 25 - 9^2 = 19.
+\]
+
+\[
+w_0 = \frac{25\cdot 15 - 9\cdot 42}{19} = -\frac{3}{19} \approx -0.16, \qquad w_1 = \frac{4\cdot 42 - 9\cdot 15}{19} = \frac{33}{19} \approx 1.74.
+\]
+
+Prediction at the query: \(\hat{f}(2) = -\tfrac{3}{19} + 2\cdot\tfrac{33}{19} = \tfrac{63}{19} \approx 3.32\) — pulled toward the heavily weighted neighbour \((2,3)\), as locality demands.
+
+**Edge case — singular local systems:** The inverse exists only if \(A^{\mathsf{T}}WA\) is nonsingular, which requires at least as many effectively weighted neighbours as parameters (\(k > n\)) *and* neighbours that genuinely span the attribute directions. A bandwidth so narrow that one neighbour carries almost all the weight, or a window containing collinear points, makes the system singular or ill-conditioned — the local analogue of the RBF width pitfall in Section 11.4.1. Standard repairs: widen \(h\), add neighbours, drop to a constant (degree-0) local fit, or regularize with a small \(\lambda I\) added to \(A^{\mathsf{T}}WA\) — the same ridge trick, now per query.
+</div>
 
 <h3 class="subsection-title">11.3.4 Visual Intuition</h3>
 
@@ -1138,6 +1200,20 @@ If you visualize the kernel output as a function of distance from the center: wh
 **Universal approximation:** With sufficiently many Gaussian kernels and independently chosen widths, this form can approximate any continuous function to arbitrary accuracy. **Pitfall:** a width that is too small makes the kernel matrix ill-conditioned and the fit unstable; the width (shape parameter) is normally chosen by cross validation, and a smoothing term \(\lambda I\) can be added to \(\Phi^{\mathsf{T}}\Phi\) for a regularised least-squares solve.
 </div>
 
+<div class="example-box">
+**Worked trace — two centres, one query:** Take \(K=2\) Gaussian centres \(x_1=0\) and \(x_2=6\), common width \(\sigma=3\), learned weights \(w_1=2\), \(w_2=-1\), bias \(w_0=0.5\). Query \(x=1\):
+
+\[
+\phi_1(1) = \exp\!\left(-\frac{(1-0)^2}{2\cdot 3^2}\right) = e^{-1/18} \approx 0.946, \qquad \phi_2(1) = \exp\!\left(-\frac{(1-6)^2}{18}\right) = e^{-25/18} \approx 0.249.
+\]
+
+\[
+\hat{f}(1) = 0.5 + 2(0.946) + (-1)(0.249) \approx 2.14.
+\]
+
+Sense-check: the query sits almost on centre 1, so \(\phi_1\) rings near its maximum and dominates; centre 2 contributes only a small negative correction. Move the query far from *both* centres (say \(x=30\)) and both activations collapse toward \(0\), leaving \(\hat{f}(x)\approx w_0\) — the network falls back to its bias wherever no centre is nearby. That locality is exactly what distinguishes an RBF prediction from a global polynomial, and it is why centre coverage of the input space (Section 11.4.1 table above) matters more than the number of training points per se.
+</div>
+
 ---
 
 <div class="key-takeaway">
@@ -1197,6 +1273,16 @@ We never start from scratch. We always have a prior, and we adjust it as data ar
 </div>
 
 **Key advantage of Bayesian methods:** They provide a *confidence level* with every prediction. A Bayesian model says: "I am 92% confident this email is spam" or "I am 95% sure it will rain today." Other models (like deep neural networks) act as black boxes — they give an answer without telling you how confident they are.
+
+<div class="example-box">
+**Worked numeric update — where the denominator comes from:** Section 11.5.2 traced the medical example qualitatively (prior \(1\%\) rising to \(85\%\)). Here is the full arithmetic, using Mitchell's canonical rates: prevalence (prior) \(P(\text{disease}) = 0.008\); test sensitivity \(P(+\mid\text{disease}) = 0.98\); specificity \(0.97\), so the false-positive rate is \(P(+\mid\text{no disease}) = 0.03\).
+
+\[
+P(\text{disease}\mid +) = \frac{P(+\mid\text{disease})\,P(\text{disease})}{P(+)} = \frac{0.98 \times 0.008}{0.98 \times 0.008 \;+\; 0.03 \times 0.992} = \frac{0.00784}{0.00784 + 0.02976} = \frac{0.00784}{0.0376} \approx 0.21.
+\]
+
+The denominator is *total probability*: \(P(+) = P(+\mid\text{disease})P(\text{disease}) + P(+\mid\text{no disease})P(\text{no disease})\) sums the positive rate over every hypothesis, exactly the normalizer that forces posteriors to sum to \(1\). Two lessons hide in the arithmetic. First, **base rates dominate weak priors**: despite a positive result from a \(98\%\)-sensitive test, the posterior is only \(\approx 21\%\), because healthy patients (the vast majority) generate false positives in greater absolute numbers (\(0.02976\) vs \(0.00784\)). Reading \(P(+)\) as \(P(\text{disease}\mid+)\) — confusing the likelihood with the posterior — is the classic inversion error this example exists to prevent. Second, **updating is sequential**: the posterior above becomes the prior for the next test. A second, independent positive gives \(0.98(0.21)\,/\,[0.98(0.21) + 0.03(0.79)] \approx 0.90\) — the same update rule applied twice, which is how the qualitative \(85\%\to 99\%\) climb in Section 11.5.2 is actually produced. Independence of the tests given the hypothesis is doing real work here: correlated tests (same lab error twice) would not justify multiplying the evidence this way.
+</div>
 
 ---
 
@@ -1318,6 +1404,29 @@ For example, the probability that a person's weight is between 160 and 170 pound
 
 **Distinction:** These are *parameters of probability distributions* — they define the shape and characteristics of a distribution. This is different from *parameters of ML algorithms* (like the \(\theta\) weights in linear regression), which determine the contribution of each attribute to the prediction.
 
+<div class="key-concept">
+**Formulas, supports, means and variances:** Naming a distribution is useless without its density and moments. The *expectation* (mean) of \(X\) weights each value by its probability,
+
+\[
+E[X] = \sum_x x\,p(x) \quad\text{(discrete)}, \qquad E[X] = \int x\,p(x)\,dx \quad\text{(continuous)},
+\]
+
+and the *variance* measures spread around that mean: \(\mathrm{Var}(X) = E[(X-E[X])^2] = E[X^2] - E[X]^2\). Filling in the table of Section 11.6.4 with the missing formulas:
+
+| Distribution | PMF / PDF | Support | \(E[X]\) | \(\mathrm{Var}(X)\) |
+|--------------|-----------|---------|----------|--------------------|
+| Bernoulli | \(P(X=x) = p^x(1-p)^{1-x}\) | \(x\in\{0,1\}\) | \(p\) | \(p(1-p)\) |
+| Binomial | \(P(X=x) = \binom{n}{x}p^x(1-p)^{n-x}\) | \(x\in\{0,\ldots,n\}\) | \(np\) | \(np(1-p)\) |
+| Poisson | \(P(X=x) = \dfrac{e^{-\lambda}\lambda^x}{x!}\) | \(x\in\{0,1,2,\ldots\}\) | \(\lambda\) | \(\lambda\) |
+| Uniform (discrete) | \(P(X=x) = \dfrac{1}{b-a+1}\) | \(x\in\{a,\ldots,b\}\) | \(\dfrac{a+b}{2}\) | \(\dfrac{(b-a+1)^2-1}{12}\) |
+| Uniform (continuous) | \(p(x) = \dfrac{1}{b-a}\) | \(a\le x\le b\) | \(\dfrac{a+b}{2}\) | \(\dfrac{(b-a)^2}{12}\) |
+| Normal | \(p(x) = \dfrac{1}{\sqrt{2\pi\sigma^2}}\exp\!\left(-\dfrac{(x-\mu)^2}{2\sigma^2}\right)\) | \(-\infty<x<\infty\) | \(\mu\) | \(\sigma^2\) |
+| Exponential | \(p(x) = \lambda e^{-\lambda x}\) | \(x\ge 0\) | \(\dfrac{1}{\lambda}\) | \(\dfrac{1}{\lambda^2}\) |
+| Gamma | \(p(x) = \dfrac{x^{k-1}e^{-x/\theta}}{\Gamma(k)\,\theta^k}\) | \(x>0\) | \(k\theta\) | \(k\theta^2\) |
+
+Reading the table vertically teaches the family structure of Section 11.6.3: Bernoulli is Binomial at \(n=1\); Exponential is Gamma at \(k=1\) (with \(\theta = 1/\lambda\), i.e. rate \(\beta = 1/\theta\) — the *rate* parameterization \(\beta^k x^{k-1}e^{-\beta x}/\Gamma(k)\) seen in many texts is the same density with \(\theta\) replaced by \(1/\beta\), so always check which symbol a source means before substituting numbers). Poisson is the distinctive row: mean *equals* variance (\(\lambda\)), a testable fingerprint — if your count data show variance far from the mean, a single Poisson rate is the wrong model. The Normal is the only unbounded, symmetric row, which is why it anchors measurement-error reasoning throughout this course.
+</div>
+
 <div class="diagram-container my-6 text-center">
 <svg viewBox="0 0 540 265" class="diagram-svg" role="img" aria-label="Gallery of distribution shapes: Bernoulli, Binomial, Poisson and Uniform on the first row; Normal, Exponential and Gamma on the second row">
   <text x="12" y="22" font-size="10" fill="#334155">Bernoulli</text>
@@ -1431,6 +1540,16 @@ Example: "I am 95% confident that the true mean height of the population is betw
 </div>
 
 **Which is better?** Interval estimates are generally more reliable because they acknowledge uncertainty. A point estimate of "175 cm" may be slightly off. Saying "between 173 and 177 with 95% confidence" is more honest about what we know.
+
+<div class="example-box">
+**Constructing the interval — standard error worked trace:** The \([173, 177]\) interval above was asserted, not built. Construction needs one more quantity: the *standard error* of the sample mean, \(\mathrm{SE} = s/\sqrt{n}\), where \(s\) is the sample standard deviation. The sampling distribution of \(\bar{x}\) over repeated samples of size \(n\) has mean \(\mu\) and standard deviation \(\sigma/\sqrt{n}\) (the Central Limit Theorem, Section 11.6.3 background), so a \((1-\alpha)\) interval takes the form
+
+\[
+\bar{x} \;\pm\; z_{\alpha/2}\,\frac{s}{\sqrt{n}}, \qquad z_{0.025} = 1.96 \text{ for } 95\% \text{ confidence}.
+\]
+
+**Trace:** Survey \(n=100\) people, sample mean \(\bar{x}=175\) cm, sample SD \(s=10\) cm. Then \(\mathrm{SE} = 10/\sqrt{100} = 1\), the margin is \(1.96 \times 1 = 1.96\), and the interval is \(175 \pm 1.96 = [173.04,\; 176.96]\) — the \([173,177]\) of this section, now derived rather than declared. Three mechanics to internalize: (1) width shrinks like \(1/\sqrt{n}\) — quadrupling the sample only *halves* the margin, the brutal economics behind every large-sample study; (2) with \(\sigma\) unknown and small \(n\), \(z\) is replaced by the heavier-tailed \(t\) critical value on \(n-1\) degrees of freedom, widening the interval to pay for estimating \(s\); (3) the \(95\%\) attaches to the *procedure* (Pitfall box above): intervals built this way capture the fixed \(\mu\) in \(95\%\) of repeated samples. (Why \(\bar{x}\) and \(s\) themselves are the natural estimators is derived in the next lecture — construction here deliberately starts from them as given statistics.)
+</div>
 
 **Preview for next session:** Two important point estimation methods — *Maximum Likelihood Estimation* (MLE) and *Maximum A Posteriori* (MAP) — will be covered. Both produce point estimates (single values). The Naive Bayes classifier and Gibbs classifier will also be introduced.
 

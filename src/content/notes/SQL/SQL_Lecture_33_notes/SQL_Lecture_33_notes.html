@@ -654,6 +654,36 @@ RETURNS numeric AS \$\$
   <p><strong>Pitfall — a false promise:</strong> declaring <code>IMMUTABLE</code> on a function that reads a table or calls <code>now()</code> lets the planner fold calls to constants, so a stale value can be reused. Stay <code>VOLATILE</code> when unsure. Function-level <code>STRICT</code> is also not the <code>STRICT</code> of <code>SELECT ... INTO STRICT</code> in the exception section: one skips a call on NULL input, the other demands exactly one row.</p>
 </div>
 
+<h3 id="33.3.5-security-search-path-and-planner-clauses" class="subsection-title">33.3.5 Security, search_path, and Planner Clauses</h3>
+<p>Volatility and STRICT are only two of the trailing clauses. The same tail of the header also fixes whose privileges run the body, which schemas names resolve against, and what the planner assumes about cost — each silently dangerous when left at its default in the wrong setting.</p>
+<div class="key-concept">
+  <p><strong>Completed trailing-clause taxonomy:</strong> each clause below may be written after <code>LANGUAGE plpgsql</code> (order among them is free; at most one volatility value may appear, as §33.3.4 showed):</p>
+  <table>
+    <thead><tr><th>Clause</th><th>Default</th><th>Effect</th></tr></thead>
+    <tbody>
+      <tr><td><code>SECURITY INVOKER</code></td><td>Yes</td><td>Body runs with the caller's privileges; objects check against the caller</td></tr>
+      <tr><td><code>SECURITY DEFINER</code></td><td>No</td><td>Body runs with the function owner's privileges — callers can reach data they cannot read directly</td></tr>
+      <tr><td><code>SET search_path = …</code></td><td>Caller's setting</td><td>Applied on entry, restored on exit; <code>SET … FROM CURRENT</code> freezes the creator's current value instead</td></tr>
+      <tr><td><code>COST n</code></td><td>100 (non-C/internal languages)</td><td>Estimated cost in <code>cpu_operator_cost</code> units, per returned row for set-returning functions; larger values make the planner avoid calling the function</td></tr>
+      <tr><td><code>ROWS n</code></td><td>1000</td><td>Estimated rows returned; allowed only for set-returning (<code>SETOF</code>) functions</td></tr>
+      <tr><td><code>PARALLEL SAFE | RESTRICTED | UNSAFE</code></td><td><code>UNSAFE</code></td><td><code>SAFE</code> may run in parallel workers, <code>RESTRICTED</code> only in the group leader, <code>UNSAFE</code> forces a serial plan</td></tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked Header — the safe definer pattern:</strong> a definer function reads a table its callers cannot, so an attacker who can create a temporary table with the same name must not be able to hijack the lookup. PostgreSQL searches <code>pg_temp</code> first by default, so the secure arrangement pins trusted schemas first and <code>pg_temp</code> last:</p>
+  <pre><code>CREATE OR REPLACE FUNCTION api_products_max_price()
+RETURNS numeric AS \$\$
+  SELECT MAX(unit_price) FROM products;
+\$\$ LANGUAGE sql
+  SECURITY DEFINER
+  SET search_path = public, pg_temp;</code></pre>
+  <p>Without that <code>SET</code> clause, a caller's temporary <code>products</code> table shadows the real one and the definer-privilege body happily reads the fake. Two companion habits belong with any definer function: new functions are executable by <code>PUBLIC</code> by default, so revoke that and grant <code>EXECUTE</code> selectively (inside the same transaction as the <code>CREATE</code>); and never label a function <code>PARALLEL SAFE</code> if it writes, touches sequences, or reads backend-local state — when unsure, stay <code>UNSAFE</code>.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — honest labels only:</strong> <code>COST</code> and <code>ROWS</code> are promises to the planner, not decorations. Understating <code>COST</code> (or defaulting <code>ROWS</code> to 1000 for a function returning five rows) misleads join-order choices exactly as a false <code>IMMUTABLE</code> from §33.3.4 does — the planner believes the header.</p>
+</div>
+
 <h2 id="33.4-block-structure">33.4 Block Structure</h2>
 <h3 id="33.4.1-labels-declare-begin-and-end">33.4.1 Labels, DECLARE, BEGIN, and END</h3>
 <p>Why split a function into two labeled parts? Declarations must exist before the body runs, so the language fences them apart — names first, work second.</p>
@@ -751,6 +781,30 @@ END;
 </div>
 <div class="warning-box">
   <p>The trap is treating a start_time captured at entry as "now" deep in a long loop — minutes later it is stale. Re-read the clock with a fresh NOW() call wherever current time matters, such as timeout checks and audit stamps.</p>
+</div>
+
+<h3 id="33.5.4-constant-and-not-null-variables" class="subsection-title">33.5.4 CONSTANT and NOT NULL Variables</h3>
+<p>Section 33.5.1 taught name, type, and default. The full declaration syntax carries two more switches between the name and the default, and each removes a whole class of mid-block accident.</p>
+<div class="key-concept">
+  <p>The complete shape is <code>name [ CONSTANT ] type [ NOT NULL ] [ { DEFAULT | := | = } expression ]</code>:</p>
+  <table>
+    <thead><tr><th>Switch</th><th>Rule</th><th>What it prevents</th></tr></thead>
+    <tbody>
+      <tr><td><code>CONSTANT</code></td><td>Value assigned once at block entry; any later assignment is an error</td><td>Accidental overwrites of a rate, threshold, or cap deep in a long body</td></tr>
+      <tr><td><code>NOT NULL</code></td><td>Assigning NULL at run time raises an error; declaration therefore requires a non-null default</td><td>A holder silently going NULL (for example from a no-row <code>SELECT INTO</code> in §33.8) and poisoning later arithmetic</td></tr>
+    </tbody>
+  </table>
+  <p>Without <code>NOT NULL</code> a variable starts as NULL when no default is written, exactly as <code>empty_var</code> did in §33.5.1; with it, the same omission is refused at declaration time because there would be no legal starting value.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Declaration:</strong></p>
+  <pre><code>DECLARE
+  tax_rate CONSTANT numeric NOT NULL := 0.08;
+  attempts integer NOT NULL DEFAULT 0;
+BEGIN
+  tax_rate := 0.10;  -- error: CONSTANT cannot be reassigned
+END;</code></pre>
+  <p>Read it slot by slot: <code>tax_rate</code> is fixed at 0.08 for the whole block entry, so the reassignment line fails rather than quietly changing every later line total. <code>attempts</code> may be reassigned freely but can never become NULL — an assignment such as <code>attempts := NULL</code>, or one fed by an empty query result, errors at that line instead of propagating invisibly. <strong>Sense-check:</strong> delete the <code>DEFAULT 0</code> from <code>attempts</code> and the declaration itself is rejected, because <code>NOT NULL</code> without a non-null default has no valid first value.</p>
 </div>
 <div class="key-takeaway">
   <p>Declare name, type, default; print with matching % slots; defaults freeze at block entry. Next, positional parameters get readable aliases.</p>
@@ -928,6 +982,26 @@ w := x * y;</code></pre>
   <p>IN takes values in, OUT carries answers out with no RETURNS line, INOUT does both. Next, whole query results stream back through RETURN QUERY.</p>
 </div>
 
+<h3 id="33.9.3-variadic-parameters-and-call-notation" class="subsection-title">33.9.3 VARIADIC Parameters and Call Notation</h3>
+<p>The mode list in §33.9.1 named IN, OUT, and INOUT. The fourth mode, VARIADIC, is the one that lets a caller pass a list of any length — and the call itself has three notations, of which the lesson so far has used only positional.</p>
+<div class="key-concept">
+  <p><strong>Formal Definition:</strong> a <code>VARIADIC</code> parameter must be the last input parameter (only <code>OUT</code> parameters may follow it) and is declared with an array type, such as <code>VARIADIC numeric[]</code>. Inside the body it is a single array value. At the call site, actual arguments at and beyond the VARIADIC position are gathered into that array — <code>f(1, 2, 3)</code> against <code>f(VARIADIC arr integer[])</code> passes <code>arr = ARRAY[1,2,3]</code>. Writing <code>VARIADIC ARRAY[…]</code> at the call passes an already-built array whole instead of expanding it, and that prefixed form is the only way to pass an empty array or to use named notation for the parameter.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Example:</strong> a sum over any number of amounts needs one header, not one overload per arity:</p>
+  <pre><code>CREATE OR REPLACE FUNCTION fn_sum_amounts(VARIADIC amounts numeric[])
+RETURNS numeric AS \$\$
+  SELECT COALESCE(SUM(a), 0) FROM unnest(amounts) AS a;
+\$\$ LANGUAGE sql;</code></pre>
+  <p>Calls: <code>fn_sum_amounts(10, 20, 5)</code> returns 35 because the three literals collect into <code>amounts</code>; <code>fn_sum_amounts(VARIADIC ARRAY[10, 20, 5]::numeric[])</code> also returns 35, passing the array as one value; <code>fn_sum_amounts(VARIADIC ARRAY[]::numeric[])</code> returns 0, the empty case only this prefixed form can express. A bare <code>fn_sum_amounts()</code> fails — a VARIADIC parameter must match at least one actual argument unless the array form is used. <strong>Sense-check:</strong> 10 + 20 + 5 = 35 must appear from both call shapes, element-wise and array-wise.</p>
+</div>
+<div class="important-note">
+  <p><strong>Call notation — positional, named, mixed:</strong> positional notation (§33.9.2) binds values in declaration order. Named notation binds by parameter name with <code>=&gt;</code> (the legacy <code>:=</code> spelling also works) in any order: against the §33.9.2 header, <code>SELECT * FROM fn_sum_inout(y =&gt; 2, x =&gt; 1)</code> returns \(z = 1 + 2 = 3\) and \(w = 1 \times 2 = 2\), because names, not positions, make the pairing. Mixed notation writes positional arguments first and named ones after (<code>fn_sum_inout(1, y =&gt; 2)</code>); a positional argument after a named one is rejected. Named notation is also how a caller skips a middle parameter that carries a default without supplying the ones before it.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — expanded elements have no names:</strong> the parameters generated by expanding a VARIADIC list into element arguments carry no names of their own, so <code>fn_sum_amounts(amounts =&gt; 10)</code> cannot work. Name the parameter only in the array form: <code>fn_sum_amounts(VARIADIC amounts =&gt; ARRAY[10, 20, 5])</code>.</p>
+</div>
+
 <h2 id="33.10-returning-query-results">33.10 Returning Query Results</h2>
 <h3 id="33.10.1-returns-setof-with-return-query">33.10.1 RETURNS SETOF with RETURN QUERY</h3>
 <p>How does a function hand back a whole table instead of one value? Declare the table shape up front, then stream a query into it.</p>
@@ -1005,6 +1079,35 @@ END;
   <p>Two traps in this build. First, FOUND after RETURN QUERY reports whether any row streamed — test it immediately, before any other statement resets it. Second, the discount math here subtracts a flat amount per the lesson's formula; real order-details schemas often store discount as a fraction, so confirm the column's meaning before reusing this aggregate elsewhere.</p>
 </div>
 <p>Sales teams run exactly this filter for review lists: products whose summed line totals beat a threshold, with a clean error instead of a silent empty report when nothing qualifies.</p>
+
+<h3 id="33.10.4-perform-and-dynamic-execute" class="subsection-title">33.10.4 PERFORM and Dynamic Execution: EXECUTE and RETURN QUERY EXECUTE</h3>
+<p>A static <code>RETURN QUERY SELECT …</code> fixes its table and columns at build time. Two statements complete the execution taxonomy: one discards a result on purpose, and one builds the command itself at run time.</p>
+<div class="key-concept">
+  <table>
+    <thead><tr><th>Statement</th><th>Result</th><th>Planning</th><th>Use when</th></tr></thead>
+    <tbody>
+      <tr><td><code>PERFORM query;</code></td><td>Discarded; <code>FOUND</code> records whether any row came back</td><td>Plan cached and reused like a static command</td><td>The query is for its side effect, or its rows are unwanted — a bare <code>SELECT</code> with no <code>INTO</code> is rejected in PL/pgSQL, so <code>PERFORM</code> is the accepted shape (§33.5.3's <code>pg_sleep</code> pause is exactly this)</td></tr>
+      <tr><td><code>EXECUTE text [INTO …] [USING …];</code></td><td><code>INTO</code> targets as in §33.8, or discarded if omitted</td><td>Re-planned on every execution; no plan cache</td><td>The command must vary — a different table, column, or sort key per call</td></tr>
+      <tr><td><code>RETURN QUERY EXECUTE text [USING …];</code></td><td>Appended to the result set like <code>RETURN QUERY</code> (§33.15.1)</td><td>Re-planned per call</td><td>A set-returning function must stream a dynamically chosen query</td></tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked Example — bind values, quote identifiers:</strong> sorting by a caller-chosen column cannot be a static query, because a parameter can only supply a data <em>value</em>, never an identifier. The sort column is therefore inserted textually through <code>format()</code>'s <code>%I</code> (identifier quoting), while the threshold travels as a bound <code>USING</code> parameter referenced as <code>$1</code>:</p>
+  <pre><code>CREATE OR REPLACE FUNCTION api_products_sorted_above(p_sort_col text, p_min_price numeric)
+RETURNS SETOF products AS \$\$
+BEGIN
+  RETURN QUERY EXECUTE
+    format('SELECT * FROM products WHERE unit_price &gt; $1 ORDER BY %I', p_sort_col)
+    USING p_min_price;
+  RETURN;
+END;
+\$\$ LANGUAGE plpgsql;</code></pre>
+  <p>Call <code>api_products_sorted_above('unit_price', 50)</code> and the executed command is <code>SELECT * FROM products WHERE unit_price &gt; $1 ORDER BY "unit_price"</code> with <code>50</code> bound as a typed value — never converted to text and back. A hostile sort column such as <code>unit_price; DROP TABLE products</code> becomes one quoted identifier, which matches no column and errors harmlessly. The same rule governs plain <code>EXECUTE … INTO STRICT</code> for single-row results, and <code>PERFORM setval('products_product_id_seq', (SELECT MAX(product_id) FROM products));</code> shows the discarded-result shape: the rows vanish, the sequence move stays.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — never concatenate user input into the command string:</strong> no PL/pgSQL variable substitution happens inside an <code>EXECUTE</code> string, so values must be added deliberately: data values via <code>USING</code> (preferred — typed, and far less injection-prone because no quoting or escaping is needed), identifiers via <code>format()</code> <code>%I</code> or <code>quote_ident()</code>, literal text via <code>%L</code> (equivalent to <code>quote_nullable()</code>). Concatenating raw input with <code>||</code> re-opens the injection hole the lesson flagged for <code>LIKE</code> patterns in §33.10.2, at full statement strength. Note also that <code>$n</code> parameters work only in optimizable commands (<code>SELECT</code>, <code>INSERT</code>, …); in utility commands even data values must be inserted textually.</p>
+</div>
 
 <h2 id="33.11-conditionals-if">33.11 Conditionals: IF</h2>
 <h3 id="33.11.1-three-shapes">33.11.1 Three Shapes</h3>
@@ -1202,6 +1305,31 @@ END;
 <p>MySQL writes the skip as ITERATE and Snowflake scripting uses CONTINUE the same way, so the EXIT-ends versus CONTINUE-skips distinction transfers even where the keyword differs.</p>
 <div class="key-takeaway">
   <p>EXIT leaves the loop, CONTINUE skips one pass — and every LOOP needs its exit written first. Next, FOR loops count and walk queries without manual exits.</p>
+</div>
+
+<h3 id="33.13.3-labeled-exit-and-continue-in-nested-loops" class="subsection-title">33.13.3 Labeled EXIT and CONTINUE in Nested Loops</h3>
+<p>Sections 33.13.1–33.13.2 used one loop at a time, where an unlabeled <code>EXIT</code> or <code>CONTINUE</code> is unambiguous. Nested loops break that comfort: without a label the inner loop always wins, which is rarely what a search wants.</p>
+<div class="key-concept">
+  <p><strong>Formal Syntax:</strong> any loop or block may carry a label — <code>&lt;&lt;outer_loop&gt;&gt;</code> before it, optionally repeated after <code>END LOOP</code> — and the jump statements name their target:</p>
+  <pre><code>EXIT     [ label ] [ WHEN boolean_expression ];
+CONTINUE [ label ] [ WHEN boolean_expression ];</code></pre>
+  <p>With no label, the innermost enclosing loop is the target. With a label, it must name the current loop or an <em>outer</em> loop or block: <code>EXIT outer_loop</code> abandons every loop inside it and resumes after the outer <code>END LOOP</code>, while <code>CONTINUE outer_loop</code> restarts the outer loop's next pass, skipping all remaining inner passes at once. This is the loop form of the <code>EXIT outer_blk</code> arrow drawn in §33.4.1 — and there, a label is not optional decoration: an unlabeled <code>EXIT</code> is never considered to match a <code>BEGIN</code> block, so leaving a block early requires naming it.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace — searching a grid for the first hit:</strong></p>
+  <pre><code>DO \$\$
+BEGIN
+  &lt;&lt;outer_loop&gt;&gt;
+  FOR i IN 1..3 LOOP
+    FOR j IN 1..5 LOOP
+      EXIT outer_loop WHEN i * j = 6;
+      RAISE NOTICE 'try %, %', i, j;
+    END LOOP;
+  END LOOP outer_loop;
+  RAISE NOTICE 'search finished';
+END;
+\$\$ LANGUAGE plpgsql;</code></pre>
+  <p>Step trace: row <code>i = 1</code> prints <code>try 1, 1</code> through <code>try 1, 5</code> (products 1–5, no hit). Row <code>i = 2</code> prints <code>try 2, 1</code>, <code>try 2, 2</code>, then at <code>j = 3</code> the product is 6 and <code>EXIT outer_loop</code> fires — control jumps past <em>both</em> loops straight to <code>search finished</code>. Row 3 never runs. Had the line been a bare <code>EXIT WHEN …</code>, it would have left only the inner loop, <code>i = 3</code> would still have run its five passes, and the "first hit" search would have kept searching. <strong>Sense-check:</strong> exactly seven <code>try</code> lines (five plus two) precede the finish notice — count them against the trace.</p>
 </div>
 
 <h2 id="33.14-for-loops">33.14 FOR Loops</h2>
@@ -1458,6 +1586,79 @@ END;
   <p>where \(x \in \mathbb{R}\) and \(y \in \mathbb{R}\) are inputs and ret is real output; the guard covers \(y = 0\). <strong>Sense-check:</strong> 1 and 2 must give 0.5 exactly, and 5 and 0 must log plus return 0 — never a crash, never NULL.</p>
 </div>
 <p>MySQL catches this with a DECLARE HANDLER for its own error number rather than a named WHEN, and Snowflake scripting uses its own exception variables — same guard-the-divide habit, brand-specific spelling.</p>
+
+<h3 id="33.16.6-catch-all-others-and-raise-forms" class="subsection-title">33.16.6 Catch-All OTHERS, Wider Condition Names, and RAISE Forms</h3>
+<p>Sections 33.16.2–33.16.5 handled three faults by name or code. The full taxonomy is wider, ordered, and ends with a catch-all — and the <code>RAISE</code> statement that answers a fault has more shapes than <code>NOTICE</code>, <code>INFO</code>, and <code>EXCEPTION</code>.</p>
+<div class="key-concept">
+  <p>Handlers are searched <strong>top to bottom; the first matching condition wins</strong>. Conditions may be names from the standard condition list, five-character SQLSTATE codes (§33.16.4), a category name matching a whole class (for example <code>data_exception</code> for class 22), or several alternatives joined by <code>OR</code>. Beyond the three conditions already met, the faults real PL/pgSQL code traps most often are:</p>
+  <table>
+    <thead><tr><th>Condition name</th><th>SQLSTATE</th><th>Typical source</th></tr></thead>
+    <tbody>
+      <tr><td><code>unique_violation</code></td><td>23505</td><td>Duplicate primary-key or unique-index value on INSERT/UPDATE</td></tr>
+      <tr><td><code>foreign_key_violation</code></td><td>23503</td><td>INSERT/UPDATE referencing a missing parent row, or a RESTRICT-ed delete</td></tr>
+      <tr><td><code>check_violation</code></td><td>23514</td><td>A CHECK constraint rejecting the row</td></tr>
+      <tr><td><code>numeric_value_out_of_range</code></td><td>22003</td><td>Overflow, e.g. past <code>smallint</code> or <code>integer</code> limits</td></tr>
+      <tr><td><code>invalid_text_representation</code></td><td>22P02</td><td>Text that cannot be read as the target type on a cast</td></tr>
+      <tr><td><code>string_data_right_truncation</code></td><td>22001</td><td>Value too long for a <code>varchar(n)</code> assignment</td></tr>
+      <tr><td><code>OTHERS</code></td><td>any</td><td>Catch-all: matches every error type <em>except</em> <code>QUERY_CANCELED</code> and <code>ASSERT_FAILURE</code></td></tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked Ordering — specific first, catch-all last:</strong></p>
+  <pre><code>EXCEPTION
+  WHEN unique_violation THEN
+    RAISE NOTICE 'duplicate key, keeping the existing row';
+  WHEN numeric_value_out_of_range OR invalid_text_representation THEN
+    RAISE WARNING 'bad numeric input (sqlstate %)', SQLSTATE;
+    RETURN NULL;
+  WHEN OTHERS THEN
+    RAISE WARNING 'unexpected fault %: %', SQLSTATE, SQLERRM;
+    RETURN NULL;
+END;</code></pre>
+  <p>A duplicate key matches the first handler, prints, and execution continues after the block. A cast failure skips the first handler and matches the combined second. Anything else reaches <code>OTHERS</code> last. Reverse the order and <code>OTHERS</code> swallows every fault above it — the specific handlers below become unreachable dead code. Two further rules complete the shape: a <em>new</em> error raised inside a handler is not caught by the same <code>EXCEPTION</code> clause (it propagates outward), and a bare <code>RAISE;</code> with no arguments — legal only inside a handler — re-throws the fault currently being handled, preserving its code and message for an outer handler or the caller.</p>
+</div>
+<div class="important-note">
+  <p><strong>RAISE forms beyond the lesson's three:</strong> the level may be <code>DEBUG</code>, <code>LOG</code>, <code>INFO</code>, <code>NOTICE</code>, <code>WARNING</code>, or <code>EXCEPTION</code> (<code>EXCEPTION</code> is the default and aborts; the others only emit messages at different severities, whose visibility <code>client_min_messages</code> and <code>log_min_messages</code> control). Any form can carry structured detail with <code>USING</code> options — <code>MESSAGE</code>, <code>DETAIL</code>, <code>HINT</code>, <code>ERRCODE</code>, <code>CONSTRAINT</code>, <code>TABLE</code>, <code>SCHEMA</code>, and more — as in <code>RAISE EXCEPTION 'duplicate id %', user_id USING ERRCODE = 'unique_violation', HINT = 'choose another id';</code> which sets SQLSTATE 23505 directly instead of the default <code>P0001</code> of §33.16.4. Snowflake Scripting spells the catch-all <code>WHEN OTHER</code> (singular) alongside its own specific handlers, so the catch-all habit transfers while the spelling does not.</p>
+</div>
+
+<h3 id="33.16.7-nested-exception-subtransactions-and-stacked-diagnostics" class="subsection-title">33.16.7 Nested Blocks, Subtransaction Rollback, and GET STACKED DIAGNOSTICS</h3>
+<p>Section 33.16.1 warned that handlers "add cost" without saying what the cost buys or what exactly is undone. The mechanism is a subtransaction: the guarded block can be rolled back on its own while everything before it stands.</p>
+<div class="key-concept">
+  <p><strong>Formal Mechanism:</strong> entering a <code>BEGIN … EXCEPTION</code> block takes an implicit savepoint. If an error fires inside, all changes to <em>persistent database state made within the block</em> are rolled back to that savepoint — but local variables keep the values they held when the error occurred, and work done <em>before</em> the block is untouched. If no error fires, the savepoint simply releases. That entry-and-release is why a block with an <code>EXCEPTION</code> clause is significantly more expensive to enter and exit than one without: guard the fragile statements narrowly, never wrap a whole function by reflex.</p>
+  <p>Identification inside a handler goes beyond the <code>SQLSTATE</code> and <code>SQLERRM</code> specials of §33.16.5: <code>GET STACKED DIAGNOSTICS var = item, …</code> copies fields of the error being handled — <code>RETURNED_SQLSTATE</code>, <code>MESSAGE_TEXT</code>, <code>PG_EXCEPTION_DETAIL</code>, <code>PG_EXCEPTION_HINT</code>, <code>PG_EXCEPTION_CONTEXT</code>, <code>COLUMN_NAME</code>, <code>CONSTRAINT_NAME</code>, <code>PG_DATATYPE_NAME</code>, <code>TABLE_NAME</code>, <code>SCHEMA_NAME</code> — into ordinary variables. An item the error never set comes back as an empty string. Its non-stacked sibling <code>GET DIAGNOSTICS n = ROW_COUNT</code> instead reports on the <em>current</em> execution state (rows processed by the most recent SQL command), outside any handler.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace — partial rollback:</strong></p>
+  <pre><code>CREATE OR REPLACE FUNCTION fn_block_trace()
+RETURNS integer AS \$\$
+DECLARE
+  x integer := 1;
+  y numeric;
+  code text;
+  msg text;
+  cons text;
+BEGIN
+  INSERT INTO products(product_name, unit_price) VALUES('Tom', 10);
+  BEGIN
+    UPDATE products SET product_name = 'Joe' WHERE product_name = 'Tom';
+    x := x + 1;
+    y := x / 0;
+  EXCEPTION
+    WHEN OTHERS THEN
+      GET STACKED DIAGNOSTICS code = RETURNED_SQLSTATE,
+        msg = MESSAGE_TEXT, cons = CONSTRAINT_NAME;
+      RAISE NOTICE 'caught % (%) constraint=[%]', code, msg, cons;
+      RETURN x;
+  END;
+  RETURN x;
+END;
+\$\$ LANGUAGE plpgsql;</code></pre>
+  <p>Step trace: the pre-block <code>INSERT</code> is made before the inner block opens and lies outside its savepoint, so the rollback cannot reach it. Inside, the <code>UPDATE</code> renames Tom to Joe, then <code>x</code> becomes 2, then the division fails. The handler runs: <code>code</code> holds <code>22012</code>, <code>msg</code> holds the division-by-zero text, <code>cons</code> holds an empty string because that error names no constraint. The block's persistent changes roll back, so the table ends with <code>Tom</code>, not <code>Joe</code> — but the local <code>x</code> keeps its error-time value 2, and <code>RETURN x</code> hands back 2.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — which constraint actually fired?</strong> A <code>unique_violation</code> handler is often used to retry an insert-then-update merge (Example 41.2 pattern in the PostgreSQL docs), but the trapped error may have come from a trigger on the table, or from a <em>different</em> unique index than the one intended — retrying blindly can loop on the wrong cause. Capture <code>CONSTRAINT_NAME</code> (and <code>TABLE_NAME</code>) with stacked diagnostics and branch on the constraint you actually hit. The same subtransaction that makes the retry safe is what undoes the failed insert cleanly before the next attempt.</p>
+</div>
 <div class="key-takeaway">
   <p>STRICT plus EXCEPTION turns silent misses, wide matches, and bad math into plain messages with safe fallbacks — guard every fragile read. The lesson closes with exam drills and industry uses.</p>
 </div>

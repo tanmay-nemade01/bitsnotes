@@ -715,6 +715,31 @@ WHERE country IN ('USA', 'France') AND year &gt; 2001;</code></pre>
   <p>Empty OVER stamps one global value on every row, PARTITION BY restarts the value per group, and ORDER BY turns the window cumulative. Next, explicit frames shrink the window from "everything so far" to a sliding slice.</p>
 </div>
 
+<h3 id="27.6.5-deterministic-window-ordering-peers-and-tie-breakers" class="subsection-title">27.6.5 Deterministic Window Ordering, Peers and Tie-Breakers</h3>
+<div class="important-note">
+  <p><strong>Ordering inside OVER is a contract, not a display choice:</strong> the window <code>ORDER BY</code> decides which physical row is "previous", "next", "first" and "row number \(k\)". When that ordering ties, some functions must still pick one winner — and unless you force the pick, the pick is unspecified and can change with the plan, the physical storage order, or a parallel execution.</p>
+</div>
+<div class="key-concept">
+  <p>Two rows are <em>peers</em> when they are equal on every expression in the window <code>ORDER BY</code>. Peer-sensitive functions (<code>RANK</code>, <code>DENSE_RANK</code>, <code>PERCENT_RANK</code>, <code>CUME_DIST</code>) are defined to give every peer the same answer, so ties are safe there. Position-sensitive functions (<code>ROW_NUMBER</code>, <code>NTILE</code>, <code>LEAD</code>, <code>LAG</code>, <code>FIRST_VALUE</code>, <code>NTH_VALUE</code>) hand distinct positions to distinct rows, so among peers the assigned position is arbitrary unless a further ordering key separates them: tied rows are numbered in an unspecified order. Without any window <code>ORDER BY</code> at all, rows are processed in an unspecified order, and adding <code>ORDER BY</code> also switches the default frame from the whole partition to partition-start-through-current-peers — so the new ordering can change an aggregate's value, not only its row sequence.</p>
+</div>
+<pre><code>-- unstable: two 17000 rows tie, ROW_NUMBER picks either first
+SELECT first_name, salary,
+       ROW_NUMBER() OVER (ORDER BY salary DESC) AS rn
+FROM employees;
+
+-- stable: a unique tie-breaker (employee id) fixes every position
+SELECT first_name, salary,
+       ROW_NUMBER() OVER (ORDER BY salary DESC, employee_id) AS rn
+FROM employees;</code></pre>
+<div class="example-box">
+  <p><strong>Worked trace — the same tie, two engines of truth.</strong> Salaries ordered descending read 24000, 17000, 17000, 14000.</p>
+  <p>Step 1 — position functions: <code>ROW_NUMBER()</code> must label the two 17000 rows 2 and 3 in some order; either assignment satisfies the query, so a report that shows one name as "number 2" is not reproducible. <code>LEAD(salary)</code> and <code>NTILE</code> inherit the same arbitrariness at the tie. Step 2 — add the unique tie-breaker <code>ORDER BY salary DESC, employee_id</code>: the lower employee id now always takes position 2, so every run, plan and machine agrees. Step 3 — peer functions do not need the tie-breaker: <code>RANK()</code> still answers 1, 2, 2, 4 and both 17000 rows keep the identical value, because no tie-breaker was added to their ordering.</p>
+  <p><strong>Sense-check:</strong> if a "second-highest per department" result changes names between runs while the data did not change, the window ordering tied rows were resolved arbitrarily — add a unique secondary key.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — a tie-breaker redefines peers:</strong> <code>RANK() OVER (ORDER BY salary DESC, employee_id)</code> no longer reports 1, 2, 2, 4, because the two 17000 rows are no longer peers under the widened ordering; the second one now ranks 3. Add tie-breakers to position functions (<code>ROW_NUMBER</code>, <code>LEAD</code>, <code>LAG</code>, <code>NTILE</code>) for reproducibility, but keep the original ordering key alone for peer functions (<code>RANK</code>, <code>CUME_DIST</code>) when equal values must stay equal. NULL placement is the same lesson: PostgreSQL sorts NULLs as if larger than any value by default (<code>NULLS LAST</code> for ascending, <code>NULLS FIRST</code> for descending), while other engines default differently, so write <code>NULLS FIRST</code> or <code>NULLS LAST</code> explicitly whenever a NULL can sit inside a window ordering.</p>
+</div>
+
 <h2 id="27.7-sliding-windows-frames-rows-versus-range">27.7 Sliding Windows Frames ROWS Versus RANGE</h2>
 <h3 id="27.7.1-moving-average-with-rows-between">27.7.1 Moving average with ROWS BETWEEN</h3>
 <div class="important-note">
@@ -838,6 +863,58 @@ FROM trades;</code></pre>
   <p><strong>Pitfall — ordering in the wrong clause:</strong> writing <code>LISTAGG(country, ', ') OVER (PARTITION BY region ORDER BY country)</code> is rejected by Snowflake, which allows only <code>PARTITION BY</code> inside <code>OVER</code> for this function. <code>DISTINCT</code> plus <code>WITHIN GROUP</code> there must refer to the same column, and the delimiter must be a constant. Pick the grouped form when one row per group is enough; pick the window form only when the list must sit beside intact detail rows.</p>
 </div>
 
+<h3 id="27.7.6-the-groups-frame-unit-and-frame-exclusions" class="subsection-title">27.7.6 The GROUPS Frame Unit and Frame Exclusions</h3>
+<div class="important-note">
+  <p>Sections 27.7.1–27.7.4 taught two frame units: <code>ROWS</code> counts physical rows, <code>RANGE</code> counts ordering-value distance. The standard frame clause has a third unit, <code>GROUPS</code>, which counts <em>peer groups</em> — sets of rows equal on the window <code>ORDER BY</code>. When a partition holds several rows per ordering value (several countries in the same year, several sales at the same price), <code>GROUPS</code> is the unit that moves whole peer groups at a time without measuring value distance.</p>
+</div>
+<div class="key-concept">
+  <p>In <code>GROUPS</code> mode the offset must be a non-negative integer and <code>ORDER BY</code> is required. <code>GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING</code> spans the previous peer group, the current row's whole peer group, and the next peer group. As in <code>RANGE</code> mode (and unlike <code>ROWS</code>), a <code>CURRENT ROW</code> bound means the edge of the current peer group, so <code>0 PRECEDING</code> and <code>0 FOLLOWING</code> both mean "the current peer group". Frames near a partition end are clipped to the groups that exist, exactly as with <code>ROWS</code> and <code>RANGE</code>.</p>
+</div>
+<pre><code>SELECT year, val,
+       SUM(val) OVER (ORDER BY year
+         GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS groups_sum
+FROM (VALUES (2000, 10), (2000, 20), (2001, 30),
+             (2003, 40), (2003, 50)) AS t(year, val);</code></pre>
+<div class="example-box">
+  <p><strong>Worked trace — one row, three different frames.</strong> Ordered rows are (2000, 10), (2000, 20), (2001, 30), (2003, 40), (2003, 50), and the current row is (2001, 30).</p>
+  <p>Step 1 — <code>ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING</code> takes the neighbouring physical rows: 20, 30, 40, summing to \(90\). Step 2 — <code>GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING</code> takes the peer groups for years 2000, 2001 and 2003 in full: 10, 20, 30, 40, 50, summing to \(150\). Step 3 — <code>RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING</code> takes ordering values within distance 1 of year 2001, i.e. years 2000–2002: 10, 20, 30, summing to \(60\) — the 2003 group is two year-units away, so it stays out.</p>
+  <p><strong>Sense-check:</strong> <code>GROUPS</code> and <code>RANGE</code> agree only when peer groups sit at evenly spaced values; a gap in the ordering values (2001 then 2003) is exactly where they separate. <code>GROUPS</code> follows group structure, <code>RANGE</code> follows numeric distance, <code>ROWS</code> follows position.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Frame exclusion</th>
+      <th>Rows removed from the computed frame</th>
+      <th>Current row kept?</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>EXCLUDE CURRENT ROW</code></td>
+      <td>The current row only</td>
+      <td>No</td>
+    </tr>
+    <tr>
+      <td><code>EXCLUDE GROUP</code></td>
+      <td>The current row and all its ordering peers</td>
+      <td>No</td>
+    </tr>
+    <tr>
+      <td><code>EXCLUDE TIES</code></td>
+      <td>All ordering peers of the current row</td>
+      <td>Yes</td>
+    </tr>
+    <tr>
+      <td><code>EXCLUDE NO OTHERS</code></td>
+      <td>Nothing — the explicit spelling of the default</td>
+      <td>Yes</td>
+    </tr>
+  </tbody>
+</table>
+<div class="important-note">
+  <p><strong>Reading the exclusions on the trace above:</strong> take the (2000, 10) row, whose <code>GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING</code> frame holds the 2000 and 2001 groups (10, 20, 30). <code>EXCLUDE GROUP</code> removes the whole 2000 peer group, leaving \(30\); <code>EXCLUDE TIES</code> removes only the other 2000 row, leaving \(10 + 30 = 40\); <code>EXCLUDE CURRENT ROW</code> removes only the (2000, 10) row, leaving \(20 + 30 = 50\). Dialect note: <code>GROUPS</code> and the <code>EXCLUDE</code> family are PostgreSQL features; MySQL frame units are only <code>ROWS</code> and <code>RANGE</code>, so a portable query must re-express a <code>GROUPS</code> frame with <code>RANGE</code> on an evenly spaced key or with explicit peer-group numbering.</p>
+</div>
+
 <h2 id="27.8-named-windows-window-clause-and-frame-rules">27.8 Named Windows WINDOW Clause and Frame Rules</h2>
 <h3 id="27.8.1-one-named-window-reused">27.8.1 One named window reused</h3>
 <div class="important-note">
@@ -877,6 +954,26 @@ WINDOW W AS (ORDER BY year),
 <p>Two ordering rules cause most errors. First, UNBOUNDED PRECEDING must come first. ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW is valid. ROWS BETWEEN CURRENT ROW AND UNBOUNDED PRECEDING fails with a frame-bound error because the start cannot follow the end — the frame's start edge must sit at or above its end edge. Second, a window name that already carries a frame cannot be copied with extra frame pieces inside OVER. The failing shape puts a frame both in WINDOW W and in OVER W plus ROWS BETWEEN. The fix is to keep the frame in exactly one place: either fully inside WINDOW W with bare OVER W references, or fully inside each OVER with a frameless WINDOW W. After the fix the query runs and both aggregates follow the single frame.</p>
 <div class="warning-box">
   <p>Three frame errors and their fixes in one place. Start-after-end (<code>BETWEEN CURRENT ROW AND UNBOUNDED PRECEDING</code>) fails — swap the edges. Double frame definition (frame in both WINDOW and OVER) fails — keep it in one place. Missing ORDER BY with a ROWS frame runs but scrambles positions — add the ordering column.</p>
+</div>
+
+<h3 id="27.8.4-copying-and-extending-a-named-window" class="subsection-title">27.8.4 Copying and Extending a Named Window</h3>
+<div class="important-note">
+  <p>Bare <code>OVER W</code> reuses a named window exactly as defined. Parenthesised <code>OVER (W ...)</code> is a different operation: it <em>copies</em> the named definition and adds clauses to the copy. The copy may only gain properties the named window does not already have — a partition can be added to an unpartitioned name, an ordering to an unordered name, a frame to a frameless name — and adding a second <code>PARTITION BY</code>, <code>ORDER BY</code> or frame of a kind the name already carries is an error, not an override. The same build-on-an-earlier-name syntax also works inside the <code>WINDOW</code> clause itself, where a later name may begin with an earlier name.</p>
+</div>
+<pre><code>SELECT country, year, exports,
+       AVG(exports) OVER w_by_country AS country_mean,
+       SUM(exports) OVER (w_by_country ORDER BY year) AS cumul_sum,
+       AVG(exports) OVER (w_by_country ORDER BY year
+         ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS moving_avg
+FROM trades
+WINDOW w_by_country AS (PARTITION BY country);</code></pre>
+<div class="example-box">
+  <p><strong>Worked reading — one base, three windows.</strong> The named window fixes only the grouping: one partition per country, no ordering, no frame.</p>
+  <p>Step 1 — bare <code>OVER w_by_country</code> copies nothing and adds nothing, so <code>country_mean</code> is the whole-partition mean stamped on every row of that country (the 27.6.2 pattern). Step 2 — <code>OVER (w_by_country ORDER BY year)</code> adds only the ordering, so the window becomes cumulative: with <code>ORDER BY</code> present and no frame, <code>SUM</code> runs from the partition start through the current peer group. Step 3 — the third column adds the ordering <em>and</em> a frame bound kind the base never had, turning the same country partition into a three-row sliding mean (the 27.7.1 pattern) without rewriting <code>PARTITION BY country</code> three times.</p>
+  <p><strong>Sense-check:</strong> editing <code>w_by_country</code> changes all three columns' grouping at once, while editing only the <code>ORDER BY</code> inside one <code>OVER (w_by_country ...)</code> changes that column alone — the copy is local, the named base is shared.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — extending past a frame:</strong> if the named window already carries a frame, <code>OVER (W ROWS BETWEEN ...)</code> is rejected for every column, because the copy would define the frame twice — the same single-frame rule as 27.8.3, seen from the copying side. Two legal shapes avoid it: keep the frame only in <code>WINDOW W AS (... ROWS BETWEEN ...)</code> and reference bare <code>OVER W</code>, or keep the base frameless and give each copy its own frame as above. A second name built inside <code>WINDOW</code> itself, such as <code>W2 AS (W ORDER BY year)</code>, follows the same add-only rule against everything <code>W</code> already fixed.</p>
 </div>
 <div class="key-takeaway">
   <p>Named windows define the partition, order, and frame once and share them across columns, with central edits propagating everywhere. Next, ranking functions turn ordered windows into numbered leaderboards.</p>
@@ -1062,6 +1159,29 @@ FROM trades;</code></pre>
   <p><strong>Dialect note:</strong> the window form with <code>OVER (PARTITION BY ...)</code> runs in Snowflake, Databricks/Spark SQL, and SQL Server, but accepts only <code>PARTITION BY</code> inside <code>OVER</code> — no <code>ORDER BY</code> and no explicit frame. PostgreSQL classifies these as ordered-set aggregates, so its form is <code>PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY exports)</code> with <code>GROUP BY country</code> and no <code>OVER</code>; MySQL 8 has neither function and re-creates the median with <code>CUME_DIST()</code> over a CTE. NULL inputs are ignored in every engine.</p>
 </div>
 
+<h3 id="27.9.8-cume-dist-and-percent-rank-relative-position" class="subsection-title">27.9.8 CUME_DIST and PERCENT_RANK: Relative Position, Not Labels</h3>
+<div class="important-note">
+  <p><code>RANK</code> answers "which position", <code>NTILE</code> answers "which bucket". <code>CUME_DIST</code> and <code>PERCENT_RANK</code> answer a different question — "where does this row sit inside its partition, as a fraction" — and they are the forward maps to the inverse-distribution functions of 27.9.7: <code>PERCENT_RANK</code> turns a value into its fraction, <code>PERCENTILE_CONT</code> turns a fraction back into a value.</p>
+</div>
+<div class="key-concept">
+  <p>Let a partition hold \(N\) rows, and let \(r\) be the current row's <code>RANK</code> in the window ordering (the position of its first peer). Then <code>PERCENT_RANK</code> scales that rank onto \([0, 1]\), and <code>CUME_DIST</code> counts rows at or before the current peer group:</p>
+  <p>\[PERCENT\_RANK = \frac{r - 1}{N - 1}, \qquad CUME\_DIST = \frac{\#\{\text{rows preceding or peer to current}\}}{N}\]</p>
+  <p><code>PERCENT_RANK</code> therefore ranges from \(0\) at the first peer group to \(1\) at the last, with the single-row partition (\(N = 1\)) defined as \(0\) rather than a division by zero. <code>CUME_DIST</code> ranges from \(1/N\) to \(1\). Both give every peer the same value, and both read the whole partition: an explicit frame clause does not slice them.</p>
+</div>
+<pre><code>SELECT year, exports,
+       RANK()        OVER (ORDER BY exports DESC) AS rnk,
+       PERCENT_RANK() OVER (ORDER BY exports DESC) AS pct_rank,
+       CUME_DIST()    OVER (ORDER BY exports DESC) AS cum_dist
+FROM trades WHERE country = 'USA';</code></pre>
+<div class="example-box">
+  <p><strong>Worked calculation — five ordered values with one tie.</strong> Exports descending: 500, 300, 300, 100, 50, so \(N = 5\).</p>
+  <p>Step 1 — the 500 row: \(r = 1\), so <code>PERCENT_RANK</code> \(= (1 - 1)/(5 - 1) = \mathbf{0}\) and <code>CUME_DIST</code> \(= 1/5 = \mathbf{0.2}\). Step 2 — each 300 row: the peer group's first position is \(r = 2\), so <code>PERCENT_RANK</code> \(= (2 - 1)/4 = \mathbf{0.25}\) for <em>both</em> rows, while <code>CUME_DIST</code> counts all three rows at or before the peer group: \(3/5 = \mathbf{0.6}\). Step 3 — the 100 row: \(r = 4\), giving <strong>0.75</strong> and \(4/5 = \mathbf{0.8}\); the 50 row closes at \(r = 5\), giving <strong>1</strong> and <strong>1</strong>.</p>
+  <p><strong>Sense-check:</strong> <code>PERCENT_RANK</code> starts at exactly \(0\) while <code>CUME_DIST</code> starts at \(1/N\), never \(0\) — confusing the two offsets shifts every relative position by one row. Reversing the ordering (ascending) mirrors both fractions: the smallest value then takes <code>PERCENT_RANK</code> \(0\) and <code>CUME_DIST</code> \(0.2\).</p>
+</div>
+<div class="important-note">
+  <p><strong>Choosing among the relative-position family:</strong> report <code>PERCENT_RANK</code> when the audience needs the row's rank rescaled onto a \(0\)-to-\(1\) axis anchored at the first peer group in the stated ordering; report <code>CUME_DIST</code> when the natural reading is "cumulative share of rows at or before this peer group in that ordering", as in empirical distribution curves. Neither replaces <code>PERCENTILE_CONT(p)</code>: that function consumes a fraction and returns a data value, while these two consume the row's position and return the fraction — the two directions of the same distribution.</p>
+</div>
+
 <h2 id="27.10-lead-lag-first-last-totals-correlation-and-with">27.10 LEAD LAG FIRST LAST Totals Correlation and WITH</h2>
 <h3 id="27.10.1-lead-and-lag-movement">27.10.1 LEAD and LAG movement</h3>
 <div class="important-note">
@@ -1082,6 +1202,23 @@ FROM trades
 WHERE country IN ('USA', 'Belgium') AND year &gt; 2010;</code></pre>
 <p>Belgium rows order 2011, 2012, onward with LAG showing the prior year and NULL on the first Belgium row. USA rows form their own group, so the first USA row shows NULL rather than a Belgium value. Partitioning by year instead mixes countries within each year and reorders the whole output by year. Click Analytics uses LEAD and LAG for day-over-day stock percent change from current date to prior date.</p>
 <p>Dialect note: LEAD/LAG with offsets and defaults work identically in PostgreSQL, Snowflake, Databricks, and MySQL 8. Snowflake additionally allows LEAD/LAG to ignore NULLs (<code>IGNORE NULLS</code>), handy for sparse series — elsewhere, fill gaps in a prior step.</p>
+<div class="important-note">
+  <p><strong>Null treatment — RESPECT NULLS versus IGNORE NULLS:</strong> the row-access functions of this section accept an explicit null-treatment clause. The default, <code>RESPECT NULLS</code>, treats a NULL-valued row as an ordinary stop: the offset counts it, and reading it returns NULL. <code>IGNORE NULLS</code> instead skips NULL-valued rows while seeking the neighbour or frame value, so the offset counts only rows whose expression is non-NULL. PostgreSQL accepts the clause on <code>LAG</code>, <code>LEAD</code>, <code>FIRST_VALUE</code>, <code>LAST_VALUE</code> and <code>NTH_VALUE</code> — the functions that <em>read a value</em> — not on ranking functions or plain aggregates, where NULL handling already follows aggregate rules.</p>
+</div>
+<pre><code>SELECT yr, val,
+       LAG(val)  OVER w AS prev_respect,
+       LAG(val) IGNORE NULLS OVER w AS prev_skip,
+       LEAD(val) IGNORE NULLS OVER w AS next_skip
+FROM series
+WINDOW w AS (ORDER BY yr);</code></pre>
+<div class="example-box">
+  <p><strong>Worked trace — a sparse series with holes.</strong> Partition values in year order: NULL, 10, NULL, 30.</p>
+  <p>Step 1 — at the 30 row, plain <code>LAG(val)</code> reads the immediately preceding row, whose value is NULL, so it returns NULL even though a real predecessor (10) exists two rows back. <code>LAG(val) IGNORE NULLS</code> skips the NULL row and returns \(\mathbf{10}\). Step 2 — at the 10 row, <code>LEAD(val) IGNORE NULLS</code> skips the following NULL and returns \(\mathbf{30}\), where the respecting form returns NULL. Step 3 — <code>FIRST_VALUE(val) IGNORE NULLS</code> over the whole partition returns \(\mathbf{10}\), skipping the leading NULL that the respecting form would return.</p>
+  <p><strong>Sense-check:</strong> <code>IGNORE NULLS</code> changes which row is read, never the row count or the ordering — the output still has one row per input row, and edge rows beyond the last non-NULL value still return NULL.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — silently bridging a data hole:</strong> ignoring NULLs is correct when NULL means "no observation recorded" (a missing year in a sparse series), because the neighbouring real observation is the intended referent. It is wrong when NULL is itself the information — for example, a year a country reported zero activity as NULL in a feed where neighbouring years are real: skipping it compares across the gap as if the year did not exist. Decide whether NULL means <em>missing</em> (skip) or <em>recorded empty</em> (respect) before choosing the clause; engines differ in which functions accept it, so check the target dialect's allowed list.</p>
+</div>
 <h3 id="27.10.2-salary-versus-next-and-prior-values">27.10.2 Salary versus next and prior values</h3>
 <p>The employees demo compares each salary with its neighbor by ordering salaries descending:</p>
 <pre><code>SELECT first_name, salary,

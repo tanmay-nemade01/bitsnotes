@@ -501,6 +501,33 @@
 <div class="warning-box">
   <p><strong>Pitfall — the weakness that follows from the rigidity:</strong> exceptions to normal operations are sometimes difficult to handle, and exception handling can be hard to program. In C, for example, there is no built-in exception mechanism, so a routine deep in the hierarchy that hits an error must signal it by returning a special error code — and every routine above it must check that code and pass it upward, one level at a time. Handling a rare failure inside a ten-level call chain can mean editing all ten levels. In languages with exceptions, the model still shapes the thinking: an exception unwinds the call chain, and the handler lives in the caller, so the hierarchy is still the backbone of the design.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Mechanism — how unwinding preserves cleanup that error codes and long jumps do not:</strong> the weakness above is not “exceptions are magic”; it is a specific runtime mechanism. When a deep routine throws, the runtime searches outward frame by frame for a matching handler. Frames with no matching handler are <em>unwound</em>: their cleanup actions — <code>finally</code> blocks, destructors, or resource-close actions — execute in last-in, first-out order as each frame is abandoned, and only then does control reach the frame that catches. Frames above the catching frame are never unwound and resume normally afterwards. In a ten-level chain where the handler sits in level 7, levels 10, 9, and 8 are unwound (three cleanups, in that order) and levels 6–1 keep running — the caller hierarchy decides <em>where</em> recovery happens, while unwinding guarantees <em>that</em> every abandoned frame cleans up on the way out.</p>
+  <table>
+    <thead>
+      <tr><th>Error-propagation mechanism</th><th>How control escapes</th><th>What happens to cleanup in between</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Error-code return</strong> (the baseline above)</td>
+        <td>Each frame checks a returned code and returns it upward one level at a time</td>
+        <td>Every intermediate frame must be edited to check and forward the code, and to run its own cleanup — easy to forget one level</td>
+      </tr>
+      <tr>
+        <td><strong>Structured exception unwinding</strong></td>
+        <td>Runtime searches for a matching handler; unmatched frames are unwound automatically</td>
+        <td><code>finally</code> blocks and destructors run during unwinding even on the exceptional path, so cleanup cannot be bypassed by an early exit; intermediates without a handler need no forwarding code</td>
+      </tr>
+      <tr>
+        <td><strong>Non-local jump</strong> (<code>longjmp</code>, unconditional jump out)</td>
+        <td>Control transfers directly to a distant point, skipping intermediate frames entirely</td>
+        <td>Intermediate cleanup is skipped unless every frame duplicated it defensively — the unpredictable-flow anti-pattern named earlier in this section</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The design lesson is about the invariant, not the syntax: call-return is safe for failures only when abandoning a frame implies running that frame's cleanup. Error codes preserve the invariant by discipline, unwinding preserves it by mechanism, and a bare non-local jump preserves it not at all.</p>
+</div>
 <h3 id="6.3.3-the-centralized-management-model">6.3.3 The centralized management model</h3>
 <p>The <strong>centralized management model</strong> (the manager model) is used for concurrent systems, often in soft real-time systems that do not have very tight time constraints. One system component acts as a monitor or manager that watches the other subsystems and controls the starting, stopping, and coordination of the other processes. Unlike the call-return model, the managed processes may run in parallel; the manager does not wait for one process to finish before dealing with another.</p>
 <p>A process, in this context, is a subsystem or a module that can execute in parallel with other processes.</p>
@@ -562,6 +589,14 @@
 <p class="text-xs text-slate-500 mt-2"><strong>Figure:</strong> The event loop — poll, analyze, act, then repeat from the top.</p>
 </div>
 <p>The loop never ends while the system is running, and the shorter the loop time, the faster the system notices a change — but also the more processor time the polling consumes.</p>
+
+<div class="example-box">
+  <p><strong>Worked calculation — sizing a polling loop from its deadline.</strong> Polling is not free and its cost is computable. Let \(D\) be the stimulus deadline (the longest allowed delay before a state change must be noticed), \(T_{\text{poll}}\) the loop period, \(c\) the cost of checking one sensor, and \(N\) the number of sensors in a group. Three relations govern the design:</p>
+  \[ T_{\text{poll}} \le D \qquad L_{\max} = T_{\text{poll}} + t_{\text{analyze}} + t_{\text{act}} \le D \]
+  \[ f_{\text{run}} \ge \frac{k}{D} \quad\text{for } k \text{ checks of each sensor per deadline window}, \qquad U_{\text{poll}} \approx f_{\text{run}} \cdot t_{\text{cycle}} \]
+  <p>Suppose forty door sensors must each be checked within \(D = 0.25\) s, and one sensor check costs just under \(1\) ms. Each sensor must therefore be checked \(4\) times per second. Checking one sensor per loop execution forces \(f_{\text{run}} = 4N = 160\) runs per second at about \(1\) ms each — roughly \(160\) ms of checking per second, or \(16\%\) of the processor, spent merely polling. Checking four sensors per execution (grouped by physical proximity, so adjacent sensors that trip together are seen together) cuts the run rate to \(N = 40\) runs per second at about \(4\) ms each: the same total checking work, a quarter of the dispatches, and a correlated view of neighbouring sensors. A change arriving uniformly at random between polls waits \(T_{\text{poll}}/2\) on average and \(T_{\text{poll}}\) in the worst case, so the deadline budget must absorb the full period, not the average.</p>
+  <p><strong>Pitfall — missed pulses:</strong> if a sensor pulse is shorter than \(T_{\text{poll}}\) and nothing latches it, two polls can straddle the pulse and the change is never seen at all. Polling therefore needs either a period safely below the shortest pulse width or a hardware latch (which is exactly the point where the design stops being pure polling and becomes interrupt-assisted). Shortening \(T_{\text{poll}}\) always trades detection latency against processor consumed — \(U_{\text{poll}}\) grows in proportion to \(1/T_{\text{poll}}\) — which is why a tight deadline with many sensors pushes the design toward the interrupt-driven model of §6.4.5.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Centralized control puts one subsystem in charge. For sequential systems, the call-return model hands control down a subroutine hierarchy and gets it back at every level. For concurrent soft real-time systems, the manager model continuously polls its processes and starts or stops them as the state demands. The polling loop is so typical that this model also carries the name "event loop model." Next we turn the picture around: instead of the controller checking for changes, the system waits and reacts when a change arrives on its own.</p>
 </div>
@@ -600,6 +635,42 @@
 <p>The distinction from the centralized control model used for soft real-time systems: the control policy is not embedded in the event and message handler. Subsystems decide which events they require, and the event and message handler ensures that those events are sent to them. The events are broadcast; the subsystems that are programmed to respond to a specific event respond to it. Nobody prescribes from above which subsystem must react to which event — each subsystem declares its own interests.</p>
 <p>All events could be broadcast to all subsystems, but that would impose a great deal of processing overhead. More often, the event and message handler maintains a register of subsystems and the events of interest to each subsystem. A subsystem generates an event indicating, perhaps, that some data is available for processing. The handler detects the event, consults the event register, and passes the event to the subsystems that declared an interest.</p>
 <p>The event handler also usually supports point-to-point communication: a subsystem can explicitly send a message to another subsystem. Broadcast and point-to-point are both available, so subsystems can either shout an event to whoever is listening or whisper directly to a named partner.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how the handler decides who receives an event:</strong> the broadcast model above is one point in a wider family, usually called <em>implicit invocation</em> or publish–subscribe: a publisher announces an event without naming its receivers, and a broker or event handler matches the announcement against registered subscriptions. The variants differ in <em>what a subscription matches on</em>, and therefore in how much useless delivery the handler can avoid — the overhead problem noted above when every event goes to every subsystem:</p>
+  <table>
+    <thead>
+      <tr><th>Routing / filtering variant</th><th>Subscription matches on</th><th>Strength</th><th>Trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Fanout (unfiltered broadcast)</strong></td>
+        <td>Nothing — every bound subscriber receives every event; the routing key is ignored</td>
+        <td>Simplest possible handler; no matching cost</td>
+        <td>Maximal delivery overhead; every subscriber must discard irrelevant events itself</td>
+      </tr>
+      <tr>
+        <td><strong>Direct (exact topic)</strong></td>
+        <td>An exact routing/binding key — the event is delivered only where the keys are identical</td>
+        <td>Cheap, predictable matching; close to point-to-point naming</td>
+        <td>A subscriber that wants a family of related events needs one binding per exact key</td>
+      </tr>
+      <tr>
+        <td><strong>Topic (pattern-matched)</strong></td>
+        <td>A segmented key pattern: <code>*</code> matches exactly one segment, <code>#</code> matches zero or more</td>
+        <td>One subscription like <code>audit.events.#</code> captures a whole family while <code>regions.na.cities.*</code> stays precise</td>
+        <td>Publishers and subscribers must share a key-naming discipline or patterns silently miss</td>
+      </tr>
+      <tr>
+        <td><strong>Headers / content-based</strong></td>
+        <td>Named header or attribute fields of the event, rather than a single routing key</td>
+        <td>Subscribers select on payload properties (type, priority, region) without a shared key taxonomy</td>
+        <td>Matching is more expensive per event and harder to index than a key lookup</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Moving filtering into the handler buys <em>space decoupling</em> (publishers need no receiver names) at the price of a matching component that must scale with event rate and subscription count. Unfiltered fanout is the degenerate case in which that component does no matching at all — which is precisely why the register-of-interest handler in the baseline description, though simple, is the expensive end of this family.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked example — event listeners in a personal computer.</strong> A desktop computer is driven by user interface events from the mouse and the keyboard. Explicit event listener subsystems listen for events from the mouse and the keyboard, and translate these events into more specific commands.</p>
   <ol>
@@ -624,6 +695,37 @@
 </ul>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> the most common beginner mistake is treating broadcast delivery as guaranteed. Because the sender does not know who registered — or whether anyone registered — a system that depends on a reply will hang or corrupt its state when the intended consumer is missing. Design for the case where nobody responds.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Mechanisms that close the broadcast drawbacks:</strong> the three drawbacks above are properties of the <em>bare</em> model, not of every system built on it. Production event handlers add confirmations in both directions, because a protocol message is not guaranteed to reach its peer or be successfully processed by it:</p>
+  <table>
+    <thead>
+      <tr><th>Drawback in the bare model</th><th>Mitigating mechanism</th><th>Semantics it actually buys</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td rowspan="2">Sender does not know whether the event was handled</td>
+        <td><strong>Publisher confirm</strong> — the broker acknowledges a publication only once it has accepted the message (for persistent messages on durable queues, once written to disk)</td>
+        <td>Proves broker receipt only. Publisher confirms are orthogonal to consumer acknowledgements: they say nothing about any consumer</td>
+      </tr>
+      <tr>
+        <td><strong>Consumer acknowledgement</strong> — the consumer positively acks (<code>basic.ack</code>) after processing, or negatively acks (<code>basic.nack</code>/<code>basic.reject</code>) to requeue, discard, or dead-letter</td>
+        <td>Unacked deliveries are requeued when the channel or connection closes — which buys at-least-once delivery, at the price of possible duplicates, so consumers must be idempotent</td>
+      </tr>
+      <tr>
+        <td>Automatic (fire-and-forget) acknowledgement mistaken for safety</td>
+        <td>Recognise it for what it is: the message is considered delivered the moment it is sent, trading throughput for reduced safety — if the connection closes before delivery, the message is lost</td>
+        <td>Fastest mode, weakest guarantee; suitable only where loss is acceptable</td>
+      </tr>
+      <tr>
+        <td>Multiple subscribers react to the same event and conflict; a failing handler loops forever</td>
+        <td>Negative-ack with requeue is bounded by tracking redeliveries; exhausted deliveries are dead-lettered for inspection, and a prefetch/QoS window bounds outstanding unacked deliveries</td>
+        <td>Poison events exit circulation instead of looping, and a slow consumer cannot accumulate an unbounded in-flight backlog</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>No combination of these acknowledgements yields an end-to-end exactly-once guarantee by itself: the publisher confirm and the consumer ack are independent mechanisms covering independent hops, and a crash between processing and acking forces a redelivery that the consumer must absorb idempotently. What the mechanisms do buy is the conversion of <em>unknown</em> delivery into <em>known, bounded</em> delivery — which is the engineering answer to designing for the case where nobody responds.</p>
 </div>
 <h3 id="6.4.5-the-interrupt-driven-model">6.4.5 The interrupt-driven model</h3>
 <p>Real-time systems that require externally generated events to be handled very quickly must be event-driven. Consider a real-time system controlling the safety systems in a car. It must detect a possible crash and inflate an airbag before the driver's head would hit the steering wheel. Providing that rapid response requires interrupt-driven control.</p>
@@ -652,6 +754,34 @@
   <p><strong>Final answer:</strong> the interrupt cut the detection-to-response delay down to the bare hardware time, and the airbag inflated before the driver's head reached the steering wheel. <strong>Sense-check:</strong> with polling, the response would have to wait until the controller's loop happened to check the sensor — a delay measured in whole loop cycles, which is far too slow for a crash. That is why the interrupt path bypasses the loop entirely.</p>
 </div>
 <p>This model is mostly used in real-time systems where an immediate response to some event is necessary. It may be combined with the centralized management model: the central manager handles the normal running of the system, and interrupt-based control handles specific emergencies. The manager keeps the routine processes running in its polling loop, while the interrupt handler jumps in the moment a critical event arrives.</p>
+
+<div class="key-concept">
+  <p><strong>Going deeper — priorities, deferred handlers, and line discipline:</strong> the five-step sequence above answers <em>what runs first</em> when one interrupt arrives. Three further mechanisms decide what happens when interrupts compete, arrive on shared lines, or arrive too often:</p>
+  <table>
+    <thead>
+      <tr><th>Mechanism</th><th>How it works</th><th>Failure it prevents (or causes)</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Priority levels</strong></td>
+        <td>Real-time executives separate at least an interrupt level (highest; processes needing immediate response, including the clock process) from a clock level for periodic work, with background processes running only when capacity remains. Where the controller is programmed for nesting, a higher-priority interrupt can preempt a lower-priority handler — and <em>only</em> a higher one</td>
+        <td>Prevents a routine event from delaying a crash-critical one; but worst-case latency must then budget the longest interrupt-disabled section plus higher-priority work ahead of it</td>
+      </tr>
+      <tr>
+        <td><strong>Deferred (threaded) handling</strong></td>
+        <td>The primary handler does the minimum — acknowledge, mask, copy available data — and a secondary handler running in ordinary process context does the rest, where it can block, sleep, and be scheduled by priority</td>
+        <td>Keeps interrupt-disabled time short; the cost is added latency for the deferred half, which must be charged against the deadline</td>
+      </tr>
+      <tr>
+        <td><strong>Level- vs edge-triggered, shared lines</strong></td>
+        <td>A level-triggered source holds its line asserted until serviced, so several sources can share one line if the handler reads each device's status to find the cause (and routes spurious firings — interrupts with no real handler — to a bad-interrupt path). An edge-triggered source signals a transition, latched as pending even while masked</td>
+        <td>Sharing conserves hardware interrupt lines — the mapping workaround of §6.4.7 — at the price of the disambiguation scan on every firing</td>
+      </tr>
+    </tbody>
+  </table>
+  \[ L_{\max} \;\approx\; t_{\text{masked,max}} \;+\; C_{\text{ISR}} \;+\; \sum_{j \in hp(i)} C_j \]
+  <p>The bound above is a first-order budget, not a proof: \(t_{\text{masked,max}}\) is the longest stretch with interrupts disabled, \(C_{\text{ISR}}\) the handler's own execution, and the sum the higher-priority handlers that can run ahead of interrupt \(i\). Its practical warning is the failure mode behind the sum: an <strong>interrupt storm</strong>, where a source reasserts faster than its handler can clear it, can consume the entire processor inside handlers and starve the very tasks the interrupts were meant to serve — each individual response looking fast while the system as a whole misses its deadlines. Masking the source until it is serviced, and deferring its bulk work out of the primary handler, are the standard defences.</p>
+</div>
 <h3 id="6.4.6-strengths-and-drawbacks-of-interrupt-driven-control">6.4.6 Strengths and drawbacks of interrupt-driven control</h3>
 <p>The strength: it allows very fast responses to events to be implemented.</p>
 <p>The drawbacks:</p>
@@ -695,6 +825,23 @@
 <p>After system structuring and control modeling, the third stage of the architectural design process is modular decomposition: decomposing the subsystems into modules. Where system structuring divided the whole system into large subsystems, modular decomposition now takes each subsystem and breaks it into smaller, self-contained modules with well-defined interfaces. Each module becomes a unit that can be designed, implemented, and tested separately, which is why modular decomposition is the natural bridge from architecture into detailed design.</p>
 <p>Large systems typically have composite architectural styles: each module may be developed using a different architectural style, because what suits one subsystem — a repository for the shared data, pipes and filters for the batch pipeline — may not suit its neighbor. The architecture of a big system is a mixture of styles rather than a single pure pattern.</p>
 <p>Architectural design is a very detailed topic, and detailed design comes in the subsequent sessions. The control models examined in this session — centralized and event-driven — decide <em>how execution is directed</em>; modular decomposition decides <em>how the units that execute are shaped</em>.</p>
+
+<div class="important-note">
+  <p><strong>Criteria for where to cut — coupling, cohesion, and information hiding:</strong> “break each subsystem into modules” is incomplete without a rule for choosing the cuts. The standard pair of criteria is <em>cohesion</em> — the “single-mindedness” of a module, how closely its operations relate to one another — and <em>coupling</em> — the degree to which modules are interconnected, to be kept as low as possible. Laganière's coupling categories, from worst to best, show what a bad cut looks like:</p>
+  <table>
+    <thead>
+      <tr><th>Coupling form</th><th>What it is</th><th>Decomposition verdict</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Content</strong></td><td>One component surreptitiously modifies data internal to another</td><td>Reject — it violates information hiding, the principle that a module hides a design decision behind its interface</td></tr>
+      <tr><td><strong>Common</strong></td><td>Several components all use one global variable</td><td>Avoid — uncontrolled error propagation and side effects when the global changes meaning</td></tr>
+      <tr><td><strong>Control</strong></td><td>A passes a flag that directs the logic flow inside B</td><td>Harmful — an unrelated change in B silently changes what A's flag means</td></tr>
+      <tr><td><strong>Stamp</strong></td><td>A takes a whole B data structure as an argument, using only part of it</td><td>Awkward — B's definition becomes part of A's, so changing B ripples into A</td></tr>
+      <tr><td><strong>Data</strong></td><td>Operations pass only simple data values</td><td>Preferable — the interface carries values, not access to internals or control, so either side can change behind it</td></tr>
+    </tbody>
+  </table>
+  <p>Routine-call, type-use, import, and external (infrastructure) coupling are facts of life that a decomposition keeps necessary-and-bounded rather than eliminates. On the cohesion side, <strong>functional</strong> cohesion (a component performing one targeted computation), <strong>layer</strong> cohesion (upper layers using lower services, never the reverse), and <strong>communicational</strong> cohesion (all operations in a class access the same data) are the levels that are relatively easy to implement, test, and maintain; pragmatic pressures sometimes force lower cohesion, but the cost should be recognised when it is accepted. Applied to the building monitor of §6.3.3: cutting between sensor and computation processes so that only <em>readings</em> cross the boundary is data coupling over communicationally cohesive sensor modules — whereas letting the actuator write directly into sensor state would be content coupling, and the same monitor would be far harder to change safely.</p>
+</div>
 <h3 id="6.5.2-key-points-and-what-comes-next">6.5.2 Key points and what comes next</h3>
 <ul>
   <li>Architectural design is an important aspect of the software development process: it interfaces between the requirements engineering and the design phases of software engineering.</li>

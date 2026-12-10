@@ -512,6 +512,22 @@ ORDER BY total_sales DESC;</code></pre>
 <div class="warning-box">
   <p><strong>Pitfall — Atomic allocation wastes resources.</strong> A common misconception: if an application needs only 1 VCore and 512 MB of RAM, but the minimum container is 4 VCores and 2 GB, YARN allocates the full container. The unused 3 VCores and 1.5 GB of RAM sit idle inside that container — they cannot be given to another application. This is the trade-off for simplicity: YARN avoids the complexity of fractional resource allocation at the cost of some wasted capacity.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Extensible Resource Model.</strong> The container formula above, \(\{\text{VCores}, \text{RAM}, \text{Disk I/O}, \text{Network}\}\), describes the built-in dimensions only. YARN's resource model is deliberately extensible: by default it tracks CPU and memory for every node, application, and queue, but an administrator can declare additional <em>countable</em> resources — quantities consumed while a container runs and released afterwards, such as GPU devices or software licences:</p>
+  <table>
+    <thead>
+      <tr><th>Extension point</th><th>How it is declared</th><th>Effect</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>New resource type</td><td><code>yarn.resource-types</code> in <code>yarn-site.xml</code> or <code>resource-types.xml</code>, with optional <code>.&lt;resource&gt;.units</code>, <code>.minimum-allocation</code>, and <code>.maximum-allocation</code></td><td>The Resource Manager becomes arbiter of that dimension cluster-wide; memory and VCores may not be redeclared</td></tr>
+      <tr><td>Per-node supply</td><td><code>yarn.nodemanager.resource-type.&lt;resource&gt;</code> on each Node Manager (or <code>node-resources.xml</code>)</td><td>Each NM advertises how much of the new resource it offers; mismatched units are converted by the RM</td></tr>
+      <tr><td>Request rounding</td><td><code>yarn.scheduler.minimum-allocation-mb</code>, <code>maximum-allocation-mb</code>, <code>increment-allocation-mb</code> (and the VCore equivalents)</td><td>Requests may be raised to the configured minimum or rounded to a multiple of the increment — the scheduler-side counterpart of the atomic-container waste above</td></tr>
+      <tr><td>Resource profiles</td><td><code>yarn.resourcemanager.resource-profiles.enabled = true</code>, then named profiles such as <code>small</code> (1 VCore, 1024 MB), <code>large</code> (4 VCores, 4096 MB), or a <code>compute</code> profile adding <code>gpu: 1</code></td><td>Clients request one profile name instead of re-specifying every dimension; an EC2-instance-type analogue for containers</td></tr>
+    </tbody>
+  </table>
+  <p>Two cautions keep this honest. First, declaring a resource does not by itself make scheduling fairness multi-dimensional: the DRF configuration in Section 5.4.7 is still what makes the scheduler compare dominant shares across dimensions. Second, profile support is client-dependent — the distributed shell is the client documented as translating a profile name into concrete resource requests, so other frameworks may require explicit per-dimension requests.</p>
+</div>
 <h3 id="5.2.4-container-launch-context-and-application-master-architecture">5.2.4 Container Launch Context and Application Master Architecture</h3>
 <p>Launching a process inside a YARN container requires an explicit specification bundle called the <em>Container Launch Context</em> (CLC). The CLC contains three categories of information:</p>
 <ol>
@@ -724,6 +740,28 @@ java.net.ConnectException: Connection refused</code></pre>
   <li><strong>Resource Manager HA:</strong> An active/standby RM pair with automatic failover. If the active RM crashes, the standby RM takes over within seconds using shared state stored in ZooKeeper.</li>
   <li><strong>Application Master HA:</strong> Each application's AM can be restarted independently on a different node if its host fails. The AM checkpoint mechanism saves recovery metadata so the new AM instance can resume from the last checkpoint rather than restarting from scratch.</li>
 </ul>
+
+<div class="key-concept">
+  <p><strong>Mechanism — How RM Failover Actually Works.</strong> The active/standby pair above raises three questions the bullet list leaves open: who decides the active RM, where does its state live, and what survives the takeover?</p>
+  <p><strong>(1) Election.</strong> Transition to active is triggered either manually by an administrator (<code>yarn rmadmin -transitionToActive/-transitionToStandby</code>) or automatically by a ZooKeeper-backed <code>ActiveStandbyElector</code> embedded in each RM — unlike HDFS, YARN needs no separate failover-controller daemon, because the elector doubles as failure detector and leader elector. Clients, AMs, and Node Managers are all configured with every RM id and retry round-robin (via <code>ConfiguredRMFailoverProxyProvider</code>) until they reach the active one, resuming the polling whenever the active RM disappears.</p>
+  <p><strong>(2) State store and fencing.</strong> A promoted standby can only continue if the previous active's state is visible to both RMs, so recovery requires a persistent <code>RMStateStore</code>. Administrators must choose deliberately:</p>
+  <table>
+    <thead>
+      <tr><th>State store</th><th>Backing</th><th>Split-brain protection</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ZKRMStateStore</code> (recommended for HA)</td><td>ZooKeeper ensemble (<code>hadoop.zk.address</code>)</td><td>gives write access to a single RM at any time — fencing is implicit, so no separate mechanism is needed</td></tr>
+      <tr><td><code>FileSystemRMStateStore</code></td><td>HDFS or local filesystem (<code>yarn.resourcemanager.fs.state-store.uri</code>)</td><td>no fencing support; two RMs that both believe they are active can both edit the store</td></tr>
+      <tr><td><code>LeveldbRMStateStore</code></td><td>local LevelDB directory</td><td>lighter-weight, but likewise no fencing</td></tr>
+    </tbody>
+  </table>
+  <p><strong>(3) What a restart preserves.</strong> Failure recovery comes in two grades, and confusing them is a common operational error:</p>
+  <ul>
+    <li><strong>Non-work-preserving restart:</strong> the RM persists each application's submission context, credentials/tokens, and final status/diagnostics. On restart it re-creates a fresh AM attempt per unfinished application — but first it sends a re-sync command that makes every NM kill its containers and every AM shut down. Jobs are re-kicked, not resumed: their work is lost.</li>
+    <li><strong>Work-preserving restart:</strong> NMs deliberately do <em>not</em> kill containers on re-sync; they re-register and report the still-running containers, from which the restarted RM reconstructs its scheduler state. AMs re-send any outstanding (unfulfilled) resource requests — automatically, if they use the AMRMClient library — and resume where they left off. To bound what can be lost, applications checkpoint periodically, and the promoted RM spawns a new attempt per managed application that recovers from the last checkpoint rather than starting over.</li>
+  </ul>
+  <p>The ZooKeeper ensemble itself is covered in Lecture 8; YARN only consumes it here as an election service and a fenced, single-writer state store.</p>
+</div>
 <h3 id="5.3.7-student-questions-and-answers">5.3.7 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Why does the client talk directly to the Application Master instead of routing all progress queries through the Resource Manager?</p>
@@ -1215,6 +1253,21 @@ java.net.ConnectException: Connection refused</code></pre>
   </tbody>
 </table>
 
+<div class="important-note">
+  <p><strong>Mechanism — How Preemption Actually Fires.</strong> The table above records <em>that</em> Fair and Capacity preempt; the two schedulers differ sharply in <em>when</em> a container may be taken and whether it is killed outright or asked to leave.</p>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Fair Scheduler</th><th>Capacity Scheduler</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Default behaviour</td><td>Preemption is opt-in: set <code>yarn.scheduler.fair.preemption</code> to <code>true</code>, plus at least one timeout below (both are unset by default)</td><td>Normally no forcible kill at all — borrowed capacity returns to its owner only as running containers complete naturally</td></tr>
+      <tr><td>Trigger condition</td><td>Timed starvation: a queue below its minimum share for <code>minSharePreemptionTimeout</code> seconds, <em>or</em> below half its fair share (default threshold <code>0.5</code>) for <code>fairSharePreemptionTimeout</code> seconds</td><td>Opt-in monitor computes usage above guaranteed capacity and throttles reclamation (knobs below)</td></tr>
+      <tr><td>What happens to the victim</td><td>Containers of over-share queues are killed so freed resources can go to the starved queue — terminated work must be re-executed, so preemption trades cluster efficiency for start-time predictability</td><td>Work-preserving first: the application is <em>asked</em> to return containers; only if it does not comply within the grace period is the container killed</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Capacity Scheduler opt-in policy knobs</strong> (<code>yarn-site.xml</code>, requiring <code>yarn.resourcemanager.scheduler.monitor.enable = true</code> and the <code>ProportionalCapacityPreemptionPolicy</code> monitor): the policy runs every <code>monitoring_interval</code> (default 3000 ms), ignores excess usage within a deadzone (<code>max_ignored_over_capacity</code>, default 0.1) to prevent thrashing around the target, caps reclamation per round (<code>total_preemption_per_round</code>, default 0.1), accounts for containers that will finish on their own (<code>natural_termination_factor</code>, default 0.2), and waits <code>max_wait_before_kill</code> (default 15000 ms) between requesting preemption from an application and killing its container if it has not released it. Set <code>observe_only = true</code> to run the policy in simulation — logging what it <em>would</em> preempt — before enabling enforcement, and use the per-queue <code>disable_preemption</code> property to exempt a queue entirely. The design lesson generalizes: a queue that borrows idle capacity must expect to give it back, and the grace period plus per-round cap are what keep that give-back from becoming a kill storm.</p>
+</div>
+
 <h3 id="5.4.9-student-questions-and-answers">5.4.9 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> What is the difference between <code>minResources</code> and <code>maxResources</code> in YARN queue configuration?</p>
@@ -1434,6 +1487,21 @@ for table &lt;table_name&gt;. Please specify one with --split-by or use
   <li>\(\text{num-mappers}\) = the value of the <code>--num-mappers</code> (or <code>-m</code>) parameter</li>
 </ul>
 <p>When the range is not evenly divisible by the number of mappers, the final mapper's range absorbs the remainder, ensuring no rows are lost.</p>
+
+<div class="warning-box">
+  <p><strong>Beyond the Lecture — Split Controls and Import Consistency.</strong> The MIN/MAX arithmetic above is only the default splitting strategy, and parallel splitting has a correctness cost the formula hides:</p>
+  <table>
+    <thead>
+      <tr><th>Control</th><th>Mechanism</th><th>When it matters</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>--boundary-query</code></td><td>Replaces the default <code>SELECT MIN(col), MAX(col)</code> bounds query with any administrator-supplied query returning two numeric columns as the low and high split values</td><td>When default bounds are misleading — for example, bounds computed over a filtered subset or view rather than the raw table</td></tr>
+      <tr><td><code>--split-limit N</code></td><td>Caps the size of each split (for integer columns; for date/timestamp columns, in seconds). Splits larger than the limit are resized to fit, so the split count — and therefore the actual mapper count — grows beyond <code>--num-mappers</code>; a value of 0 or less disables the cap</td><td>When one mapper would otherwise hold an oversized slice and become the straggler that sets import duration</td></tr>
+      <tr><td><code>--autoreset-to-one-mapper</code></td><td>If the table has no primary key and no <code>--split-by</code> column is given, falls back to a single-mapper import instead of failing; cannot be combined with <code>--split-by</code></td><td>Bulk schema imports via <code>import-all-tables</code>, where some tables legitimately have no key</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Consistency pitfall — parallel mappers cannot share one database transaction.</strong> Each mapper is a separate process holding its own JDBC connection, so the part files are read at slightly different times and the imported dataset need not correspond to any single instant of the source table: a row updated mid-import can appear in its old state in one part file and new state in another, and inserts/deletes during the import can be missed or duplicated across slices. By default each mapper reads at <em>read committed</em> isolation; <code>--relaxed-isolation</code> drops this to <em>read uncommitted</em> for speed, which some databases do not support. Neither level manufactures a cross-mapper snapshot — for a point-in-time-consistent import, quiesce writers during the import (or import from a replica/snapshot taken at one instant) so that no row changes underneath the parallel readers.</p>
+</div>
 <h3 id="5.5.4-directory-management-and-target-overwrite-rules">5.5.4 Directory Management and Target Overwrite Rules</h3>
 <div class="key-concept">
   <p><strong>HDFS Output Directory Behavior:</strong></p>
@@ -1611,6 +1679,24 @@ INFO mapreduce.ImportJobBase: Retrieved 220000 records.</code></pre>
   <p>At the end of every run Sqoop prints the <code>--last-value</code> to use next time. For a recurring schedule, encapsulate the command in a <strong>saved job</strong> (<code>sqoop job --create ... --exec ...</code>): the saved job stores and advances the last value automatically, which is the preferred mechanism for periodic incremental imports.</p>
 </div>
 
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Tools the Import/Export Sections Did Not Reach.</strong> Section 5.5.2 named several auxiliary commands in passing; three of them complete the incremental-import workflow and are worth stating precisely:</p>
+  <table>
+    <thead>
+      <tr><th>Tool</th><th>Purpose</th><th>Critical detail</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>merge</code></td><td>Flattens two datasets into one, newest record per key winning — the companion step for <code>--incremental lastmodified</code> imports, which produce a new HDFS dataset per run</td><td>Runs a MapReduce join on the <code>--merge-key</code> column between <code>--new-data</code> and <code>--onto</code> datasets; both must be the same file type (text, SequenceFile, or Avro), keys must be unique within each dataset or data loss occurs, and the generated record class must be supplied via <code>--jar-file</code>/<code>--class-name</code> (recreatable with <code>codegen</code> if lost)</td></tr>
+      <tr><td><code>import-all-tables</code></td><td>Imports every table in a database schema to HDFS in one invocation</td><td>Combine with <code>--autoreset-to-one-mapper</code> (Section 5.5.3 supplement) so keyless tables degrade to single-mapper imports instead of aborting the whole schema import</td></tr>
+      <tr><td><code>metastore</code></td><td>Runs a standalone shared Sqoop metastore (embedded HSQLDB, default port 16000) so saved jobs can be created once and shared between users</td><td>Clients connect via <code>--meta-connect</code>; without a shared metastore every client keeps its own local job definitions</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked merge invocation:</strong></p>
+  <pre><code>sqoop merge --new-data newer --onto older --target-dir merged \
+  --jar-file datatypes.jar --class-name Foo --merge-key id</code></pre>
+  <p>Rows are joined on <code>id</code>; wherever the same key exists in both datasets the row from <code>newer</code> is preferred, and keys present in only one dataset pass through unchanged. The output directory <code>merged</code> is then the single flattened dataset that subsequent incremental runs merge against in turn.</p>
+</div>
+
 <h2 id="5.6-flume-unstructured-streaming-log-ingestion-framework">5.6 Flume: Unstructured Streaming Log Ingestion Framework</h2>
 <div class="important-note">
   <p><strong>The Streaming Data Problem.</strong> Most enterprise data is not sitting neatly in relational databases waiting to be bulk-exported. Web servers generate continuous access logs, mobile apps emit event streams, IoT sensors produce telemetry, and social media platforms broadcast real-time feeds. This data is unstructured or semi-structured, arrives as a never-ending stream rather than in discrete batches, and is distributed across many machines. Apache Sqoop cannot address this problem — it is designed for structured batch extraction from RDBMS. Apache Flume was built specifically to solve the complementary challenge: reliably collecting, aggregating, and delivering high-volume streaming event data into Hadoop-based storage systems in near real time.</p>
@@ -1755,6 +1841,16 @@ INFO mapreduce.ImportJobBase: Retrieved 220000 records.</code></pre>
     </tr>
   </tbody>
 </table>
+
+<div class="warning-box">
+  <p><strong>Pitfall — The Spooling Directory Contract: Immutable, Uniquely-Named Files Only.</strong> The Source table above calls the Spooling Directory Source "reliable" — but its reliability is conditional on a file-handling contract that applications must honour. Only <strong>immutable, uniquely-named</strong> files may be dropped into the spooling directory. In practice this means writers must finish writing a log file <em>elsewhere</em> and then move it into the spool directory in one step (a rename on the same filesystem), under a name that will never be reused:</p>
+  <ul>
+    <li><strong>Modifying a spooled file after placement</strong> — appending to a file Flume is already reading, or editing it in place — violates the contract: Flume prints an error to its log and <strong>stops processing</strong> rather than silently ingesting a torn mixture of old and new content.</li>
+    <li><strong>Reusing a file name</strong> at a later time triggers the same loud failure, because Flume uses the file name (plus its processed state) to decide what has already been ingested. Prefixing names with a timestamp or sequence number is the standard defence.</li>
+    <li><strong>How completion is tracked:</strong> by default (<code>deletePolicy = never</code>, <code>trackingPolicy = rename</code>) a fully-read file is renamed by appending <code>fileSuffix</code> (default <code>.COMPLETED</code>); alternatively <code>trackingPolicy = tracker_dir</code> leaves the file in place and records completion metadata in a tracker directory (default <code>.flumespool</code> under the spool directory).</li>
+  </ul>
+  <p>Even with the contract honoured, spooling is not an exactly-once source: if the agent dies after some events from an uncompleted file were committed to the channel, the file is re-read on restart and those events are delivered again — the at-least-once duplicate pattern of Section 5.6.5, handled downstream with UUID-based deduplication.</p>
+</div>
 <p><strong>Component 2: Channel</strong></p>
 <p>The Channel is the passive buffer that sits between the Source and the Sink. It holds Flume Events in a queue until the Sink consumes and delivers them. Channels are <strong>transactional bridges</strong>: an event is not removed from the Channel until the Sink successfully confirms delivery to the destination. This ensures that if the Sink fails mid-delivery, the event remains in the Channel for retry.</p>
 <p>Importantly, a Source can feed <strong>multiple</strong> Channels simultaneously (enabling fan-out), but a Sink is fed by exactly <strong>one</strong> Channel. However, multiple Sinks can consume from the same Channel (covered by Sink Groups in Section 5.6.4).</p>
@@ -1966,6 +2062,19 @@ agent.sinks.k1.serializer.compressionCodec = snappy</code></pre>
 <p><strong>Batching for Efficiency</strong></p>
 <p>Flume processes events in <strong>batches</strong> within each transaction rather than one at a time. The default batch size is <strong>100 events</strong> per transaction (configurable per component). This is particularly important for the File Channel because every transaction requires a disk write and fsync call. Processing 100 events per transaction rather than 1 event per transaction dramatically reduces the number of disk syncs and improves throughput by orders of magnitude.</p>
 <p>Similarly, the Spooling Directory Source reads files in batches of 100 lines (configurable via <code>batchSize</code>), and the Avro Sink attempts to send 100 events per RPC call to the downstream agent.</p>
+
+<div class="key-concept">
+  <p><strong>Mechanism — The Transaction Lifecycle Behind the Reliability Modes.</strong> Section 5.6.5 describes <em>outcomes</em> (best-effort, store-and-forward, end-to-end); the steps below are the machinery that produces them:</p>
+  <ol>
+    <li><strong>Source transaction (PUT):</strong> the Source begins a channel transaction, writes one batch of events (bounded by its <code>batchSize</code>), and commits. Only a committed batch counts as read — for the Spooling Directory Source, a file is marked <code>.COMPLETED</code> only after its batches have committed.</li>
+    <li><strong>Sink transaction (TAKE):</strong> the Sink begins a transaction, takes a batch from the channel, delivers it to the destination (or, across a hop, to the next agent's Source), and commits — only then are the events removed from the channel.</li>
+    <li><strong>Rollback:</strong> any failure before commit rolls the transaction back, leaving the events in the channel for redelivery. Across a multi-hop flow the previous hop's Sink transaction and the next hop's Source transaction overlap, so an event is removed from one channel only after it is stored in the next — this chaining is what "end-to-end" actually consists of, and why a crash between delivery and commit yields a duplicate rather than a loss.</li>
+  </ol>
+  <p><strong>Configuration invariant:</strong> every Source and Sink <code>batchSize</code> must be <strong>smaller than the connected channel's <code>transactionCapacity</code></strong> (the maximum events one transaction may carry). Flume checks this explicitly whenever the configuration is read and rejects incompatible settings — a Sink batch of 100 against a channel <code>transactionCapacity</code> of 100 is a startup error, not a silent degradation.</p>
+  <p><strong>Sizing the buffer (worked arithmetic).</strong> A channel is an outage absorber, so its <code>capacity</code> should cover ingress during the longest downstream outage it must survive. If events arrive at a sustained rate \(\lambda\) events/s and the Sink (or next hop) may be down for \(T\) seconds, the buffered backlog grows to:</p>
+  \[ N \;=\; \lambda \times T \]
+  <p>For a web fleet ingesting \(\lambda = 20{,}000\) events/s with a 60-second aggregator outage to absorb: \(N = 20{,}000 \times 60 = 1{,}200{,}000\) events — already above the File Channel default capacity of 1,000,000 in the table above. The operator must either raise <code>capacity</code> (and provision the disk to match), shorten the tolerable outage with sink-group failover (Section 5.6.4), or accept backpressure: once the channel is full, Source transactions can no longer commit and ingestion stalls at the edge instead of overflowing silently. Note the asymmetry — a File Channel converts this sizing error into <em>delay</em>, while a Memory Channel sized the same way converts agent restarts during the outage into <em>loss</em>.</p>
+</div>
 <h3 id="5.6.4-advanced-topologies-agent-chaining-fan-out-and-multiplexing">5.6.4 Advanced Topologies: Agent Chaining, Fan-Out, and Multiplexing</h3>
 <div class="key-concept">
   <p><strong>Beyond Single Agents.</strong> Real-world Flume deployments involve multiple agents organized in distributed topologies. A single agent on a single machine is rarely sufficient because: (1) a single machine may not have enough disk or network bandwidth to aggregate logs from hundreds of sources; (2) edge servers generating logs are physically distributed across data centers; and (3) different downstream systems (HDFS for batch analytics, Solr for real-time search) require the same events to be routed to different destinations. Flume addresses all three challenges with three topology patterns: agent chaining, fan-out, and multiplexing.</p>

@@ -384,6 +384,15 @@ flowchart LR
   <p><strong>How dynamic scheduling works — the professor's picture:</strong> Static allocation may give you uneven partitions, but if you look at the resource usage across different nodes, when the scheduler finds that one node is getting overloaded, it redistributes the load across other nodes rather than letting it become a straggler. The key mechanism: in Spark, tasks are short-lived and placeable — each batch produces a fresh set of tasks, and the scheduler assigns them to wherever capacity is free, watching utilization as it goes. Nothing is permanently pinned to a machine.</p>
 </div>
 <p>Why is this impossible in the continuous operator model? Because there the "tasks" are long-lived operators wired to specific nodes at deployment time. A batch system creates new tasks for every batch, every few seconds — each scheduling round is a fresh chance to balance the load.</p>
+<div class="important-note">
+  <p><strong>Mechanism — the batch-interval stability rule.</strong> Dynamic scheduling only helps if batches <em>finish</em> before the next ones arrive. For a stable streaming application the invariant is</p>
+  \[T_{\text{process}} &lt; T_{\text{batch}}\]
+  <p>where \(T_{\text{process}}\) is the time to process one batch and \(T_{\text{batch}}\) the batch interval. The streaming web UI exposes exactly the two diagnostics for this rule: <em>processing time</em> per batch and <em>scheduling delay</em> — the time a batch spends queued behind previous batches. A momentary delay spike after a traffic burst is healthy if it drains back; a delay that <em>grows batch after batch</em> means the system is falling behind permanently.</p>
+  <p><strong>Worked trace:</strong> with a 2-second batch interval, suppose each batch takes 3 seconds to process. Batch 0 finishes 1 s late, batch 1 starts late and finishes 2 s behind schedule, batch 2 finishes 3 s behind — scheduling delay grows by \((T_{\text{process}}-T_{\text{batch}}) = 1\) s per batch, indefinitely, until receivers' buffers fill. The fixes are to shrink \(T_{\text{process}}\) (more parallelism, cheaper transformations — see below) or grow \(T_{\text{batch}}\) (e.g. 5–10 s), accepting higher latency in exchange for stability. This is the concrete form of the "batch interval is a tuning knob" warning in Section 9.6.4.</p>
+  <p><strong>Receiving parallelism and block interval:</strong> each input DStream has exactly one receiver, running on one executor core, so a single receiver receiving a high-rate source is itself a bottleneck. The standard remedies are (a) create several input DStreams over disjoint slices of the source (e.g. one Kafka stream per topic, or per partition subset) and <code>union</code> them, or (b) <code>repartition</code> the received stream. Inside a receiver, data is coalesced into blocks every <code>blockInterval</code> (default 200 ms), giving approximately</p>
+  \[N_{\text{tasks}} \approx \frac{T_{\text{batch}}}{\text{blockInterval}}\]
+  <p>tasks per batch per receiver — e.g. a 200 ms block interval over a 2-second batch yields 10 tasks. Too few tasks starve cores; a block interval below roughly 50 ms makes task-launch overhead dominate. Finally, <em>backpressure</em> automates the rate decision: instead of hand-setting a receiver maximum rate (<code>spark.streaming.receiver.maxRate</code>, or the per-partition equivalent for direct Kafka streams), enabling <code>spark.streaming.backpressure.enabled</code> lets Spark adapt the receiving rate to observed processing capacity, throttling ingestion rather than letting queues grow unboundedly when a batch falls behind.</p>
+</div>
 <h3 id="9.6.2-failure-recovery-at-coarse-grain">9.6.2 Failure Recovery at Coarse Grain</h3>
 <p>If a node fails, the failed tasks are relaunched on the other nodes. There is also faster recovery by using multiple nodes for recomputation.</p>
 <p>This is possible at a coarse-grain level of processing, not at a fine-grain level. The reason:</p>
@@ -452,6 +461,26 @@ flowchart LR
   <li>the output operations and whether they are idempotent.</li>
 </ul>
 <p>With a reliable receiver and a replay-capable source you can achieve at-least-once, and with the appropriate output transactionality, effectively exactly-once.</p>
+<div class="important-note">
+  <p><strong>Mechanism — end-to-end exactly-once is a per-step property:</strong> A streaming record passes through three steps — <em>receiving</em> it from the source, <em>transforming</em> it, and <em>pushing</em> the result to a downstream system. End-to-end exactly-once requires <em>every</em> step to be exactly-once: a record received exactly once but written twice to the sink is not exactly-once overall. The three steps have very different default guarantees in the DStream model:</p>
+  <ul>
+    <li><strong>Receiving</strong> depends on the source and receiver (Section 9.7.2): a reliable receiver plus a replay-capable source (such as Kafka, which retains offsets) can resend unacknowledged data; an unreliable receiver cannot.</li>
+    <li><strong>Transforming</strong> is exactly-once by construction, because transformations are deterministic RDD operations: as long as the received data survives somewhere, recomputation after a failure reproduces the same transformed RDD.</li>
+    <li><strong>Pushing out</strong> is at-least-once by default: if a worker fails after writing but before reporting success, the batch is retried and may be written again. Exactly-once output needs an <em>idempotent</em> sink (retries write identical bytes, as <code>saveAsTextFiles</code> does by overwriting the same timestamped file) or a <em>transactional</em> sink keyed by batch time plus partition index, so a retried partition is recognised as already committed and skipped.</li>
+  </ul>
+  <p><strong>The driver-failure gap and the write-ahead log:</strong> Replication protects received data against a <em>worker</em> failure, but a <em>driver</em> failure destroys the SparkContext and every executor's in-memory copy — including previously received, replicated data that stateful operations still need. A write-ahead log (WAL) closes this gap: when enabled (<code>spark.streaming.receiver.writeAheadLog.enable</code>), every batch a receiver accepts is first written to fault-tolerant storage in the checkpoint directory, so a restarted driver can replay it instead of losing it. The result is <em>zero data loss with reliable receivers</em> under both worker and driver failure — still at-least-once overall, because replayed batches may be transformed and written again, which is why the idempotent/transactional sink above is the other half of the guarantee. The cost is receiving throughput (a disk write per accepted batch), bought back by running more receivers in parallel and by using a non-replicated serialized storage level for WAL-backed input, since the log on replicated storage already provides the second copy.</p>
+  <table>
+    <thead>
+      <tr><th>Deployment</th><th>Worker failure</th><th>Driver failure</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Unreliable receiver, no WAL</td><td>Buffered (unreplicated) data lost</td><td>All past received data lost; stateful results undefined</td></tr>
+      <tr><td>Reliable receiver, no WAL</td><td>Zero data loss (at-least-once)</td><td>Past received data lost unless the source can replay it</td></tr>
+      <tr><td>Reliable receiver + WAL</td><td>Zero data loss (at-least-once)</td><td>Zero data loss (at-least-once), via log replay</td></tr>
+      <tr><td>Fault-tolerant file source (e.g. HDFS)</td><td>Exactly-once processing</td><td>Exactly-once processing — files survive and are re-read</td></tr>
+    </tbody>
+  </table>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls to avoid:</strong></p>
   <ul>
@@ -477,7 +506,32 @@ flowchart LR
   <li><strong>reduce(func)</strong> — aggregate the elements within each RDD using an associative and commutative function func.</li>
   <li><strong>countByValue()</strong> — for a DStream of elements of type K, produce a DStream of \((K, \text{Long})\) pairs where the value of each key is its frequency within each RDD of the source.</li>
 </ul>
+<div class="important-note">
+  <p><strong>Beyond the lecture list — the remaining standard transformations and joins:</strong> The DStream API mirrors the full RDD vocabulary plus stream-stream combining, so four standard operations complete the picture above. Only the missing ones are listed here:</p>
+  <table>
+    <thead>
+      <tr><th>Operation</th><th>How it works</th><th>Strength</th><th>Trade-off / Cost</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>flatMap(func)</strong></td><td>One input record may produce 0..\(n\) output records — e.g. one log line becomes many word pairs. The workhorse behind the word-count examples of Sections 9.9 and 9.11.</td><td>Expresses tokenisation, filtering-with-expansion, and parsing in one pass</td><td>Output size is data-dependent, so downstream parallelism must be rebalanced (often with <code>repartition</code>)</td></tr>
+      <tr><td><strong>repartition(numPartitions)</strong></td><td>Reshuffles the elements of every batch RDD into a different number of partitions.</td><td>Fixes under-parallelism (too few, large partitions) or skew after a <code>flatMap</code></td><td>Always a shuffle: every element crosses the network, so it should be used sparingly, not per batch by habit</td></tr>
+      <tr><td><strong>join(otherStream)</strong></td><td>Two keyed DStreams \((K,V)\) and \((K,W)\) combine per batch into \((K,(V,W))\) pairs for each key; outer variants (<code>leftOuterJoin</code>, <code>rightOuterJoin</code>, <code>fullOuterJoin</code>) keep keys present on only one side.</td><td>Stream-stream enrichment, e.g. joining click events with impressions on the same key in the same batch interval</td><td>Both streams must align by batch; joining <em>windowed</em> streams (different window lengths per side) is the usual way to align events that do not arrive in the same batch</td></tr>
+      <tr><td><strong>cogroup(otherStream)</strong></td><td>Like <code>join</code>, but returns \((K, \mathrm{Seq}[V], \mathrm{Seq}[W])\) — all left values and all right values per key, uncombined.</td><td>Feeds custom per-key logic that needs the full value sets from both sides</td><td>Materialises both value sequences per key; usually more expensive than a direct <code>join</code></td></tr>
+    </tbody>
+  </table>
+  <p><strong>Stream–dataset joins use <code>transform</code>, not <code>join</code>:</strong> joining each batch with a static RDD (the reference-data join promised in Section 9.6.3) is done by applying an RDD-to-RDD function per batch — <code>sparkStream.transform(lambda rdd: rdd.join(staticRDD))</code>. Because the supplied function is evaluated <em>every batch interval</em>, the static side can even change over time (a refreshed blacklist, a retrained model's lookup table) without restarting the streaming job — a capability the fixed-topology continuous operator model of Section 9.2 cannot offer.</p>
+</div>
 <p>There are also the stream-specific building blocks you will see again in later sections: <strong>reduceByKey(func)</strong> aggregates the values for each key within each batch (Section 9.11 shows exactly why this one costs a shuffle), <strong>transform(func)</strong> applies an arbitrary RDD-to-RDD function to each RDD of the source DStream — this is the escape hatch that lets you use any batch RDD operation inside a streaming job — and <strong>updateStateByKey(func)</strong> maintains a state per key across batches, updating the state for each key by applying a function to the previous state and the new values. The window-level transformations (countByWindow, reduceByWindow, reduceByKeyAndWindow, countByValueAndWindow) are covered with the window operations in Section 9.9.</p>
+<div class="key-concept">
+  <p><strong>Mechanism — checkpointing: metadata vs. data.</strong> The stateful operations named above (<code>updateStateByKey</code> and the incremental, inverse-function form of <code>reduceByKeyAndWindow</code>) keep state that lives only in the driver's memory. Two different things must therefore be saved to fault-tolerant storage (HDFS, S3, or equivalent) in a checkpoint directory:</p>
+  <ul>
+    <li><strong>Metadata checkpointing</strong> — the configuration, the set of DStream operations defining the computation, and the batches queued but not yet completed. This is what lets a restarted driver rebuild the <em>same</em> streaming computation and resume from the same point, instead of starting a new job with empty state.</li>
+    <li><strong>Data (RDD) checkpointing</strong> — periodically saving the generated RDDs of a stateful transformation to reliable storage. Without it, batch \(n\)'s state depends on a lineage chain reaching back through every previous batch, so <em>recovery time grows without bound</em> as the stream runs longer. Checkpointing cuts that chain: recovery replays lineage only back to the last checkpointed RDD.</li>
+  </ul>
+  <p><strong>When checkpointing is mandatory:</strong> any use of <code>updateStateByKey</code> or inverse-function <code>reduceByKeyAndWindow</code> requires a checkpoint directory to be provided, because the state has nowhere else durable to live. Simple stateless applications (per-batch map/filter/reduce) can run without it — but then a driver failure loses data received but not yet processed, and recovery is only partial. The standard recovery pattern is <code>StreamingContext.getOrCreate(checkpointDirectory, createFunction)</code>: if the directory exists, the context is recreated from checkpoint data; if not, <code>createFunction</code> builds a fresh context that sets the checkpoint directory and defines the streams. The deployment infrastructure must still restart the driver process itself — checkpointing restores the <em>computation</em>, not the dead process.</p>
+  <p><strong>Cost and interval:</strong> writing RDDs to reliable storage is not free, so checkpointing every batch of a 1-second stream can measurably cut throughput, while checkpointing too rarely lets lineage and per-batch state grow. For stateful transformations the default checkpoint interval is a multiple of the batch interval of at least 10 seconds, and a common starting heuristic is 5–10 slide intervals of the DStream. Note also what checkpointing does <em>not</em> save: accumulators and broadcast variables are not recovered from a checkpoint, so applications that use them across a restart must recreate them lazily (for example, through a lazily initialised singleton) after the driver comes back.</p>
+  <p><strong>Worked trace — <code>updateStateByKey</code> semantics:</strong> counting running word totals, where the update function receives the new values of a key in this batch and its previous state, and returns the new state — returning "no state" deletes the key. In every batch the function is applied to <em>all</em> existing keys, even keys with no new data in that batch, which is exactly why the state must be checkpointed: it is a long-lived, per-key data structure, not a per-batch RDD.</p>
+</div>
 <h3 id="9.8.2-output-operations">9.8.2 Output Operations</h3>
 <p>There are also output operations that allow our DStream data to be pushed out to external systems like a database or a file system:</p>
 <ul>
@@ -633,6 +687,22 @@ flowchart LR
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> Window operations aggregate over several consecutive batches: a window \(W_t\) covers the last three RDDs, sliding by two moves to \(W_{t+2}\), and windowLength plus slideInterval are fully configurable — the basis for moving-average-style metrics. Window-level transformations (countByWindow, reduceByWindow, reduceByKeyAndWindow, countByValueAndWindow) apply the familiar aggregations at the window level. In Section 9.10 we move from DStreams to the DataFrame-based view of streaming: Structured Streaming and the unbounded table.</p>
 </div>
+<h3 id="9.9.4-tumbling-sliding-and-session-windows" class="subsection-title">9.9.4 Tumbling, Sliding, and Session Windows</h3>
+<p>The batch-window model of Sections 9.9.1–9.9.2 is one member of a three-member taxonomy of time windows. Naming the other two matters because the same aggregation intent ("counts per minute", "user activity bursts") maps to different window types — and in the DataFrame/SQL view of Section 9.10 all three are first-class:</p>
+<table>
+  <thead>
+    <tr><th>Window type</th><th>How it works</th><th>Window assignment</th><th>Typical use</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>Tumbling (fixed)</strong></td><td>Fixed-size, non-overlapping, contiguous intervals partition the timeline. In DStream terms: slide interval equal to window length.</td><td>Each record belongs to exactly <em>one</em> window</td><td>Per-minute click counts, hourly rollups — a clean partition of time with no double-counting</td></tr>
+    <tr><td><strong>Sliding</strong></td><td>Fixed size, but consecutive windows overlap whenever slide &lt; length. This is the \(W_t \rightarrow W_{t+2}\) model of this section.</td><td>Each record may belong to <em>several</em> windows (up to \(\lceil \text{length}/\text{slide} \rceil\))</td><td>Moving averages and trends, where the estimate should be updated more often than the full history refreshes</td></tr>
+    <tr><td><strong>Session</strong></td><td>Dynamic size, data-driven: a session <em>starts</em> with a record and <em>extends</em> while further records for the same key arrive within a fixed <em>gap</em>; it closes when no record arrives within the gap after the latest one. Expressed with a session-window function rather than a fixed duration.</td><td>Records are grouped into per-key bursts; window boundaries depend on the data, not the clock grid</td><td>User visits, device wake periods, attack bursts — activity separated by idle gaps</td></tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — session windows with a 5-minute gap.</strong> Events for one user arrive at 12:00, 12:03, 12:20, and 12:22. The 12:03 event is within 5 minutes of 12:00, so it extends the first session; the 12:20 event is 17 minutes after 12:03, so the first session is closed (it had been kept open for 5 minutes past its last event, until 12:08, with nothing arriving) and a second session starts, extended by 12:22. Result: two sessions — {12:00, 12:03} and {12:20, 12:22} — even though neither boundary aligns with any fixed clock grid. Tumbling or sliding windows would have forced these four events into clock-aligned buckets regardless of the idle gap between 12:03 and 12:20.</p>
+  <p><strong>State consequence:</strong> session state is per-key and data-dependent, so closing a session is what allows its state to be discarded — the same watermark-and-late-data machinery as Section 9.9.3 governs when session state may be dropped and late events stop being accepted into a closed session.</p>
+</div>
 
 <h2 id="9.10-structured-streaming-the-unbounded-table">9.10 Structured Streaming: The Unbounded Table</h2>
 <h3 id="9.10.1-from-rdds-to-dataframes-to-an-unbounded-table">9.10.1 From RDDs to DataFrames to an Unbounded Table</h3>
@@ -724,6 +794,32 @@ flowchart LR
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> Structured streaming builds a DataFrame continuously from the stream: every record is appended as a row, forming an unbounded table — unlimited in time, bounded by memory — which you can query with SQL. This realizes the common-abstraction and SQL-on-streaming requirements from Section 9.3.4. In Section 9.11 we look under the hood at the most expensive operation in all of this — the shuffle.</p>
 </div>
+<h3 id="9.10.3-output-modes-and-triggers" class="subsection-title">9.10.3 Output Modes and Triggers: Writing the Result Table Out</h3>
+<p>Section 9.10.2 showed queries running continuously against the unbounded table, but left two decisions unnamed: <em>what</em> rows each run writes to the sink (the <strong>output mode</strong>) and <em>when</em> the incremental query runs (the <strong>trigger</strong>). By default Structured Streaming executes queries with a <em>micro-batch</em> engine — a series of small batch jobs (end-to-end latency as low as ~100 ms) with exactly-once guarantees from checkpointing, write-ahead logs, and idempotent sinks — while a continuous-processing mode can reach ~1 ms latency at at-least-once strength. The Spark Streaming (DStream) engine of Sections 9.5–9.9 is the previous generation and receives no further updates; new streaming applications use Structured Streaming.</p>
+<table>
+  <thead>
+    <tr><th>Output mode</th><th>What is written per trigger</th><th>Supported queries</th><th>State consequence</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>Append</strong> (default)</td><td>Only newly added result rows; each row is output once</td><td>Queries whose existing result rows never change: select, filter, map, flatMap, joins</td><td>For watermarked aggregations, a window's final row is appended once the watermark passes it, then window state is dropped</td></tr>
+    <tr><td><strong>Update</strong></td><td>Only result rows changed since the last trigger</td><td>Aggregations (with or without watermark); without aggregation it reduces to Append</td><td>Watermark may drop old aggregation state; late data within the threshold updates already-emitted rows</td></tr>
+    <tr><td><strong>Complete</strong></td><td>The entire result table, every trigger</td><td>Aggregation queries only</td><td>Old aggregation state is never dropped — by definition the mode preserves all of it, so state grows with the number of groups</td></tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — running word count under the three modes.</strong> Batch 0 produces <code>{apache: 1, spark: 1}</code>; batch 1 adds one <code>hadoop</code> and one more <code>apache</code>, giving <code>{apache: 2, spark: 1, hadoop: 1}</code>. In <strong>Append</strong> mode this query is illegal — the <code>apache</code> row <em>changes</em> from 1 to 2, which Append's "output once, never change" contract forbids. In <strong>Update</strong> mode batch 1 writes only the changed rows, <code>{apache: 2, hadoop: 1}</code> (the unchanged <code>spark: 1</code> is not re-emitted). In <strong>Complete</strong> mode batch 1 writes all three rows, exactly what a console sink showing the running table does. Choosing the mode is therefore choosing a contract with the sink: append-only files and event logs want Append; upsert-capable stores can consume Update; small debugging outputs use Complete.</p>
+</div>
+<table>
+  <thead>
+    <tr><th>Trigger</th><th>When the incremental query runs</th><th>Use case / cost</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>Unspecified (default)</strong></td><td>Micro-batch as soon as the previous micro-batch completes; no new data, no micro-batch</td><td>Lowest-latency micro-batch behaviour; batch sizes follow arrival rate</td></tr>
+    <tr><td><strong>ProcessingTime(interval)</strong></td><td>Fixed-interval micro-batches; if a boundary is missed because processing overran, the next micro-batch starts immediately rather than waiting</td><td>Predictable output cadence and batch sizes, at up to one interval of extra latency</td></tr>
+    <tr><td><strong>AvailableNow</strong></td><td>Process all currently available data (in one or more micro-batches, per source options such as max files per trigger), then stop; uncommitted batches from earlier runs are processed first</td><td>Periodic spin-up-and-drain jobs; watermark advances per batch, keeping state small and predictable</td></tr>
+    <tr><td><strong>Continuous(interval)</strong> (experimental)</td><td>Low-latency continuous processing instead of micro-batches</td><td>~1 ms end-to-end latency, but only at-least-once guarantees — the trade-off against micro-batch exactly-once</td></tr>
+  </tbody>
+</table>
 
 <h2 id="9.11-shuffles-the-costly-wide-transformation">9.11 Shuffles: The Costly Wide Transformation</h2>
 <h3 id="9.11.1-what-reducebykey-does">9.11.1 What ReduceByKey Does</h3>
@@ -771,6 +867,14 @@ flowchart LR
   <li><strong>join()</strong> — joining two datasets on a key must bring matching keys together across both inputs.</li>
 </ul>
 <p>All of these share the same root cause: records that belong together are scattered across partitions, and the engine must gather them before the operation can proceed. Contrast with the <em>narrow</em> transformations — map, filter, flatMap — where each output partition depends only on its own input partition: those never shuffle.</p>
+<div class="example-box">
+  <p><strong>Worked trace — counting what the combiner saves.</strong> Two source partitions hold \((a,1),(a,2),(b,5)\) and \((a,10),(b,1),(b,1)\), and the operation is a summing <code>reduceByKey</code> into two reducer partitions. With <code>groupByKey</code>, all <strong>6</strong> records cross the shuffle unchanged — every value must travel, because grouping must deliver complete value lists. With <code>reduceByKey</code>, the reduce function first runs as a <em>combiner</em> on each source partition: partition 1 locally collapses to \((a,3),(b,5)\) and partition 2 to \((a,10),(b,2)\), so only <strong>4</strong> records cross the network, and the reducers merely add the partial sums: \(a = 3+10=13\), \(b = 5+2=7\). The shuffled volume is</p>
+  \[V_{\text{reduceByKey}} = \sum_{\text{partitions } p} (\text{distinct keys in } p) \;\le\; V_{\text{groupByKey}} = \text{all values}\]
+  <p>on every batch. With few distinct keys per partition but many values per key — the common case in log aggregation — the saving approaches the average multiplicity of each key, which is why the guide-level rule "prefer <code>reduceByKey</code>/<code>aggregateByKey</code> over <code>groupByKey</code> for aggregation" is a volume rule, not a style preference. The combiner is only legal because the reduce function is associative and commutative — the same requirement <code>reduce</code> imposes in Section 9.8.1.</p>
+</div>
+<div class="important-note">
+  <p><strong>Extended trigger list and shuffle internals:</strong> Beyond the four triggers named above, the standard wide operations that force a shuffle boundary are <code>distinct</code>, <code>sortByKey</code>, <code>aggregateByKey</code> and <code>foldByKey</code> (the generalised reduceByKey family), <code>cogroup</code>, and <code>repartitionAndSortWithinPartitions</code> (which pushes the sort down into the shuffle itself). Mechanically, a shuffle is executed in two task types split across the stage boundary: <em>shuffle map tasks</em> run the upstream stage per partition and write their output, bucketed by the target partitioning function, to local partitioned files on disk — even for in-memory RDDs — and <em>result/reduce tasks</em> in the next stage fetch the pieces belonging to their partition and finish the computation. With \(M\) map partitions and \(R\) reducers that is up to \(M \times R\) intermediate files to write, fetch, and clean up, plus a sort of each reducer's input in a sort-based shuffle — the concrete reasons a shuffle costs network transfer, disk spill, serialisation, and sorting at once, and why Section 9.11.4's stage discipline (postpone the shuffle, keep narrow work in one stage) matters.</p>
+</div>
 <h3 id="9.11.4-working-around-shuffles-with-dag-stages">9.11.4 Working Around Shuffles with DAG Stages</h3>
 <p>How do we optimize? Remember the DAG is computed in stages. You carry out certain transformations, and you place certain transformations in certain stages: transformations which can be run parallelly across the nodes should be put in one stage. Whenever the shuffle happens — the data transfer happens — you put the transformations on the other stage. All transformations which can be carried out without shuffling the data can be run parallelly. And the shuffle, if at all we can postpone it, let us postpone it — it should be put in a second stage if at all possible. That is how we optimize, because if we do the data transformation multiple times that will be very, very costly.</p>
 <p>The stage structure is Spark's answer to shuffle cost:</p>
@@ -863,6 +967,20 @@ flowchart LR
   </tbody>
 </table>
 <p>The serialized levels also benefit from a fast serialization library: Kryo serialization is typically smaller and faster than the default Java serialization for RDD partitions, and compressing serialized partitions (spark.rdd.compress) saves more space at the cost of CPU.</p>
+<div class="important-note">
+  <p><strong>Beyond the four levels above — disk-only, the replication suffix, and off-heap:</strong> The table in Section 9.12.2 lists the four everyday levels; the full <code>StorageLevel</code> set adds three orthogonal extensions, only the missing variants listed here:</p>
+  <table>
+    <thead>
+      <tr><th>Variant</th><th>How it works</th><th>Strength</th><th>Trade-off / Cost</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>DISK_ONLY</strong> (and <strong>DISK_ONLY_2/_3</strong>)</td><td>Partitions are stored only on local disk, never in memory (serialized); the suffix replicates them 2 or 3 times.</td><td>Caches datasets far larger than executor memory without recomputation, when recomputation is expensive</td><td>Every reuse pays disk latency and deserialization; Python exposes DISK_ONLY, DISK_ONLY_2, and DISK_ONLY_3 among its levels</td></tr>
+      <tr><td><strong>_2 / _3 replication suffix</strong> on any level (e.g. MEMORY_ONLY_2, MEMORY_AND_DISK_SER_2)</td><td>Same storage as the base level, but each partition is replicated on two (suffix _2) cluster nodes instead of one.</td><td>Task can continue on the replica node without recomputing a lost partition — the fast-recovery option of Section 9.12.4, made nameable</td><td>Doubles (or triples) storage footprint; this is exactly the level streaming uses by default for received data (MEMORY_AND_DISK_SER_2), and Spark Streaming persists its own generated RDDs as MEMORY_ONLY_SER by default to cut garbage-collection pressure</td></tr>
+      <tr><td><strong>OFF_HEAP</strong> (experimental)</td><td>Like MEMORY_ONLY_SER, but partitions live in off-heap (native) memory rather than the JVM heap, when off-heap memory is enabled.</td><td>Removes cached data from JVM garbage-collection pauses and heap-size limits</td><td>Experimental; requires explicit off-heap configuration and careful memory accounting outside the heap</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Python note:</strong> stored objects are always serialised with Pickle in Python, so the serialized/deserialized distinction between levels does not apply there — the available Python levels are MEMORY_ONLY, MEMORY_ONLY_2, MEMORY_AND_DISK, MEMORY_AND_DISK_2, DISK_ONLY, DISK_ONLY_2, and DISK_ONLY_3. Spark also persists some intermediate shuffle data automatically (Section 9.11) even without an explicit <code>persist</code> call, to avoid recomputing an entire input if a node fails mid-shuffle — but an RDD reused by later actions should still be persisted explicitly.</p>
+</div>
 <h3 id="9.12.3-choosing-a-storage-level">9.12.3 Choosing a Storage Level</h3>
 <p>Which storage level to choose? If you do not know your data, probably this would be the last one — MEMORY_AND_DISK_SER. The recommended process:</p>
 <ol>

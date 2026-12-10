@@ -667,6 +667,22 @@
   <p>The integration test asserts three things at once: the drop removed exactly 3 rows (37 remain), every one of the 37 rows joined to exactly one country (no orphans, no duplicates), and the totals per country sum to the total of all order amounts (24,000 = 12,400 + 8,150 + 3,450).</p>
   <p><strong>Sense-check:</strong> the integration test passes only if each component's output is correct <em>and</em> the interfaces between components agree — a unit test could never catch the join silently duplicating rows, because the join is not part of any single unit.</p>
 </div>
+<div class="important-note">
+  <p><strong>Detail — data tests: executable assertions on model output (dbt-style).</strong> The test levels above say <em>when</em> to test; data-test frameworks say <em>what to assert about the rows themselves</em>. In dbt, a data test is a SQL <code>select</code> that returns the <em>failing</em> records — if it returns zero rows, the assertion passes. Four <strong>generic</strong> (reusable, parameterized) data tests ship built in, and teams add <strong>singular</strong> tests (one-off SQL files) for business rules:</p>
+  <table>
+    <thead>
+      <tr><th>Data test</th><th>Assertion (returns violating rows)</th><th>Claims / orders example</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Generic: <code>unique</code></strong></td><td>Column values never repeat (excluding nulls)</td><td><code>claim_id</code> unique — no claim paid twice</td></tr>
+      <tr><td><strong>Generic: <code>not_null</code></strong></td><td>Column never contains null</td><td><code>claim_id</code>, <code>policy_id</code> always present</td></tr>
+      <tr><td><strong>Generic: <code>accepted_values</code></strong></td><td>Column values belong to a fixed list</td><td><code>payout_status</code> in {approved, rejected, pending}</td></tr>
+      <tr><td><strong>Generic: <code>relationships</code></strong></td><td>Each value exists in the parent table (referential integrity)</td><td>Every <code>policy_id</code> in claims exists in policies — no orphans (10.2.1)</td></tr>
+      <tr><td><strong>Singular: custom SQL</strong></td><td>Any business rule expressible as a <code>select</code> of violating rows</td><td>Rows where target amount ≠ source amount + GST × source amount (10.2.4)</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Mechanics worth knowing:</strong> generic tests are declared once on a model/column in YAML and reused across tables (dbt recommends <code>unique</code> + <code>not_null</code> on every primary key); the <code>severity</code> setting makes a failure <code>error</code> (block the run) or <code>warn</code> (report it); and <code>--store-failures</code> persists the returned violating rows to a table so a failure can be inspected and routed — the same accepted/rejected-record discipline as the loaders in 10.13.3. This is the "validate early, validate often" principle made executable: non-contextual checks (the four generics) run everywhere by template, and contextual checks live beside the model they guard.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls in testing levels.</strong></p>
   <ol>
@@ -800,6 +816,10 @@
     <li><strong>comparison ability</strong> — like the <code>diff</code> command in Unix: give two data sets and <code>diff DS1 DS2</code> shows row by row, column by column, which row changed, the exact differences.</li>
   </ul>
   <p>Whatever tool you pick should provide <strong>good differences and deltas between version one and version two</strong>: a comparison report, a dashboard kind of thing. Editors even have compare plugins for two files. If a version control tool cannot show you <em>exactly</em> what changed between two versions, it is not doing the job.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Mechanism — how Delta Lake time travel actually works.</strong> The student example above (10.5.6) earns its "what did this table look like yesterday?" question from a transaction log, not from copying the whole table per version. A Delta table is a directory of immutable data files (typically Parquet) plus a <code>_delta_log/</code> folder. Each write proceeds in two phases: <strong>(1)</strong> write new data files optimistically; <strong>(2)</strong> commit by adding one new log entry (JSON, named by the next version number) recording which data files to <em>add</em> and which to <em>remove</em> logically — that commit atomically creates the next table version. Readers get <strong>snapshot isolation</strong>: replaying the log (shortcut by periodic <em>checkpoint</em> files that store the full state at a version) yields exactly the set of live files for one version, unaffected by concurrent writers.</p>
+  <p><strong>What this buys the version-control criteria of this section:</strong> <em>time travel</em> = read the snapshot at an older version; <em>diff</em> = compare the add/remove actions (and file statistics) between two versions; <em>rollback</em> = write a new version whose live-file set equals an old snapshot — history is appended, never rewritten. The catch is retention: files removed from the latest version are only <em>logically</em> gone and are physically deleted by <code>VACUUM</code> after a retention period (7 days by default in the protocol), so versions older than the retained files can no longer be time-travelled to. Versioning on a lakehouse is therefore a <em>retention decision</em>, not just a feature flag — the same life-cycle idea as the metadata-based versioning of 10.5.5, enforced by the log.</p>
 </div>
 <h3 id="10.5.7-the-version-control-landscape">10.5.7 The Version Control Landscape</h3>
 <p>Real-world: <strong>Neptune.ai</strong> is one such tool for version control and managing metadata. <strong>dbt</strong> is an open source version control system for machine learning models, data sets, and metrics. <strong>Git LFS</strong> (Large File Storage) is for large file storage — AWS, Google, and Hadoop use big distributed file systems, and if you already know how to commit, push, and pull with Git, Git LFS is an easy open source option to try. In the old days, <strong>SVN and TFS</strong> were used; <strong>Git</strong> is the newer protocol. <strong>ClearCase</strong> was used around 2010 — one student had implemented <strong>UCM</strong> (Unified Change Management) with multi-site version control and multi-master replication, with changes moving between locations such as Chelmsford, Salt Lake City, Phoenix, Chennai, Korea, London, and Reading.</p>
@@ -1090,6 +1110,23 @@
   </ul>
   <p>Why this matters for pipelines: the orchestrator computes the same numbers to decide when tasks can run, which tasks are on the critical path (no slack — any delay breaks the SLA), and which can be delayed or retried without hurting the end-to-end schedule.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked trace — forward and backward pass on a six-task pipeline.</strong> Durations in hours: <strong>A</strong> discover/map sources = 2 (no predecessors); <strong>B</strong> extract to bronze = 3 (after A); <strong>C</strong> profile/clean to silver = 5 (after B); <strong>D</strong> join reference data = 4 (after B); <strong>E</strong> validate rules/contracts = 3 (after C and D); <strong>F</strong> publish gold report = 2 (after E). The <strong>forward pass</strong> computes earliest times: \(ES(j) = \max\{EF(i)\}\) over predecessors \(i\), then \(EF(j) = ES(j) + D_j\). The <strong>backward pass</strong> starts from the earliest project finish and computes latest times: \(LF(i) = \min\{LS(j)\}\) over successors \(j\), then \(LS(i) = LF(i) - D_i\). Total float is \(TF = LS - ES\) (equivalently \(LF - EF\)); zero float marks the critical path.</p>
+  <table>
+    <thead>
+      <tr><th>Task</th><th>Duration (h)</th><th>ES</th><th>EF</th><th>LS</th><th>LF</th><th>Float</th><th>On critical path?</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>A — discover/map</td><td>2</td><td>0</td><td>2</td><td>0</td><td>2</td><td>0</td><td>Yes</td></tr>
+      <tr><td>B — extract (bronze)</td><td>3</td><td>2</td><td>5</td><td>2</td><td>5</td><td>0</td><td>Yes</td></tr>
+      <tr><td>C — clean/profile (silver)</td><td>5</td><td>5</td><td>10</td><td>5</td><td>10</td><td>0</td><td>Yes</td></tr>
+      <tr><td>D — join reference data</td><td>4</td><td>5</td><td>9</td><td>6</td><td>10</td><td>1</td><td>No</td></tr>
+      <tr><td>E — validate rules</td><td>3</td><td>10</td><td>13</td><td>10</td><td>13</td><td>0</td><td>Yes</td></tr>
+      <tr><td>F — publish (gold)</td><td>2</td><td>13</td><td>15</td><td>13</td><td>15</td><td>0</td><td>Yes</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the trace:</strong> E can start only at hour 10 — the <em>later</em> of C (finishes 10) and D (finishes 9) — which is why the forward pass takes a maximum. D therefore carries 1 hour of float: it may start as late as hour 6 (LS) instead of hour 5 without delaying publication, while any slip in A, B, C, E, or F pushes the finish past \(2+3+5+3+2 = 15\) hours. For an orchestrator, the critical tasks are the ones whose SLA has no slack (10.13.2): retries and monitoring budget concentrate there, and D is safely parallelizable — the quantitative form of the sequential-by-default, parallel-when-independent rule of 10.10.2.</p>
+</div>
 <p>Scheduling numbers only make sense when the <em>state</em> of each job is known — which brings in the second graph concept the lecture paired with PERT/CPM.</p>
 <div class="key-concept">
   <p><strong>State transitions — a started job is not a completed job.</strong> To understand a workflow you should also understand the <strong>state transition diagram</strong>: a job that has <em>started</em> does not mean it is <em>completed</em>. The states of a job: <strong>started, running, completed</strong> — or <strong>blocked</strong>: blocked for other processes. Conditions wait for a job to be completed; some jobs come before parallel ones. When customer data starts coming into the downstream system — data received, whether transformed or not — you can start multiple <strong>parallel tasks</strong>; one task may check for the acknowledgement. Parallel tasks are a normal part of pipelines.</p>
@@ -1152,6 +1189,26 @@
 <div class="key-concept">
   <p><strong>Dependencies are the arrows of the graph.</strong> In graph terms: a task is a <em>node</em>, a dependency is an <em>edge</em>. "Extra data must be ready before the internal API incremental load starts" is an edge from the extra-data task to the API-load task. Every edge is a promise the orchestrator honors: the downstream task does not start until all its upstream tasks have succeeded. That single mechanism — edges as promises — is how a DAG expresses the pipeline's order without anyone hard-coding a script of steps.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Formal detail — trigger rules: what "upstream done" actually means.</strong> The default promise above ("downstream starts only after upstream succeeds") is just one <strong>trigger rule</strong> — the per-task condition the scheduler evaluates over its direct upstream states before running the task. Airflow's rule set covers the cases a fixed sequence cannot express:</p>
+  <table>
+    <thead>
+      <tr><th>Trigger rule</th><th>Runs when (direct upstreams)</th><th>Typical use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>all_success</code> (default)</td><td>All succeeded</td><td>Normal sequential chain</td></tr>
+      <tr><td><code>all_failed</code></td><td>All failed or upstream_failed</td><td>Failure-handler task (runs only on total failure)</td></tr>
+      <tr><td><code>all_done</code></td><td>All reached any terminal state (success, failed, skipped)</td><td>Cleanup/teardown and notifications that must run regardless</td></tr>
+      <tr><td><code>one_success</code></td><td>At least one succeeded (others may still be running)</td><td>First-success-wins joins</td></tr>
+      <tr><td><code>one_failed</code></td><td>At least one failed (does not wait for all)</td><td>Fast alerting on the first failure</td></tr>
+      <tr><td><code>none_failed</code></td><td>None failed — succeeded or skipped</td><td>Join after a branch where skipping is expected</td></tr>
+      <tr><td><code>none_failed_min_one_success</code></td><td>None failed, and at least one succeeded</td><td>Branch join that still requires real work to have happened</td></tr>
+      <tr><td><code>none_skipped</code></td><td>No upstream is skipped</td><td>Strict joins that must not silently tolerate a skipped leg</td></tr>
+      <tr><td><code>always</code></td><td>Immediately, ignoring dependencies</td><td>Last-resort handlers (use sparingly)</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Why this is not optional detail — the skip cascade.</strong> Under <code>all_success</code> (and <code>all_failed</code>), a <em>skipped</em> upstream makes the downstream task <em>skipped as well</em>: skips cascade. Revisit the sales workflow of 10.12.1: when <em>DetermineLoadType</em> chooses "skip", <em>LoadSales</em> and <em>TransformSales</em> are skipped — so a <em>PublishReport</em> task still on the default rule would itself be skipped, and no report would publish at all. The intended "jump straight to publish" behaviour needs PublishReport to carry <code>none_failed_min_one_success</code> (nothing failed, at least the extraction leg succeeded) or <code>none_failed</code>. Rule of thumb from the framework docs: <em>almost never use <code>all_success</code> downstream of a branching operation</em>. Caution in the other direction: an <code>all_done</code> leaf can turn a failed middle into an overall successful run if it succeeds — pair unconditional tasks with explicit failure checks when the run's status matters.</p>
+</div>
 <h3 id="10.12.5-declare-tasks-first-dependencies-second">10.12.5 Declare Tasks First, Dependencies Second</h3>
 <div class="warning-box">
   <p><strong>Pitfalls in building task graphs.</strong></p>
@@ -1198,6 +1255,14 @@
   <p>An asterisk stands for "first–last" (every value), <code>*/5</code> in the minute field means every fifth minute, and <code>1-5</code> in the day-of-week field means Monday through Friday. The lecture's "once a day at midnight" is <code>0 0 * * *</code> (the nickname <code>@daily</code> means exactly that), and the traffic feed's "every five minutes" from 10.10 is <code>*/5 * * * *</code> — the same intentions the note states in words, now in the syntax the scheduler actually parses.</p>
   <p><strong>Pitfall — the two "day" fields are OR-ed, not AND-ed.</strong> A job runs when minute, hour, and month match <em>and at least one of</em> day-of-month or day-of-week matches. When both are restricted, either match fires: <code>30 4 1,15 * 5</code> runs at 04:30 on the 1st and 15th of every month <em>and</em> every Friday. Trying to pin one exact date by restricting both fields is a classic scheduling bug. Note also that wall-clock times skipped by a daylight-saving transition never fire, while a repeated time can fire twice — a concrete reason the time-zone discipline of 10.10 matters at the scheduler level too.</p>
 </div>
+<div class="important-note">
+  <p><strong>Formal detail — data intervals, catchup, and backfill: which window a run owns.</strong> A cron string like <code>0 0 * * *</code> says <em>when</em> a run wakes up; the <strong>data interval</strong> says <em>which slice of data the run is responsible for</em> — the half-open window \([start, end)\) the schedule defines. With a data-interval schedule the scheduler normally creates the run only <em>after</em> its interval has ended (the run for 1 Jan executes once 2 Jan 00:00 is reached), and the run's <strong>logical date</strong> is the interval <em>start</em>, not the wall-clock time it actually ran. Two consequences follow.</p>
+  <ul>
+    <li><strong>Tasks must read the interval, not "now".</strong> Code that queries "yesterday relative to the current time" breaks under replay: a backfilled run for March executing in June would read June's data. Interval-bound tasks (filter <code>event_date</code> between the interval start and end) are replayable by construction — the same property that makes the 33-record rerun of 10.13.4 safe.</li>
+    <li><strong>Catchup decides what happens to missed intervals.</strong> With <code>catchup=True</code>, activating a DAG (or re-enabling it after downtime) creates a run for <em>every</em> scheduled interval since <code>start_date</code> that has not run — convenient for interval-partitionable work, dangerous for a DAG that internally does its own catchup (double processing). With <code>catchup=False</code> (the usual default), only the most recent interval runs and the gap is skipped by design.</li>
+  </ul>
+  <p><strong>Backfill</strong> is the deliberate version of catchup: the operator names a past date range and the orchestrator creates one run per scheduled interval in that range, with controls over reprocessing behaviour (missing runs only / missing-and-failed / all runs) and concurrency (<code>max_active_runs</code>, so a month-long backfill does not starve today's scheduled work). This is how a newly added monthly-reporting DAG gets its history: backfill the new DAG or task over the past range, after upstream jobs have completed for the full period — the orchestrator creating runs for past dates is a core duty sitting behind the "scheduling the task" bullet of 10.14.1.</p>
+</div>
 
 <h3 id="10.13.2-logging-and-sla">10.13.2 Logging and SLA</h3>
 <p><strong>Logging:</strong> we have to <strong>log every task</strong>. Look for the <strong>SLA</strong> — the <em>service level agreement</em>: at what time it has to complete — and <strong>retry</strong>: we want to have a <strong>retry if some job does not run</strong>.</p>
@@ -1208,6 +1273,12 @@
 <p>This connects to <strong>database loaders</strong>. In Oracle, Informix, and many other databases there is the <strong>SQL loader</strong>, a high performance loader. Loaders report <strong>errors, records inserted, records deleted, records skipped</strong>. Sometimes you do not have a good data set; you load and <strong>duplicates get eliminated</strong>, so you <strong>rerun the load</strong>. One student was rerunning millions of records that very evening. Filters produce <strong>accepted records and rejected records</strong>; you may send the rejected records to somebody to look at why — it may be an <strong>anomaly</strong>, it may be an <strong>outlier</strong> — then you fix and rerun, or talk to the upstream people to fix it, and rerun.</p>
 <div class="warning-box">
   <p><strong>The retry loop is only safe when the loader tells the truth.</strong> The SQL loader's report — records inserted, deleted, skipped, errors — is what makes reruns safe: the pipeline knows exactly what a previous attempt did, so a retry does not blindly double-insert. Skipped and rejected records are <em>events to route</em> (send to a human, quarantine, log for review) — not noise to ignore. And when the fix is upstream (bad data at the source), retrying before talking to the upstream people merely re-fails the same way: retry is for transient problems, human review is for data problems.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Formal detail — exponential backoff, and the idempotency precondition.</strong> "Retry" needs a timing policy, not just a count. The standard policy is <strong>exponential backoff</strong>: the wait before retry \(k\) (\(k = 1, 2, \dots\)) grows geometrically from a base delay until a cap:</p>
+  <p>\[ w_k = \min\!\left(w_{\max},\; w_1 \cdot 2^{\,k-1}\right) \]</p>
+  <p>Orchestrators expose exactly this shape as parameters — Airflow's <code>retry_delay</code> (the base wait), <code>retry_exponential_backoff</code> (enable the doubling), and <code>max_retry_delay</code> (the cap \(w_{\max}\)) — optionally with jitter (a small random addition) so many tasks failing together do not retry in unison. Worked trace: base wait \(w_1 = 2\) minutes, cap \(w_{\max} = 10\) minutes → waits of 2, 4, 8, 10, 10… minutes; four retries without the cap would wait \(2+4+8+16 = 30\) minutes in total, which is the budget to check against the task's SLA (10.13.2) before enabling it. A <em>fixed</em> delay is the degenerate case — appropriate only when the failure is a known short lock, since it retries a still-down dependency at full rate.</p>
+  <p><strong>The precondition backoff cannot fix:</strong> a retry is only safe if repeating the task is harmless — the task must be <strong>idempotent</strong> (processing the same input twice yields the same outcome as once). Retrying a network-facing operation can silently perform the action multiple times unless deduplication is built in; that is why the loader report above (inserted/deleted/skipped counts) and delete-then-load or upsert patterns matter: they make the rerun of 10.13.4 — 33 records, not 3 million — a repeated <em>identity</em> rather than a repeated <em>effect</em>. Backoff decides <em>when</em> to retry; idempotency decides whether retrying is allowed at all.</p>
 </div>
 <h3 id="10.13.4-the-32-kb-story">10.13.4 The 32 KB Story</h3>
 <p>A concrete example from the same evening: a job was created to ingest data; anything that goes beyond <strong>32 KB</strong> was treated as some kind of <strong>heavy data</strong> and was <strong>not ingested</strong>.</p>

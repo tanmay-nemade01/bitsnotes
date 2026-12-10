@@ -431,6 +431,42 @@
   <li><code>valuntil</code>: An expiration timestamp indicating password validity. If set to infinity, the user's password never expires. When configured with a specific date and time, the user cannot access the system after that date passes.</li>
 </ul>
 <p>Regularly auditing <code>pg_user</code> is vital for system housekeeping, identifying dormant accounts, and enforcing access control policies.</p>
+
+<div class="important-note">
+  <p><strong>Completing the pg_user Column List — pg_shadow, pg_roles, and pg_authid:</strong> The flag list above is a subset of the view's actual columns. The completed <code>pg_user</code> column set also includes <code>usebypassrls</code> (whether the role bypasses every row-level security policy), <code>passwd</code> (which always reads as <code>********</code> in this view — never the real password), and <code>useconfig</code> (the role's session-default configuration settings, set with <code>ALTER ROLE … SET</code>). Four related catalog sources present the same underlying role records at different exposure levels:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Source</th>
+        <th>What It Shows</th>
+        <th>Password Column</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>pg_user</code></td>
+        <td>Publicly readable view over <code>pg_shadow</code>; login-capable users with <code>use*</code> column names</td>
+        <td><code>passwd</code> always reads <code>********</code></td>
+      </tr>
+      <tr>
+        <td><code>pg_shadow</code></td>
+        <td>Backwards-compatibility view showing only roles marked <code>rolcanlogin</code> in <code>pg_authid</code></td>
+        <td>Real stored hash — this is why the view is not publicly readable</td>
+      </tr>
+      <tr>
+        <td><code>pg_roles</code></td>
+        <td>Publicly readable view over <code>pg_authid</code> covering <em>all</em> roles, including group roles that cannot log in, with <code>rol*</code> column names (<code>rolcanlogin</code>, <code>rolinherit</code>, <code>rolcreaterole</code>, <code>rolconnlimit</code> where \(-1\) means no connection limit, <code>rolconfig</code>, <code>oid</code>)</td>
+        <td><code>rolpassword</code> always reads <code>********</code></td>
+      </tr>
+      <tr>
+        <td><code>pg_authid</code></td>
+        <td>The underlying system catalog both public views are built from, holding every role attribute plus the stored password hash</td>
+        <td>Real stored hash in <code>rolpassword</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Practical rule:</strong> audit login accounts through <code>pg_user</code>, audit the full role/membership landscape through <code>pg_roles</code>, and treat any column that claims to show a password in a public view as masked by design — <code>********</code> is the correct, expected output, not a display error.</p>
+</div>
 <div class="key-concept">
   <p><strong>Cross-Database Architectural Comparison: User Management & Metadata</strong></p>
   <p>Different relational engines structure user catalogs and authorization metadata differently:</p>
@@ -622,6 +658,42 @@ WHERE table_name = 'v_directors';</code></pre>
 FROM information_schema.views
 WHERE table_schema = 'information_schema';</code></pre>
 <p>This query returns 61 distinct internal system views. Reviewing their <code>view_definition</code> columns reveals standard ANSI SQL statements utilizing inner joins, outer joins, subqueries, and <code>CASE</code> expressions over underlying PostgreSQL catalogs like <code>pg_class</code>, <code>pg_attribute</code>, <code>pg_type</code>, and <code>pg_namespace</code>. This elegant design proves that the database engine uses the exact same relational query language to expose its own internal metadata as application developers use for business logic.</p>
+
+<div class="important-note">
+  <p><strong>Beyond tables, views, and columns — the rest of information_schema:</strong> Of the 61 views counted above, this lecture has used only three (<code>tables</code>, <code>views</code>, <code>columns</code>). The remaining standard views answer the other questions administrators and migration tools routinely ask. Grouped by the question being answered:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Question</th>
+        <th>information_schema View(s)</th>
+        <th>What to Read There</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Which schemas exist, and who owns them?</td>
+        <td><code>schemata</code></td>
+        <td><code>catalog_name</code>, <code>schema_name</code>, <code>schema_owner</code> for every schema in the current catalog</td>
+      </tr>
+      <tr>
+        <td>Which constraints exist, and which columns do they bind?</td>
+        <td><code>table_constraints</code>, <code>check_constraints</code>, <code>referential_constraints</code>, <code>key_column_usage</code>, <code>constraint_column_usage</code></td>
+        <td><code>constraint_type</code> (PRIMARY KEY / FOREIGN KEY / UNIQUE / CHECK), the <code>check_clause</code> expression, foreign-key <code>update_rule</code>/<code>delete_rule</code>, and the ordered key columns</td>
+      </tr>
+      <tr>
+        <td>Who holds which grants, and which roles can be assumed?</td>
+        <td><code>table_privileges</code>, <code>column_privileges</code>, <code>usage_privileges</code>, <code>applicable_roles</code>, <code>enabled_roles</code>, <code>administrable_role_authorizations</code></td>
+        <td>Grantee/grantor and grantable flags per object; the roles the current user may <code>SET ROLE</code> to versus those already enabled in the session</td>
+      </tr>
+      <tr>
+        <td>Which functions, procedures, triggers, and sequences exist?</td>
+        <td><code>routines</code> (with <code>parameters</code>), <code>triggers</code>, <code>sequences</code></td>
+        <td>Routine identity and parameter lists, trigger timing/event/action statements, and sequence start/increment/cache settings</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Edge case — duplicate constraint names:</strong> the SQL standard requires constraint names to be unique within a schema, but PostgreSQL does not enforce that restriction (automatically generated names avoid collisions; user-chosen names may not). A standard-compliant constraint query that expects one row can therefore return several. Distinguish duplicates by also selecting the table name, as views such as <code>table_constraints</code> and <code>constraint_column_usage</code> provide.</p>
+</div>
 <div class="key-concept">
   <p><strong>Cross-Database Architectural Comparison: Views & Updatability</strong></p>
   <p>How different database platforms handle view metadata and updatability:</p>
@@ -883,6 +955,67 @@ ORDER BY ordinal_position;</code></pre>
 <pre><code>     SELECT has_any_column_privilege('movies', 'SELECT'); -- returns true</code></pre>
 <ul>
   <li><code>has_column_privilege([user,] table, column, privilege)</code>: Tests whether a specific user holds the privilege on an explicit, named column.</li>
+
+<div class="key-concept">
+  <p><strong>The Other Access Privilege Inquiry Functions:</strong> The four levels above are only part of the family. PostgreSQL provides a matching inquiry function for every other privilege-bearing object type, each accepting only the privilege keywords valid for that object:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Function</th>
+        <th>Object Tested</th>
+        <th>Allowable Privilege Type(s)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>has_function_privilege([user,] function, privilege)</code></td>
+        <td>Function or procedure, named as a <code>regprocedure</code> input such as <code>'myfunc(int, text)'</code> when overloaded</td>
+        <td><code>EXECUTE</code> only</td>
+      </tr>
+      <tr>
+        <td><code>has_sequence_privilege([user,] sequence, privilege)</code></td>
+        <td>Sequence</td>
+        <td><code>USAGE</code>, <code>SELECT</code>, <code>UPDATE</code></td>
+      </tr>
+      <tr>
+        <td><code>has_type_privilege([user,] type, privilege)</code></td>
+        <td>Data type or domain, named as a <code>regtype</code> input</td>
+        <td><code>USAGE</code> only</td>
+      </tr>
+      <tr>
+        <td><code>has_tablespace_privilege([user,] tablespace, privilege)</code></td>
+        <td>Tablespace</td>
+        <td><code>CREATE</code> only</td>
+      </tr>
+      <tr>
+        <td><code>has_language_privilege([user,] language, privilege)</code></td>
+        <td>Procedural language</td>
+        <td><code>USAGE</code> only</td>
+      </tr>
+      <tr>
+        <td><code>has_largeobject_privilege([user,] largeobject, privilege)</code></td>
+        <td>Large object, addressed by OID</td>
+        <td><code>SELECT</code>, <code>UPDATE</code></td>
+      </tr>
+      <tr>
+        <td><code>has_parameter_privilege([user,] parameter, privilege)</code></td>
+        <td>Configuration (GUC) parameter, name case-insensitive</td>
+        <td><code>SET</code>, <code>ALTER SYSTEM</code></td>
+      </tr>
+      <tr>
+        <td><code>has_foreign_data_wrapper_privilege([user,] fdw, privilege)</code> / <code>has_server_privilege([user,] server, privilege)</code></td>
+        <td>Foreign-data wrapper / foreign server</td>
+        <td><code>USAGE</code> only</td>
+      </tr>
+      <tr>
+        <td><code>pg_has_role([user,] role, privilege)</code></td>
+        <td>Role membership itself</td>
+        <td><code>MEMBER</code> (direct or indirect membership), <code>USAGE</code> (privileges immediately available without <code>SET ROLE</code>), <code>SET</code> (can be assumed with <code>SET ROLE</code>); append <code>WITH ADMIN OPTION</code> to test the <code>ADMIN</code> privilege</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Three calling conventions apply across the whole family and are easy to miss: the <code>user</code> argument may be a name or an OID, may be given as <code>'public'</code> to test the PUBLIC pseudo-role, or may be omitted entirely to test <code>current_user</code>; the privilege string may list several privileges separated by commas, and <code>WITH GRANT OPTION</code> may be appended to test whether the privilege is held with grant option. For example, <code>SELECT has_table_privilege('joe', 'mytable', 'INSERT, SELECT WITH GRANT OPTION');</code> returns true if joe holds either privilege with grant option. Current releases also accept <code>MAINTAIN</code> as a table privilege in these tests.</p>
+</div>
 </ul>
 <h3 id="45.5.2-checking-user-specific-and-column-level-permissions">45.5.2 Checking User-Specific and Column-Level Permissions</h3>
 <p>When auditing security policies for specific users, administrators pass the target role name as the first argument to <code>has_column_privilege()</code>:</p>
@@ -1120,6 +1253,98 @@ ORDER BY query_start DESC;</code></pre>
   <li><code>wait_event_type</code> and <code>wait_event</code>: Indicates whether the backend is blocked waiting on an operating system lock, client network read, or disk I/O.</li>
   <li><code>query</code>: The complete SQL statement currently executing.</li>
 </ul>
+
+<div class="important-note">
+  <p><strong>Reading the Rest of pg_stat_activity — Diagnostic Columns and Wait Events:</strong> The query above selects the headline columns, but several further columns decide real incidents. The ones most often needed next:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Column</th>
+        <th>Diagnostic Use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>backend_type</code></td>
+        <td>What kind of server process the row is: <code>client backend</code>, <code>checkpointer</code>, <code>background writer</code>, <code>autovacuum launcher</code>/<code>worker</code>, <code>parallel worker</code>, <code>walreceiver</code>/<code>walsender</code>, and others. Filter <code>backend_type = 'client backend'</code> to exclude internal processes from workload reports.</td>
+      </tr>
+      <tr>
+        <td><code>backend_start</code> and <code>state_change</code></td>
+        <td>When the process connected versus when its current <code>state</code> began — the honest measure of how long it has been idle or stuck, immune to the <code>query_start</code> subtlety for <code>idle in transaction</code> sessions.</td>
+      </tr>
+      <tr>
+        <td><code>backend_xid</code> and <code>backend_xmin</code></td>
+        <td>The backend's top-level transaction ID and its current <code>xmin</code> horizon. The smallest <code>backend_xmin</code> still open is exactly what holds back dead-tuple removal in Section 45.9 — find it with <code>ORDER BY age(backend_xmin) DESC</code>.</td>
+      </tr>
+      <tr>
+        <td><code>application_name</code>, <code>datname</code>, <code>leader_pid</code></td>
+        <td>Which application/driver owns the session, which database it is connected to, and — for a parallel worker — the PID of its parallel group leader (<code>NULL</code> for leaders and non-participants).</td>
+      </tr>
+      <tr>
+        <td><code>query_id</code></td>
+        <td>Identifier of the most recent query. It is <code>NULL</code> unless <code>compute_query_id</code> is enabled, so its absence is a configuration fact, not missing data.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The <code>state</code> list above is also incomplete: backends can additionally report <code>starting</code> (still authenticating), <code>idle in transaction (aborted)</code> (in a transaction whose last error left it awaiting rollback), and <code>disabled</code> (activity tracking turned off for that backend via <code>track_activities</code>). The <code>wait_event_type</code> column classifies <em>what</em> a waiting backend is waiting for:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>wait_event_type</th>
+        <th>Meaning</th>
+        <th>Example wait_event Values</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>Lock</code></td>
+        <td>Waiting for a heavyweight lock-manager lock on a SQL-visible object</td>
+        <td><code>relation</code>, <code>tuple</code>, <code>transactionid</code>, <code>extend</code></td>
+      </tr>
+      <tr>
+        <td><code>IO</code></td>
+        <td>Waiting for a disk I/O operation to complete</td>
+        <td><code>DataFileRead</code>, <code>DataFileWrite</code>, <code>WalWrite</code>, <code>WalSync</code></td>
+      </tr>
+      <tr>
+        <td><code>LWLock</code></td>
+        <td>Waiting for a lightweight lock protecting a shared-memory data structure; the event names the structure's purpose</td>
+        <td>A purpose-specific lightweight-lock name</td>
+      </tr>
+      <tr>
+        <td><code>Buffer</code></td>
+        <td>Waiting for access to a buffer-pool buffer</td>
+        <td><code>BufferShared</code>, <code>BufferExclusive</code>, <code>BufferCleanup</code></td>
+      </tr>
+      <tr>
+        <td><code>IPC</code></td>
+        <td>Waiting for interaction with another server process</td>
+        <td><code>SyncRep</code>, <code>ParallelFinish</code>, <code>ExecuteGather</code></td>
+      </tr>
+      <tr>
+        <td><code>Client</code></td>
+        <td>Waiting for the connected application over the socket — the server is ready, the client is not</td>
+        <td><code>ClientRead</code>, <code>ClientWrite</code></td>
+      </tr>
+      <tr>
+        <td><code>Activity</code></td>
+        <td>Idle in a process main loop; normal for background processes</td>
+        <td><code>CheckpointerMain</code>, <code>BgwriterMain</code>, <code>AutovacuumMain</code></td>
+      </tr>
+      <tr>
+        <td><code>Timeout</code></td>
+        <td>Waiting for a timer to expire rather than for an event</td>
+        <td>Timer-specific wait points</td>
+      </tr>
+      <tr>
+        <td><code>Extension</code></td>
+        <td>Waiting on a condition defined by an extension module</td>
+        <td><code>Extension</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>How to read the pair:</strong> <code>state</code> and <code>wait_event</code> are independent — a backend in state <code>active</code> with a non-null <code>wait_event</code> is executing a query but blocked inside the system, while <code>NULL</code> wait fields during <code>active</code> mean it is on-CPU between wait points. Two visibility traps complete the picture: ordinary roles see only their own sessions in full (other rows show <code>NULL</code> query text; superusers and members of <code>pg_read_all_stats</code> see everything), and current-query information is snapshotted for the duration of your transaction — repeat queries in one transaction can return identical rows until you call <code>pg_stat_clear_snapshot()</code> or start a new transaction.</p>
+</div>
 <h3 id="45.7.2-worked-example-simulating-and-observing-concurrent-background-queries">45.7.2 Worked Example: Simulating and Observing Concurrent Background Queries</h3>
 <div class="example-box">
   <p><strong>Worked Example: Simulating Concurrent Workloads and Tracking in pg_stat_activity</strong></p>
@@ -1219,6 +1444,16 @@ WHERE state != 'idle'
 FROM pg_stat_activity
 WHERE state IN ('idle', 'idle in transaction')
 ORDER BY state_change ASC;</code></pre>
+
+<div class="warning-box">
+  <p><strong>Who May Signal a Backend — and What true Really Means:</strong> Both signaling functions are restricted by default. A role may cancel or terminate a backend only if at least one of these holds:</p>
+  <ul>
+    <li>the calling role is a <strong>member of the role that owns the target backend</strong> (so a user can always signal their own sessions), or</li>
+    <li>the calling role has the privileges of the predefined role <code>pg_signal_backend</code>, or</li>
+    <li>the calling role is a <strong>superuser</strong> — and this third path is the <em>only</em> one that may signal a superuser's backend; <code>pg_signal_backend</code> membership does not extend to superuser backends.</li>
+  </ul>
+  <p>Equally important is what the boolean result certifies: both functions return <code>true</code> when the signal was <strong>successfully sent</strong>, not when its effect has completed. Backends act on signals at interrupt-check points, so a backend deep inside an uninterruptible wait may acknowledge the signal only when it next checks. Confirm the outcome by re-querying <code>pg_stat_activity</code> — the <code>pid</code> should reappear in <code>idle</code> after a cancel, or vanish entirely after a termination — rather than assuming success from the return value. Current releases also accept an optional <code>timeout</code> argument (in milliseconds) on <code>pg_terminate_backend</code> that waits for the process to actually terminate and returns <code>false</code> (with a warning) if the timeout expires first. Finally, always re-read the <code>pid</code> from <code>pg_stat_activity</code> immediately before signaling: a pid captured earlier may by then belong to a different, innocent session.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked Example: Canceling an Active Query and Terminating a Stalled Connection</strong></p>
   <p><strong>Problem Statement:</strong> Demonstrate the operational difference between gracefully canceling a running query and forcibly terminating an uncooperative backend process.</p>
@@ -1283,6 +1518,21 @@ ORDER BY state_change ASC;</code></pre>
 </ul>
 <p>Because writers never block readers, a SQL <code>UPDATE</code> statement in PostgreSQL does not modify existing data on disk in place. Instead, it inserts an entirely new tuple version into the table heap and marks the original tuple as dead by setting its transaction expiration identifier (<code>xmax</code>). Similarly, a <code>DELETE</code> statement simply stamps <code>xmax</code> on the target tuple without immediately reclaiming its disk space.</p>
 <p>Dead tuples continue occupying disk pages until PostgreSQL's <code>VACUUM</code> process sweeps the relation, reclaiming dead tuple space and registering it in the relation's Free Space Map (FSM) so future <code>INSERT</code> and <code>UPDATE</code> statements can reuse the space.</p>
+
+<div class="key-concept">
+  <p><strong>Heap-Only Tuples (HOT): When an UPDATE Creates No New Index Entries:</strong> Section 45.1.3 warned that every update must maintain each secondary index — with one mechanism-level exception. When <strong>both</strong> conditions hold, PostgreSQL performs a HOT update instead of a regular update:</p>
+  <ul>
+    <li>the update modifies <strong>no column referenced by any index</strong> on the table (summarizing indexes such as BRIN are the exception — they may still need maintenance), and</li>
+    <li>the <strong>same page</strong> that holds the old row version has sufficient free space for the new version.</li>
+  </ul>
+  <p>In that case the new version is appended on the same page, indexes keep pointing at the original row's line pointer, and no new index entries are created. The original line pointer becomes a redirect to the oldest still-visible version, and intermediate versions that no transaction can still see are removed during ordinary operation — including <code>SELECT</code>s — instead of waiting for <code>VACUUM</code>. If either condition fails, the update is a regular (non-HOT) update: a new version on some page, with a fresh index entry in every index.</p>
+  <p><strong>Worked trace on this lecture's own tables:</strong> after Section 45.1.3 created <code>idx_employees_job_id_2</code> on <code>employees(job_id)</code>, the statement <code>UPDATE employees SET salary = salary * 1.05 WHERE employee_id = 101;</code> touches only an unindexed column, so it is HOT-eligible whenever page space allows. By contrast, <code>UPDATE employees SET job_id = 'SA_REP' WHERE employee_id = 101;</code> modifies an indexed column and must take the non-HOT path, writing a new entry into <code>idx_employees_job_id_2</code>. Because HOT eligibility needs same-page space, tables updated heavily can raise their HOT hit rate by lowering the <code>fillfactor</code> storage parameter, which leaves slack space on each page for future versions.</p>
+  <p><strong>Measuring it:</strong> <code>pg_stat_all_tables</code> counts both paths. The HOT share of updates is \[ R_{\text{HOT}} = \frac{n_{\text{tup\_hot\_upd}}}{n_{\text{tup\_upd}}} \]</p>
+  <pre><code>SELECT relname, n_tup_upd, n_tup_hot_upd
+FROM pg_stat_all_tables
+WHERE relname = 'employees';</code></pre>
+  <p>With, for example, \(n_{\text{tup\_upd}} = 1{,}000\) and \(n_{\text{tup\_hot\_upd}} = 850\), the HOT share is \(850 / 1{,}000 = 0.85\): 85% of updates avoided index maintenance entirely, and the remaining 15% are candidates for index redesign or a lower <code>fillfactor</code>.</p>
+</div>
 <h3 id="45.9.2-querying-live-and-dead-tuples-in-pg-stat-user-tables">45.9.2 Querying Live and Dead Tuples in pg_stat_user_tables</h3>
 <p>The <code>pg_stat_user_tables</code> system catalog view tracks access statistics, vacuum timestamps, and tuple counts for each table in the active database:</p>
 <pre><code>SELECT relname AS table_name,
@@ -1439,6 +1689,54 @@ WHERE relname = 'employees';</code></pre>
   <li>Variable-width attributes: Stored inline with a length prefix.</li>
   <li><strong>TOAST (The Oversized-Attribute Storage Technique)</strong>: A single PostgreSQL page cannot span multiple blocks. When a tuple's variable-width attributes cause the total row size to exceed the TOAST threshold (typically ~2 KB, or one-quarter of a page), PostgreSQL automatically compresses the attribute. If the compressed value still exceeds the threshold, PostgreSQL moves the data out-of-line into a separate, auxiliary TOAST table, storing a compact 18-byte pointer in the main row.</li>
 </ul>
+<div class="example-box">
+  <p><strong>Worked Calculation: Free Space on One 8 KB Page:</strong> The header fields defined above turn page occupancy into arithmetic. The end of the line-pointer array — and therefore the start of free space — is \[ pd\_lower = 24 + 4 \times N_{\text{items}} \] because the header is 24 bytes and each item identifier is 4 bytes. The contiguous free space between the two growth fronts is then \[ F_{\text{free}} = pd\_upper - pd\_lower \]</p>
+  <p><strong>Step 1 — Fresh page:</strong> With no items, \(pd\_lower = 24\); tuple data grows from the end, so \(pd\_upper = pd\_special = 8{,}192\). Hence \(F_{\text{free}} = 8{,}192 - 24 = 8{,}168\) bytes.</p>
+  <p><strong>Step 2 — After inserting 20 tuples:</strong> The line-pointer array now occupies \(20 \times 4 = 80\) bytes, so \(pd\_lower = 24 + 80 = 104\). Suppose the tuple data, growing backwards from byte 8,192, now reaches down to byte 3,000, giving \(pd\_upper = 3{,}000\). Then \(F_{\text{free}} = 3{,}000 - 104 = 2{,}896\) bytes.</p>
+  <p><strong>Step 3 — Will a new tuple fit?</strong> A new tuple must fit within those 2,896 bytes <em>after</em> paying 4 bytes for its own line pointer, with its data aligned to the platform's MAXALIGN boundary (8 bytes on typical 64-bit builds). A tuple needing, say, 2,800 aligned bytes plus its 4-byte pointer fits comfortably; one needing more than \(2{,}896 - 4 = 2{,}892\) bytes does not, and PostgreSQL places it on a different page (subject to the FSM hint for that page).</p>
+  <p><strong>Sense Check — fragmented space does not count:</strong> \(F_{\text{free}}\) counts only the contiguous middle. Space held by dead tuples <em>inside</em> the item area (below \(pd\_upper\)) is not part of \(pd\_upper - pd\_lower\) until pruning or <code>VACUUM</code> compacts the page — which is why a page can report little free space while still holding reclaimable holes. One further caveat on the page size itself: 8 KB is the usual default, but the page size is selected when the server is compiled, and an installation supports exactly one page size — every capacity formula in Section 45.10.3 inherits that assumption.</p>
+</div>
+<div class="important-note">
+  <p><strong>Inside TOAST — Strategies, Chunks, and the 18-Byte Pointer:</strong> The paragraph above describes <em>when</em> out-of-line storage happens; the mechanism has four per-column strategies, selectable with <code>ALTER TABLE … SET STORAGE</code>:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>Compression</th>
+        <th>Out-of-Line Storage</th>
+        <th>Typical Use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>PLAIN</code></td>
+        <td>Never</td>
+        <td>Never</td>
+        <td>The only option for non-TOAST-able types; small values that must stay inline</td>
+      </tr>
+      <tr>
+        <td><code>EXTENDED</code> (default)</td>
+        <td>Attempted first</td>
+        <td>If still too large</td>
+        <td>Default for most TOAST-able types such as <code>text</code> and <code>bytea</code></td>
+      </tr>
+      <tr>
+        <td><code>EXTERNAL</code></td>
+        <td>Never</td>
+        <td>Allowed</td>
+        <td>Wide <code>text</code>/<code>bytea</code> columns read by substring, where uncompressed chunks can be fetched selectively at the cost of more disk space</td>
+      </tr>
+      <tr>
+        <td><code>MAIN</code></td>
+        <td>Attempted first</td>
+        <td>Only as a last resort</td>
+        <td>Values expected to compress well enough to stay near the row</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Management is triggered when a row to be stored exceeds the TOAST tuple threshold (normally about 2 KB) and then compresses and/or externalizes values until the row is below the target size (also normally about 2 KB, adjustable per table with <code>toast_tuple_target</code>) or no further gains are possible. Compression can additionally be pinned per column with the <code>COMPRESSION</code> column option; otherwise the <code>default_toast_compression</code> setting in force at insert time decides.</p>
+  <p>Whatever remains out-of-line is split, after compression, into chunks of at most roughly 2 KB — sized so about four chunk rows fit on one page. Each chunk is an ordinary row in the table's associated TOAST table (pointed to by <code>pg_class.reltoastrelid</code>) holding <code>chunk_id</code>, <code>chunk_seq</code>, and <code>chunk_data</code>, located through a unique index on <code>(chunk_id, chunk_seq)</code>. The 18-byte on-disk pointer left in the main row stores the TOAST table's OID, the value's <code>chunk_id</code>, the logical (uncompressed) size, the physical stored size, and the compression method used — which is why functions such as <code>pg_column_compression(col)</code> and <code>pg_column_toast_chunk_id(col)</code> can report exactly how any given value was stored. One operational consequence ties this back to Section 45.9: an <code>UPDATE</code> that leaves TOASTed values unchanged preserves them as-is and pays no TOAST cost at all.</p>
+</div>
 <div class="key-concept">
   <p><strong>Cross-Database Architectural Comparison: Storage Files, Page Sizes & Out-of-Line Storage</strong></p>
   <p>How physical storage layout compares across relational and cloud engines:</p>

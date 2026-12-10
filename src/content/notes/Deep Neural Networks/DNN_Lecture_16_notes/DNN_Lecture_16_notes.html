@@ -1048,6 +1048,59 @@
 <p>they won't explode or vanish as sequence length grows.</p>
 </div>
 
+<div class="important-note">
+<p><strong>Beyond Sinusoidal Positions — Modern Schemes the Baseline Omits:</strong> The sinusoidal scheme above adds a position vector to each token embedding. Modern transformers instead choose among four places to inject position: the embedding lookup, the query/key rotation, a bias on the attention scores, or a learned per-offset bias. The sinusoidal row is already covered above; the missing schemes are:</p>
+
+<p><strong>Rotary Position Embedding (RoPE).</strong> Nothing is added to the token embedding. Instead, each query and key vector is rotated by an angle that depends on its absolute position. For a head dimension \(d_k\), the pair \((2j, 2j+1)\) of positions \(m\) and \(n\) is rotated through \(\theta_j = b^{-2j/d_k}\) (with \(b = 10000\) a common base), giving:</p>
+
+<p>\[ \tilde{q}_m = R_m q_m, \qquad \tilde{k}_n = R_n k_n, \qquad \tilde{q}_m^{\top} \tilde{k}_n = q_m^{\top} R_{\,n-m}\, k_n \]</p>
+
+<p>Because rotations compose, the inner product depends on the <em>relative</em> offset \(n-m\) — the same algebraic property exploited by the sinusoidal note in Section 16.2.2, but applied inside the attention scores rather than at the input. The rotation is defined for any position \(m\), which gives RoPE its sequence-length flexibility, although relative distances never seen in training can still degrade extrapolation.</p>
+
+<p><strong>Attention with Linear Biases (ALiBi).</strong> Again nothing is added to the embeddings. Each head \(h\) receives a fixed slope \(r_h\), and a distance penalty proportional to \(|i-j|\) is added directly to the scores before the softmax. Slopes decrease geometrically across heads, so different heads are biased toward different radii: nearby tokens for large-slope heads, distant tokens for small-slope heads.</p>
+
+<p>\[ \text{Attention}(Q, K, V) = \text{softmax}\!\left(\frac{Q K^{\top}}{\sqrt{d_k}} + B^{\text{ALiBi}}\right) V, \qquad B^{\text{ALiBi}}_{ij} = -r_h\,|i-j| \]</p>
+
+<div class="table-wrapper">
+<table>
+<thead>
+<tr>
+<th>Scheme</th>
+<th>Where position acts</th>
+<th>Longer than training length</th>
+<th>Main cost / failure mode</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Learned absolute lookup</strong></td>
+<td>Trainable vector \(e_i\) added to each embedding: \(x_i + e_i\) (the scheme Section 16.10 uses for image patches)</td>
+<td>Undefined beyond the trained maximum length</td>
+<td>\(n_{\max} \times d_{\text{model}}\) extra parameters; no extrapolation guarantee</td>
+</tr>
+<tr>
+<td><strong>RoPE</strong></td>
+<td>Rotation applied to \(q\) and \(k\) inside every attention layer</td>
+<td>Defined for any \(m\); unseen relative distances still degrade</td>
+<td>Rotation must be applied identically in training and inference</td>
+</tr>
+<tr>
+<td><strong>ALiBi</strong></td>
+<td>Fixed linear bias \(-r_h|i-j|\) added to scores; no positional vectors at all</td>
+<td>Designed for train-short, test-long: a model trained at length 1024 was evaluated at 2048 with the same perplexity as a sinusoidal model trained at 2048</td>
+<td>Hard recency bias can starve heads that need distant context</td>
+</tr>
+<tr>
+<td><strong>Relative-position bias</strong></td>
+<td>Learned bias \(b_{i-j}\) added to each score (Shaw-style relative embeddings)</td>
+<td>Depends on how large offsets are bucketed or clipped</td>
+<td>Bias table grows with the range of relative distances</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
+
 <h3 class="subsection-title">16.2.3 Multi-Head Attention</h3>
 
 <div class="important-note">
@@ -1233,6 +1286,54 @@
 <p><strong>Sense-check:</strong> The output has mean \(\approx 0\) and standard deviation \(\approx 1\). The value 25 (which was the largest) is now 1.501.</p>
 
 <p>still the largest, but on a controlled scale. This prevents the next layer from being dominated by that single large value.</p>
+</div>
+
+<div class="important-note">
+<p><strong>The Missing Normalization Variant — RMSNorm:</strong> LayerNorm above computes two statistics per token (mean and standard deviation) and removes both the centre and the scale of the feature vector. RMSNorm drops the centering step entirely. It divides by the root mean square of the same vector:</p>
+
+<p>\[ \text{RMS}(x) = \sqrt{\frac{1}{d_{\text{model}}} \sum_{k=1}^{d_{\text{model}}} x_k^2 + \epsilon}, \qquad \text{RMSNorm}(x) = \gamma \odot \frac{x}{\text{RMS}(x)} \]</p>
+
+<p>where \(\gamma \in \mathbb{R}^{d_{\text{model}}}\) is the usual learnable gain. There is no mean subtraction and, in the common form, no shift parameter \(\beta\). The justification is invariance: \(\text{RMS}(c\,x) = |c|\,\text{RMS}(x)\) for any positive rescaling \(c\), so \(x / \text{RMS}(x)\) is unchanged when the whole vector is scaled up or down — LayerNorm's re-scaling invariance — while its re-centering invariance is given up as dispensable. One statistic instead of two makes the operation cheaper wherever it runs, in every block of every layer.</p>
+
+<div class="table-wrapper">
+<table>
+<thead>
+<tr>
+<th>Property</th>
+<th>LayerNorm (Section 16.3.1)</th>
+<th>RMSNorm</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Statistics computed</td>
+<td>Mean \(\mu\) and standard deviation \(\sigma\) across features</td>
+<td>Root mean square across features only</td>
+</tr>
+<tr>
+<td>Centering</td>
+<td>Subtracts \(\mu\); output has zero mean before \(\gamma, \beta\)</td>
+<td>No subtraction; a common offset in every feature survives</td>
+</tr>
+<tr>
+<td>Invariance kept</td>
+<td>Invariant to shift and to rescaling of the vector</td>
+<td>Invariant to rescaling only</td>
+</tr>
+<tr>
+<td>Learnable parameters</td>
+<td>Gain \(\gamma\) and shift \(\beta\)</td>
+<td>Gain \(\gamma\) (shift usually omitted)</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Worked contrast.</strong> Take \(x = [2,\; 4,\; 4,\; 7]\). Then \(\text{RMS}(x) = \sqrt{(4 + 16 + 16 + 49)/4} = \sqrt{21.25} \approx 4.61\), so with \(\gamma = 1\):</p>
+
+<p>\[ \text{RMSNorm}(x) \approx [0.434,\; 0.868,\; 0.868,\; 1.519], \qquad \text{LayerNorm}(x) \approx [-1.260,\; -0.140,\; -0.140,\; 1.540] \]</p>
+
+<p><strong>Sense-check:</strong> LayerNorm first subtracts the mean \(4.25\), which pushes the two middle features below zero; RMSNorm keeps every feature positive because nothing was centred. Both outputs have the same ordering and roughly the same spread — the difference is exactly the common offset \(4.25\) that LayerNorm removes and RMSNorm retains. In a pre-LN block (Section 16.3.1) the two are interchangeable mechanically: RMSNorm is chosen when the cheaper single-statistic rescaling is worth giving up that centering. This is why many current decoder-only stacks use RMSNorm in the pre-LN position where the original transformer used LayerNorm.</p>
 </div>
 
 <h3 class="subsection-title">16.3.2 Residual Connections</h3>
@@ -1803,6 +1904,63 @@
 <li>Encoder: runs once, caches its output. Same as training.</li>
 <li>Decoder: runs sequentially. Generate token 1 → feed it back as input → generate token 2 → ... Each step depends on the previous step's output. No parallelism possible in the autoregressive loop. This is why inference latency matters for real-time applications.</li>
 </ul>
+</div>
+
+<div class="key-concept">
+<p><strong>The Mechanism Behind Sequential Decoding — KV Cache:</strong> Section 16.5.2 states that decoder inference runs one token at a time, but not how it avoids recomputing the entire prefix at every step. Naively, generating token \(t+1\) would re-run attention for all \(t\) previous tokens, recomputing their keys and values from scratch — \(O(t)\) work per generated token and \(O(n^2)\) work for a length-\(n\) generation, reloading the same large key/value tensors repeatedly. The standard fix is to <em>cache</em> them:</p>
+
+<ol>
+<li><strong>Prefill:</strong> The prompt is processed once. For every layer, the keys and values of every prompt token are computed and stored.</li>
+<li><strong>Decode step:</strong> Only the single new token is projected to its \(q_t, k_t, v_t\). The new \(k_t, v_t\) are appended to the cache, and \(q_t\) attends over all cached keys and values. No earlier token is recomputed.</li>
+<li><strong>Repeat:</strong> Each step therefore costs one token's projections plus one attention row over \(t\) cached positions, instead of \(t\) tokens' projections.</li>
+</ol>
+
+<p>The cache trades compute for memory. Per layer it stores two matrices of shape \(n \times h_{kv} d_k\) (keys and values for \(h_{kv}\) key/value heads), so for \(L\) layers in \(b\) bytes per element:</p>
+
+<p>\[ \text{KV-cache bytes} = 2 \cdot L \cdot n \cdot h_{kv} \cdot d_k \cdot b \]</p>
+
+<div class="example-box">
+<p><strong>Worked Calculation — Cache Size at Long Context:</strong> Take \(L = 32\) layers, sequence length \(n = 4096\), model width \(d_{\text{model}} = 4096\) with \(h = 32\) heads of \(d_k = 128\) (so \(h \cdot d_k = 4096\)), stored in fp16 (\(b = 2\) bytes):</p>
+
+<p>\[ 2 \times 32 \times 4096 \times 4096 \times 2 \approx 2.15 \times 10^9 \text{ bytes} \approx 2.15 \text{ GB} \]</p>
+
+<p><strong>Sense-check:</strong> The cache for one sequence already exceeds 2 GB before activations or weights are counted, and it grows linearly with \(n\). With a batch of sequences the caches multiply. This is why long-context serving is often memory-bandwidth-bound: every decode step must read the whole cache to compute one new token.</p>
+</div>
+
+<div class="table-wrapper">
+<table>
+<thead>
+<tr>
+<th>Variant</th>
+<th>Key/value heads \(h_{kv}\)</th>
+<th>Cache size (example above)</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Multi-head (MHA)</strong></td>
+<td>One per query head: \(h_{kv} = h = 32\)</td>
+<td>\(\approx 2.15\) GB</td>
+<td>Full quality per head; largest cache and most bandwidth per step</td>
+</tr>
+<tr>
+<td><strong>Multi-query (MQA)</strong></td>
+<td>One shared pair for all query heads: \(h_{kv} = 1\)</td>
+<td>\(\approx 0.067\) GB (32× smaller)</td>
+<td>Drastically smaller cache and faster incremental decoding, at some quality cost; sharing one key/value head removes per-head key/value diversity</td>
+</tr>
+<tr>
+<td><strong>Grouped-query (GQA)</strong></td>
+<td>Intermediate: query heads split into groups sharing one key/value head each, e.g. \(h_{kv} = 8\) for 32 query heads</td>
+<td>\(\approx 0.54\) GB (4× smaller than MHA)</td>
+<td>Quality close to MHA at speed comparable to MQA; existing MHA checkpoints can be uptrained into GQA with about 5% of the original pre-training compute instead of training from scratch</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Takeaway:</strong> The KV cache converts quadratic recomputation into linear memory. MQA and GQA then shrink that memory by sharing key/value heads — the cache formula shows the saving is exactly proportional to \(h_{kv}\). Encoder outputs in an encoder-decoder model are cached the same way: the encoder runs once, and its keys/values are reused at every decoder step via cross-attention.</p>
 </div>
 
 <div class="warning-box">
@@ -2433,6 +2591,53 @@
 <p>full update = 16.8M params; LoRA = 131K params — a 128× reduction.</p>
 </div>
 
+<div class="important-note">
+<p><strong>Completing the LoRA Recipe — Scaling, Merging, Targets, and the Quantized Variant:</strong> The formulation above, \(h = Wx + BAx\), is the skeleton every implementation ships. Four mechanisms around it are missing from the baseline:</p>
+
+<p><strong>(1) A fixed scaling constant.</strong> Implementations scale the adapter branch by \(\alpha/r\), where \(\alpha\) is a chosen constant (often set near \(2r\)):</p>
+
+<p>\[ h = Wx + \frac{\alpha}{r}\, B A x \]</p>
+
+<p>With \(r = 16\) and \(\alpha = 32\) the branch is multiplied by \(2\). Because \(B\) starts at zero, the model's behaviour at initialization is still exactly the pre-trained model's, whatever \(\alpha\) is; \(\alpha/r\) then decouples the effective step size of the adapter from the rank you chose. A rank-stabilized variant replaces the divisor with \(\sqrt{r}\), using \(\alpha/\sqrt{r}\), so that raising the rank does not shrink the update.</p>
+
+<p><strong>(2) Merge at inference, zero added latency.</strong> When training ends, the adapter can be folded back into the frozen weight:</p>
+
+<p>\[ W' = W + \frac{\alpha}{r}\, B A \]</p>
+
+<p>Serving then runs the single merged matrix \(W'\) with no extra branch, so LoRA adds no inference latency (unlike adapter modules inserted into the forward path). The same algebra supports swapping: unmerge to return to \(W\), merge a different task's \((A, B)\) pair, and serve many specializations from one base model — the multi-task serving claimed in Section 16.9.3 works precisely because the merge is exact.</p>
+
+<p><strong>(3) Which matrices receive adapters.</strong> The original experiments adapted the attention matrices \(W_Q\) and \(W_V\) only. In practice the choice is a budget decision: each adapted matrix costs \(2dr\) trainable parameters, so extending adapters to \(W_K\), \(W_O\), and the feed-forward matrices buys capacity at linear cost in the number of targeted matrices. "Apply LoRA" is therefore incomplete as a specification — the target-module list is part of the method.</p>
+
+<div class="table-wrapper">
+<table>
+<thead>
+<tr>
+<th>Variant</th>
+<th>What changes relative to the baseline above</th>
+<th>Memory effect</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Scaled LoRA (\(h = Wx + \frac{\alpha}{r}BAx\))</strong></td>
+<td>Fixed scalar \(\alpha/r\) (or \(\alpha/\sqrt{r}\) rank-stabilized) multiplies the adapter branch</td>
+<td>None; same two small matrices</td>
+<td>Must record \(\alpha\) alongside \((A, B)\) or the merged weights are wrong</td>
+</tr>
+<tr>
+<td><strong>QLoRA</strong></td>
+<td>Base weights frozen in 4-bit NormalFloat (NF4); double quantization compresses the quantization constants themselves; paged optimizers absorb memory spikes; gradients backpropagate through the frozen quantized weights into the adapters</td>
+<td>Enough to fine-tune a 65B-parameter model on a single 48 GB GPU while preserving full 16-bit fine-tuning quality</td>
+<td>Quantization error in \(W\) is frozen in place — adapters must compensate for it; dequantization runs during the forward pass</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Sense-check:</strong> Nothing in (1)–(3) changes the parameter count \(2dr\) from Section 16.9.2. Scaling is a constant, merging is an algebraic identity, and target choice only decides <em>which</em> matrices pay the \(2dr\). QLoRA is the one variant that changes the memory ledger itself, by shrinking the frozen base rather than the adapter.</p>
+</div>
+
 <h3 class="subsection-title">16.9.3 Benefits of LoRA</h3>
 
 <ul>
@@ -2545,6 +2750,43 @@
 <p>Each patch is a \(16 \times 16 \times 3 = 768\)-dimensional vector, projected to \(d_{\text{model}}\) (e.g., 768 or 1024). The sequence length is 196.</p>
 
 <p>the model attends to all 196 patches simultaneously.</p>
+</div>
+
+<div class="important-note">
+<p><strong>The Patch Embedding, Formalized — and the Hierarchical Alternative:</strong> Section 16.10.1 describes patch projection verbally. As one equation, with patch size \(P\), image \(x \in \mathbb{R}^{H \times W \times C}\), embedding width \(D\), and \(N = HW/P^2\) patches:</p>
+
+<p>\[ x_p = \text{flatten}(\text{patch}_p)\, E, \qquad E \in \mathbb{R}^{(P^2 C) \times D}, \qquad z_0 = \big[\, x_{\text{CLS}};\; x_1;\; \ldots;\; x_N \,\big] + E_{\text{pos}}, \qquad E_{\text{pos}} \in \mathbb{R}^{(N+1) \times D} \]</p>
+
+<p>The \([\text{CLS}]\) token is a learned vector prepended to the sequence, and \(E_{\text{pos}}\) is the learned positional table of Section 16.10.2. Implementation note: the whole linear projection is exactly a convolution whose kernel size and stride both equal \(P\) — one kernel position per patch — which is how the operation is coded in practice.</p>
+
+<div class="table-wrapper">
+<table>
+<thead>
+<tr>
+<th>Design</th>
+<th>Attention scope</th>
+<th>Cost in image size</th>
+<th>Consequence</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Vanilla ViT (Sections 16.10.1–16.10.5)</strong></td>
+<td>Every patch attends to every patch from the first layer; one flat token grid at one resolution</td>
+<td>Quadratic in the number of patches \(N\)</td>
+<td>Strong global reasoning early; no built-in multi-scale structure for dense prediction tasks such as detection or segmentation</td>
+</tr>
+<tr>
+<td><strong>Swin Transformer</strong></td>
+<td>Self-attention computed inside non-overlapping local windows, with the window partition shifted between successive blocks so neighbouring windows exchange information across the boundary</td>
+<td>Linear in image size, because each window's attention is over a fixed small set of patches</td>
+<td>Hierarchical stages merge patches into coarser grids (small patches early, large receptive fields late), giving the multi-scale feature pyramid dense vision tasks need</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Sense-check:</strong> Swin does not abandon the patch-as-token idea; it reinstates the locality structure that Section 16.10.5 identifies as ViT's missing inductive bias, but builds it from shifted windows instead of convolutions. The trade is explicit: cross-window interaction is delayed by one block (the shift) rather than available everywhere at layer one, in exchange for linear cost and hierarchical features.</p>
 </div>
 
 <h3 class="subsection-title">16.10.2 Positional Embedding for Patches</h3>
@@ -2684,6 +2926,39 @@
 <p>the cross-modal learning happens during feature extraction, not just at the decision level.</p>
 </div>
 
+<div class="important-note">
+<p><strong>Where Modalities Meet — Two Fusion Points the Baseline Omits:</strong> Section 16.11.1 describes early fusion: text tokens, image patches, and audio slices interleaved into one sequence for a single transformer. That is one of three standard places where modalities can meet. The two missing fusion points are:</p>
+
+<div class="table-wrapper">
+<table>
+<thead>
+<tr>
+<th>Fusion point</th>
+<th>Mechanism</th>
+<th>Cross-modal interaction</th>
+<th>Trade-off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Dual-encoder alignment (score fusion)</strong></td>
+<td>Separate image and text encoders produce one vector per modality. Pre-training scores image–text pairs (for example, predicting which caption goes with which image), pulling matched pairs together in a shared space</td>
+<td>None during encoding: modalities meet only in a single similarity score between finished vectors</td>
+<td>Cheap and scalable to hundreds of millions of pairs, and downstream tasks become zero-shot — reference a visual concept in natural language and retrieve or classify by matching. But fine-grained questions ("is the cup left of the plate?") cannot be answered, because no token-level interaction ever occurred</td>
+</tr>
+<tr>
+<td><strong>Cross-attention bridge (deep fusion without retraining the parts)</strong></td>
+<td>Powerful pre-trained vision-only and language-only models are kept and connected by cross-attention layers, so language tokens attend into visual features. The bridged model consumes arbitrarily interleaved image and text sequences</td>
+<td>Token-level, inside the language model, at every bridged layer — but the unimodal backbones on each side remain pre-trained specialists</td>
+<td>Reuses existing unimodal models instead of training one fused transformer from scratch, and supports interleaved few-shot prompting with examples in the input. Cost is a large heterogeneous system whose bridge, not the final layer, must learn all cross-modal grounding</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>Choosing the fusion point:</strong> retrieval and zero-shot classification need only the score (dual encoder); generating an answer about a specific image region needs token-level contact (early fusion or a cross-attention bridge). The baseline's unified token stream buys that contact at full retraining cost; the bridge buys most of it while freezing the backbones. Architecture selection in Section 16.5 applies unchanged: the output type — a ranking, a label, or generated text about the other modality — decides where the modalities should meet.</p>
+</div>
+
 <h3 class="subsection-title">16.11.2 Sparse Attention</h3>
 
 <div class="important-note">
@@ -2713,6 +2988,45 @@
 <p>This research area is active.</p>
 
 <p>sparse attention is critical for processing very long sequences (100K+ tokens) where quadratic attention is computationally infeasible.</p>
+</div>
+
+<div class="important-note">
+<p><strong>From Generic Patterns to Named Mechanisms — Longformer, BigBird, and FlashAttention:</strong> The four patterns listed above (sliding window, dilated window, global-plus-local, random) are building blocks, not finished algorithms. Two standard constructions assemble them differently, and a third approach — exact IO-aware tiling — changes the implementation without changing the pattern at all:</p>
+
+<div class="table-wrapper">
+<table>
+<thead>
+<tr>
+<th>Mechanism</th>
+<th>Pattern / implementation</th>
+<th>Complexity effect</th>
+<th>What it deliberately gives up</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Longformer</strong></td>
+<td>Local windowed attention for every token, plus task-motivated global attention for designated tokens (such as a classification token) that attend to the whole sequence and are attended to by all</td>
+<td>Attention cost scales linearly with sequence length, so documents of thousands of tokens become tractable; a Longformer-Encoder-Decoder variant carries the same pattern into encoder-decoder generation</td>
+<td>Direct token-to-token interaction outside the window, except through the designated global tokens</td>
+</tr>
+<tr>
+<td><strong>BigBird</strong></td>
+<td>Sparse pattern built around \(O(1)\) global tokens (for example <code>[CLS]</code>) that attend to the entire sequence, combined with local sparse edges among ordinary tokens</td>
+<td>Reduces the quadratic dependency to linear and handles sequences up to 8× longer than full attention on similar hardware</td>
+<td>Exact all-pairs scores are never computed; the justification is theoretical instead — the pattern is a universal approximator of sequence functions and Turing complete, so the expressivity of full attention is preserved in principle</td>
+</tr>
+<tr>
+<td><strong>FlashAttention</strong></td>
+<td><em>Not</em> a sparsity pattern: the exact dense attention \(\text{softmax}(QK^{\top}/\sqrt{d_k})V\) is computed by tiling \(Q, K, V\) into blocks that fit in fast on-chip SRAM, streaming blocks from high-bandwidth memory (HBM) with an online softmax that never materializes the full \(n \times n\) score matrix</td>
+<td>Same mathematical result as standard attention, but far fewer HBM reads/writes — the bottleneck the tiling is designed around — and memory for attention intermediates drops from quadratic to linear in \(n\)</td>
+<td>The arithmetic itself remains quadratic in \(n\): FLOPs are unchanged, only memory traffic falls. A block-sparse extension exists for imposing a pattern on top</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>How to choose.</strong> Longformer and BigBird change <em>which pairs interact</em> (approximate attention, linear cost, possible quality change). FlashAttention changes <em>how the pairs that do interact are computed</em> (exact attention, unchanged result, reduced memory traffic). The two axes compose: a sparse pattern can be executed with a tiled kernel. Conflating them hides the real decision — first decide whether every pair must interact, then decide how to execute the pairs that remain.</p>
 </div>
 
 <div class="key-takeaway">

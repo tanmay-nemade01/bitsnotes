@@ -391,6 +391,52 @@
   <p><strong>Binary coercibility and tie-breaking:</strong> Two types that share an internal representation (for example <code>text</code> and <code>varchar</code>) are <em>binary coercible</em>, so the conversion is performed "for free" without invoking any function. When several implicit paths still compete, PostgreSQL falls back on type categories and <em>preferred types</em> (for example <code>text</code> within the string category) to select the winner.</p>
   <p><em>Design rule:</em> information-preserving casts within one type category are safe to mark implicit, lossy casts such as <code>double precision → integer</code> are assignment-only, and cross-category casts such as <code>text → int4</code> are kept explicit-only. Automatic casts <em>to</em> string types are assignment casts, while automatic casts <em>from</em> string types are explicit-only — which is precisely why an unadorned comparison of an <code>integer</code> column against a real <code>text</code> value fails, while a quoted unknown literal is resolved by context.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — How a Cast Is Executed (<code>castmethod</code>):</strong> The cast-context table above says <em>when</em> a cast may run; the <code>pg_cast</code> column <code>castmethod</code> says <em>how</em> it runs. Three execution methods exist:</p>
+  <table>
+    <thead>
+      <tr>
+        <th><code>castmethod</code></th>
+        <th>Execution mechanism</th>
+        <th>Representative path</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>f</code> (function)</td>
+        <td>Calls the function in <code>castfunc</code>. An optional second integer argument receives the target type modifier (or \(-1\)), and an optional third boolean argument receives <code>true</code> only for an explicit cast</td>
+        <td><code>integer → numeric</code>, <code>numeric → integer</code></td>
+      </tr>
+      <tr>
+        <td><code>i</code> (I/O conversion)</td>
+        <td>Serializes the source with its output function and re-parses the text with the target's input function</td>
+        <td><code>text → integer</code> via <code>int4in()</code></td>
+      </tr>
+      <tr>
+        <td><code>b</code> (binary-coercible)</td>
+        <td>No conversion at all: the two types share one internal representation, so the bytes are reinterpreted for free</td>
+        <td><code>text ↔ varchar</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two catalog subtleties matter in practice. First, automatic I/O conversion casts to and from <code>text</code> are <em>not</em> stored as <code>pg_cast</code> rows, so absence from the catalog does not mean the conversion is impossible. Second, a same-type row such as <code>varchar → varchar</code> is a <em>length-coercion</em> function: it enforces the type modifier in <code>varchar(10)</code> or <code>numeric(5,2)</code> after the base conversion.</p>
+  <p><strong>Loss classification (orthogonal to implicit/explicit):</strong> a cast is <em>lossless</em> if it is total and information-preserving on its source range (for example <code>smallint → integer</code>); <em>lossy but total</em> if it always produces a value yet discards information (for example <code>numeric → integer</code> rounding, or <code>timestamp → varchar(10)</code> dropping the time-of-day); and <em>partial</em> if it is undefined outside a validity domain \(\mathcal{D}_f\) (for example <code>text → integer</code>). Explicit does not imply lossless, and implicit does not imply safe: <code>integer → numeric</code> is implicit and lossless, while <code>double precision → integer</code> is explicit and lossy.</p>
+</div>
+<div class="example-box">
+  <p><strong>Diagnostic Trace — Inspecting a Cast Path Before Relying on It:</strong> Join <code>pg_cast</code> to <code>pg_type</code> on both ends to read the context and method for any pair:</p>
+  <pre><code>SELECT s.typname AS source_type, t.typname AS target_type,
+       c.castcontext, c.castmethod,
+       c.castfunc::regprocedure AS cast_function
+FROM pg_cast c
+JOIN pg_type s ON s.oid = c.castsource
+JOIN pg_type t ON t.oid = c.casttarget
+WHERE s.typname IN ('int4', 'text')
+  AND t.typname IN ('numeric', 'int4');</code></pre>
+  <ul>
+    <li><strong>Reading the result:</strong> <code>castcontext = 'i'</code> predicts that <code>integer → numeric</code> may be inserted silently inside expressions (the <code>2 + 4.0</code> trace above), while <code>castcontext = 'e'</code> on <code>text → int4</code> predicts that an unquoted real <code>text</code> value will <em>not</em> convert without <code>CAST</code> or <code>::</code>.</li>
+    <li><strong>Reading the method:</strong> <code>castmethod = 'i'</code> warns that the source's text rendering is re-parsed, so formatting (for example a timestamp rendered under a non-ISO <code>DateStyle</code>) can change the outcome; <code>'b'</code> predicts zero runtime cost.</li>
+  </ul>
+</div>
 <h3 id="8.1.2-mathematical-formulation-of-type-mapping">8.1.2 Mathematical Formulation of Type Mapping</h3>
 <p>Relational type conversion maps values from a source domain to a target domain through a deterministic transformation function.</p>
 <div class="key-concept">
@@ -554,6 +600,21 @@ flowchart TD
 <p>In addition to standard ANSI <code>CAST</code>, PostgreSQL provides a concise shorthand double colon operator (<code>::</code>):</p>
 <pre><code>expression::target_data_type</code></pre>
 <p>The expression <code>'10'::integer</code> is functionally identical to <code>CAST('10' AS integer)</code>. While the double colon shorthand is faster to type and ubiquitous in PostgreSQL codebases, it is not part of the core ANSI SQL standard.</p>
+<div class="key-concept">
+  <p><strong>Completing the Explicit-Syntax Taxonomy:</strong> Beyond <code>CAST(expr AS type)</code>, <code>expr::type</code>, and the typed-literal prefix <code>type 'literal'</code>, PostgreSQL accepts a third, function-like form <code>typename(expr)</code> — for example <code>float8(x)</code> or <code>int4(x)</code>. It is really a direct call to the type's conversion function, it fails for multi-word type names such as <code>double precision</code>, and names such as <code>interval</code>, <code>time</code>, and <code>timestamp</code> work only when double-quoted because of syntactic conflicts. Portable code should avoid this form and use <code>CAST</code> or <code>::</code>.</p>
+  <p><strong>Type modifiers are part of the target:</strong> <code>::varchar(10)</code> and <code>::numeric(5,2)</code> name a base type <em>plus</em> a modifier. When no single-step cast exists, coercion runs in two steps — convert the base type, then apply the modifier — so a value can survive step one and still fail step two: <code>CAST(99.95 AS numeric(3,1))</code> first rounds to one decimal place, giving \(100.0\), which then exceeds the \(99.9\) ceiling of <code>numeric(3,1)</code> (precision \(3\), scale \(1\)) and raises a <em>numeric field overflow</em> error. The modifier can therefore turn a seemingly successful rounding into an error, never into silent saturation.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — <code>::</code> Binds Tighter Than Arithmetic:</strong> The double-colon operator attaches to the immediately preceding value, not to a whole expression. Parenthesize the <em>whole</em> value you intend to convert:</p>
+  <pre><code>SELECT '1'::integer + 2;        -- 3:  ('1'::integer) + 2
+SELECT '1' + 2::text;             -- ERROR: operator does not exist: text + text
+                                  -- parsed as '1' + (2::text); the unknown
+                                  -- literal takes the text type of its operand
+SELECT ('1' || '2')::integer;     -- 12: cast applies to the concatenation
+SELECT -'1'::integer;             -- -1: negation applies after the cast</code></pre>
+  <p><strong>Safe rule:</strong> cast the leaf value when you mean a leaf (<code>col::numeric / n</code>), and cast the parenthesized expression when you mean the whole computation (<code>(a + b)::numeric</code>). The <code>CAST(... AS ...)</code> form has no such ambiguity because its parentheses delimit the operand explicitly.</p>
+  <p><strong>Lexical edge (PostgreSQL 16+):</strong> integer literals in the query text may use non-decimal bases — <code>0x42F</code> \(= 1071\), <code>0o273</code>, <code>0b100101</code> — and underscores between digits for grouping, as in <code>1_500_000</code>. Underscores may not lead or trail a digit group or sit next to the decimal point or exponent marker, and non-decimal forms exist only for integers, never for fractional literals. These are <em>literal</em> forms; they are not a licence to assume every engine parses the same digit strings inside <code>CAST</code>.</p>
+</div>
 
 <div class="example-box">
   <p><strong>Worked Conversion Semantics: Accommodation, Rounding, and Length Coercion</strong> A <code>CAST</code> succeeds only when the target type can accommodate the source value. When it can, the engine applies a target-specific normalization rather than a byte-for-byte reinterpretation:</p>
@@ -584,6 +645,18 @@ flowchart TD
 <div class="key-concept">
   <p><strong>Interval Scaling Relation:</strong> When converting a duration specified in weeks to days, the relational engine multiplies the week count by the constant number of days per week: \[ d_{\text{total}} = w \times 7 \] where \(w \in \mathbb{N}\) represents the number of weeks (e.g., \(w = 2\)) and \(d_{\text{total}} \in \mathbb{N}\) represents the total duration in days (\(d_{\text{total}} = 14\)).</p>
   <p>More formally, an interval expression transforms a human-readable duration vector into a canonical temporal duration \(\Delta t\): \[ \Delta t = \sum_{u \in \mathcal{U}} c_u \cdot u \] where \(\mathcal{U} = \{ \text{years}, \text{months}, \text{days}, \text{hours}, \text{minutes}, \text{seconds} \}\) and \(c_u\) denotes the magnitude coefficient for each unit. For example, <code>'2 weeks 4 hours'</code> expands to \(14 \text{ days} + 4 \text{ hours}\).</p>
+</div>
+<div class="important-note">
+  <p><strong>Correction to the Scalar Picture — An Interval Is Three Separate Fields:</strong> The sum \(\Delta t = \sum_{u} c_u \cdot u\) above is a useful first approximation, but it must not be read as "every unit has a fixed length." PostgreSQL stores an interval internally as three independent fields — <em>months</em>, <em>days</em>, and <em>microseconds</em>:</p>
+  <pre><code>'1 mon'::interval    -- months = 1,  days = 0
+'30 days'::interval  -- months = 0,  days = 30
+SELECT '1 mon'::interval = '30 days'::interval;  -- false</code></pre>
+  <ul>
+    <li><strong>Weeks are the exception:</strong> week-denominated input is normalized to days at parse time (\(1 \text{ week} = 7 \text{ days}\)), because a week has an exact day count. Months and years are <em>not</em> normalized into days.</li>
+    <li><strong>Months stay calendar months:</strong> adding <code>'1 mon'::interval</code> to <code>DATE '2020-01-31'</code> yields <code>2020-02-29</code> (the day clamps to February's last day), whereas adding <code>'30 days'::interval</code> yields <code>2020-03-01</code>. The two intervals are different objects with different arithmetic, even though a given month contains roughly thirty days.</li>
+    <li><strong>Fractional input is normalized differently:</strong> fractional parts of units above months round to whole months (<code>'1.5 years'::interval</code> becomes <code>1 year 6 mons</code>), and fractional weeks or days assume \(30\) days per month when they must be decomposed — for example <code>'1.75 months'::interval</code> becomes <code>1 mon 22 days 12:00:00</code>. The \(30\)-day figure appears only inside this fractional decomposition, never as a whole-interval identity.</li>
+  </ul>
+  <p><strong>When conversion between fields is wanted, ask for it explicitly:</strong> <code>justify_days()</code> transposes groups of \(30\) days into one month, and <code>justify_hours()</code> transposes groups of \(24\) hours into one day. Neither runs automatically during <code>CAST</code>: <code>CAST('90 days' AS interval)</code> stays at \(90\) days until <code>justify_days('90 days'::interval)</code> rewrites it as \(3\) months. Equality, ordering, and date arithmetic all respect the un-justified three-field representation until such a call is made.</p>
 </div>
 <h3 id="8.2.3-worked-examples">8.2.3 Worked Examples</h3>
 <div class="example-box">
@@ -821,6 +894,26 @@ flowchart TD
     <li><strong>Function Overloading for <code>round()</code>:</strong> In PostgreSQL, <code>round(double precision)</code> rounds to a whole integer, whereas <code>round(numeric, integer)</code> rounds to a specified decimal scale. Passing a floating-point column to the two-argument <code>round()</code> fails unless explicitly cast to <code>numeric</code>. In MySQL and Snowflake, <code>ROUND(val, scale)</code> natively accepts floating-point and decimal values without requiring explicit casting.</li>
   </ul>
 </div>
+<div class="example-box">
+  <p><strong>Worked Trace — Widen <em>Before</em> You Operate, Not After:</strong> Every operator computes in the types of its operands and range-checks its own result, so an outer cast arrives too late to rescue an intermediate overflow:</p>
+  <pre><code>SELECT 2000000000 + 2000000000;
+-- ERROR: integer out of range
+
+SELECT (2000000000 + 2000000000)::bigint;
+-- ERROR: integer out of range (inner addition overflows first)
+
+SELECT 2000000000::bigint + 2000000000;
+-- 4000000000 (one bigint operand promotes the whole addition)</code></pre>
+  <p>Formally, if \(a, b \in [-2^{31},\, 2^{31}-1]\) are <code>integer</code> operands, the addition node is valid only while \(a + b\) itself lies in that interval, regardless of any cast applied outside it. The engineering rule is to widen a <em>leaf</em> operand — the literal, the column, or the parameter — before the operator that can overflow, exactly as the factorial example widens its input before multiplication accumulates. Casting a finished overflow is impossible: the error is raised at the overflowing node, before the outer cast is ever evaluated.</p>
+  <p><strong>Negative integer division truncates toward zero, it does not floor:</strong></p>
+  <pre><code>SELECT -7 / 2, -7 % 2, 7 % -2;   -- -3, -1, 1
+SELECT div(-7, 2);               -- -3 (integer quotient, truncates toward zero)</code></pre>
+  <ul>
+    <li>\(-7 / 2 = -3\), not \(-4\): the fractional part is discarded toward zero, so integer division and the <code>div()</code> function agree.</li>
+    <li>The remainder takes the <em>dividend's</em> sign: \(-7 \bmod 2 = -1\) while \(7 \bmod -2 = +1\), preserving the identity \(a = (a / b) \cdot b + (a \bmod b)\) with truncated division.</li>
+    <li>This differs from a floor-division convention (\( -7 \mathbin{\text{div}} 2 = -4\)), so migrated code that assumed flooring breaks silently on negative operands — one more reason to cast at least one operand to <code>numeric</code> when a true fractional quotient is intended.</li>
+  </ul>
+</div>
 <h3 id="8.3.2-mathematical-formulations-factorials-and-rounding">8.3.2 Mathematical Formulations: Factorials and Rounding</h3>
 <div class="key-concept">
   <p><strong>Factorial Definition and Register Limits:</strong> The factorial of a positive integer \(n\) is the product of all positive integers less than or equal to \(n\): \[ n! = \prod_{i=1}^{n} i = 1 \times 2 \times 3 \times \dots \times n \] where \(n \in \mathbb{N}\) represents the input integer.</p>
@@ -844,6 +937,43 @@ flowchart TD
 </div>
 <div class="key-concept">
   <p><strong>Decimal Precision Rounding Formulation:</strong> The two-argument rounding function rounds a real number \(x\) to \(d\) decimal places: \[ \text{round}(x, d) = \frac{\lfloor x \cdot 10^d + 0.5 \rfloor}{10^d} \] where \(x \in \mathbb{R}\) is the numeric value to round, and \(d \in \mathbb{N}_0\) is the scale representing the number of decimal digits after the decimal point. In PostgreSQL, this operation is strictly defined over the <code>numeric</code> data type to ensure exact decimal representation without binary floating-point rounding errors.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Rounding Is Type-Dependent — Ties, Signs, and Negative Scales:</strong> The formula \(\lfloor x \cdot 10^d + 0.5 \rfloor / 10^d\) describes <code>numeric</code> rounding only for \(x \ge 0\). Two refinements complete it:</p>
+  <p><strong>1. Tie-breaking depends on the type.</strong> For <code>numeric</code>, ties round <em>away from zero</em>: \(\text{round}(-2.5::\text{numeric}) = -3\). A sign-aware form of the formula is \(\text{round}(x, d) = \text{sign}(x) \cdot \lfloor |x| \cdot 10^d + 0.5 \rfloor / 10^d\). For <code>double precision</code>, the common platform rule is <em>round to nearest, ties to even</em>: \(\text{round}(-2.5::\text{double precision}) = -2\), while \(\text{round}(-3.5::\text{double precision}) = -4\). The same decimal text therefore rounds differently after a cast to <code>numeric</code> versus <code>double precision</code> — decisive for money, where the exact-decimal rule is the predictable one.</p>
+  <p><strong>2. The scale \(d\) may be negative.</strong> \(\text{round}(1234.56::\text{numeric}, -1) = 1230\) and \(\text{round}(1234.56::\text{numeric}, -2) = 1200\): a negative scale rounds to the left of the decimal point (to tens, hundreds, …), it does not error.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Function / operation</th>
+        <th>Rule on \(-42.8\)</th>
+        <th>Rule on a tie such as \(-2.5\)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>round(x)</code> on <code>numeric</code></td>
+        <td>\(-43\) (nearest)</td>
+        <td>\(-3\) (away from zero)</td>
+      </tr>
+      <tr>
+        <td><code>round(x)</code> on <code>double precision</code></td>
+        <td>\(-43\) (nearest)</td>
+        <td>\(-2\) (nearest even, typical platform)</td>
+      </tr>
+      <tr>
+        <td><code>trunc(x)</code></td>
+        <td>\(-42\) (toward zero)</td>
+        <td>\(-2\) (toward zero)</td>
+      </tr>
+      <tr>
+        <td><code>floor(x)</code></td>
+        <td>\(-43\) (toward \(-\infty\))</td>
+        <td>\(-3\) (toward \(-\infty\))</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><em>Diagnostic habit:</em> name all three choices — target type, tie rule, and truncation-versus-rounding — whenever financial or measurement code rounds. "Just round it" is not a specification; \(\text{round}(x::\text{numeric}, 2)\) is.</p>
 </div>
 <h3 id="8.3.3-worked-examples">8.3.3 Worked Examples</h3>
 <div class="example-box">
@@ -1055,6 +1185,57 @@ flowchart TD
           ELSE 0
       END AS rating
   FROM rating;</code></pre>
+</div>
+<div class="important-note">
+  <p><strong>Completing the Safe-Cast Taxonomy — Three Families, Three Failure Modes:</strong> The cross-database list above names tools engine by engine; grouped by mechanism, every safe conversion in scope belongs to one of three families:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Family</th>
+        <th>Mechanism</th>
+        <th>On invalid input</th>
+        <th>Hidden caveat</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Guard-then-cast</td>
+        <td><code>CASE WHEN &lt;validity test&gt; THEN CAST(...) ELSE &lt;fallback&gt; END</code> (PostgreSQL regex, MySQL <code>REGEXP</code>)</td>
+        <td>Fallback branch; the cast never sees bad data</td>
+        <td>The test must be at least as strict as the target's input grammar — signed, decimal, whitespace, and overflow cases each need their own pattern</td>
+      </tr>
+      <tr>
+        <td>Validity oracle (PostgreSQL 16+)</td>
+        <td><code>pg_input_is_valid(value, 'type')</code> inside the same <code>CASE</code> guard</td>
+        <td><code>false</code>, then the fallback branch</td>
+        <td>Works only when the target type's input function reports invalid input as a <em>soft</em> error; otherwise the abort happens anyway</td>
+      </tr>
+      <tr>
+        <td>Non-throwing cast</td>
+        <td>Snowflake <code>TRY_CAST</code>, Databricks <code>try_cast</code></td>
+        <td><code>NULL</code> (then <code>COALESCE</code> supplies the fallback)</td>
+        <td>Snowflake <code>TRY_CAST</code> accepts only string expressions and a subset of target types; Databricks still errors with <code>DATATYPE_MISMATCH</code> when the cast combination itself is unsupported, and returns <code>NULL</code> only for value-level failures such as overflow or malformed text</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>MySQL has no member of the second or third family: its guarded <code>CASE … REGEXP … CAST(... AS SIGNED)</code> form is the whole toolkit, and unguarded casts truncate with a warning instead of failing — which is precisely why the guard matters more, not less, there.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Diagnostics — <code>pg_input_error_info</code> and the Pre-Migration Audit:</strong> <code>pg_input_is_valid</code> answers yes/no; its companion <code>pg_input_error_info(value, 'type')</code> returns the error that <em>would</em> have been thrown — columns <code>message</code>, <code>detail</code>, <code>hint</code>, and <code>sql_error_code</code> — or all-<code>NULL</code> when the input is valid:</p>
+  <pre><code>SELECT * FROM pg_input_error_info('42000000000', 'integer');
+-- message: value "42000000000" is out of range for type integer
+-- sql_error_code: 22003
+
+SELECT pg_input_is_valid('42', 'integer');            -- true
+SELECT pg_input_is_valid('1234.567', 'numeric(7,4)'); -- false (scale overflow)</code></pre>
+  <p>Note the second check: <code>'1234.567'</code> is perfectly good numeric text, yet it is invalid for <code>numeric(7,4)</code> because the value needs more integer digits than precision \(7\) minus scale \(4\) allows. Validity is always relative to the exact target type <em>including its modifier</em> — a regex guard over digits alone cannot express that condition.</p>
+  <p><strong>Audit before you migrate.</strong> Before any <code>ALTER TABLE … USING (…)</code> rewrite, count what will fall into the fallback branch, grouped by the offending value:</p>
+  <pre><code>SELECT rating, count(*) AS rows_affected
+FROM rating
+WHERE NOT pg_input_is_valid(rating, 'integer')
+GROUP BY rating
+ORDER BY rows_affected DESC;</code></pre>
+  <p>If this audit returns <code>'A', 'B', 'C', 'D'</code> with expected counts, the <code>ELSE 0</code> policy is a deliberate business decision. If it returns surprises — empty strings, values with spaces, out-of-range digit strings the regex would have passed straight into a crashing cast — the guard pattern must be fixed <em>before</em> the migration, not discovered by its failure.</p>
 </div>
 <h3 id="8.4.2-mathematical-formulation-of-pattern-matching-predicate">8.4.2 Mathematical Formulation of Pattern Matching Predicate</h3>
 <div class="key-concept">

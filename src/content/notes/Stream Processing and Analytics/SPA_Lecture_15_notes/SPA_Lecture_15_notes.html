@@ -474,6 +474,41 @@
 </table>
 <p>Real-world: the same ideas power production stream-processing pipelines — Bloom filters in database and cache layers, Count-Min sketches in network monitoring and analytics engines, reservoir sampling wherever a fixed-size random sample of an unbounded stream is needed.</p>
 
+<div class="important-note">
+  <p><strong>Beyond the four — two more stream questions: “how many distinct?” and “what is the p99?”</strong> The table above covers membership, frequency, sampling, and recency. Production stream analytics also needs <em>cardinality</em> (distinct count) and <em>quantiles</em> (percentiles of a value distribution such as latency). Neither can be answered exactly in fixed memory: distinct elements may never repeat, and a percentile depends on the whole value distribution.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing question / sketch</th>
+        <th>Mechanism</th>
+        <th>Estimate and cost</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>HyperLogLog</strong> — distinct count</td>
+        <td>Stochastic averaging: the first \(b\) hash bits choose one of \(m = 2^b\) registers; each register keeps the maximum, over its items, of \(\rho\) = position of the first 1-bit in the remaining hash bits. A run of \(r\) leading zeros has probability \(2^{-r}\), so it is expected once per \(2^r\) distinct values — the largest run seen therefore encodes the set size.</td>
+        <td>Normalized harmonic mean of \(2^{M[i]}\) over registers, \(\hat{E} = \alpha_m m^2 \left( \sum_i 2^{-M[i]} \right)^{-1}\), with small-range (linear-counting) and large-range corrections. Relative standard error \(\approx 1.04/\sqrt{m}\); each register needs only 5–8 bits.</td>
+        <td>Mergeable by register-wise maximum, so per-shard and per-hour sketches combine before estimating. Cannot list or recover the distinct elements themselves.</td>
+      </tr>
+      <tr>
+        <td><strong>Min-Count / KMV (bottom-\(k\))</strong> — distinct count</td>
+        <td>Keep only the \(k\) smallest normalized hash values \(U_{(1)} &lt; \dots &lt; U_{(k)}\) in \([0,1]\). The \(k\)-th smallest of \(n\) uniform hashes concentrates near \(k/(n+1)\).</td>
+        <td>\(\hat{n} \approx (k-1)/U_{(k)}\); error scales as \(1/\sqrt{k}\). Matching registers between two such sketches also estimates Jaccard similarity.</td>
+        <td>Simpler estimator than HyperLogLog, but stores \(k\) full hash values (e.g. 32 bits each) instead of one small counter per register, so HyperLogLog wins on memory at equal accuracy.</td>
+      </tr>
+      <tr>
+        <td><strong>Quantile sketches (t-digest, HdrHistogram-style)</strong> — percentiles</td>
+        <td>Maintain a compressed summary of the value distribution — weighted centroids/buckets sorted by value — that approximates the inverse CDF.</td>
+        <td>Query the summary for p50/p95/p99 directly; summaries merge across shards and time buckets before querying.</td>
+        <td>Accuracy is a trade-off between summary size and rank error, concentrated where the sketch allocates resolution. <strong>Pitfall:</strong> percentiles themselves never average — averaging per-shard p99 values does not give the global p99; merge the summaries first, then read the percentile.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sizing trace (HyperLogLog):</strong> for target relative error \(e_r\), \(m \approx (1.04/e_r)^2\). A 2% target needs \(m \approx (1.04/0.02)^2 \approx 2{,}704\) registers, so \(b = 12\) (\(m = 4{,}096\), error \(\approx 1.6\%\)) — about 4 KB as one byte per register, independent of how many distinct items the stream contains. Contrast this with the Count-Min Sketch in Section 15.5: that sketch answers frequency <em>per item</em>, while HyperLogLog answers only <em>how many different items</em> appeared, never which ones.</p>
+</div>
+
 <h2 id="15.4-lazy-evaluation-in-spark">15.4 Lazy Evaluation in Spark</h2>
 <h3 id="15.4.1-the-question-and-the-answer">15.4.1 The Question and the Answer</h3>
 <p>A student asked a question that reveals a common gap: the class covered wide and narrow transformations, but the student did not remember whether lazy transformation was studied. The answer connected the two ideas: lazy transformation is nothing but the wide transformation — the evaluation is delayed until the point where it has to be evaluated. Lazy means expression evaluation is delayed till the point where it is needed.</p>
@@ -517,6 +552,38 @@
 </table>
 <p>The two axes, made explicit: <strong>narrow vs wide</strong> says <em>where the data comes from</em> (same partition or other partitions). <strong>Lazy vs eager</strong> says <em>when the computation runs</em> (never at call time, only when an action demands it). The professor's exam shorthand collapses these: the lazy transformation is the wide transformation, because both descriptions single out the operations whose evaluation is deferred until they are truly needed.</p>
 <p>That single idea is the backbone of the Spark lifecycle question in Section 15.1.3: transformations build a plan, actions trigger execution, and laziness is why building a transformation is cheap but evaluating it is where the work happens.</p>
+
+<div class="important-note">
+  <p><strong>Inside a shuffle — stages, pipelining, and recomputation.</strong> Saying a wide transformation is “expensive” hides the mechanism that makes it expensive. When an action runs, Spark divides the job into <em>stages</em> (a map phase and a reduce phase). Narrow transformations are <em>pipelined</em> inside one stage: a task runs its partition through the whole chain of map/filter-style steps in a single pass, so no intermediate dataset is materialized between them. A wide transformation <em>ends</em> the stage: on the map side each task writes its output locally to disk, partitioned and sorted for the reduce partitions it belongs to (the shuffle files); on the reduce side each task fetches the pieces it needs from those files across the network and combines them. That disk write, network fetch, and cross-node data movement — repeated at every wide operation — is the real cost behind the narrow/wide table above.</p>
+  <p><strong>Completed examples beyond the two rows above:</strong></p>
+  <table>
+    <thead>
+      <tr>
+        <th>Family</th>
+        <th>Missing examples</th>
+        <th>Why it sits in this family</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Narrow additions</td>
+        <td><code>flatMap</code> (one input → zero or more outputs), <code>mapPartitions</code> (function runs once per partition over an iterator), <code>sample</code></td>
+        <td>Each output partition still depends on exactly one input partition, so the step pipelines inside a stage with no data exchange.</td>
+      </tr>
+      <tr>
+        <td>Wide additions</td>
+        <td><code>reduceByKey</code>, <code>aggregateByKey</code>, <code>sortByKey</code>, <code>cogroup</code>, <code>repartition</code></td>
+        <td>Each requires a shuffle across partitions. For aggregation by key, prefer <code>reduceByKey</code>/<code>aggregateByKey</code> over <code>groupByKey</code>: local combining before the shuffle moves far less data than shipping every value.</td>
+      </tr>
+      <tr>
+        <td>Repartition pair</td>
+        <td><code>coalesce(n)</code> vs <code>repartition(n)</code></td>
+        <td><code>coalesce</code> merges existing partitions and suits shrinking after a filter; <code>repartition</code> always reshuffles all data over the network to create the new partitioning.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Recomputation and the one-line fix:</strong> by default a transformed dataset is <em>recomputed from its lineage every time an action runs on it</em>, and a lost partition — including a lost shuffle file when an executor disappears mid-shuffle — is regenerated by replaying only that stage’s lineage, not the whole job. That is the fault-tolerance bargain of laziness. When the same intermediate dataset feeds several actions, <code>persist()</code>/<code>cache()</code> keeps its partitions on the cluster (memory, disk, or replicated storage levels) so later actions reuse them instead of recomputing. Two action-level consequences worth keeping straight: <code>reduce</code> computes correctly in parallel only if its function is commutative and associative, and <code>collect()</code> pulls the <em>entire</em> dataset to the driver — safe for final small results, a driver-memory hazard for large ones, where <code>take(n)</code> or <code>count()</code> may be all that is actually needed.</p>
+</div>
 
 <h2 id="15.5-the-count-min-sketch-question-in-detail">15.5 The Count-Min Sketch Question in Detail</h2>
 <h3 id="15.5.1-how-the-table-is-built">15.5.1 How the Table Is Built</h3>
@@ -712,6 +779,19 @@
 </div>
 <p>The standard guarantee bounds how bad the overcount can be. If the sketch has width \(w = 2/\varepsilon\) and depth \(d = \log(1/\delta)/\log 2\), then with probability at least \(1 - \delta\) the estimate for an item whose true count is \(f_x\) falls between \(f_x\) and \(f_x + \varepsilon N\), where \(N\) is the total number of items entered. Two practical sizes from the course references: width 40 with depth 7 keeps the estimate within 5% of the total with 99% probability; depth 8 with width 128 gives about 1.5% relative error at about 99.6% probability. That is why a small fixed table can stand in for unbounded per-item counters: memory stays \(O(dw)\) and each update or query costs \(O(d)\) hash computations, no matter how long the stream runs.</p>
 
+<div class="key-concept">
+  <p><strong>Derivation — where the constants \(2\) and \(\log 2\) come from.</strong> Fix an item \(x\) and one row \(j\), and let \(Y_j = C[j][h_j(x)] - f_x \ge 0\) be that row’s collision noise (valid in the Cash Register model, where counts only grow).</p>
+  <p><strong>Step 1 — expected noise in one row.</strong> Every stream occurrence other than \(x\) itself collides with \(x\) in row \(j\) with probability \(1/w\), and there are at most \(N\) such occurrences in total, so:</p>
+  \[ \mathbb{E}[Y_j] \le \frac{N}{w} \]
+  <p><strong>Step 2 — one row is bad with probability at most \(1/2\).</strong> By Markov’s inequality, the probability that this row alone overcounts by more than \(\varepsilon N\) is:</p>
+  \[ \Pr[Y_j &gt; \varepsilon N] \le \frac{\mathbb{E}[Y_j]}{\varepsilon N} \le \frac{1}{\varepsilon w} \]
+  <p>Choosing width \(w = 2/\varepsilon\) makes this bound exactly \(1/2\): a single row is “bad” (noise above \(\varepsilon N\)) with probability at most one half. The factor 2 is simply the price of buying that \(1/2\).</p>
+  <p><strong>Step 3 — the minimum amplifies: all rows must be bad at once.</strong> The estimate \(\hat{f}_x = \min_j C[j][h_j(x)]\) exceeds \(f_x + \varepsilon N\) only if <em>every</em> row is bad. The \(d\) hash functions are independent, so these bad events multiply:</p>
+  \[ \Pr[\hat{f}_x &gt; f_x + \varepsilon N] \le \left(\frac{1}{2}\right)^d \le \delta \quad\Longleftrightarrow\quad d \ge \log_2\frac{1}{\delta} = \frac{\log(1/\delta)}{\log 2} \]
+  <p>Combined with step 2, this is exactly the guarantee: \(f_x \le \hat{f}_x \le f_x + \varepsilon N\) with probability at least \(1 - \delta\). Depth buys <em>confidence</em> exponentially cheaply (each added row halves the failure probability), while width buys <em>accuracy</em> linearly through \(1/w\) — which is why the formula treats them so asymmetrically.</p>
+  <p><strong>Sizing trace:</strong> take \(\varepsilon = 0.02\) (error at most 2% of \(N\)) and \(\delta = 0.01\) (99% confidence). Then \(w = 2/0.02 = 100\) and \(d = \lceil \log_2 100 \rceil = \lceil 6.64 \rceil = 7\). Check: one row is bad with probability at most \(1/2\); all 7 rows bad has probability at most \((1/2)^7 = 1/128 \approx 0.78\% &lt; 1\%\). The table is \(7 \times 100 = 700\) counters — about 2.8 KB with 32-bit counters — no matter how long the stream runs. Markov’s bound is loose, so in practice these parameters are conservative; the derivation’s job is to explain the <em>shape</em> \(w \propto 1/\varepsilon\), \(d \propto \log(1/\delta)\), not to give the tightest possible constants.</p>
+</div>
+
 <div class="important-note">
   <p><strong>Extension — the sketch is linear and mergeable:</strong> every update only <em>adds</em> an increment into fixed cells, so building a sketch is a linear operation on the stream. If \(\mathrm{CMS}(A)\) and \(\mathrm{CMS}(B)\) are sketches built with the <em>same</em> \(d\) hash functions and width \(w\) over two disjoint shards \(A\) and \(B\), the sketch of the concatenated stream is their cell-wise sum:</p>
   \[ \mathrm{CMS}(A \uplus B)[j,k] = \mathrm{CMS}(A)[j,k] + \mathrm{CMS}(B)[j,k], \quad j = 0,\dots,d-1,\; k = 0,\dots,w-1 \]
@@ -806,6 +886,37 @@
   </tbody>
 </table>
 <p>The SQL connection is the fastest way to stay oriented: any query you can write for a static table, you can write for the streaming DataFrame — the engine just runs it repeatedly, once per micro-batch.</p>
+
+<div class="important-note">
+  <p><strong>Beyond <code>groupBy</code>/<code>where</code> — streaming joins and their state rules.</strong> The clause table above is only the selection/aggregation part of a streaming query. Spark Structured Streaming also supports <code>join</code> against a second DataFrame, and the two cases behave very differently because a stream is never complete:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Join form</th>
+        <th>What the engine must keep</th>
+        <th>Constraint that bounds the state</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Stream–static join</strong> (stream joined to a bounded, complete DataFrame/table)</td>
+        <td>Nothing extra: the join is <em>stateless</em>, so no state management is necessary. Inner equi-joins and left-outer joins (e.g. enriching each event with a dimension-table lookup) are the standard examples.</td>
+        <td>None needed — the static side is already fully present, so matches are decidable as soon as a stream row arrives.</td>
+      </tr>
+      <tr>
+        <td><strong>Stream–stream inner join</strong></td>
+        <td>Past input from <em>both</em> streams, buffered as streaming state: a row arriving now can match a row from the other stream that has not arrived yet. Without further conditions the state grows indefinitely, because any future row could still match any past row.</td>
+        <td>Watermarks on both inputs (optional for inner joins) <em>plus</em> an event-time constraint between the sides — either a time-range condition or joining on equal event-time windows. Example pattern: impressions joined to clicks, with watermark delays of 2 hours and 3 hours on the two inputs and the condition that the click occurs between the impression time and impression time + 1 hour; rows older than the constraint can then be safely evicted.</td>
+      </tr>
+      <tr>
+        <td><strong>Stream–stream outer / semi joins</strong> (<code>leftOuter</code>, <code>rightOuter</code>, <code>fullOuter</code>, <code>leftSemi</code>)</td>
+        <td>The same buffered state as the inner case.</td>
+        <td>Watermark <em>and</em> event-time constraint are <strong>mandatory</strong>, not optional: to emit a NULL-padded outer-join result the engine must know that no future row can match, and only the watermark-plus-constraint combination proves that point has passed.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Pitfall — the unbounded-state join:</strong> a stream–stream join written like a static SQL join, with a key condition but no event-time constraint, is legal to express yet accumulates every past row forever. The fix is mechanical: call <code>withWatermark</code> on both inputs and add the time-range (or equal-window) condition to the join predicate, so the engine can evict rows that can no longer match anything still to come.</p>
+</div>
 <h3 id="15.6.3-window-concepts-and-the-spark-documentation">15.6.3 Window Concepts and the Spark Documentation</h3>
 <p>Window concepts were explained using the Spark documentation: links were shared while explaining windowing — how streaming aggregations are bucketed over time windows (tumbling or sliding), which is how the timing diagram in the sample question ties to real behavior.</p>
 <p>Windowed aggregation answers a timing question that word count alone cannot: <em>"how many occurrences fell inside this time bucket?"</em> Two window shapes matter:</p>

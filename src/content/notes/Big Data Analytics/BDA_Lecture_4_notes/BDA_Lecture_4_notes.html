@@ -488,6 +488,48 @@
     <li><strong>Pipeline failure handling:</strong> If DN5 crashes mid-write, the pipeline is rebuilt without DN5. The partial block on DN5 is abandoned, and a new replica is created on another DataNode asynchronously.</li>
   </ol>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Erasure Coding as the Alternative to Replication:</strong> Everything above secures data by <em>replication</em>: \(R = 3\) full copies of every block. HDFS also supports <strong>erasure coding (EC)</strong>, which secures data mathematically instead of by copying. The file is cut into <em>stripes</em> of data cells; parity cells are computed from the data cells and stored alongside them. If any cells are lost, the missing ones are recomputed (decoded) from the survivors — no identical copy needs to exist.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Property</th>
+        <th>Replication (\(R = 3\))</th>
+        <th>Erasure Coding RS(6,3)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Stripe layout</td>
+        <td>1 data block × 3 identical copies</td>
+        <td>6 data cells + 3 parity cells (Reed–Solomon), all distinct</td>
+      </tr>
+      <tr>
+        <td>Storage overhead</td>
+        <td>\(3\times\) total (200% overhead)</td>
+        <td>\(\frac{6+3}{6} = 1.5\times\) total (50% overhead)</td>
+      </tr>
+      <tr>
+        <td>Loss tolerance per stripe</td>
+        <td>Losing 2 of 3 copies leaves 1 readable copy; losing all 3 loses the block</td>
+        <td>Any 3 of the 9 cells may be lost; the stripe is still fully recoverable by decoding any 6 survivors</td>
+      </tr>
+      <tr>
+        <td>Minimum cluster</td>
+        <td>3 DataNodes (one per replica)</td>
+        <td>9 DataNodes for RS(6,3) — one per cell; at least \(\lceil\frac{6+3}{3}\rceil = 3\) racks for rack fault-tolerance</td>
+      </tr>
+      <tr>
+        <td>Replication factor</td>
+        <td>Per-file, changeable with <code>-setrep</code></td>
+        <td>Always 1 and meaningless for EC files; <code>-setrep</code> is a no-op</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked sizing:</strong> a 6-block file replicated \(3\times\) consumes \(6 \times 3 = 18\) blocks of disk. Under RS(6,3) the same logical data occupies one stripe of \(6 + 3 = 9\) blocks — half the physical footprint at comparable durability, which is why EC targets warm and cold datasets whose extra replicas would rarely be read.</p>
+  <p><strong>Policies and placement:</strong> EC is a <em>directory-level</em> policy inherited at file creation (the built-in policies are RS-3-2, RS-6-3 — the default — RS-10-4, and XOR-2-1, named <code>codec-data-parity-cellsize</code>); files keep the policy they were created with, so converting a file means rewriting it (e.g. via <code>distcp</code>), not renaming it. Because a stripe is spread across many nodes and racks by construction, most EC reads and writes are off-rack, and reconstruction reads the minimum surviving cells, decodes them, and writes regenerated cells — trading CPU and network bandwidth for the storage saving.</p>
+  <p><strong>Limitations:</strong> <code>append</code>, <code>truncate</code>, <code>concat</code>, <code>setReplication</code>, <code>hflush</code>, and <code>hsync</code> are not supported on EC files (append/truncate throw <code>IOException</code>), so appendable, hot, low-latency data belongs on replicated files while large archival datasets belong on EC.</p>
+</div>
 <h3 id="4.1.4-detailed-anatomy-of-hdfs-file-read-operations">4.1.4 Detailed Anatomy of HDFS File Read Operations</h3>
 <div class="key-concept">
   <p><strong>Read Protocol:</strong> When a client application requests to read a file from HDFS, the retrieval protocol prioritizes network data locality to minimize network bandwidth consumption:</p>
@@ -737,6 +779,25 @@ Block blk_1073741827: len=4194304 repl=3 [10.0.0.2:9866, 10.0.1.6:9866, 10.0.1.7
   <p><strong>Phase 2 — Map:</strong> \[ \text{Map: } (K_1, V_1) \longrightarrow \text{List}(K_2, V_2) \] A user-defined <code>map()</code> function processes each \((K_1, V_1)\) input pair individually and emits zero, one, or multiple intermediate \((K_2, V_2)\) pairs. The mapper is a <em>filter</em> and <em>transformer</em> — it extracts relevant fields and re-keys the data.</p>
   <p><strong>Phase 3 — Shuffle and Sort (Framework-managed):</strong> \[ \text{Shuffle \& Sort: } \text{List}(K_2, V_2) \longrightarrow (K_2, \text{Iterable}(V_2)) \] The MapReduce framework automatically groups all intermediate \((K_2, V_2)\) pairs by key, sorting keys in natural ascending order and constructing an iterable value list. This is the critical bridge phase — it transforms a flat stream of key-value pairs into a grouped, sorted collection.</p>
   <p><strong>Phase 4 — Reduce:</strong> \[ \text{Reduce: } (K_2, \text{Iterable}(V_2)) \longrightarrow \text{List}(K_3, V_3) \] A user-defined <code>reduce()</code> function processes each \((K_2, \text{Iterable}(V_2))\) pair and emits final aggregated \((K_3, V_3)\) pairs to output files on HDFS.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Mechanism — How Shuffle and Sort Actually Executes (Buffer → Spill → Merge):</strong> The four-phase signature above hides a concrete data path. Mapper output is first serialized into an in-memory buffer (records plus position metadata, sized by <code>mapreduce.task.io.sort.mb</code>). When the buffer reaches a configurable <em>soft limit</em> (<code>mapreduce.map.sort.spill.percent</code>, default 0.80, i.e. 80% full), a background thread sorts the buffered records by key, applies the Partitioner to split them per reducer, runs the Combiner if one is configured, and writes the sorted segment — a <em>spill file</em> — to local disk (optionally compressed; see §4.3.6) while the mapper keeps emitting. Only if the buffer fills completely <em>while a spill is still running</em> does the mapper block.</p>
+  <figure class="visual-intuition">
+    <pre class="mermaid">
+flowchart LR
+    A["Mapper emits<br/>(K2, V2) records"] --> B["In-memory buffer<br/>task.io.sort.mb"]
+    B -->|"80% full (soft limit)"| C["Background spill:<br/>sort + partition + combiner"]
+    C --> D["Spill files<br/>on local disk"]
+    B -->|"mapper finished"| E["Final spill"]
+    D --> F["Merge spills into one<br/>sorted, partitioned file<br/>(multi-pass if spills &gt; io.sort.factor)"]
+    E --> F
+    F -->|"HTTP fetch per reducer"| G["Reducer-side merge<br/>in memory / on disk"]
+    G --> H["reduce() calls<br/>per grouped key"]
+    </pre>
+    <figcaption><strong>Figure 4.2:</strong> Map-output path from the in-memory collector buffer through spill files and merges to the reducer. The Combiner runs inside spills and merges — which is why it may execute zero, one, or many times.</figcaption>
+  </figure>
+  <p><strong>Reducer side:</strong> each reducer fetches only its own partition of every mapper's merged output over HTTP, then merges the incoming sorted segments — in memory while they fit (<code>mapreduce.reduce.merge.inmem.thresholds</code>, <code>mapreduce.reduce.shuffle.merge.percent</code>), otherwise spilling merged segments to disk (<code>mapreduce.task.io.sort.factor</code> bounds how many segments merge at once, in several passes if needed). A combiner may run again during these merges. Two edge cases follow directly: a single record larger than the whole buffer first forces a spill and then occupies its own spill file, and whether it passes through the combiner at all is undefined — one more reason correctness must never depend on the combiner.</p>
+  <p><strong>Tuning consequence:</strong> minimizing spills reduces map time and shuffle volume, but every extra megabyte of buffer is heap taken from the mapper itself; conversely, aggressively large buffers can be counterproductive when a combiner would have shrunk the spills anyway. The counters <code>Spilled Records</code> and <code>Reduce shuffle bytes</code> in the job history are the standard diagnostics for this trade-off.</p>
 </div>
 <div class="important-note">
   <p><strong>Symbol Dictionary:</strong></p>
@@ -1041,6 +1102,46 @@ Block blk_1073741827: len=4194304 repl=3 [10.0.0.2:9866, 10.0.1.6:9866, 10.0.1.7
   <p><strong>Root Cause:</strong> Average is not associative because combining intermediate subset averages weights small partitions equally with large partitions, distorting the final global mean. The Mapper 1 average (2.5) is computed from 2 values, while Mapper 2 average (5.0) is computed from 1 value — but the Reducer treats them as equally weighted.</p>
   <p><strong>The Fix:</strong> To compute an average using a Combiner safely, Mappers must emit intermediate custom tuples containing both local sums and local counts \((\text{sum}, \text{count})\), allowing the Combiner and Reducer to sum both components independently before dividing: \[ \text{Average} = \frac{\sum \text{sum}_i}{\sum \text{count}_i} \] This works because sum and count are both commutative and associative.</p>
 </div>
+<div class="important-note">
+  <p><strong>Generalizing the Fix — Distributive, Algebraic, and Holistic Aggregates:</strong> The average counterexample above is one instance of a complete classification of aggregates (Gray et al.'s data-cube taxonomy), which decides exactly when a Combiner can help. Let \(A\) and \(B\) be disjoint partial inputs to the same key:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Class</th>
+        <th>Rule</th>
+        <th>Examples</th>
+        <th>Combiner-safe?</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Distributive</strong></td>
+        <td>\(F(A \cup B) = F(F(A), F(B))\) — partial result has the <em>same type</em> as the final result, a single value</td>
+        <td>SUM, COUNT, MIN, MAX, set UNION</td>
+        <td>Yes — the Reducer class itself can serve as Combiner</td>
+      </tr>
+      <tr>
+        <td><strong>Algebraic</strong></td>
+        <td>\(F(A \cup B) = \text{finalize}(\text{combine}(S(A), S(B)))\) — partial result is a <em>bounded-size state tuple</em> \(S\), combined component-wise and finalized only in the Reducer</td>
+        <td>AVG via \((\text{sum}, \text{count})\); VARIANCE / STDDEV via \((\text{count}, \sum x, \sum x^2)\)</td>
+        <td>Yes — if the Mapper emits the state tuple instead of the naive partial answer</td>
+      </tr>
+      <tr>
+        <td><strong>Holistic</strong></td>
+        <td>No constant-size state \(S\) exists; the partial result must retain (nearly) all values</td>
+        <td>Exact MEDIAN, MODE, rank / percentile</td>
+        <td>No — a Combiner cannot compress the input for these without changing the semantics</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — restructuring variance:</strong> variance looks holistic ("you need the mean before you can compute deviations"), but it is algebraic because the state \((\text{count}, \sum x, \sum x^2)\) is mergeable and the population variance follows as \(\sigma^2 = \frac{\sum x^2}{n} - \left(\frac{\sum x}{n}\right)^2\). Take the values \(\{2, 4, 4, 4, 5, 5, 7, 9\}\) split across two mappers:</p>
+  <ul>
+    <li><strong>Mapper 1</strong> sees \(\{2, 4, 4, 4\}\) and emits state \((n=4,\ \sum x = 14,\ \sum x^2 = 52)\).</li>
+    <li><strong>Mapper 2</strong> sees \(\{5, 5, 7, 9\}\) and emits state \((n=4,\ \sum x = 26,\ \sum x^2 = 180)\).</li>
+    <li><strong>Combiner / Reducer</strong> adds the states component-wise: \((n=8,\ \sum x = 40,\ \sum x^2 = 232)\), then finalizes once: \(\sigma^2 = \frac{232}{8} - \left(\frac{40}{8}\right)^2 = 29 - 25 = 4\), so \(\sigma = 2\).</li>
+  </ul>
+  <p><strong>Check:</strong> the true mean is \(5\), and the squared deviations sum to \(9 + 1 + 1 + 1 + 0 + 0 + 4 + 16 = 32\), giving \(32 / 8 = 4\) — identical. The pattern generalizes §4.3.3: <em>never emit a partial final answer; emit mergeable state, and finalize exactly once in the reducer.</em> Median fails this test irreducibly: no fixed-size tuple summarizes a multiset well enough to recover the exact median after an arbitrary merge.</p>
+</div>
 <h3 id="4.3.4-the-partitioner-component">4.3.4 The Partitioner Component</h3>
 <div class="key-concept">
   <p>While the Combiner optimizes local Mapper output, the <strong>Partitioner</strong> controls how intermediate key-value pairs are assigned and routed across multiple parallel Reducer nodes. The Partitioner determines which Reducer processes which keys.</p>
@@ -1120,6 +1221,42 @@ Block blk_1073741827: len=4194304 repl=3 [10.0.0.2:9866, 10.0.1.6:9866, 10.0.1.7
     <li><strong>Hash collisions:</strong> Different keys can hash to the same Reducer — this doesn't cause errors, but it can cause uneven load if some Reducers get more data than others.</li>
     <li><strong>Depending on key ordering within a partition:</strong> The Partitioner controls <em>which Reducer</em> gets each key, but within a single Reducer, keys are sorted. If you need global ordering across all Reducers, you need secondary sorting techniques.</li>
   </ol>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — Reducer Skew: the Hot Key That No Number of Reducers Can Split:</strong> The Consistency guarantee of §4.3.4 cuts both ways: <em>all</em> records sharing one key must reach the <em>same</em> reducer, so a single extremely frequent key (an empty/null country, a default <code>"error"</code> status, one celebrity user) creates a straggler reducer while the others idle:</p>
+  <p><strong>Worked diagnosis:</strong> 100 million records over 4 reducers, of which 40 million carry the key <code>null</code> and the remaining 60 million spread evenly. The <code>null</code> reducer processes \(40\text{M} + 15\text{M}\) records while the other three process ~15M each — job makespan is set by the hot reducer at nearly \(4\times\) the balanced time, even though only 4 reducers and a perfect hash function are in play. Increasing <code>numReduceTasks</code> cannot help: the hot key still hashes to exactly one reducer. Speculative execution cannot help either — it duplicates the <em>same</em> skewed task on another node, reproducing the same imbalance.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mitigation</th>
+        <th>Mechanism</th>
+        <th>When it applies</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Filter or normalize at the Mapper</strong></td>
+        <td>Drop/repair the degenerate key upstream (the WHERE pattern of §4.5.3), so it never enters shuffle</td>
+        <td>When the hot key is junk data (nulls, parse failures) rather than a real group</td>
+      </tr>
+      <tr>
+        <td><strong>Salting (two-phase aggregation)</strong></td>
+        <td>Append a random suffix \(s \in \{0, \dots, S-1\}\) to the hot key only, e.g. <code>null</code> → <code>null#3</code>; a first job aggregates per salted sub-key across all reducers, a second job strips the suffix and re-aggregates \(S\) partials per original key</td>
+        <td>Only for distributive/algebraic aggregates (§4.3.3) whose partials merge; the salt count \(S\) is chosen so each sub-key is roughly average-sized. Invalid for exact holistic aggregates such as median</td>
+      </tr>
+      <tr>
+        <td><strong>Custom / range partitioner</strong></td>
+        <td>Route by key <em>ranges</em> sampled from the data (see TotalOrderPartitioner in §4.5.1) instead of hashing, balancing total <em>volume</em> per reducer</td>
+        <td>When skew is spread over many moderately heavy keys — but still cannot split one identical hot key</td>
+      </tr>
+      <tr>
+        <td><strong>Combiner</strong></td>
+        <td>Pre-aggregate within each mapper so only subtotals cross the network</td>
+        <td>Helps when the hot key dominates each mapper's local output; useless if concentration is global but thin per mapper</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Diagnostic:</strong> compare per-reducer input counters (<code>Reduce input records</code>, shuffle bytes) in the job history — one reducer holding a multiple of the mean input, with the job otherwise idle, is the signature of skew rather than a slow node.</p>
 </div>
 <h3 id="4.3.5-student-questions-and-answers">4.3.5 Student Questions and Answers</h3>
 <div class="important-note">
@@ -1275,6 +1412,70 @@ conf.set("mapreduce.map.output.compress.codec",
     </tbody>
   </table>
   <p><strong>Important:</strong> All keys in MapReduce must implement <code>WritableComparable</code> (which extends both <code>Writable</code> and <code>Comparable</code>). Values only need to implement <code>Writable</code>. This is because keys are sorted during the Shuffle and Sort phase — they need to be comparable.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Completing the Type Taxonomy — the Remaining Primitive Wrappers:</strong> The table above lists the five types used in this lecture's examples, but Hadoop ships a Writable wrapper for every Java primitive except <code>char</code>, plus variable-length encodings whose serialized size depends on the value:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Java primitive</th>
+        <th>Writable</th>
+        <th>Serialized size</th>
+        <th>Choosing it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>byte</code> / <code>short</code> / <code>float</code></td>
+        <td><code>ByteWritable</code> / <code>ShortWritable</code> / <code>FloatWritable</code></td>
+        <td>1 / 2 / 4 bytes</td>
+        <td>Exact-size fixed encoding when the value range is known to fit</td>
+      </tr>
+      <tr>
+        <td><code>int</code></td>
+        <td><code>VIntWritable</code></td>
+        <td>1–5 bytes</td>
+        <td>Variable-length: a single byte for values in \([-112, 127]\); otherwise 1 sign/length byte plus the needed bytes (e.g. 163 encodes in 2 bytes)</td>
+      </tr>
+      <tr>
+        <td><code>long</code></td>
+        <td><code>VLongWritable</code></td>
+        <td>1–9 bytes</td>
+        <td>Same variable-length scheme; encodings are interchangeable with <code>VIntWritable</code>, so jobs can start narrow and widen later</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Fixed vs. variable length:</strong> fixed-length types win when values are spread uniformly over the whole range (e.g. already-hashed keys); variable-length types win for real-world data, whose values cluster near small magnitudes, and save space on every record shuffled. One special type completes the picture: <code>NullWritable</code> is a zero-length singleton used when a key or value carries no information at all — the canonical choice for map-only/filter/sort jobs whose payload lives entirely in the other component.</p>
+  <p><strong>Custom composite keys — implementing <code>WritableComparable</code>:</strong> concatenating fields into one <code>Text</code> key with a delimiter (§4.5.2) works only while the delimiter never appears in a field and lexicographic string order matches the intended field order. The robust alternative is a typed composite key class. Four contracts must hold simultaneously — the Partitioner routes by <code>hashCode()</code>, grouping calls <code>reduce()</code> where <code>compareTo()</code> returns 0, sorting uses <code>compareTo()</code>, and serialization uses <code>write()</code>/<code>readFields()</code> — so <code>hashCode()</code>, <code>equals()</code>, and <code>compareTo()</code> must agree with each other, or one logical group can split across reducers or merge with another:</p>
+  <pre><code>public class YearCountryKey implements WritableComparable&amp;lt;YearCountryKey&amp;gt; {
+    private Text year;
+    private Text country;
+
+    public YearCountryKey() { set(new Text(), new Text()); } // required no-arg ctor
+    public YearCountryKey(Text year, Text country) { set(year, country); }
+    public void set(Text year, Text country) { this.year = year; this.country = country; }
+
+    @Override public void write(DataOutput out) throws IOException {
+        year.write(out); country.write(out);          // symmetric with readFields
+    }
+    @Override public void readFields(DataInput in) throws IOException {
+        year.readFields(in); country.readFields(in);  // no allocation: reuse fields
+    }
+    @Override public int hashCode() {                 // mixes BOTH fields:
+        return year.hashCode() * 163 + country.hashCode(); // equal keys → equal hash
+    }
+    @Override public boolean equals(Object o) {       // consistent with compareTo() == 0
+        if (!(o instanceof YearCountryKey)) return false;
+        YearCountryKey k = (YearCountryKey) o;
+        return year.equals(k.year) &amp;amp;&amp;amp; country.equals(k.country);
+    }
+    @Override public int compareTo(YearCountryKey k) { // lexicographic, field by field
+        int cmp = year.compareTo(k.year);
+        return (cmp != 0) ? cmp : country.compareTo(k.country);
+    }
+    @Override public String toString() { return year + "\t" + country; } // for TextOutputFormat
+}</code></pre>
+  <p><strong>Contract notes:</strong> the no-arg constructor is mandatory because the framework instantiates the key and then populates it via <code>readFields()</code>; <code>write()</code> and <code>readFields()</code> must serialize fields in exactly the same order; instances are mutable and reused, so neither method should allocate; and forgetting any field in <code>hashCode()</code> still yields correct grouping (equal keys still hash equally) but can badly unbalance reducers, while forgetting a field in <code>compareTo()</code> silently merges distinct groups into one <code>reduce()</code> call.</p>
 </div>
 <div class="important-note">
   <p><strong>Mechanism — Binary Key Comparison Without Deserialization:</strong> Because keys are compared millions of times during the Shuffle and Sort phase, Hadoop accelerates this hot path with <code>RawComparator</code>, an interface in <code>org.apache.hadoop.io</code> that extends Java's <code>Comparator</code> with a method comparing two objects directly in their serialized byte form:</p>
@@ -1527,6 +1728,42 @@ ORDER BY total_profit ASC;</code></pre>
     </tbody>
   </table>
   <p><strong>Key insight:</strong> The Mapper emits nothing for filtering — every record passes through. The only purpose of Map here is to re-key the data by the sort column.</p>
+</div>
+<div class="important-note">
+  <p><strong>Deepening the Sort — True Secondary Sort (Sort ≠ Group ≠ Partition):</strong> §4.5.1 sorts by a single key. Real queries sort <em>within</em> each group — e.g. for each country, its records in descending profit order — which needs a composite key plus <em>three different</em> decisions that the framework otherwise conflates into <code>compareTo()</code>:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Controlled by</th>
+        <th>Compares</th>
+        <th>Effect</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Partition</strong> — which reducer receives the record</td>
+        <td><code>Partitioner.getPartition()</code> (here: hash of the primary field only)</td>
+        <td>Country only</td>
+        <td>All records of one country land on one reducer, regardless of profit</td>
+      </tr>
+      <tr>
+        <td><strong>Sort</strong> — order of records within that reducer</td>
+        <td><code>setSortComparatorClass()</code> (default: the key's full <code>compareTo()</code>)</td>
+        <td>Country ascending, then profit <strong>descending</strong></td>
+        <td>Within a country, records arrive highest-profit first</td>
+      </tr>
+      <tr>
+        <td><strong>Group</strong> — where one <code>reduce()</code> call ends and the next begins</td>
+        <td><code>setGroupingComparatorClass()</code> (default: sort comparator returning 0)</td>
+        <td>Country only</td>
+        <td>One <code>reduce()</code> call per country, iterating its records in sorted order</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> mappers emit composite keys with the typed key of §4.4.1 extended by the profit component. The sort comparator orders \((\text{Iran}, 700), (\text{Iran}, 200), (\text{India}, 300)\) so that Iran's records arrive as 700 then 200. With the <em>default</em> grouping comparator (= full-key equality), the reducer would instead be called separately for \((\text{Iran},700)\) and \((\text{Iran},200)\) — the secondary ordering would be useless. Setting a grouping comparator that compares only the country field makes the reducer see one Iran group in descending-profit order, from which it can emit e.g. the top record per country directly. Descending order is achieved by reversing that component's comparison inside the sort comparator; grouping is unaffected, and no fragile arithmetic on the values (no negating integers/doubles into the key) is needed.</p>
+  <p><strong>Global order across reducers — TotalOrderPartitioner:</strong> even with secondary sort, each reducer's output file is only <em>locally</em> sorted; concatenating <code>part-r-00000 … part-r-0000R</code> does <strong>not</strong> yield a globally sorted dataset under the default hash partitioner. <code>TotalOrderPartitioner</code> fixes this by range-partitioning instead of hashing: a sampling pass first collects \(R - 1\) split-point keys (for \(R\) reducers) into a sorted SequenceFile, and each mapper binary-searches those split points (or a short trie over key prefixes) to select its partition. Reducer \(i\) then owns a contiguous key <em>range</em>, so the concatenated part files are globally sorted. The cost is the extra sampling job and the requirement that the partition file be sorted with the same comparator as the job; benefit is exact global <code>ORDER BY</code> (and range-balanced load) instead of per-reducer order.</p>
+  <p><strong>Corollary for <code>LIMIT</code> / top-\(k\):</strong> a global sort feeding one reducer serializes the whole job. Before shuffling, each mapper can prune its local output to its own top-\(k\) candidates (a bounded heap of size \(k\)), so only \(\text{numMappers} \times k\) records cross the network and the single final reducer merely merges pre-pruned candidates — the MapReduce-level mechanism behind efficient top-\(k\) queries.</p>
 </div>
 <h3 id="4.5.2-worked-example-3-minimum-and-maximum-sales-per-year-and-country-composite-keys">4.5.2 Worked Example 3: Minimum and Maximum Sales per Year and Country (Composite Keys)</h3>
 <div class="key-concept">
@@ -1806,6 +2043,41 @@ for line in sys.stdin:
 if last_key:
     print "%s\t%s" % (last_key, total / count)</code></pre>
   <p><strong>How it works:</strong> The mapper reads CSV lines, extracts country and price, and emits <code>country\tprice</code>. The reducer detects key transitions (when country changes) and computes the average for each country. The framework handles the sorting and grouping between them.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Streaming Options You Will Actually Need, and Its Failure Contract:</strong> The command table above covers the submission essentials. Production Streaming jobs additionally rely on these options (all generic Hadoop options such as <code>-files</code> must appear <em>before</em> the Streaming options):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Option</th>
+        <th>Purpose</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>-inputformat</code> / <code>-outputformat</code> &lt;JavaClass&gt;</td>
+        <td>Override the default <code>TextInputFormat</code>/<code>TextOutputFormat</code> (e.g. <code>KeyValueTextInputFormat</code> when the input already contains keys) — the supplied class must produce/consume <code>Text</code> pairs</td>
+      </tr>
+      <tr>
+        <td><code>-partitioner</code> &lt;JavaClass&gt;</td>
+        <td>Plug in a Java partitioner (e.g. <code>KeyFieldBasedPartitioner</code> to route on a key prefix) even though map/reduce are scripts</td>
+      </tr>
+      <tr>
+        <td><code>-cmdenv name=value</code></td>
+        <td>Pass an environment variable to every mapper/reducer process, e.g. <code>-cmdenv DICT=/opt/dict.txt</code></td>
+      </tr>
+      <tr>
+        <td><code>-lazyOutput</code></td>
+        <td>Create the output file only on the first <code>Context.write</code>, avoiding empty part files from reducers that emit nothing</td>
+      </tr>
+      <tr>
+        <td><code>-mapdebug</code> / <code>-reducedebug</code> &lt;script&gt;</td>
+        <td>Run a diagnostic script when a map/reduce task fails, capturing its environment for debugging</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Line-parsing contract (the silent-corruption trap):</strong> the framework splits each stdout line at the <em>first tab</em>: the prefix is the key, the rest is the value. If a line contains <strong>no tab at all</strong>, the <em>entire line becomes the key with a null value</em> — so a mapper that accidentally emits space-separated pairs does not fail; it silently groups every distinct line as its own key and produces garbage aggregates. The split can be customized with <code>-D stream.map.output.field.separator</code> plus <code>-D stream.num.map.output.key.fields=n</code> (key = prefix up to the <em>n</em>-th separator; fewer than <em>n</em> separators again yields a whole-line key with an empty value), and symmetrically <code>stream.reduce.output.field.separator</code> / <code>stream.num.reduce.output.fields</code> for reducer output.</p>
+  <p><strong>Exit-code and stderr contract:</strong> by default (<code>stream.non.zero.exit.is.failure = true</code>) a mapper/reducer process exiting with a non-zero status is a <em>failed task</em> and is retried — a crashing script never looks like success. stdout is exclusively the data channel, so debug printing corrupts key/value pairs; diagnostics belong on <strong>stderr</strong>, including the framework's reporting protocol lines <code>reporter:counter:&lt;group&gt;,&lt;counter&gt;,&lt;amount&gt;</code> and <code>reporter:status:&lt;message&gt;</code>, which update job counters and progress status from inside a script.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + Bridge:</strong> Hadoop Streaming enables polyglot MapReduce by communicating via stdin/stdout with tab-delimited key-value pairs. The Mapper reads lines and emits <code>key\tvalue</code> to stdout. The Reducer reads sorted <code>key\tvalue</code> lines and must track key transitions itself. This completes our coverage of the MapReduce execution model — from HDFS storage through the Map/Reduce pipeline, optimizations (Combiner/Partitioner), Java API, advanced patterns, and now cross-language support.</p>

@@ -385,6 +385,41 @@ WHERE discount &gt; (SELECT 2 * AVG(discount) FROM sales2015);</code></pre>
 <div class="warning-box">
   <p>Two traps beginners hit here. First, assuming a CTE persists: it does not — rerun the statement and the rows are rebuilt from scratch, so a CTE is never a substitute for a table that must survive. Second, assuming one CTE definition means one evaluation: with the default <code>NOT MATERIALIZED</code> behavior the optimizer may inline and re-run the body at each reference, so a costly CTE referenced three times can cost three evaluations unless it is marked <code>MATERIALIZED</code>.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Choosing <code>MATERIALIZED</code> vs <code>NOT MATERIALIZED</code>:</strong> the hints are not about "on/off" but about <em>where the planner draws the boundary</em> between the CTE body and the outer query. In PostgreSQL (12+), a plain non-recursive, side-effect-free <code>SELECT</code> CTE is <em>folded</em> into the outer query by default when it is referenced <strong>once</strong>, and <em>materialized</em> (computed once into a temporary result) by default when it is referenced <strong>more than once</strong> — because folding a multiply-referenced CTE could let one outer restriction change another reference's rows. The explicit hints override that choice.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Situation</th>
+        <th>Default behaviour</th>
+        <th>Hint to force, and why</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Referenced once, with an outer filter such as <code>WHERE key = 123</code></td>
+        <td>Folded: the filter is pushed into the body, so an index on <code>key</code> can serve the outer query directly</td>
+        <td>None needed; forcing <code>MATERIALIZED</code> here would copy the whole table first and forfeit the index</td>
+      </tr>
+      <tr>
+        <td>Referenced two or more times, body is cheap</td>
+        <td>Materialized once; every reference reads the same stored rows</td>
+        <td><code>NOT MATERIALIZED</code> can still win if each reference needs only a small slice — per-reference pushdown beats one full computation</td>
+      </tr>
+      <tr>
+        <td>Referenced two or more times, body is expensive or calls volatile/expensive functions per row</td>
+        <td>Materialized once, so each row's expensive call happens once</td>
+        <td><code>MATERIALIZED</code> to guarantee it; <code>NOT MATERIALIZED</code> would repeat the expensive call at every reference</td>
+      </tr>
+      <tr>
+        <td>Recursive CTE, or a data-modifying CTE (<code>INSERT</code>/<code>UPDATE</code>/<code>DELETE ... RETURNING</code>)</td>
+        <td>Always computed as its own execution — there is no folded form to choose</td>
+        <td>Hints do not apply the same way; see 25.4.3 for the exactly-once rule</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked sense-check:</strong> <code>WITH w AS (SELECT * FROM big_table) SELECT * FROM w WHERE key = 123;</code> folds into the bare scan of <code>big_table</code> with <code>key = 123</code> applied underneath, so an index on <code>key</code> applies. The same body self-joined (<code>FROM w w1 JOIN w w2 ... WHERE w2.key = 123</code>) materializes a full copy with no index benefit — unless marked <code>NOT MATERIALIZED</code>, which restores per-reference pushdown. Rule of thumb: <strong>one reference → let it fold; many references → materialize unless the body is cheap and each use filters hard.</strong> MySQL makes the same fold-vs-materialize choice internally (merge vs materialize) without any hint syntax, and Snowflake/Databricks expose no materialization hint at all, so this knob is PostgreSQL-specific.</p>
+</div>
 <div class="key-takeaway">
   <p>A CTE is a named, single-statement, reusable building block that cleans up nesting — and that idea of preparing data before consuming it carries straight into the <code>WITH</code> skeleton built next.</p>
 </div>
@@ -640,6 +675,61 @@ INSERT INTO articles_insert SELECT * FROM cte_move_articles;</code></pre>
 <div class="key-takeaway">
   <p>One-row archive and whole-table move are the same statement with and without <code>WHERE</code> — and both rest on the idea that a CTE can carry changed rows, which prepares the leap to CTEs that feed themselves.</p>
 </div>
+<h3 id="25.4.3-data-modifying-cte-bodies-and-the-single-snapshot-rule" class="subsection-title">25.4.3 Data-Modifying CTE Bodies and the Single-Snapshot Rule</h3>
+<p>Section 25.4.1 used one data-modifying body — <code>DELETE ... RETURNING</code> — but PostgreSQL allows <em>any</em> data-modifying statement as a CTE body, and several such bodies plus the main statement can share one <code>WITH</code>. Each body exposes its <code>RETURNING</code> output (not its target table) as the named temporary table. The taxonomy, with the lecture's pattern as just one row:</p>
+<table>
+  <thead>
+    <tr>
+      <th>CTE body statement</th>
+      <th>What becomes the named table</th>
+      <th>Typical combined pattern</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>SELECT</code></td>
+      <td>The query result rows</td>
+      <td>All read-only examples in 25.2–25.3</td>
+    </tr>
+    <tr>
+      <td><code>DELETE ... RETURNING *</code></td>
+      <td>The rows just deleted</td>
+      <td>Archive-on-delete (25.4.1–25.4.2)</td>
+    </tr>
+    <tr>
+      <td><code>UPDATE ... RETURNING *</code></td>
+      <td>The rows just updated, with their new values</td>
+      <td>Price-change audit: update the live row and insert the <code>RETURNING</code> output into an audit table in the same statement</td>
+    </tr>
+    <tr>
+      <td><code>INSERT ... RETURNING *</code></td>
+      <td>The rows just inserted, including generated keys</td>
+      <td>Insert a parent row and its children in one statement, feeding the generated parent key from the <code>RETURNING</code> output to the child inserts</td>
+    </tr>
+    <tr>
+      <td><code>MERGE ... RETURNING</code></td>
+      <td>The rows the merge inserted, updated, or deleted</td>
+      <td>One upsert-style statement whose affected rows are captured for logging</td>
+    </tr>
+  </tbody>
+</table>
+<p>Three execution rules govern every row of this table, and none of them is visible from the syntax alone:</p>
+<ol>
+  <li><strong>Executed exactly once, always to completion.</strong> A data-modifying CTE runs even if the main statement never reads its output — unlike a <code>SELECT</code> CTE, whose evaluation can stop early when the outer query needs only a few rows. A body without <code>RETURNING</code> still executes; it simply exposes no table and cannot be referenced.</li>
+  <li><strong>One shared snapshot.</strong> All sub-statements and the main statement read the same snapshot of the database taken at statement start, so they <em>cannot see one another's effects on target tables</em>. Changes cross between sub-statements only through <code>RETURNING</code> output.</li>
+  <li><strong>Order is not promised.</strong> Sub-statements execute concurrently with each other and with the main statement. Trying to modify the same row twice in one statement is unsupported — only one modification happens, unpredictably. Avoid sibling statements that can touch the same rows.</li>
+</ol>
+<div class="example-box">
+  <p><strong>Worked trace — the snapshot trap:</strong> suppose <code>prices</code> holds one row, <code>(id = 1, price = 100)</code>. Run the documented shape:</p>
+  <pre><code>WITH t AS (
+    UPDATE prices SET price = price * 1.05 WHERE id = 1 RETURNING *
+)
+SELECT * FROM prices;</code></pre>
+  <p>The outer <code>SELECT</code> reads the <em>statement-start snapshot</em>, so it shows the <strong>old</strong> price <code>100</code> — even though the <code>UPDATE</code> in the same statement has already set the stored row to <code>105</code>. Replace the outer statement with <code>SELECT * FROM t;</code> and it shows <code>105</code>, because <code>t</code> is the <code>RETURNING</code> output, the <em>only</em> channel through which the change is visible inside this statement. <strong>Final answer: same statement, two different prices — <code>100</code> via the base table, <code>105</code> via the CTE.</strong> Sense-check: after the statement commits, a fresh <code>SELECT * FROM prices</code> shows <code>105</code>; the stale <code>100</code> was a property of this statement's snapshot, not a failed update.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Dialect boundary:</strong> data-modifying CTE bodies are a PostgreSQL feature. In MySQL and Snowflake the parenthesized body must be a <code>SELECT</code> subquery (a <code>WITH</code> may precede the main <code>SELECT</code>/<code>UPDATE</code>/<code>DELETE</code> in MySQL, but the CTE definitions themselves only wrap queries), and Databricks Spark SQL likewise wraps select queries — so the archive pattern of 25.4.1 needs the separate <code>INSERT ... SELECT</code>-then-<code>DELETE</code> sequence, ideally in a transaction, on those engines. Recursive self-reference inside a data-modifying body is also disallowed in PostgreSQL; walk the hierarchy with a recursive <code>SELECT</code> CTE first, then let the main statement modify.</p>
+</div>
 
 <h2 id="25.5-recursive-ctes-concepts-and-syntax">25.5 Recursive CTEs: Concepts and Syntax</h2>
 <div class="important-note">
@@ -684,6 +774,40 @@ SELECT n FROM rounds;</code></pre>
   <p>The anchor <code>SELECT 1</code> plants the seed. Each recursive round adds 1 while \(n < 5\) holds, yielding 2, 3, 4, 5 before the predicate fails and ends the loop. <strong>Final answer: five rows, values 1 through 5.</strong> Sense-check: five rounds give exactly five rows, and dropping the <code>WHERE</code> would loop forever.</p>
 </div>
 <p>Dialect note: the <code>RECURSIVE</code> keyword is mandatory in PostgreSQL, MySQL, and Oracle but optional in SQL Server and DB2, which accept a plain <code>WITH</code> for recursive definitions. Oracle additionally offers its own <code>CONNECT BY</code> / <code>SYS_CONNECT_BY_PATH</code> syntax for the same tree walks, while Databricks and Snowflake follow the standard recursive-CTE shape. The anchor-plus-recursive-term logic is identical everywhere.</p>
+<div class="key-concept">
+  <p><strong>How the loop actually executes — the working table:</strong> recursion is evaluated <em>iteratively</em>, and each round's recursive term sees <strong>only the previous round's new rows</strong> (the <em>working table</em> or frontier), never the whole accumulated result. The accumulated rows are kept separately as the answer being built. For the <code>items</code> tree of 25.6.2 the rounds are:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Round</th>
+        <th>Working table seen by the recursive term</th>
+        <th>New rows produced (intermediate table)</th>
+        <th>Accumulated result so far</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Anchor</td>
+        <td colspan="2">— (anchor runs once over the base table)</td>
+        <td>vegetables, fruit (level 1)</td>
+      </tr>
+      <tr>
+        <td>1</td>
+        <td>vegetables (pk 1), fruit (pk 2)</td>
+        <td>apple, banana (level 2) — children of pk 2; none for pk 1</td>
+        <td>+ apple, banana</td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td>apple (pk 3), banana (pk 4)</td>
+        <td>none — no items have parent 3 or 4, so the working table becomes empty and the loop stops</td>
+        <td>unchanged (4 rows)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>This is why the recursive term must join the base table to the <em>growing CTE</em> (25.6.2): the CTE name inside the recursive term is temporarily bound to the working table — one frontier level — while the final <code>SELECT</code> reads the accumulated result. It also explains the cost shape: each round inspects only the frontier, so total work is proportional to edges examined once, \( \Theta(N) \) for an \(N\)-row tree, provided the join key is indexed (an index on the parent column); without it, every round rescans the base table. With <code>UNION</code> (distinct) instead of <code>UNION ALL</code>, each round additionally discards rows duplicating <em>any previously accumulated row</em>, which is a termination mechanism only when rows stop changing — see 25.6.4.</p>
+  <p><strong>Restrictions that follow from this design</strong> (MySQL and Snowflake spell them out; the standard imposes the same shape): the recursive term may reference its own CTE <strong>exactly once, in its <code>FROM</code> clause only</strong> — not in a subquery, and not on the right side of a <code>LEFT JOIN</code> (expressions like <code>FROM t LEFT JOIN cte_tree ...</code> are rejected); the recursive term may not contain aggregate or window functions, <code>GROUP BY</code>, <code>ORDER BY</code>, <code>LIMIT</code>, or <code>DISTINCT</code> — accumulate or sort <em>outside</em>, in the main statement. Two further traps: in MySQL the <em>anchor</em> term determines every column's type and width, so a recursive term that produces longer strings is silently truncated (or errors in strict mode) unless the anchor widens the column with <code>CAST(... AS CHAR(n))</code>; and Snowflake requires an explicit column list on every recursive CTE plus <code>UNION ALL</code> (never <code>UNION</code>), where the three lists — CTE columns, anchor columns, recursive columns — must correspond position-for-position.</p>
+</div>
 <p>Visually, picture rounds as concentric rings: the anchor is the center dot, each recursive round adds one ring, and the exit predicate is the fence beyond which no new ring is drawn. The takeaway: no fence, no finish.</p>
 <div class="warning-box">
   <p>Two traps: placing the exit predicate in the outer <code>SELECT</code> instead of the recursive term, which filters the finished result but never stops the loop's growth, and using <code>UNION</code> (dedup) when the recursion legitimately revisits values, which can terminate the walk early by swallowing rows the next round needed.</p>
@@ -782,7 +906,63 @@ SELECT tree_level, path FROM cte_tree ORDER BY tree_level;</code></pre>
 <div class="key-takeaway">
   <p>Anchor the roots, join CTE key to base parent key, grow level and path together — recursion's abstract contract made visible in four rows of groceries.</p>
 </div>
+<h3 id="25.6.3-bottom-up-walk-ancestors-of-one-node" class="subsection-title">25.6.3 Bottom-Up Walk: Ancestors of One Node</h3>
+<p>Section 25.6.2 walked <em>down</em>: roots first, then children, children of children. The mirror-image question — <em>given one node, who are its ancestors?</em> ("who is apple's manager's manager?", "which root category owns this item?") — anchors on the single leaf node and walks <em>up</em>, following each row's parent pointer instead of matching children. Only the anchor and the join direction change; the anchor/step/predicate contract is identical.</p>
+<div class="example-box">
+  <p><strong>Worked example — ancestors of apple on the same <code>items</code> table</strong> (vegetables pk 1 parent 0; fruit pk 2 parent 0; apple pk 3 parent 2; banana pk 4 parent 2):</p>
+  <pre><code>WITH RECURSIVE ancestors AS (
+    SELECT name, pk, parent, 0 AS depth, name AS chain
+    FROM items WHERE pk = 3
+    UNION ALL
+    SELECT P.name, P.pk, P.parent, A.depth + 1,
+           A.chain || '|' || P.name
+    FROM ancestors A
+    INNER JOIN items P ON P.pk = A.parent
+)
+SELECT depth, chain FROM ancestors ORDER BY depth;</code></pre>
+  <p><strong>Trace:</strong> the anchor plants apple itself at depth 0 with chain <code>apple</code> — note the join variable swap: the recursive term now matches the <em>parent row</em> (<code>P.pk = A.parent</code>) rather than children of the current key. Round 1: apple's parent is 2, so fruit joins in at depth 1, chain <code>apple|fruit</code>. Round 2: fruit's parent is 0, no row has pk 0, the working table empties and the loop stops on its own. <strong>Final answer: two rows — <code>0, apple</code> and <code>1, apple|fruit</code>.</strong> Sense-check: every row after the first is the parent of the row before it, and the walk ends exactly at a root (parent 0, or <code>parent IS NULL</code> in null-parent tables). To display the chain root-first instead, reverse each concatenation (<code>P.name || '|' || A.chain</code> in the anchor-growing term, or read the final chain backwards) — the set of ancestors is unchanged, only the string order flips.</p>
+  <p>The same reversal answers employee/manager questions ("full chain from MILLER up to the president") and costs the same \( \Theta(d) \) rounds for a chain of depth \(d\) — independent of how many siblings the nodes on the way have, because the working table holds exactly one row per round on a single-parent chain. Anchoring on a <em>set</em> of starting nodes (several leaves at once) needs no structural change: the anchor's <code>WHERE</code> simply admits more seed rows, and each seed climbs its own chain in parallel rounds.</p>
+</div>
 
+<h3 id="25.6.4-traversal-order-and-cycles-search-and-cycle" class="subsection-title">25.6.4 Traversal Order and Cycles: SEARCH, CYCLE, and the Hand-Rolled Path Array</h3>
+<p>Two practical questions remain after the tree walk of 25.6.2: in what <em>order</em> should the accumulated rows come back, and what happens if the parent pointers contain a <em>cycle</em> (a row that is ultimately its own ancestor), which 25.5.1 could only warn about? The SQL standard answers both with clauses attached to the recursive CTE definition, supported since PostgreSQL 14; engines without them hand-roll the same bookkeeping with an explicit path column.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Need</th>
+      <th>Built-in clause (PostgreSQL 14+, standard SQL)</th>
+      <th>Hand-rolled equivalent (portable)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Depth-first or breadth-first output order</td>
+      <td><code>SEARCH DEPTH FIRST BY id SET ordercol</code> or <code>SEARCH BREADTH FIRST BY id SET ordercol</code> placed after the CTE definition; <code>ordercol</code> is implicitly added and used in the outer <code>ORDER BY</code></td>
+      <td>Carry a path array (<code>ARRAY[id]</code> grown by concatenation) and <code>ORDER BY path</code> for depth-first; carry a depth counter and <code>ORDER BY depth</code> for breadth-first</td>
+    </tr>
+    <tr>
+      <td>Stop when a node repeats on the current path</td>
+      <td><code>CYCLE id SET is_cycle USING path</code>: the engine tracks visited values of <code>id</code>, adds <code>is_cycle</code> and <code>path</code> columns, emits the repeating row once with <code>is_cycle = true</code>, and stops expanding it</td>
+      <td>Carry <code>path</code> and a boolean yourself, set <code>is_cycle := id = ANY(path)</code> per round, and guard the recursive term with <code>WHERE ... AND NOT is_cycle</code></td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — a cyclic graph.</strong> Take a link table <code>graph(id, link)</code> with rows <code>(1, 2), (2, 3), (3, 1)</code>: following links from 1 visits 1 → 2 → 3 → 1 → … forever. The built-in form:</p>
+  <pre><code>WITH RECURSIVE walk(id, link) AS (
+    SELECT id, link FROM graph WHERE id = 1
+    UNION ALL
+    SELECT g.id, g.link
+    FROM graph g, walk w
+    WHERE g.id = w.link
+) CYCLE id SET is_cycle USING path
+SELECT id, is_cycle, path FROM walk;</code></pre>
+  <p><strong>Trace:</strong> round 0 emits <code>(1, false, [1])</code>; round 1 emits <code>(2, false, [1,2])</code>; round 2 emits <code>(3, false, [1,2,3])</code>; round 3 reaches id 1 again — already in the path — and emits <code>(1, true, [1,2,3,1])</code> exactly once; round 4 produces nothing because a row with <code>is_cycle = true</code> is not expanded further, and the loop ends. <strong>Final answer: four rows, the last one flagged, no infinite loop.</strong> Sense-check: the output contains every reachable node, the repeated node appears twice (first visit unflagged, closing visit flagged), and termination came from the cycle rule, not from a depth cap.</p>
+  <p>Why not just switch to <code>UNION</code>? Because duplicate elimination compares <em>whole rows</em>: with a growing depth or path column, each round's row differs from every previous row, so nothing is ever a duplicate and the cycle still loops forever. <code>UNION</code> terminates a walk only when the carried columns repeat exactly. A <code>SEARCH</code> clause and a <code>CYCLE</code> clause may coexist, but depth-first <code>SEARCH</code> plus <code>CYCLE</code> computes the path twice — prefer <code>CYCLE</code> alone and <code>ORDER BY path</code> when depth-first order is all you need.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Dialect boundary:</strong> Snowflake's recursive CTE explicitly does <em>not</em> support <code>SEARCH ... BY</code> or <code>CYCLE ... SET</code> — use the hand-rolled path/<code>is_cycle</code> columns there, and note that an unguarded Snowflake loop runs until statement timeout or cancellation, consuming credits meanwhile. MySQL likewise lacks both clauses, but caps runaway recursion with the <code>cte_max_recursion_depth</code> session variable (default 1000 levels, whereupon the statement errors rather than looping) — a safety net, not a cycle detector: a cyclic walk still errors instead of returning flagged rows. On every engine, the depth cap from 25.5.1 remains the last-resort guard behind the precise mechanisms above.</p>
+</div>
 <h2 id="key-industry-applications">Key Industry Applications</h2>
 <p>Film catalog analytics join <code>movies</code>, <code>directors</code>, and <code>movies_revenues</code> to roll film-level domestic and international receipts into per-director totals before joining back for display names. Content teams bucket catalogs into short, medium, and long tiers with <code>CASE</code> expressions computed once in a CTE and filtered or partitioned downstream. Audit-safe archiving moves removed rows into history tables such as article archives with a <code>DELETE ... RETURNING *</code> CTE in the same statement that removes them. PostgreSQL shops generate sequences and test scaffolds without source tables using <code>generate_series</code>, and reach for version 12 <code>MATERIALIZED</code> hints when a costly CTE is referenced more than once. Analysts layer window and ranking functions such as <code>RANK</code> over prepared CTE rows for leaderboards and top-per-group reports. Hierarchical reporting over item-plus-parent-key tables — categories, organization charts, folders, parts lists — walks the tree with <code>WITH RECURSIVE</code> instead of cursor loops.</p>
     </main>

@@ -1093,6 +1093,35 @@
 </ul>
 </div>
 
+<div class="important-note">
+<p><strong>Beyond the Lecture — Truncated BPTT: Detach the Graph, Carry the State.</strong> The full-BPTT sum for the loss at time \( t \) contains one temporal contribution from every earlier step \( k = 1, \dots, t \). <em>Truncated</em> BPTT with horizon \( \tau \) keeps only the most recent \( \tau \) contributions:</p>
+
+<p>\[ \frac{\partial L_t}{\partial \theta} \;\approx\; \sum_{k=\max(1,\,t-\tau+1)}^{t} \frac{\partial L_t}{\partial \mathbf{h}_t}\,\frac{\partial \mathbf{h}_t}{\partial \mathbf{h}_k}\,\frac{\partial^{+} \mathbf{h}_k}{\partial \theta} \]</p>
+
+<p>Two independent choices are bundled into this one approximation, and confusing them is the usual implementation bug:</p>
+
+<ul>
+<li><strong>Forward pass — the state value is carried.</strong> The initial hidden state of chunk \( n+1 \) is the final hidden state produced by chunk \( n \) of the same stream. The network still <em>sees</em> the full history through \( \mathbf{h} \), however long the stream is.</li>
+<li><strong>Backward pass — the graph is severed.</strong> That carried state is treated as a constant when the next chunk is processed (its gradient is <em>detached</em>). No gradient flows from a loss in chunk \( n+1 \) back into chunk \( n \), even though the forward values crossed the boundary.</li>
+</ul>
+
+<pre>
+h = initial_state()
+for chunk in consecutive_chunks_of_one_stream:
+    out, h = rnn_step(chunk, h)   # forward: carried state is used as a value
+    loss = criterion(out, chunk_targets)
+    loss.backward()                # gradient stops at this chunk's boundary
+    h = h.detach()                 # next chunk: keep values, drop the graph
+    optimizer_step(); zero_grads()
+</pre>
+
+<p><strong>What truncation costs and buys.</strong> Memory and backward time per chunk are \( \mathcal{O}(\tau) \) instead of \( \mathcal{O}(T) \), because only \( \tau \) activations need to be stored for the backward pass. The price is a <em>biased</em> gradient: every term where a parameter acts at step \( k &lt; t-\tau+1 \) and influences \( L_t \) is deleted, so credit assignment is restricted to a \( \tau \)-step horizon even though the forward state can encode much older inputs. Regular truncation also has a mild regularizing side effect — it biases the model toward short-range interactions, which are the stable, learnable-before-vanishing ones.</p>
+
+<p><strong>Randomized truncation</strong> (Tallec &amp; Ollivier, 2017) instead replaces each recurrent Jacobian factor by a random \( 0 \)/\( 1 \) multiplier with expectation \( 1 \), so chunk lengths vary and the estimator is correct in expectation. In practice it does not beat regular truncation by much: the extra variance offsets the more faithful gradient, and short-range credit is usually what the task needs anyway.</p>
+
+<p><strong>Stateful vs. stateless chunks.</strong> Carrying \( \mathbf{h} \) across chunks (<em>stateful</em> stream training) is only valid if chunk \( n+1 \) for a given batch row immediately follows chunk \( n \) for that row, and the carried state is reset to its initial value at true stream boundaries. Resetting \( \mathbf{h} = \mathbf{0} \) at every chunk (<em>stateless</em>) turns each chunk into an independent sequence — a different task definition, not just an optimization shortcut. Pick the mode deliberately; silently mixing them trains on a history the loss can never reward.</p>
+</div>
+
 <h3 class="subsection-title">13.2.5 Visualizing Gradient Flow Through Time</h3>
 
 <div class="diagram-container my-6 text-center">
@@ -1411,6 +1440,20 @@
 <p>A perturbation is therefore amplified when \( |\lambda| > 1 \) and crushed when \( |\lambda| < 1 \). A spectral radius near 1 is the <em>edge of stability</em> — the regime in which a dynamical system can carry a signal across many time steps without exploding or forgetting it.</p>
 
 <p><strong>The fundamental trade-off.</strong> There is a deeper consequence. To store a memory robustly against small perturbations, the dynamics that encode it must be contractive — which forces the gradient of a long-range interaction to be exponentially smaller than the gradient of a short-range one. A plain RNN cannot simultaneously offer robust long-term memory and non-vanishing long-term gradients; the long-range signal is always exponentially dominated by short-term fluctuation. Vanishing gradients are thus a structural property, not an accident of initialisation. Gated architectures answer this by replacing repeated multiplication with an additive, near-unit self-loop (the cell state or update-gate path), so information and gradient bypass the shrinking Jacobian.</p>
+</div>
+
+<div class="key-concept">
+<p><strong>Refinement — From Eigenvalues to the Operator Norm.</strong> The derivation above writes \( \mathbf{W}_{hh} = \mathbf{Q}\mathbf{\Lambda}\mathbf{Q}^{\top} \) with orthonormal \( \mathbf{Q} \) — that assumes a <em>normal</em> matrix (symmetric, in the real case). A general learned \( \mathbf{W}_{hh} \) need not be normal: its eigenvalues may be complex, its eigenvectors non-orthogonal, and the amplification of one particular gradient vector in one step is then not controlled by the spectral radius \( \rho(\mathbf{W}_{hh}) \) alone. The quantity that bounds <em>every</em> vector in a single step is the largest singular value \( \sigma_{\max}(\mathbf{W}_{hh}) = \|\mathbf{W}_{hh}\|_2 \), the operator 2-norm.</p>
+
+<p>In the gradient convention of Section 13.1.3, one backward step multiplies the incoming gradient by \( \mathbf{W}_{hh}^{\top}\operatorname{diag}(1-\mathbf{h}_{t+1}^2) \). Submultiplicativity of the operator norm bounds that step by</p>
+
+<p>\[ \big\|\mathbf{W}_{hh}^{\top}\operatorname{diag}(1-\mathbf{h}_{t+1}^2)\big\|_2 \;\le\; \|\mathbf{W}_{hh}\|_2 \cdot \max_j\big(1-h_{t+1,j}^2\big) \;\le\; \gamma\,\sigma_{\max}(\mathbf{W}_{hh}) \]</p>
+
+<p>where \( \gamma = 1 \) for \( \tanh \) (its derivative is at most \( 1 \), attained only in the unsaturated linear regime; for a sigmoid hidden activation the corresponding bound is \( \gamma = \tfrac{1}{4} \)). If \( \gamma\,\sigma_{\max}(\mathbf{W}_{hh}) \le \eta &lt; 1 \) at <em>every</em> step, induction over steps bounds any \( k \)-step temporal contribution by \( \eta^k \) times the arriving gradient — so long-range terms vanish exponentially. This is a <em>sufficient</em> condition for vanishing (Pascanu, Mikolov &amp; Bengio, 2013, Eqs. 6–7).</p>
+
+<p>The matching statement for explosion is one-directional: in the linearized regime, long-term explosion <em>requires</em> \( \rho(\mathbf{W}_{hh}) &gt; 1/\gamma \); without it, long-term terms vanish instead. It is not sufficient, because the tanh gates vary per step and per unit — the true object is a product of <em>different</em> Jacobians \( \prod_s \mathbf{W}_{hh}^{\top}\operatorname{diag}(1-\mathbf{h}_s^2) \), whose growth is a joint property of the whole sequence of factors, not of any single eigenvalue pair.</p>
+
+<p><strong>How to read the two criteria together.</strong> The spectral radius governs the <em>asymptotic</em> fate of a fixed linear map iterated many times. The largest singular value governs the <em>worst-case one-step</em> amplification. A non-normal \( \mathbf{W}_{hh} \) can have \( \rho(\mathbf{W}_{hh}) \approx 1 \) yet \( \sigma_{\max}(\mathbf{W}_{hh}) \gg 1 \), producing transient gradient growth over short horizons even though the asymptotic eigenvalue picture looks marginal. Neither number alone is a complete stability certificate for a nonlinear, time-varying recurrence — which is precisely why gated additive paths, rather than eigenvalue tuning, became the practical solution.</p>
 </div>
 
 <h4>Worked Example: Gradient Decay Over 20 Steps</h4>
@@ -1830,6 +1873,32 @@ d × 64 + 64 × 64 + 64  = 64d + 4160
 <p><strong>Recap.</strong> Random shuffle breaks temporal order. Independent sentences can be shuffled. Continuous segments cannot.</p>
 
 <p><strong>Real-World.</strong> EEG seizure detection pipelines use chronological train-test splits: train on the first 70% of the recording, test on the last 30%. Speech recognition on independent utterances uses standard random shuffle. Stock prediction always uses chronological splits because the future must remain unseen during training.</p>
+
+<h3 id="13.7.4-variable-length-batches-padding-masking-and-packing" class="subsection-title">13.7.4 Variable-Length Batches: Padding, Masking, and Packing</h3>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — Sequences in a Batch Rarely Have the Same Length.</strong> A minibatch tensor must be rectangular (\( B \times T_{\max} \)), so shorter sequences are usually right-padded with a special \( \langle\text{pad}\rangle \) token out to \( T_{\max} \), and each true length \( \text{len}_i \) is recorded alongside the batch. Recording the lengths is not bookkeeping decoration — two distinct failure modes hide in the pad steps:</p>
+
+<ul>
+<li><strong>Pad steps still update the hidden state.</strong> The recurrence cannot tell a pad token from a real one. If the readout uses the <em>final</em> state \( \mathbf{h}_{T_{\max}} \) (the \( \texttt{return\_sequences=False} \) pattern of Section 13.7.1), trailing pads have overwritten the true final state \( \mathbf{h}_{\text{len}_i} \) with pad-driven updates. Masking the <em>loss</em> at pad positions does not repair this: the state has already drifted.</li>
+<li><strong>Compute is wasted on pads.</strong> A padded batch runs \( B \cdot T_{\max} \) recurrent steps although only \( \sum_i \text{len}_i \) are real tokens.</li>
+</ul>
+
+<table>
+<thead>
+<tr><th>Approach</th><th>How it works</th><th>State correctness</th><th>Cost</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Pad only (naive)</strong></td><td>Right-pad to \( T_{\max} \); read out the final step</td><td>Broken for unequal lengths — pads corrupt the final state</td><td>\( B \cdot T_{\max} \) steps, all wasted steps included</td></tr>
+<tr><td><strong>Pad + masked loss + length-aware readout</strong></td><td>Mask pad positions out of the loss; gather each sequence's state at its own \( \text{len}_i \) instead of at \( T_{\max} \)</td><td>Correct final states and losses</td><td>Still \( B \cdot T_{\max} \) steps — pads are computed, then ignored</td></tr>
+<tr><td><strong>Packed sequences</strong></td><td>Remove pad tokens before the recurrent layer and hand it a packed representation plus the lengths (e.g., PyTorch <code>pack_padded_sequence</code>, which sorts by decreasing length internally when <code>enforce_sorted=False</code>); unpack outputs afterwards for loss/readout</td><td>Correct — the recurrence only ever steps on real tokens, so no pad state exists</td><td>\( \sum_i \text{len}_i \) steps — no pad computation at all</td></tr>
+</tbody>
+</table>
+
+<p><strong>Worked count.</strong> A batch with true lengths \( [3, 7, 5] \) has \( T_{\max} = 7 \): padding runs \( 3 \times 7 = 21 \) recurrent steps for \( 3 + 7 + 5 = 15 \) real tokens — 6 steps (about 29% of the padded compute) are pure pad. Packing runs exactly the 15 real steps. The gap widens sharply when one long sequence shares a batch with many short ones, which is also why length-homogeneous batching (grouping similar lengths together) is a standard efficiency practice.</p>
+
+<p><strong>Interaction with stream training.</strong> If the sequences are consecutive chunks of one continuous stream (Section 13.7.3, Scenario B) and you carry the hidden state across chunks as in Section 13.2.4, batch row \( i \) must be the <em>same stream position</em> at every step: chunk \( n+1 \) in row \( i \) follows chunk \( n \) in row \( i \). Shuffling chunk order across steps, or reassigning rows between steps, silently pairs a carried state with the wrong continuation. The carried \( (\mathbf{h}, \mathbf{C}) \) pair is reset only at a true stream boundary — a new recording, a new document, the start of an epoch over independent sequences.</p>
+</div>
 
 
 <hr />
@@ -3265,6 +3334,20 @@ d × 64 + 64 × 64 + 64  = 64d + 4160
 <p>- \( \mathbf{f}_t \odot \mathbf{C}_{t-1} \): the part of the old diary that survived forgetting (selective retention).</p>
 <p>- \( \mathbf{i}_t \odot \tilde{\mathbf{C}}_t \): the part of the new proposal that was admitted (selective writing).</p>
 
+<div class="key-concept">
+<p><strong>Quantifying the Carousel — The Cell-State Jacobian.</strong> In the standard LSTM the gates \( \mathbf{f}_t, \mathbf{i}_t, \mathbf{o}_t \) and the candidate \( \tilde{\mathbf{C}}_t \) are functions of \( \mathbf{x}_t \) and \( \mathbf{h}_{t-1} \) only — none of them reads \( \mathbf{C}_{t-1} \) directly (that is exactly what peephole connections would add). Holding \( \mathbf{h}_{t-1} \) fixed, the direct derivative of the cell state along the carousel channel is therefore exactly, with no approximation:</p>
+
+<p>\[ \frac{\partial \mathbf{C}_t}{\partial \mathbf{C}_{t-1}} \;=\; \operatorname{diag}(\mathbf{f}_t) \]</p>
+
+<p>Unrolling that direct channel from step \( k \) to step \( T \) multiplies the per-step forget-gate elements together:</p>
+
+<p>\[ \left(\frac{\partial \mathbf{C}_T}{\partial \mathbf{C}_k}\right)_{\!\text{CEC}} \;=\; \operatorname{diag}\!\left(\bigodot_{s=k+1}^{T} \mathbf{f}_s\right), \qquad \left[\left(\frac{\partial \mathbf{C}_T}{\partial \mathbf{C}_k}\right)_{\!\text{CEC}}\right]_{jj} = \prod_{s=k+1}^{T} f_{s,j} \]</p>
+
+<p><strong>Numbers, against the vanilla baseline of Section 13.4.</strong> If dimension \( j \) learns to keep its forget gate at \( f_{s,j} = 0.98 \), a gradient written into \( C_{k,j} \) still carries \( 0.98^{100} \approx 0.13 \) of its magnitude after 100 steps — diminished, but orders of magnitude away from zero. Contrast the vanilla RNN trace in Section 13.4, where the factor \( 0.425^{20} \approx 3.7 \times 10^{-8} \) had already annihilated the signal after 20 steps. The highway is <em>learned per dimension and per step</em>, not automatic: a gate settled at \( f_{s,j} = 0.90 \) leaves only \( 0.90^{50} \approx 0.005 \) after 50 steps.</p>
+
+<p><strong>Scope of the formula.</strong> This is the partial derivative along the direct \( \mathbf{C}_{t-1} \to \mathbf{C}_t \) channel. The <em>total</em> gradient also reaches earlier cell states indirectly, through the route \( \mathbf{C}_{t-1} \to \mathbf{h}_{t-1} \to \) gates at step \( t \), which does pass through weight matrices. And at the readout end, \( \mathbf{h}_t = \mathbf{o}_t \odot \tanh(\mathbf{C}_t) \) gives \( \partial \mathbf{h}_t / \partial \mathbf{C}_t = \operatorname{diag}\big(\mathbf{o}_t \odot (1 - \tanh^2(\mathbf{C}_t))\big) \) holding \( \mathbf{o}_t \) fixed — a saturated \( \tanh(\mathbf{C}_t) \) (large \( |C_{t,j}| \)) can still block gradient <em>entering</em> the cell from the output side. The carousel protects the storage channel across time; it does not exempt the read/write interface from saturation.</p>
+</div>
+
 <h3 class="subsection-title">13.13.6 Key Equations 5 and 6: Output Gate and Hidden State</h3>
 
 <p>The cell state \( \mathbf{C}_t \) is the diary — everything you know. But not everything in the diary is relevant right now. The output gate decides what to pull into working memory:</p>
@@ -3288,6 +3371,50 @@ d × 64 + 64 × 64 + 64  = 64d + 4160
 <p>- It goes to the output layer for making predictions at the current time step.</p>
 
 <p>Note that \( \mathbf{C}_t \) is never directly fed into an output layer or the next LSTM layer. Only \( \mathbf{h}_t \) is exposed. The cell state stays internal to the LSTM cell. It is the private, long-term memory that the cell manages for itself.</p>
+
+<div class="example-box">
+<p><strong>Worked Example — One Full LSTM Step, All Six Equations (\( d = h = 2 \)).</strong></p>
+
+<p>Inputs: \( \mathbf{x}_t = [1.0,\; 0.0]^{\top} \), \( \mathbf{h}_{t-1} = [0.5,\; -0.2]^{\top} \), \( \mathbf{C}_{t-1} = [2.0,\; -1.0]^{\top} \). All biases are zero. The eight weight matrices, written compactly (\( \mathbf{I} \) is the \( 2 \times 2 \) identity):</p>
+
+<pre>
+W_f = 0.4 I                    U_f = 0.2 I
+W_i = [[0.0, 0.6], [0.8, 0.0]] U_i = 0.4 I
+W_c = [[1.0, 0.2], [-0.5, 0.3]] U_c = 0.5 I
+W_o = [[0.2, 0.4], [0.6, -0.2]] U_o = 0.3 I
+</pre>
+
+<p><strong>Step 1 — Forget gate.</strong> Pre-activation: \( \mathbf{W}_f\mathbf{x}_t + \mathbf{U}_f\mathbf{h}_{t-1} = [0.4 + 0.1,\; 0.0 - 0.04] = [0.50,\; -0.04] \). Applying \( \sigma \):</p>
+
+<p>\[ \mathbf{f}_t = \sigma([0.50,\; -0.04]) = [0.622,\; 0.490] \]</p>
+
+<p>Dimension 1 keeps 62.2% of its old cell value; dimension 2 keeps only 49.0%.</p>
+
+<p><strong>Step 2 — Input gate.</strong> Pre-activation: \( \mathbf{W}_i\mathbf{x}_t + \mathbf{U}_i\mathbf{h}_{t-1} = [0.0 + 0.2,\; 0.8 - 0.08] = [0.20,\; 0.72] \). Applying \( \sigma \):</p>
+
+<p>\[ \mathbf{i}_t = \sigma([0.20,\; 0.72]) = [0.550,\; 0.673] \]</p>
+
+<p><strong>Step 3 — Candidate cell state.</strong> Pre-activation: \( \mathbf{W}_c\mathbf{x}_t + \mathbf{U}_c\mathbf{h}_{t-1} = [1.0 + 0.25,\; -0.5 - 0.10] = [1.25,\; -0.60] \). Applying \( \tanh \) (signed proposal, hence tanh rather than sigmoid):</p>
+
+<p>\[ \tilde{\mathbf{C}}_t = \tanh([1.25,\; -0.60]) = [0.848,\; -0.537] \]</p>
+
+<p><strong>Step 4 — Cell state update.</strong> \( \mathbf{C}_t = \mathbf{f}_t \odot \mathbf{C}_{t-1} + \mathbf{i}_t \odot \tilde{\mathbf{C}}_t \), dimension by dimension:</p>
+
+<p>\[ C_{t,1} = 0.622 \times 2.0 + 0.550 \times 0.848 = 1.245 + 0.466 = 1.711 \]</p>
+<p>\[ C_{t,2} = 0.490 \times (-1.0) + 0.673 \times (-0.537) = -0.490 - 0.361 = -0.851 \]</p>
+
+<p>\[ \mathbf{C}_t = [1.711,\; -0.851] \]</p>
+
+<p><strong>Step 5 — Output gate.</strong> Pre-activation: \( \mathbf{W}_o\mathbf{x}_t + \mathbf{U}_o\mathbf{h}_{t-1} = [0.2 + 0.15,\; 0.6 - 0.06] = [0.35,\; 0.54] \). Applying \( \sigma \):</p>
+
+<p>\[ \mathbf{o}_t = \sigma([0.35,\; 0.54]) = [0.587,\; 0.632] \]</p>
+
+<p><strong>Step 6 — Hidden state.</strong> Squash the (unbounded, additive) cell state, then gate:</p>
+
+<p>\[ \tanh(\mathbf{C}_t) = [0.937,\; -0.692], \qquad \mathbf{h}_t = \mathbf{o}_t \odot \tanh(\mathbf{C}_t) = [0.587 \times 0.937,\; 0.632 \times (-0.692)] = [0.550,\; -0.437] \]</p>
+
+<p><strong>Reading the trace.</strong> Dimension 1 retained most of a large positive memory (\( 2.0 \to 1.245 \) after forgetting) and admitted a strong positive proposal (\( +0.466 \)), landing at \( C_{t,1} = 1.711 \) — deep in the saturating region of tanh (\( \tanh(1.711) = 0.937 \)), which is exactly why Step 6 needs the squash before exposure. Dimension 2 moved the other way: half of its negative memory was erased and a negative proposal was admitted, giving \( C_{t,2} = -0.851 \). Neither dimension's cell value is what leaves the cell: the output gates \( o_{t,1} = 0.587 \) and \( o_{t,2} = 0.632 \) further mask the squashed states into \( \mathbf{h}_t = [0.550,\; -0.437] \), the only vector passed onward.</p>
+</div>
 
 <h3 class="subsection-title">13.13.7 Computational Graph and Visual Cell Diagram</h3>
 
@@ -3484,6 +3611,33 @@ Outputs: h_t, C_t
 <p>GRU sees heavy adoption in resource-constrained environments: on-device text prediction (phone keyboards), lightweight chatbots, edge-computing sensors, and rapid prototyping pipelines. A notable success: the GRU was the recurrent unit of choice in several early neural conversational models. Training speed made hyperparameter search tractable.</p>
 
 <p>The transformer architecture (next module) has largely superseded both for many NLP tasks. But GRU and LSTM remain essential as components inside hybrid architectures. For example, an LSTM layer inside a transformer decoder handles sequential reasoning. Understanding when to use which is a skill you will carry forward.</p>
+
+<h3 id="13.14.7-echo-state-reservoir-networks" class="subsection-title">13.14.7 Beyond GRU and LSTM: Echo-State (Reservoir) Networks</h3>
+
+<div class="key-concept">
+<p><strong>The Missing Family Member — Do Not Train the Recurrence at All.</strong> Every architecture so far in this lecture trains its recurrent weights by BPTT and then fights the vanishing/exploding consequences. <em>Echo state networks</em> (ESNs, also called reservoir computing) take the opposite position: draw the input and recurrent weights <em>randomly, once, and freeze them</em>, then train only a linear readout on top of the resulting reservoir states. The recurrent weights are chosen so the reservoir acts as a rich temporal feature expansion — many nonlinear echoes of the input history — rather than as learned parameters.</p>
+
+<p>With leak rate \( \alpha \in (0, 1] \) ( \( \alpha = 1 \) recovers the plain form), the reservoir update is</p>
+
+<p>\[ \mathbf{h}_t = (1-\alpha)\,\mathbf{h}_{t-1} + \alpha \tanh\!\big(\mathbf{W}_{\text{in}}\mathbf{x}_t + \mathbf{W}_{\text{res}}\mathbf{h}_{t-1} + \mathbf{b}\big) \]</p>
+
+<p>Only the readout \( \hat{\mathbf{y}}_t = \mathbf{W}_{\text{out}}\mathbf{h}_t + \mathbf{b}_{\text{out}} \) is fitted to targets. With a linear readout and squared-error loss this fitting problem is <em>convex</em> in \( \mathbf{W}_{\text{out}} \) and solvable in closed form by ridge regression — there is no BPTT, no epochs of recurrent gradient descent, and no vanishing-gradient problem <em>in training</em>, because the recurrent weights are never trained. The cost is moved elsewhere: \( \mathbf{W}_{\text{res}} \) is randomly drawn and rescaled to a chosen spectral radius, typically at or below \( 1 \) (the <em>echo state property</em>: the influence of the arbitrary initial state \( \mathbf{h}_0 \) decays, so \( \mathbf{h}_t \) becomes a function of the recent input history rather than of initialization). Because \( \mathbf{h}_0 \) is arbitrary, early states still partly reflect it, so readout fitting conventionally begins only after the reservoir has been driven by the input for an initial segment.</p>
+
+<table>
+<thead>
+<tr><th>Dimension</th><th>GRU / LSTM (this lecture)</th><th>Echo-state network</th></tr>
+</thead>
+<tbody>
+<tr><td>Recurrent weights</td><td>Learned by BPTT</td><td>Fixed after random draw + spectral-radius rescaling</td></tr>
+<tr><td>Training procedure</td><td>Iterative gradient descent through time</td><td>One convex linear solve for the readout</td></tr>
+<tr><td>Vanishing gradients</td><td>Mitigated by gating; still bounds usable horizon</td><td>Absent by construction — nothing recurrent is trained</td></tr>
+<tr><td>Memory horizon</td><td>Learned gating can preserve selected information for hundreds–thousands of steps</td><td>Set by the leak \( \alpha \) and spectral radius; a contractive reservoir (\( \rho &lt; 1 \)) forgets exponentially, so long-memory tasks are its weakness</td></tr>
+<tr><td>Capacity knob</td><td>Hidden width + depth</td><td>Reservoir size (often large); required size for complex real tasks can grow unpredictably</td></tr>
+</tbody>
+</table>
+
+<p><strong>Scope.</strong> ESNs are the right tool-shaped answer when training speed, a convex readout, or streaming-friendly fixed dynamics matter more than maximal long-range accuracy — and a useful counterexample to the assumption that recurrence must always be learned. Their hyperparameters (spectral radius, leak rate, input scaling, reservoir sparsity) replace gradient-based tuning, and choosing them badly silently decides the memory horizon before any readout is fit. Modern practice also borrows the trick in reverse: spectral-radius-scaled random recurrent weights are used to <em>initialize</em> trainable RNNs near the edge of stability, combining reservoir-style dynamics with BPTT learning downstream.</p>
+</div>
 
 
 <hr />

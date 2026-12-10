@@ -324,6 +324,60 @@ flowchart TB
     <li><strong>Letting services grow back:</strong> without discipline, a microservice quietly absorbs feature after feature and becomes a monolith in disguise. Teams must be willing to refactor and split services as they grow — the professor's point that architecture should be allowed to <em>emerge</em> through continuous refactoring.</li>
   </ul>
 </div>
+<div class="key-concept">
+  <p><strong>Resilience mechanisms behind &ldquo;timeouts, retries, and fallback&rdquo;.</strong> The pitfalls box above names the ingredients; three mechanisms make them work together instead of amplifying failure. A <em>circuit breaker</em> wraps each remote call: it <strong>counts recent failures within a time window</strong>; below the threshold (Closed) calls pass normally, at the threshold it trips <strong>Open</strong> and fails fast — returning a fallback immediately rather than letting caller threads block until timeout and pile up behind a dying dependency — and after a cool-down it goes <strong>Half-Open</strong>, admitting only a limited number of trial calls. Trial successes close it again and reset the counter; any failure re-opens it and restarts the timer, so a recovering service is probed gently instead of flooded.</p>
+</div>
+<figure class="visual-intuition">
+  <pre class="mermaid">
+stateDiagram-v2
+    [*] --> Closed
+    Closed --> Open: failures exceed threshold in window
+    Open --> HalfOpen: cool-down timer expires
+    HalfOpen --> Closed: limited trials succeed, counter reset
+    HalfOpen --> Open: a trial fails, timer restarts
+    Open --> [*]: fallback / cached response returned instantly
+  </pre>
+  <figcaption><strong>Figure 20.1:</strong> Circuit-breaker states guarding a synchronous service call; the Open state converts slow failure into immediate fallback.</figcaption>
+</figure>
+<div class="important-note">
+  <p><strong>Companion mechanisms.</strong> <em>Bulkheads</em> partition a shared resource (thread pools, connection pools) per dependency, so one exhausted dependency cannot starve unrelated calls — the ship compartment that keeps one breach from sinking every service sharing the caller. <em>Retries</em> suit <em>transient</em> faults only: back off with increasing delay plus jitter (so many clients do not retry in lockstep), cap attempts, and retry through the breaker — a retry must stop when the breaker says the fault is not transient. Retrying a non-idempotent operation (charge a card twice) turns resilience into corruption, so mutation calls need idempotency keys. <em>Timeouts</em> bound every wait, and <em>rate limiting</em> sheds excess load at the callee before queues grow without bound. Together these deliver the Netflix promise mechanically: when recommendations fail, the breaker opens, the fallback serves static content in milliseconds, and streaming threads were never hostage to the dead service.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how a caller finds a live instance (service discovery).</strong> Section 20.1.3 lists &ldquo;service discovery&rdquo; among the platform moving parts, but the REST calls of 20.1.4 still assume a known URL. In production the number and locations of instances change dynamically — scale-out adds instances, crashes remove them, replacements appear at new addresses — so a caller must discover a currently available instance at request time. Each instance <em>registers</em> itself (logical service name, host and port, health state) in a <em>service registry</em> and is deregistered, or expires, when it leaves. The registry is the live directory; it is never a static address book, and a stale entry is indistinguishable from a dead service, which is why registration must be paired with health checking and expiry rather than treated as a one-time lookup.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Discovery Variant</th>
+      <th>How It Works</th>
+      <th>Strength</th>
+      <th>Trade-Off / Cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Client-side discovery</strong></td>
+      <td>The client itself queries the service registry when making a request, receives the locations of available instances, and picks one using its own load-balancing logic</td>
+      <td>Fewer network hops and moving parts; the client can apply instance-aware policy (for example, preferring a healthy or nearby instance)</td>
+      <td>Couples every client to the registry protocol; discovery and balancing logic must be reimplemented for each language or framework in the system</td>
+    </tr>
+    <tr>
+      <td><strong>Server-side discovery</strong></td>
+      <td>The client sends the request to a router (a load balancer) at a well-known address; the router queries the registry — or is itself fed by it — and forwards the request to an available instance</td>
+      <td>Client code stays simple and language-independent; routing policy lives in one place; a cloud load balancer or an in-cluster proxy can provide it</td>
+      <td>An extra hop and an extra component to install, replicate, and scale; the router must understand the protocols it forwards unless it works at TCP level</td>
+    </tr>
+    <tr>
+      <td><strong>DNS-based discovery (in-cluster form of server-side)</strong></td>
+      <td>Instances are published under a stable service name in DNS; the name resolves to the current instance set, and a local proxy or resolver distributes calls among them</td>
+      <td>No registry client library in application code; the stable name survives instance churn underneath it</td>
+      <td>Resolution caching can momentarily point callers at a departed instance, so TTLs and health propagation become part of the design</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-takeaway">
+  <p><strong>Takeaway for the e-grocery picture:</strong> after decomposition in 20.1.4, the payment service does not hardcode the cart service address — it discovers a live cart instance through one of these mechanisms. Choosing between them is choosing <em>where</em> load-balancing knowledge lives: in every client (client-side) or in a shared router tier (server-side).</p>
+</div>
 <h3 id="20.1.4-the-e-grocery-application-monolithic-and-microservice-views">20.1.4 The E-Grocery Application: Monolithic and Microservice Views</h3>
 <p>The e-grocery application — used throughout the course to explain software development concepts — shows the difference concretely.</p>
 <p><strong>Monolithic view.</strong> Even if the application is deployed on a container solution, all the services are intact inside the same container; they are monolithic. From a gateway, the user accesses the application and reaches these API endpoints: <em>add item to cart</em>, <em>payment gateway</em>, <em>login</em>, and <em>email user</em>. Each endpoint pulls in the services it needs:</p>
@@ -342,6 +396,50 @@ flowchart TB
   <p><strong>Sense-check:</strong> in the decomposed view, each service carries its own storage and its own API, and no service shares a process or a database with another — so a single-point failure in one service no longer becomes a whole-application failure.</p>
 </div>
 <p>The same decomposition pattern runs through real systems: the reference text's Atlassian case study describes exactly this shape — BlobStore exposing a small HTTP API, JIRA and Confluence calling it through a client plug-in, with the consumer applications decoupled from BlobStore's deployment cycle. When a service is shared this way, teams must also think about fallbacks and caching, because a network call to another service is slower and less reliable than an in-process function call.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — communication styles the REST picture leaves out.</strong> The lecture's services talk by synchronous REST request/response: the caller sends a request, waits, and cannot finish until the reply arrives. Production microservice systems classify communication on two further axes — <em>synchronous vs asynchronous</em> (does the sender wait?) and <em>single vs multiple receivers</em> (must exactly one service handle this, or many?). The baseline REST row is already taught above; the missing variants are:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Missing Variant</th>
+      <th>How It Works</th>
+      <th>Strength</th>
+      <th>Trade-Off / Cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Asynchronous messaging (single receiver)</strong></td>
+      <td>Sender drops a command/message on a queue or broker (e.g. AMQP-style messaging) and continues immediately; one consumer processes it</td>
+      <td>Callers stay available even when the receiver is slow or down; work buffers instead of cascading</td>
+      <td>Delivery semantics must be designed (at-least-once requires idempotent consumers); harder to trace end-to-end</td>
+    </tr>
+    <tr>
+      <td><strong>Publish/subscribe integration events (multiple receivers)</strong></td>
+      <td>A service publishes a domain event because something <em>happened</em>; zero-to-many subscribers react independently via topics/subscriptions</td>
+      <td>New listeners join without changing the publisher; replicates only the attributes each service needs, with eventual consistency</td>
+      <td>Data is eventually — not instantly — consistent across services; event ordering and versioning become design problems</td>
+    </tr>
+    <tr>
+      <td><strong>gRPC internal RPC</strong></td>
+      <td>Contract-first binary RPC: a <code>.proto</code> file defines the service, methods and message types, and generated stubs on both sides call methods as if local</td>
+      <td>Compact, strongly typed, code-generated client/server pairs for hot service-to-service paths inside the cluster</td>
+      <td>Still synchronous request/response coupling; less browser-friendly than REST, so usually kept internal behind a gateway</td>
+    </tr>
+    <tr>
+      <td><strong>API gateway / backend-for-frontend (BFF)</strong></td>
+      <td>One entry tier reverse-proxies and routes client requests to internal services, aggregating several calls into one client response</td>
+      <td>Hides internal endpoints, centralizes authentication, rate limiting and caching, and can front a strangler migration</td>
+      <td>An extra hop and a potential bottleneck/single point of failure if one gateway aggregates everything; split gateways by client or business boundary</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>The data consequence — why checkout needs a saga.</strong> &ldquo;Each service has its own database&rdquo; (20.1.3) quietly abolishes the monolith's single ACID transaction: there is no longer one database commit that makes &ldquo;reserve stock + charge card + confirm order&rdquo; all-or-nothing. The <em>Saga</em> pattern replaces atomicity with compensation. Each step is a <em>local transaction</em> in one service that commits atomically <em>there</em> and then publishes an event or command triggering the next step. If a later step fails, earlier steps are undone by <em>compensating transactions</em> with the opposite effect — there is no rollback of already-committed rows, only semantic reversal.</p>
+  <p><strong>Worked trace — e-grocery checkout as a saga.</strong> (1) <em>Cart service</em> validates the cart and publishes <code>CartValidated</code>. (2) <em>Inventory service</em> reserves stock (compensable: release the reservation) and publishes <code>StockReserved</code>. (3) <em>Payment service</em> charges the card — the <em>pivot</em>, the point of no return after which refunds, not retries, are the remedy. (4) <em>Order service</em> confirms. If step (3) declines, compensation runs backwards: inventory releases the reservation, cart leaves the order unconfirmed, and the user sees a coherent &ldquo;payment failed, nothing held&rdquo; state — eventual consistency reached by explicit undo steps, not by a distributed transaction.</p>
+  <p><strong>Choreography vs orchestration.</strong> In <em>choreography</em> each service reacts to others' events with no central controller — simple for few services, but the flow is implicit and hard to trace or test as it grows. In <em>orchestration</em> a central coordinator issues each step, tracks saga state and drives compensation — clearer for complex workflows, at the price of the coordinator as a component to run and scale. Steps after the pivot must be <em>idempotent</em> (repeating them changes nothing), because redelivery and retries are normal in messaging; a compensating step that is not idempotent can undo twice.</p>
+</div>
 <h3 id="20.1.5-microservices-and-devops-working-together">20.1.5 Microservices and DevOps Working Together</h3>
 <p>How do microservices and DevOps come together? DevOps promotes effective people management and small teams: DevOps is a culture that follows the same process as Agile, with some amendments, and Agile encourages working in small teams. So DevOps promotes small, empowered, autonomous teams equipped with automation tools, and with those automations in place you need measurements as well. There is great potential for a fantastic improvement in how IT and business work together.</p>
 <p>Microservices and DevOps reinforce each other. Microservices break the application into small building blocks, so small services can be delivered by small teams — that enables the DevOps culture. But the challenging part is the <em>pipeline</em>.</p>
@@ -367,6 +465,16 @@ flowchart TB
   <p><strong>Step 2 — map.</strong> It records <code>ATT-42 → h</code> in DynamoDB — the one seemingly mutable part, and even that is appended as a new fact rather than overwritten.</p>
   <p><strong>Step 3 — read.</strong> A request for <code>ATT-42</code> looks up <code>h</code> in DynamoDB, then fetches the object at key <code>h</code> from S3. A second upload of identical bytes yields the same \(h\) and reuses the same object.</p>
   <p><strong>Sense-check:</strong> the content hash is the single source of truth for identity — the logical key is only a friendly alias — so de-duplication, integrity checking, caching, and rollback all fall out of one mechanism.</p>
+</div>
+
+<h3 id="20.1.7-drawing-service-boundaries-and-migrating-from-a-monolith">20.1.7 Drawing Service Boundaries and Migrating from a Monolith</h3>
+<p>The e-grocery decomposition above shows <em>that</em> features can be cut into services, but not <em>where</em> to cut or <em>how</em> to get from the monolith to that picture without a risky big-bang rewrite. Two companion mechanisms close that gap.</p>
+<div class="important-note">
+  <p><strong>Bounded contexts — the cut criterion.</strong> A service boundary is well drawn when a team can understand and change the service without learning the internals of its neighbours: services interact strictly through APIs and share neither data structures nor database schemas. This is the <em>bounded context</em> idea from domain-driven design: the same word may mean different things inside different contexts (a &ldquo;product&rdquo; in the catalogue context is not the priced line item in the payment context), and each service keeps one consistent model. Cutting by bounded context — by business capability and its vocabulary — rather than by user-interface page or technical layer is what makes the payment service independently changeable in Step 2 above, instead of merely a separate folder in the same monolith.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Strangler fig migration — the safe path.</strong> Existing systems are rarely rewritten at once; rewrites reproduce old complexity and carry cut-over risk. The strangler pattern instead places a new facade (often an API gateway) in front of the untouched monolith: requests enter through the facade, old functionality keeps serving behind its existing API, and new functionality is built in the target architecture, calling the old system through versioned, immutable APIs only where necessary. Slice by slice the new services take over, the legacy system shrinks, and it may eventually disappear — and if a slice misbehaves, traffic routes back to the old path. Versioned APIs matter here: changing an argument means publishing a new version and migrating callers, never silently breaking the facade the old system still depends on.</p>
+  <p><strong>Reading the e-grocery example through both lenses:</strong> payment, cart, and login are candidate contexts because each owns a distinct vocabulary and data; the migration would expose the monolith's checkout behind the facade first, rebuild payment as the first independent service, and only then move cart and inventory — each step reversible, none requiring the whole application to stop.</p>
 </div>
 
 <h2 id="20.2-kubernetes">20.2 Kubernetes</h2>
@@ -427,6 +535,51 @@ flowchart TB
   <li><strong>kube scheduler</strong> — the process that assigns the workload to a particular node in the cluster. This is how the cluster achieves <em>load balancing</em>. The scheduler tracks the available capacity on each host, so workloads are never scheduled in excess of available resources. It finds the node where capacity is more and not being used, and pushes the request to that particular node to get it fulfilled for the end user.</li>
 </ul>
 <p>The whole set of master components is called the <em>control plane</em>: they work together to accept user requests, find the best way to schedule container workloads, authenticate clients and nodes, manage cluster-wide networking, and take responsibility for scalability and <em>health checking</em> — if something goes wrong, bring it back up automatically. These components can be installed on a single machine or distributed across multiple servers.</p>
+<div class="key-concept">
+  <p><strong>Why etcd runs in odd numbers — quorum arithmetic.</strong> etcd is a leader-based distributed store: clients write through the elected leader, and a write is committed only once a <em>majority (quorum)</em> of members acknowledge it. For a cluster of \(n\) members the quorum is \(q = \lfloor n/2 \rfloor + 1\) and the members that may fail while the cluster still commits writes is \(f = \lfloor (n-1)/2 \rfloor\). That is why the lecture's &ldquo;prefer it distributed&rdquo; means <em>odd</em> sizes (3 or 5 in production): an even size buys no extra fault tolerance over the odd size below it, only extra cost.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — reading a quorum table.</strong></p>
+  <p><strong>Step 1 — tabulate.</strong> \(n=1 \Rightarrow q=1,\ f=0\). \(n=3 \Rightarrow q=2,\ f=1\). \(n=4 \Rightarrow q=3,\ f=1\) (the wasted fourth member). \(n=5 \Rightarrow q=3,\ f=2\).</p>
+  <p><strong>Step 2 — apply the failure.</strong> A three-member etcd loses one machine: two members remain, meet \(q=2\), elect a leader, and keep accepting the writes behind &ldquo;change replicas from 2 to 4&rdquo; in 20.2.2.</p>
+  <p><strong>Step 3 — lose the quorum.</strong> Lose a second of the three: no majority, no leader, and the API server can make <em>no changes to cluster state</em> — already-running pods keep running, but no new pod can be scheduled until quorum is restored. That freeze is exactly why etcd access is restricted to the API server (root-equivalent power) and why its members run on fast, non-starved disks: heartbeat delays from starved I/O can cost the leader election itself.</p>
+  <p><strong>Sense-check:</strong> \(f\) grows only every two members, so 3&rarr;5 is a reliability upgrade, while 3&rarr;4 is only a bill.</p>
+</div>
+<div class="important-note">
+  <p><strong>Inside the scheduler — filter, then score, then bind.</strong> &ldquo;Finds the node where capacity is more&rdquo; (20.2.2) is two decisions, not one. In <em>filtering</em>, the scheduler eliminates every node where the pod cannot run — insufficient free CPU/memory for its requests, wrong node labels, tainted nodes, volumes that cannot attach there; if the filtered list is empty the pod is unschedulable, however free distant nodes look. In <em>scoring</em>, each surviving node is ranked by active scoring rules (balance, least-loaded, topology spread), and the highest-scoring node wins. Only then does the scheduler <em>bind</em>: it writes that binding back through the API server, after which the kubelet on the chosen node — not the scheduler — actually starts the containers. Filtering answers &ldquo;where is it <em>possible</em>?&rdquo;, scoring answers &ldquo;where is it <em>best</em>?&rdquo;, and binding is the write that makes the decision real; confusing placement with the replica count (the controller's job) is the role error flagged in 20.2.3.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Requests reserve; limits cap — and the kernel enforces the cap differently per resource.</strong> The scheduler note above says filtering uses &ldquo;free CPU/memory for its requests&rdquo;; the two numbers behind that phrase do different jobs. A <em>request</em> is the amount the scheduler treats as reserved: it refuses to place a pod on a node when the sum of requests would exceed node capacity, even if current actual usage is low, because usage can spike later. A <em>limit</em> is a ceiling the kubelet passes to the container runtime (cgroups on Linux), and enforcement is asymmetric: a <strong>CPU limit is a hard ceiling enforced by throttling</strong> — the kernel simply stops the container consuming CPU beyond it, so the container slows down but is not killed — whereas a <strong>memory limit is enforced reactively by the kernel out-of-memory killer</strong> — a container that allocates beyond its limit may survive while memory is plentiful, but under memory pressure the kernel terminates it (the pod shows <code>OOMKilled</code>), precisely because memory already allocated cannot be &ldquo;throttled back&rdquo; the way CPU time can be deferred. A container may use more than its <em>request</em> whenever the node has spare capacity; requests are guarantees for scheduling, not ceilings.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>QoS Class</th>
+      <th>Criteria (all containers in the pod)</th>
+      <th>Behaviour Under Node Pressure</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Guaranteed</strong></td>
+      <td>CPU and memory request <em>and</em> limit set, with request exactly equal to limit for every container</td>
+      <td>Least likely to be evicted; not killed until it exceeds its own limits or no lower-class pod remains to evict</td>
+    </tr>
+    <tr>
+      <td><strong>Burstable</strong></td>
+      <td>At least one CPU or memory request/limit set, but Guaranteed criteria not met (limits may exceed requests, or be absent)</td>
+      <td>Evicted only after every BestEffort pod; a burstable pod may also burst above its request while capacity is free</td>
+    </tr>
+    <tr>
+      <td><strong>BestEffort</strong></td>
+      <td>No CPU or memory requests or limits at all</td>
+      <td>First to be evicted when the node runs out of resources; it may use any capacity not assigned to the classes above</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfall — &ldquo;the node had spare CPU, so why was my pod evicted?&rdquo;</strong> Under node pressure Kubernetes evicts in the order BestEffort, then Burstable, then Guaranteed, and when eviction is due to resource pressure only pods <em>exceeding their requests</em> are candidates — so a BestEffort pod that has quietly grown to consume most of a node is evicted long before a Guaranteed payment pod that is merely busy. Setting requests is therefore not bookkeeping: it is what buys a pod its eviction rank and its scheduling guarantee, and omitting them silently assigns the lowest rank.</p>
+</div>
 <h3 id="20.2.3-worker-node-components">20.2.3 Worker Node Components</h3>
 <p>In Kubernetes, the servers that perform work by running containers are known as <em>nodes</em>. Each node has a few necessary requirements: communication with the master component; configured container networking so that the node is uniquely identified in the IP network; and the ability to run the actual workload assigned to it. Fulfilling all this needs a <em>container runtime</em> — every node must have a running container. The requirement is satisfied by installing and running <em>Docker</em>, or any other containerized technology that creates and runs containers. The container runtime is responsible for starting and managing the containers defined in the workloads submitted to the cluster.</p>
 <p>Two node-side components keep the node connected to the cluster:</p>
@@ -455,6 +608,42 @@ flowchart TB
 </div>
 <div class="warning-box">
   <p><strong>Scope — when do you pod, when do you not?</strong> Pods exist for containers that must always be scheduled together on the same node and share their fate: a web container and its log-shipper sidecar, or a main container plus a helper that prepares files for it. If two containers do not need to share a lifecycle or live on the same node, they belong in separate pods — bundling independent containers into one pod couples their scaling and scheduling for no benefit, and a single pod is still a single failure domain.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — probes: how the kubelet judges the process <em>inside</em> the pod.</strong> The replication controller of 20.2.2 counts pods; it does not know whether the process inside a running pod is wedged in a deadlock while still holding its port open. Pod-level health is supplied by three probes the kubelet executes periodically (command, HTTP GET, or TCP socket checks), and confusing their failure actions is the standard error:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Probe</th>
+      <th>Question It Answers</th>
+      <th>On Failure</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Startup probe</strong></td>
+      <td>&ldquo;Has the application finished initializing yet?&rdquo; Gates the other two probes until its first success; <code>failureThreshold &times; periodSeconds</code> bounds total startup time</td>
+      <td>Container is killed and restarted under the pod restart policy — slow starters get a long runway here instead of being killed by an impatient liveness probe</td>
+    </tr>
+    <tr>
+      <td><strong>Liveness probe</strong></td>
+      <td>&ldquo;Is the process still alive in a recoverable sense?&rdquo; Detects deadlocks and broken states that only a restart can fix</td>
+      <td>Kubelet kills and restarts the container in place — the pod is <em>not</em> recreated elsewhere and the replica count does not change</td>
+    </tr>
+    <tr>
+      <td><strong>Readiness probe</strong></td>
+      <td>&ldquo;Can this pod serve traffic right now?&rdquo; (for example, it is still loading data or waiting on a dependency)</td>
+      <td>Pod is marked <em>not ready</em> and removed from the endpoints that receive service traffic — the container keeps running and is <strong>not</strong> restarted</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — same failing check, three different correct actions.</strong></p>
+  <p><strong>Step 1 — slow start.</strong> A payment container needs 90 seconds to warm its caches. A startup probe with <code>failureThreshold: 30</code> and <code>periodSeconds: 5</code> allows up to \(30 \times 5 = 150\) s before declaring failure; liveness and readiness are not consulted until it first succeeds, so the warm-up is not mistaken for a deadlock.</p>
+  <p><strong>Step 2 — deadlock.</strong> Months later the running container deadlocks: its liveness check fails repeatedly. The kubelet kills and restarts that container on the same node — the fix for a wedged process, with the pod identity and replica count untouched.</p>
+  <p><strong>Step 3 — dependency stall.</strong> A different incident: the container is healthy but its database dependency is still warming. Readiness fails while liveness passes: traffic is drained from this pod to healthy replicas, and returns automatically when readiness passes again. Restarting here would be the error — it would destroy a healthy process and prolong the warm-up.</p>
+  <p><strong>Sense-check:</strong> liveness asks &ldquo;restart me?&rdquo;, readiness asks &ldquo;route to me?&rdquo;, startup asks &ldquo;wait for me?&rdquo;. A liveness probe that checks a downstream dependency conflates the second question with the first and manufactures restart storms.</p>
 </div>
 <h3 id="20.2.5-benefits-and-docker-swarm-comparison">20.2.5 Benefits and Docker Swarm Comparison</h3>
 <p>Kubernetes delivers great <em>portability</em> — you can shuffle the resources and port applications very easily. It is <em>100% open source</em>: there are online labs for Kubernetes with very good user interfaces — search Google for free Kubernetes labs and you can start executing Kubernetes commands, creating pods, creating containers, orchestrating a containerized solution, all free of charge. Kubernetes allows <em>easy container management</em> (the primary goal when it was launched), <em>workload scalability</em>, and <em>high availability</em>. It is <em>efficient</em>: you are creating an orchestration of containerized solutions and using all your resources efficiently.</p>
@@ -511,6 +700,36 @@ flowchart TB
     <li><strong>Vendor fit:</strong> code, event triggers, and data stores are tied to the chosen provider; moving a serverless workload between clouds is not as simple as moving a virtual machine image.</li>
   </ul>
 </div>
+<div class="key-concept">
+  <p><strong>Execution-environment lifecycle — where cold starts come from.</strong> A function invocation runs in a provider-managed <em>execution environment</em> with three phases. <em>Init:</em> the provider starts an isolated runtime, loads your code and libraries, and runs your initialization (SDK clients, connection pools). <em>Invoke:</em> your handler runs; afterwards the environment is frozen and may be <em>reused</em> for a later invocation of the same function, warm state and all. A <em>cold start</em> is the request that pays init again because no warm environment is available — after idle scale-to-zero, under a burst that needs fresh environments, or on a new deployment. Vendors soften it with prewarmed placeholder processes (host and language runtime already running) and with <em>always-ready / provisioned</em> instances kept perpetually warm for a fee; both trade the idle cost serverless promised to remove for latency. State left in memory therefore works only as a cache optimisation, never as correctness — reuse may or may not happen.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — the GB-second bill.</strong> &ldquo;Pay only while running&rdquo; prices two metered quantities together: a per-request charge and duration. Duration is billed in <em>GB-seconds</em>: the memory you allocate multiplied by the seconds the handler runs (memory and CPU scale together, which is why adding memory can shorten duration).</p>
+  <p>\[
+  \text{GB-seconds} = N_{\text{req}} \times t_{\text{avg}}(\text{s}) \times M(\text{GB})
+  \]</p>
+  <p><strong>Step 1 — the image-resize workload from 20.3.3.</strong> Suppose 50,000 uploads a month, each \(M = 0.5\) GB function running \(t = 2\) s on average: \(\text{GB-s} = 50{,}000 \times 2 \times 0.5 = 50{,}000\) GB-seconds, plus the 50,000 request charges. The bill scales with uploads, not with the calendar — an idle month bills (nearly) nothing.</p>
+  <p><strong>Step 2 — the always-on contrast.</strong> The same work as a fixed server pays for 24&times;7 capacity whether news breaks or not. Serverless wins while the duty cycle is low or spiky; at a constant high request rate the per-GB-second sum can exceed a reserved instance — which is why &ldquo;idle-cost misconception&rdquo; in 20.3.2 is a calculation, not a slogan: compare \(N_{\text{req}} \times t \times M\) against the fixed monthly rate for your measured shape before choosing.</p>
+  <p><strong>Sense-check:</strong> doubling allocated memory doubles the GB-second rate but may halve \(t\); measure both, because the cheapest configuration is rarely the default 128 MB.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Concurrency — the knob between &ldquo;scales to zero&rdquo; and &ldquo;scales into your downstream&rdquo;.</strong> <em>Concurrency</em> is the number of in-flight requests a function is handling. Two controls bound it. <em>Reserved concurrency</em> sets both the floor and ceiling of instances allocated exclusively to one function: it guarantees a critical function always has capacity, and it caps how far the function can scale into a downstream dependency (a database connection pool, say) — setting it to \(0\) throttles the function entirely, which is also the emergency stop for a runaway recursive invocation. <em>Provisioned concurrency</em> instead pre-initializes execution environments so they are ready with double-digit-millisecond response times, trading a continuous charge for the removal of cold-start latency; interactive, latency-sensitive workloads benefit most, while asynchronous data pipelines usually do not need it.</p>
+  <p>The sizing rule is Little&rsquo;s-law arithmetic on measured traffic:</p>
+  <p>\[
+  \text{Concurrency} \approx \bar{r} \times \bar{t}
+  \]</p>
+  <p>where \(\bar{r}\) is the average requests per second and \(\bar{t}\) the average request duration in seconds. AWS guidance adds a buffer for provisioned sizing — provision about 10% above typical peak — and warns that environments beyond the provisioned count fall back to on-demand (cold) capacity.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked sizing — checkout API function.</strong></p>
+  <p><strong>Step 1 — measure.</strong> The function averages \(\bar{r} = 40\) requests/s at \(\bar{t} = 0.5\) s duration, peaking at 200 concurrent executions on a busy day. Average concurrency is \(40 \times 0.5 = 20\); the peak, not the average, decides the guarantee.</p>
+  <p><strong>Step 2 — provision.</strong> For latency-critical invocations, provision \(200 \times 1.10 = 220\) pre-initialized environments (the 10% buffer); traffic beyond 220 still runs, on on-demand environments that may cold-start.</p>
+  <p><strong>Step 3 — reserve against the downstream.</strong> The function writes to a store that tolerates at most 50 concurrent writers, so reserved concurrency is capped at 50 regardless of how much provisioned capacity exists — the two controls answer different questions (latency floor versus downstream ceiling) and can be combined, with provisioned never exceeding reserved.</p>
+  <p><strong>Sense-check:</strong> doubling duration at the same request rate doubles required concurrency; a &ldquo;slow function&rdquo; problem is often misdiagnosed as a scaling problem when it is actually the \(\bar{t}\) term.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — events are delivered at-least-once, so handlers must be idempotent.</strong> Asynchronous invocation queues the event and returns success immediately (HTTP 202) without waiting for the function; stream and queue event sources process each record at least once and duplicate processing can occur. A handler that &ldquo;charges and records&rdquo; without validating or deduplicating the event will double-apply on a duplicate delivery — the same idempotency requirement the saga note in 20.1.4 imposes on compensating steps, now arising from the platform&rsquo;s delivery semantics rather than from service code. Synchronous functions additionally need throttle tolerance — timeouts, retries with backoff and jitter at the caller — because bursts beyond the scaling rate are throttled rather than queued.</p>
+</div>
 <h3 id="20.3.2-aws-lambda-and-other-cloud-offerings">20.3.2 AWS Lambda and Other Cloud Offerings</h3>
 <p><em>AWS Lambda</em> is the service of AWS that provides <em>function as a service (FaaS)</em> — serverless computing. It is a compute service that lets you run your code without provisioning or managing servers: you are not provisioning anything, you are not managing any server, you are just running your code. You pay only for the compute time you consume.</p>
 <p>Even serverless code works with data, so Lambda functions can write the state of your code — the output — to external data stores via web requests. If you talk about AWS, those data stores are solutions like <em>S3 buckets</em>, <em>DynamoDB</em>, and <em>RDS</em>. As spoken in the lecture these last two names sound like "Dynamite" and "Rateshift"; the standard AWS services are <strong>DynamoDB</strong> — Amazon's NoSQL key-value and document database, ideal for fast lookups of items like cart contents or user profiles — and <strong>RDS</strong> — Amazon's Relational Database Service, which hosts classic SQL databases (MySQL, PostgreSQL, Oracle, SQL Server) in the cloud. You can also connect with other solutions such as <em>PostgreSQL</em>, <em>Cassandra</em>, and <em>Kafka</em>. That flexibility to integrate with external data stores is a deliberate feature: because the function itself is stateless and short-lived, its state has to be written somewhere durable, and the store is chosen per use case — object storage for files, a key-value store for quick lookups, a relational database for structured business data.</p>
@@ -545,6 +764,42 @@ flowchart TB
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the vendor table mixes two granularities: function units and container units.</strong> Lambda, Azure Functions, and Cloud Functions share one unit of work — a <em>handler invoked per event</em>. Cloud Run, listed beside them above, is a different granularity sharing only the &ldquo;no cluster to manage&rdquo; property: the unit is a <em>container image</em> the developer builds (any language, any binary), and the provider runs it without exposing a cluster. The missing rows of the taxonomy are the shapes that unit can take:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Serverless Shape</th>
+      <th>Unit of Work and Lifecycle</th>
+      <th>Strength</th>
+      <th>Trade-Off / Cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>FaaS (function)</strong></td>
+      <td>A handler function invoked per event/request; provider owns the execution environment, scales per invocation, environment may be frozen and reused or discarded</td>
+      <td>Finest granularity and the cheapest fit for short, spiky event tasks (the Settle Times resize); no idle footprint at all</td>
+      <td>Code must be restructured into handler shape under provider time/memory limits; long-running services do not fit</td>
+    </tr>
+    <tr>
+      <td><strong>Serverless container service</strong></td>
+      <td>A container listening on a port behind a stable HTTPS endpoint; scales to zero when idle and back out on request, or is held at a minimum instance count</td>
+      <td>An existing HTTP service, API, or microservice deploys almost unchanged, in any language that builds a container — no cluster to operate</td>
+      <td>Scale-from-zero cold starts unless minimum instances are paid for; instances are disposable, so shutdown signalling and external state still apply</td>
+    </tr>
+    <tr>
+      <td><strong>Serverless jobs and worker pools</strong></td>
+      <td>Run-to-completion tasks (including parallel array jobs over many items) and always-on pull-based consumers draining a queue or stream, with no HTTP endpoint</td>
+      <td>Batch and queue-processing shapes that a per-request function model expresses awkwardly; parallel fan-out without maintaining workers</td>
+      <td>Worker pools do not autoscale on requests — scaling is manual or driven by external metrics such as queue backlog</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-takeaway">
+  <p><strong>Takeaway:</strong> choose by unit of work, not by vendor — an <em>event</em> wants a function, an <em>HTTP service</em> wants a serverless container, a <em>batch or queue drain</em> wants a job or worker pool. &ldquo;Serverless&rdquo; names who operates the platform, not the shape of the program.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -629,6 +884,69 @@ flowchart TB
 <h3 id="20.4.3-adoption-effort-and-organizational-choice">20.4.3 Adoption Effort and Organizational Choice</h3>
 <p>If an organization wants great collaboration between development and operations and faster time to market, some organizations opt for SRE — because implementing SRE is really easy. You have a set of practices and processes; you just use them, and within one or two years (at least, based on the maturity level of the organization and team) you are there. DevOps is a culture, so you have to have buy-in from all the departments of your organization and then enable them with new processes, new practices, new tools, and new technology. Implementing a culture takes more time than implementing processes and practices, because culture involves a great amount of enablement.</p>
 <p>That is why some organizations opt for SRE rather than DevOps, and some opt for DevOps and do not look for SRE. And once an organization has DevOps in place to increase its operational capacity and keeps a separate team for operations and development, it can still hire SRE engineers — that is always possible. You can plug and play between the terminologies; it is an organizational decision.</p>
+
+<h3 id="20.4.4-the-sre-operating-mechanism-slos-and-error-budgets">20.4.4 The SRE Operating Mechanism: SLIs, SLOs, and Error Budgets</h3>
+<p>Section 20.4 defines SRE as &ldquo;practices and process&rdquo; for reliability — this subsection names the central practice those words refer to, so the DevOps/SRE contrast becomes operational rather than terminological.</p>
+<div class="key-concept">
+  <p><strong>SLI, SLO, error budget — the three quantities.</strong> A <em>service-level indicator (SLI)</em> is a measured ratio over a window — for example successful requests divided by all requests, or requests faster than 400 ms divided by all requests, measured where users experience them. A <em>service-level objective (SLO)</em> is the target the team sets for that ratio over a rolling window (conventionally four weeks), chosen from user experience and cost, not from what is merely achievable. The <em>error budget</em> is what remains allowed to fail:</p>
+  <p>\[
+  \text{ErrorBudget} = (1 - \text{SLO}) \times \text{TotalEvents}
+  \]</p>
+  <p>An SLO is an internal engineering target the team controls; it is not an SLA, which is a contractual commitment to customers with consequences — the distinction matters because teams may (and should) aim their SLO stricter than any contract. Reliability work is then <em>budgeted</em>: while budget remains, the team may ship risky changes and features, accepting failures as spent budget; when the budget is exhausted, the agreed policy freezes feature work and redirects effort to reliability until the window recovers. &ldquo;Availability and reliability&rdquo; in the 20.4.2 table is this loop, run continuously.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — spending a 99.9% budget.</strong></p>
+  <p><strong>Step 1 — set the objective.</strong> &ldquo;99.9% of requests succeed over a rolling 30-day window.&rdquo; The allowed failure ratio is \(1 - 0.999 = 0.001\), i.e. \(0.1\%\) — about 43 minutes of full-outage equivalent per month, or \(0.1\%\) of requests.</p>
+  <p><strong>Step 2 — size the budget in events.</strong> With 1,000,000 requests in the window: \(\text{ErrorBudget} = 0.001 \times 1{,}000{,}000 = 1{,}000\) failed requests. (The same arithmetic at a 97% objective gives \(3\% \times 1{,}000{,}000 = 30{,}000\) permitted errors — the budget is read straight off the SLI count, not guessed.)</p>
+  <p><strong>Step 3 — govern with it.</strong> Errors this month so far: 250 &rarr; 750 remain; a risky deployment may proceed. Errors: 1,020 &rarr; budget exhausted; the policy now says stop shipping features, fix the failure modes, and only resume when the rolling window returns under target. The budget converts the dev-versus-ops argument from opinion (&ldquo;ship it&rdquo; vs &ldquo;too risky&rdquo;) into a shared number both sides already agreed to.</p>
+  <p><strong>Sense-check:</strong> a stricter SLO (four nines) shrinks the budget tenfold; SRE chooses the SLO where the marginal cost of reliability meets its user value — 100% is neither affordable nor required, which is precisely why an <em>error</em> budget, spent deliberately, is a feature of the method and not a confession of failure.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Alerting on the burn rate — spending a <em>fraction</em> of the budget, not crossing the SLO line.</strong> A naive alert (&ldquo;page when the error ratio exceeds \(1-\text{SLO}\)&rdquo;) fires on trivial breaches that consume a negligible share of the monthly budget and stays silent through slow drains that eventually exhaust it. The SRE remedy is to alert on <em>how fast</em> the budget is being spent, relative to the rate that would exactly consume it over the SLO window:</p>
+  <p>\[
+  \text{BurnRate} = \frac{\text{observed error ratio}}{1 - \text{SLO}}
+  \]</p>
+  <p>A burn rate of \(1\) spends the whole budget exactly at window end; \(14.4\) spends it in \(30/14.4 \approx 2.1\) days. Each alert rule pairs a <em>long window</em> (precision: enough budget must actually have been consumed) with a <em>short window</em> — conventionally \(1/12\) of the long one — that confirms the service is <em>still</em> burning, so the alert resets minutes after recovery instead of lingering for the full long window. Recommended starting parameters for a 99.9% SLO over 30 days:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Severity</th>
+      <th>Long Window / Short Window</th>
+      <th>Burn Rate</th>
+      <th>Budget Consumed When It Fires</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Page</strong></td>
+      <td>1 hour / 5 minutes</td>
+      <td>\(14.4\times\)</td>
+      <td>2%</td>
+    </tr>
+    <tr>
+      <td><strong>Page</strong></td>
+      <td>6 hours / 30 minutes</td>
+      <td>\(6\times\)</td>
+      <td>5%</td>
+    </tr>
+    <tr>
+      <td><strong>Ticket</strong></td>
+      <td>3 days / 6 hours</td>
+      <td>\(1\times\)</td>
+      <td>10%</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — reading two incidents against the table.</strong> SLO is 99.9%, so the allowed error ratio is \(1 - 0.999 = 0.001\).</p>
+  <p><strong>Step 1 — fast burn.</strong> Over the last hour the observed error ratio is \(1.44\% = 0.0144\). Burn rate is \(0.0144 / 0.001 = 14.4\times\); if the 5-minute short window also exceeds \(14.4\times\), the first page rule fires after only 2% of the monthly budget is spent — roughly 5 minutes into a complete outage, not after the budget is gone.</p>
+  <p><strong>Step 2 — slow drain.</strong> A subtler fault holds the error ratio at \(0.6\%\) for days: burn rate \(0.006/0.001 = 6\times\). The 1-hour rule never fires, but the 6-hour/30-minute rule pages at 5% consumption; had the rate been exactly \(0.1\%\) (\(1\times\) burn), only the 3-day ticket rule would fire, correctly waking nobody at night for a problem with days of budget left to fix.</p>
+  <p><strong>Sense-check:</strong> severity tracks <em>time remaining to react</em>, not instantaneous ugliness — the same total errors page, ticket, or stay silent depending on how fast they are arriving.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — burn-rate maths breaks on low-traffic services.</strong> At 10 requests per hour, a single failure is a \(10\%\) hourly error ratio — a \(100\times\) burn rate against a 99.9% SLO — which pages for an event that may be one ephemeral failure. Low-traffic services must compensate with synthetic traffic, aggregated service-level SLIs, or a reconsidered SLO, rather than paging on statistical noise.</p>
+</div>
 
 
 <h2 id="key-industry-applications">Key Industry Applications</h2>

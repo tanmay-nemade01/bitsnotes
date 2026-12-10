@@ -621,6 +621,12 @@ SELECT * FROM sales WHERE transaction_date = '2022-08-26';
 </div>
 <p>When operational tables maintain trusted, indexed modification timestamps (e.g., <code>last_updated_at</code>), CDC is implemented via SQL predicate filtering. However, when source databases are legacy applications, external vendor APIs, or lack updated-at attributes, data engineers must construct intermediate CDC comparison logic within the staging layer.</p>
 <p>Even when source operational constraints force an ETL pipeline to perform a full extraction at the source interface, the pipeline immediately applies CDC filtering algorithms upon reaching the Data Integration (DI) layer. This ensures that duplicate historical records are discarded before populating the Enterprise Data Warehouse.</p>
+
+<div class="warning-box">
+<p><strong>Pitfall — Timestamp CDC Is Only as Reliable as Its Watermark Protocol:</strong> A predicate such as <code>last_updated_at &gt; watermark</code> fails silently in three classic ways. First, a long-running transaction can commit <em>after</em> the watermark advances while carrying an earlier modification timestamp, so its change falls behind the watermark and is never re-extracted. Second, if the audit column is populated by the source <em>application</em> rather than by database triggers, backend scripts and batch fixes that bypass the application leave the timestamp unchanged — profiling must test for NULL audit values and for modification paths that do not fire the trigger. Third, hard deletes never update a timestamp at all. A safe timestamp-CDC protocol therefore has three rules:</p>
+<p>\[ \text{Extract}_{n} = \{\, r \mid W_{n-1} - \Delta_{\text{lookback}} &lt; t_{\text{mod}}(r) \le W_{n} \,\}, \qquad W_{n} \text{ advanced only after the load commits} \]</p>
+<p><strong>Worked Trace — Restart Safety:</strong> Nightly run starts at 02:00 with watermark \(W_{n-1} = \text{02:00}\) and lookback \(\Delta_{\text{lookback}} = 2\) hours, so it re-reads changes since 00:00. The run loads half the batch and crashes at 02:30. Because the watermark was <em>not</em> advanced, the restart re-extracts the same overlap window; an idempotent load keyed on natural key plus change hash discards the already-loaded half instead of double-counting it. Had the watermark been advanced at batch start, the unloaded half — and every change in the skipped window — would be lost permanently. Log-based CDC applies the identical discipline with a log position (LSN/offset) instead of a clock: a consistent snapshot records the current log position, streaming resumes from exactly that position so no change made during the snapshot is missed, and a failure before the snapshot completes restarts the snapshot rather than trusting a partial one.</p>
+</div>
 <hr>
 <h3 class="subsection-title" id="6.2.3">6.2.3 Technical Extraction Methods: Direct Table Select, Log-Based Extraction, Database Triggers, and File Comparison (<code>diff</code>)</h3>
 <p>Data engineers deploy four major technical mechanisms to execute extractions from operational sources:</p>
@@ -671,6 +677,21 @@ SELECT * FROM sales WHERE transaction_date = '2022-08-26';
 <p><em>Evaluation:</em> The comparison engine evaluates yesterday's snapshot against today's snapshot line-by-line to isolate added, modified, or deleted rows.</p>
   </li>
 </ul>
+<div class="important-note">
+<p><strong>Beyond the Lecture — Completing the CDC Capture Taxonomy:</strong> The four mechanisms above are not the whole capture landscape. Production CDC designs select per source from the wider set below, and the decisive question for each is not speed but <em>which change types it can prove it did not miss</em>, especially hard deletes:</p>
+<table>
+<thead>
+<tr><th>Additional Capture Mechanism</th><th>How It Works</th><th>Captures Deletes?</th><th>Reliability Condition / Trade-Off</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Audit-Column Polling</strong></td><td>Repeatedly query rows whose application- or trigger-maintained <code>created_at</code>/<code>updated_at</code> audit columns fall in the extraction window (see the watermark protocol in 6.2.2)</td><td>No — a deleted row has no timestamp to poll</td><td>Cheapest mechanism, but only trustworthy if profiling proves the columns are trigger-maintained, never NULL, and updated by <em>every</em> modification path including backend scripts</td></tr>
+<tr><td><strong>Timed Extract</strong></td><td>Select rows where the create/modified date equals a fixed boundary such as yesterday (<code>SYSDATE - 1</code>)</td><td>No</td><td>Simpler than watermark polling but brittle: a mid-process failure re-loads duplicates, and a skipped nightly run permanently strands that day's changes unless the window is re-opened</td></tr>
+<tr><td><strong>Message-Queue Monitoring</strong></td><td>Monitor a transaction message queue fed by the source system and consume each change message as it passes</td><td>Yes, if delete messages are published</td><td>Very low source overhead when a queue already exists, but only as safe as the queue's replay guarantee — if the connection drops and the queue does not retain messages, changes are lost with no way to re-read them</td></tr>
+<tr><td><strong>Replication-Based Capture</strong></td><td>Native database replication streams committed changes to a standby copy, and CDC reads the changes (or the standby itself) instead of the live tables</td><td>Yes — the replica receives the delete</td><td>Decouples extraction load from production entirely and preserves transactional order, at the cost of operating replication infrastructure; still requires a consistency point (snapshot position) before streaming changes are trusted</td></tr>
+</tbody>
+</table>
+<p>Read across the table, the pattern is: polling mechanisms are cheap but delete-blind, while log, queue, and replication mechanisms see every committed change but demand ordering, checkpointing, and replay discipline. Choosing among them is a correctness decision first and a performance decision second.</p>
+</div>
 <hr>
 <h3 class="subsection-title" id="6.2.4">6.2.4 Source System Management: Operational Impact, Time Windows, Batch Workflow Pipelines, and Replication Servers</h3>
 <p>Extracting data from operational source systems requires strict operational controls to prevent disrupting primary business operations:</p>
@@ -909,6 +930,15 @@ Target Dimensional Column:  Calculated_Age: 39  (and Age_Group_Bucket: "35-44")
   </li>
 </ul>
 <p>Entity resolution algorithms evaluate unique structural identifiers (such as National ID numbers, Tax IDs, or fuzzy text matching on names and addresses). Recognizing that both records share the identical National ID, the transformation pipeline merges them into a single canonical Customer Dimension record, establishing a unified enterprise entity.</p>
+<div class="key-concept">
+<p><strong>Mechanism — Entity Resolution That Scales: Blocking, Scoring Zones, and Survivorship:</strong> The lecture's example resolves easily because both records share a National ID, but most duplicate detection has no universal key, and naive pairwise comparison is infeasible: comparing \(N\) records against each other costs \(\binom{N}{2} \approx N^{2}/2\) comparisons, so \(N = 10^{6}\) customer records would need roughly \(5 \times 10^{11}\) comparisons before any matching logic runs. Production deduplication therefore runs in three stages:</p>
+<ol>
+<li><p><strong>Blocking:</strong> Partition records by a coarse blocking key that true matches almost always share — for example, a phonetic code of the surname plus the first digits of the postal code, or the phone area code. Comparisons run only <em>within</em> blocks, reducing the cost to \(\sum_{b} n_{b}^{2}/2\) over blocks \(b\) of size \(n_{b}\). The block key is a recall bet: a match whose blocking values differ is never compared, so block keys are chosen conservatively (multiple blocking passes with different keys are common).</p></li>
+<li><p><strong>Scoring into three zones:</strong> Candidate pairs are scored on field agreements ( identifier equality, name similarity, address similarity, date-of-birth match). Scores above a match threshold auto-merge, scores below a non-match threshold stay separate, and the band in between goes to a review queue — matching is a threshold decision under uncertainty, not a yes/no test.</p></li>
+<li><p><strong>Survivorship:</strong> Merging matched records still requires deciding, <em>column by column</em>, which source value survives. Survivorship rules establish an explicit priority sequence per column — the most trusted source system, the most recently verified value, or the longest non-null value — and keep back-references to every participating source natural key so the unified row remains auditable.</p></li>
+</ol>
+<p><strong>Worked Trace:</strong> System A holds <code>John W. Smith</code>, National ID <code>9876-5432-1098</code>, address <code>Mumbai</code>; System B holds <code>John Smith</code>, the same National ID, address <code>Bombay</code>. Blocking on surname phonetics places both in one block; identifier equality alone carries the pair over the auto-match threshold even though the name forms differ slightly and the city names are a renamed-city variant. Survivorship then fires per column: the verified name <code>John W. Smith</code> survives from System A (higher-trust source), the address is resolved against the city-alias table (Bombay \(\rightarrow\) Mumbai) rather than by blind priority, and both source keys are retained as back-references on the single canonical dimension row — so a later dispute can still trace the merged record to both origin systems.</p>
+</div>
 <hr>
 <h3 class="subsection-title" id="6.3.6">6.3.6 Symbol Registry — Transformation Processing & Record Cleansing Metrics</h3>
 <div class="key-concept">
@@ -965,6 +995,25 @@ Target Dimensional Column:  Calculated_Age: 39  (and Age_Group_Bucket: "35-44")
   <p>\[ N_{\text{in}} = N_{\text{clean}} + N_{\text{reject}} \]</p>
   <p>The data quality yield ratio \(R_{\text{quality}}\) measuring the proportion of clean data passed to the warehouse is:</p>
   <p>\[ R_{\text{quality}} = \frac{N_{\text{clean}}}{N_{\text{in}}} = \frac{N_{\text{in}} - N_{\text{reject}}}{N_{\text{in}}} = 1 - \frac{N_{\text{reject}}}{N_{\text{in}}} \]</p>
+</div>
+<div class="important-note">
+<p><strong>Before Cleansing — Data Profiling and the Measurable Dimensions of Quality:</strong> The cleansing rules in sections 6.3.2–6.3.5 presuppose that someone has already discovered <em>which</em> defects a source actually contains. That discovery step is <strong>data profiling</strong>: the technical analysis of a candidate source's content, consistency, and structure, run twice — a light <em>strategic</em> pass that decides whether the source is fit to include at all, then a deep <em>tactical</em> pass during modeling and ETL design that inventories, per column, the distinct values, NULL percentage, minimum/maximum, pattern lengths, and cross-column relationships. Profiling output becomes the specification for the cleansing machinery; without it, teams build generic rules and miss the source-specific defects that will dominate the project. The standard quality dimensions that profiling measures, and the screen each one implies, extend the single yield ratio above:</p>
+<table>
+<thead>
+<tr><th>Quality Dimension</th><th>What Profiling / the Screen Measures</th><th>Representative Metric</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Completeness</strong></td><td>Missing values in attributes the warehouse requires</td><td>\[ \text{Completeness} = 1 - \frac{N_{\text{null}}}{N_{\text{in}}} \]</td></tr>
+<tr><td><strong>Domain Integrity / Validity</strong></td><td>Values outside the allowable set or range (e.g., gender codes, region codes)</td><td>\[ \text{Validity} = \frac{N_{\text{in-domain}}}{N_{\text{in}}} \]</td></tr>
+<tr><td><strong>Uniqueness</strong></td><td>Duplicate records for one real-world entity</td><td>\[ \text{Uniqueness} = 1 - \frac{N_{\text{dup}}}{N_{\text{in}}} \]</td></tr>
+<tr><td><strong>Consistency</strong></td><td>Same code or value represented differently across sources (product code 1234 everywhere, or nowhere)</td><td>Share of records whose cross-source representations agree</td></tr>
+<tr><td><strong>Accuracy</strong></td><td>Stored value is the right value for that occurrence (address belongs to that customer)</td><td>Confirmed only against an authoritative reference or survivorship result</td></tr>
+<tr><td><strong>Business-Rule Conformance</strong></td><td>Values obey prescribed rules (sale price not below reserve price; loan balance never negative)</td><td>\[ \text{RulePass} = \frac{N_{\text{pass}}}{N_{\text{in}}} \]</td></tr>
+<tr><td><strong>Timeliness</strong></td><td>Age of the data relative to the freshness users require (daily promotion analysis fed weekly data is untimely even if accurate)</td><td>Source-change-to-warehouse lag against the stated freshness SLA</td></tr>
+<tr><td><strong>Integrity</strong></td><td>Entity and referential integrity hold (no NULL primary keys; every order references an existing customer)</td><td>Orphan-key count per foreign key</td></tr>
+</tbody>
+</table>
+<p>The remaining textbook dimensions — data type conformance, redundancy control, structural definiteness (names stored as first/middle/last), field-purpose discipline, clarity of meaning, and usefulness to a defined user requirement — complete the checklist. Read together: profiling <em>discovers</em> which dimensions fail on a given source, the metrics <em>quantify</em> severity, and only then do the cleansing, standardization, and imputation rules of this section get built to correct measured defects rather than guessed ones.</p>
 </div>
 <hr>
 <h3 class="subsection-title" id="6.3.7">6.3.7 Worked Case Study & Computational Audit — Identifying Data Quality Issues in Analyst Datasets</h3>
@@ -1424,6 +1473,11 @@ Final Target Fact Table Record:  [ Date_SK: 20220826, Cust_SK: 88412, Sales_Amou
 <p>If <code>Incoming_CRC != Stored_CRC</code>: An attribute change occurred. The pipeline triggers SCD Type 1 or Type 2 loading logic immediately.</p>
   </li>
 </ul>
+<div class="warning-box">
+<p><strong>Pitfall — A Hash Comparison Is Only as Safe as Its Encoding:</strong> The CRC test above detects change <em>only if</em> the byte string being hashed encodes field boundaries unambiguously. Plain concatenation does not:</p>
+<p><strong>Worked Counterexample — Deterministic False Negative:</strong> Suppose the stored vector is \((a_1, a_2) = (\text{"AB"}, \text{"C"})\) and tonight's incoming vector is \((\text{"A"}, \text{"BC"})\). The attributes <em>did</em> change, yet naive concatenation produces the identical string <code>"ABC"</code> in both cases, hence \(h_{\text{CRC, incoming}} = h_{\text{CRC, stored}}\) and the change is silently missed — a 100% deterministic collision, not a rare accident. The encoding protocol must therefore (i) hash each field with an explicit separator that cannot occur in the data, a length prefix, or a per-field tag; (ii) canonicalize values first — trim padding, fold case, normalize dates and numbers to one representation — or formatting-only differences register as false changes; and (iii) encode NULL with a sentinel distinct from both the empty string and the literal text <code>"null"</code>, or a value becoming NULL can hash-collide with a value becoming empty.</p>
+<p><strong>Collision Math — Why Random Collisions Are the Smaller Risk:</strong> For an ideal 32-bit hash, a given changed record falsely compares equal with probability \(2^{-32} \approx 2.3 \times 10^{-10}\). Across a nightly run with \(U\) changed records, the expected number of missed changes is \(E = U \cdot 2^{-32}\); at \(U = 10{,}000\) changes per night, \(E \approx 2.3 \times 10^{-6}\) per night — roughly one missed change per 429,000 nights. Note the birthday paradox does <em>not</em> apply here: the comparison is always between the incoming record and <em>its own</em> stored hash for the same natural key, never between arbitrary pairs of rows, so only the per-record rate matters. Upgrading to a cryptographic hash (SHA-256) shrinks the random term further but does nothing for the encoding term — a delimiter-free SHA-256 still collides deterministically on <code>"AB" \parallel "C"</code> versus <code>"A" \parallel "BC"</code>. Spend the engineering effort on encoding and normalization first; spend on hash width second.</p>
+</div>
 <hr>
 <h3 class="subsection-title" id="6.5.6">6.5.6 Symbol Registry — Dimension Table Key Assignment & CRC Calculations</h3>
 <div class="key-concept">
@@ -1890,6 +1944,19 @@ Cell Coordinate: (Product = "Shoes", Time = "January", Location = "New York") ->
 |                   | dimensions (e.g., comparing Sales Fact vs. Inventory Fact).   |
 +-------------------+---------------------------------------------------------------+
 </code></pre>
+<div class="important-note">
+<p><strong>The Missing Seventh Operation — Drill-Through:</strong> Textbook OLAP taxonomies list one further operation that the box above omits, and confusing it with drill-down is a classic error:</p>
+<table>
+<thead>
+<tr><th>Operation</th><th>Where the Result Comes From</th><th>Granularity Effect</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Drill-Through</strong></td><td>Leaves the pre-aggregated cube entirely and retrieves the underlying detail records from the fact table (or source warehouse repository) that produced the selected cell</td><td>Exits cube aggregation; returns individual transactions, not a finer cube level</td></tr>
+<tr><td>Drill-Down (for contrast)</td><td>Re-aggregates <em>within</em> the cube by stepping down one hierarchy level (Month \(\rightarrow\) Day)</td><td>Stays inside the cube; detail is only as fine as the cube's finest stored level</td></tr>
+</tbody>
+</table>
+<p><strong>Worked Trace — Composing Operations:</strong> An analyst dice-selects Product in (<code>Shoes</code>, <code>Coats</code>) and Location in (<code>Mumbai</code>, <code>Delhi</code>), then rolls the time axis up from Day to Month. The doubled cell <code>(Coats, January, Delhi) = 550</code> is still an aggregate: it asserts a total but explains nothing. A <strong>drill-through</strong> on that cell passes its coordinates — product, month, store — as the context filter and retrieves the underlying fact rows, say 37 receipt lines summing to 550, each with its invoice (degenerate dimension), quantity, and amount. Drill-down could only have shown the same total split by day; drill-through is what lets the analyst verify <em>which transactions</em> compose the total and spot the single outsized receipt driving it. Two design obligations follow: the cube cell must retain its lineage to fact rows (or the detail query must be reconstructible from the cell coordinates), and row-level security on the revealed detail must be enforced, since a user cleared for aggregates is not automatically cleared for individual transactions.</p>
+</div>
 <hr>
 <h3 class="subsection-title" id="6.7.4">6.7.4 Concept Hierarchies in Multidimensional Analysis (Location, Time, Custom Bins)</h3>
 <p>OLAP operations rely entirely on pre-defined Concept Hierarchies structured within dimension tables. A Concept Hierarchy defines a sequence of mappings from low-level granular concepts to high-level summarized concepts:</p>
@@ -1917,6 +1984,14 @@ Cell Coordinate: (Product = "Shoes", Time = "January", Location = "New York") ->
 |    (Hybrid)       | raw details in ROLAP database      | and massive scale.       |
 +-------------------+------------------------------------+--------------------------+
 </code></pre>
+<div class="key-concept">
+<p><strong>Mechanisms Inside the Labels — Dynamic SQL vs. Precomputed Cuboids:</strong> The table above names the three architectures but not <em>why</em> their performance profiles differ. Two mechanisms explain it.</p>
+<p><strong>ROLAP generates SQL on demand.</strong> No multidimensional structure is stored. A semantic metadata layer maps cube members and hierarchies onto the star schema, and when the user manipulates the virtual cube, the analytical server translates the request into complex relational SQL — joins plus <code>GROUP BY</code> over the fact table — and executes it live. Storage stays lean and every value is current, but response time inherits the cost of scanning and aggregating the base fact rows on every query. A ROLAP variation, <strong>local hypercubing</strong>, caches each query result into a small local multidimensional database so follow-up manipulations run against the local copy until fresher detail is requested.</p>
+<p><strong>MOLAP precomputes every cuboid at load time.</strong> During the cube build, the MDDB consolidates and fabricates summary data for <em>all</em> hierarchy-level combinations, so queries read a precalculated cell instead of aggregating. The cost is combinatorial explosion. If dimension \(i\) has \(\ell_i\) grouping levels (counting the <code>ALL</code> level defined in 6.7.4), the number of cuboids to materialize is:</p>
+<p>\[ N_{\text{cuboids}} = \prod_{i=1}^{N_{\text{dim}}} \ell_i \]</p>
+<p><strong>Worked Count:</strong> Product rolls up through Product \(\rightarrow\) Category \(\rightarrow\) Department \(\rightarrow\) ALL (\(\ell_1 = 4\)), Time through Day \(\rightarrow\) Month \(\rightarrow\) Year \(\rightarrow\) ALL (\(\ell_2 = 4\)), and Store through Store \(\rightarrow\) State \(\rightarrow\) Region \(\rightarrow\) ALL (\(\ell_3 = 4\)). Then \(N_{\text{cuboids}} = 4 \times 4 \times 4 = 64\) materialized cuboids — from the base cuboid (Product \(\times\) Day \(\times\) Store, the 18,250,000-cell cube of section 6.7.7) up to the single-cell apex cuboid (ALL \(\times\) ALL \(\times\) ALL). Add one hierarchy level to any dimension and the cuboid count multiplies by \((\ell_i + 1)/\ell_i\); add one dimension and it multiplies outright. That product — not raw fact volume alone — is the structural reason MOLAP builds are slow and storage-heavy, and the reason engines offer partial-cubing strategies that precompute only the popular cuboids.</p>
+<p><strong>The missing variant — DOLAP.</strong> The same taxonomy includes <strong>Desktop OLAP</strong>: a multidimensional dataset is extracted from the server cube and shipped to the user's desktop, where only DOLAP software is required. As a variation of ROLAP it trades freshness for portability — the desktop copy is a snapshot that silently ages, so DOLAP suits disconnected analysis of stable data, not operational reporting.</p>
+</div>
 <hr>
 <h3 class="subsection-title" id="6.7.6">6.7.6 Symbol Registry — OLAP Cube Metrics & Multidimensional Cell Calculations</h3>
 <div class="key-concept">

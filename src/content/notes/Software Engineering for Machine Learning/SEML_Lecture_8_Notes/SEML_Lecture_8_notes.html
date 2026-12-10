@@ -489,6 +489,50 @@
           reversible, not just <em>physically</em> reversible.</p>
       </div>
 
+      <div class="key-concept">
+        <p><strong>Classifying Saga steps: compensatable, pivot, and retriable</strong>
+          The presentations above treat every step as either compensated or a no-op. Production Saga design first
+          classifies each local transaction \(T_i\) into one of three kinds, because the kind decides what may happen
+          when a <em>later</em> step fails:</p>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Step Kind</th>
+              <th>Property</th>
+              <th>On Later Failure</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Compensatable</strong></td>
+              <td>Has a defined compensating transaction \(C_i\) that semantically undoes it (cancel, release, refund).</td>
+              <td>May be undone by \(C_i\) in the backward compensation chain.</td>
+            </tr>
+            <tr>
+              <td><strong>Pivot</strong></td>
+              <td>The point of no return: irreversible or non-compensable once committed (e.g., goods dispatched, a legally binding capture).</td>
+              <td>Cannot be undone. Once the pivot commits, the Saga must move <em>forward</em> to completion.</td>
+            </tr>
+            <tr>
+              <td><strong>Retriable</strong></td>
+              <td>Idempotent step placed after the pivot; repeating it has the same effect as running it once.</td>
+              <td>Retried until it succeeds; never triggers compensation of earlier steps.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <p>The ordering invariant is therefore: compensatable steps first, then exactly one pivot, then retriable steps —
+          \(T_1 \ldots T_{k-1}\) compensatable, \(T_k\) the pivot, \(T_{k+1} \ldots T_n\) retriable. Applied to the
+          food-delivery example: <code>create-order</code> and <code>reserve-inventory</code> are compensatable,
+          <code>make-payment</code> (capture) is the natural pivot, and <code>confirm-order</code> / notification after
+          capture must be designed as retriable rather than compensatable. A failure <em>before</em> the pivot is
+          recovered by backward compensation \(C_{k-1}, \ldots, C_1\); a failure <em>after</em> the pivot must never
+          rewind past it — the Saga instead retries or substitutes forward steps until it reaches a consistent final
+          state. Placing an irreversible external side effect (such as sending the SMS above) before the pivot is a
+          design error: it creates a step that can neither be compensated nor safely retried.</p>
+      </div>
+
       <p>A compensating transaction can be implemented in one of two ways:</p>
       <ul>
         <li><strong>Two separate methods</strong>: an <code>execute()</code> method for the forward transaction and a
@@ -594,6 +638,53 @@
           minutes, and 2PC is effective only for short transactions. Formally, 2PC forces the lock-holding interval
           \(\Delta t_{\text{2PC}}\) to span the whole workflow \(T_{\text{flow}}\), whereas a Saga releases each lock
           after local \(T_i\) and substitutes \(C_i \circ T_i \approx \mathrm{id}\) for global atomicity.</p>
+      </div>
+
+      <div class="warning-box">
+        <p><strong>Lack of isolation: the three Saga anomalies and their countermeasures</strong>
+          Releasing locks after each local commit — the Saga's core trade — removes the <em>I</em> in ACID across
+          services. Concurrent Sagas can therefore observe each other's half-finished work in three named ways:</p>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Anomaly</th>
+              <th>What Happens</th>
+              <th>Countermeasure</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Dirty read</strong></td>
+              <td>Saga B reads data written by Saga A before A has finished — and A may still compensate and erase it.</td>
+              <td><strong>Pessimistic view:</strong> reorder the Saga so reads of mutable data occur only in post-pivot
+                retriable steps, after compensation is no longer possible; or <strong>semantic lock:</strong> mark the
+                record "update in progress" at application level.</td>
+            </tr>
+            <tr>
+              <td><strong>Fuzzy (non-repeatable) read</strong></td>
+              <td>Two steps of one Saga read the same record at different times and see inconsistent values because
+                another Saga updated it in between.</td>
+              <td><strong>Reread:</strong> re-check the value immediately before acting and restart the step if it
+                changed; <strong>version files:</strong> keep an ordered log of operations per record.</td>
+            </tr>
+            <tr>
+              <td><strong>Lost update</strong></td>
+              <td>Two Sagas modify the same record from the same stale starting value; the second write silently
+                overwrites the first.</td>
+              <td><strong>Commutative updates:</strong> design updates (e.g., increment, append) that apply correctly in
+                any order; <strong>risk-based concurrency:</strong> reserve strong locking for high-value records.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <p><strong>Worked trace (dirty read):</strong> Orders A and B both target the last masala dosa. Saga A reserves
+          it (local commit, inventory = 0) and proceeds to payment. Saga B reads inventory = 0, assumes the dosa is
+          unavailable, and rejects its order. Saga A's payment then fails and A compensates by releasing the
+          reservation (inventory = 1). B made a durable decision based on a state that was rolled back. The
+          countermeasure is to defer B's decision until A's outcome is known — a semantic lock ("reserved-pending on
+          order A") read by B, or a pessimistic-view reorder in which B queues behind A's pivot instead of reading A's
+          compensatable intermediate state.</p>
       </div>
 
       <div class="key-takeaway">
@@ -705,6 +796,49 @@
           trace. With 10–15+ participants, the event graph becomes difficult to trace and maintain; orchestration is
           usually preferred in those cases. A <strong>hybrid</strong> approach is also common: an orchestrator manages
           the overall sequence while individual services communicate through events for specific steps.</p>
+      </div>
+
+      <div class="important-note">
+        <p><strong>Failure handling is a decision, not a reflex: retry and forward-recover before compensating</strong>
+          The demos above compensate as soon as a step fails. A production Saga first classifies the failure, because
+          backward compensation is the most expensive and consistency-threatening recovery path:</p>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Failure Class</th>
+              <th>Recovery Action</th>
+              <th>Rationale</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Transient (timeout, 503, network blip) on an idempotent step</td>
+              <td><strong>Retry</strong> with backoff; continue forward</td>
+              <td>Compensating a healthy Saga destroys committed work for a problem that would have cleared itself.</td>
+            </tr>
+            <tr>
+              <td>Step unavailable but an equivalent alternative exists</td>
+              <td><strong>Forward recovery:</strong> substitute the alternative (a different hotel, a fallback model/API) and continue</td>
+              <td>Preserves the business goal; compensation is reserved for when forward progress is impossible.</td>
+            </tr>
+            <tr>
+              <td>Business-rule failure (invalid paper, insufficient credit, rule violation)</td>
+              <td><strong>Backward compensation</strong> \(C_{k-1}, \ldots, C_1\)</td>
+              <td>Retrying cannot fix a deterministic rule violation; earlier commits must be semantically undone.</td>
+            </tr>
+            <tr>
+              <td>Ambiguous or high-impact failure</td>
+              <td><strong>Pause for human review</strong> with full Saga state, then choose forward or backward recovery</td>
+              <td>Automated compensation of a legally or financially significant step can do more harm than the failure.</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <p>Formally: compensate only when forward recovery is exhausted or ruled out by a business failure. This is why
+          every retriable step and every \(C_i\) must be an <em>idempotent command</em> — safe to execute more than once
+          after a timeout whose outcome is unknown — and why the orchestrator records progress continuously, so any of
+          these decisions can resume from the exact step that failed rather than restarting the Saga.</p>
       </div>
 
       <div class="important-note">
@@ -1064,6 +1198,35 @@
         independently whether an event is relevant to it (whether it needs to act or ignore it). The broker can support
         one-to-one, one-to-many, or many-to-one publisher-subscriber topologies.</p>
 
+      <div class="key-concept">
+        <p><strong>The dual-write problem and the transactional outbox</strong>
+          The choreography demo stores events in a shared JSON file immediately after each step, which hides a crash
+          window that production choreography must close. A participant must do two things — commit its local database
+          transaction <em>and</em> publish the event that triggers the next participant — but the database and the
+          broker share no transaction:</p>
+
+        <ul>
+          <li><strong>Publish, then crash before commit:</strong> downstream participants act on an event for work that
+            never persisted — a phantom step the Saga must later compensate.</li>
+          <li><strong>Commit, then crash before publish:</strong> the local change is durable but no event ever fires;
+            in choreography the Saga simply stalls forever, because no orchestrator exists to notice.</li>
+        </ul>
+
+        <p>The <strong>transactional outbox</strong> pattern eliminates both windows: the participant writes the event
+          into an outbox table (or an outbox field of its own record) <em>in the same local transaction</em> as its
+          business update, making the two writes atomic. A separate relay process — polling publisher or transaction-log
+          tailing — then forwards outbox rows to the broker in commit order and marks them sent. The guarantee becomes:
+          the event is sent if and only if the local transaction committed.</p>
+
+        <p><strong>Worked crash trace:</strong> the Review Agent commits <code>review.txt</code> state and inserts a
+          <code>reviewed</code> outbox row in one local transaction, then crashes. On restart, the relay finds the
+          unsent row and publishes <code>reviewed</code>; the Summary Agent proceeds as if nothing happened. Without
+          the outbox, the same crash loses the event and the Saga hangs. One obligation remains: the relay can crash
+          after publishing but before marking the row sent, so delivery is <em>at-least-once</em> — each consumer must
+          therefore be an idempotent receiver that deduplicates by message ID (an inbox check in its own local
+          transaction) before executing its forward or compensating step.</p>
+      </div>
+
       <div class="key-takeaway">
         <p>In choreography, agents communicate exclusively through events — no direct calls, no central coordinator. The
           message broker is a dumb pipe that stores and delivers events. Compensation cascades automatically through
@@ -1330,6 +1493,25 @@ class SummaryAgent:
           endpoint.</p>
       </div>
 
+      <div class="warning-box">
+        <p><strong>Agent-specific pitfall: compensation must be deterministic code, never a re-prompted LLM</strong>
+          Transferring Saga to LLM agents adds a failure mode microservices do not have: an agent's
+          <code>execute()</code> is non-deterministic (the same paper yields a different review on every call), so
+          "undo by asking the LLM to reverse its earlier output" cannot work — the model will improvise a plausible
+          but unrelated inverse. Each agent's <code>compensate()</code> must therefore be ordinary deterministic code
+          keyed by the Saga/step identifier: delete the exact output file or record written, cancel the exact tool
+          call by its idempotency key, or mark the exact artifact superseded.</p>
+
+        <p>Two further agent edge cases follow. <strong>Partial side effects:</strong> an LLM agent may write its output
+          file and <em>then</em> crash before updating shared state, leaving work that exists but is unrecorded; both
+          <code>execute()</code> and <code>compensate()</code> must be idempotent and reconcile by Saga ID on retry
+          (create-if-absent, delete-if-present) rather than assuming clean boundaries.
+          <strong>External tool calls:</strong> a POST that sends an email or charges a card may have succeeded at the
+          provider even when the agent timed out waiting for the reply; before retrying or compensating, the agent
+          must reconcile with the provider using its idempotency key instead of blindly re-issuing the call and
+          duplicating the side effect.</p>
+      </div>
+
       <h3 class="subsection-title">8.5.2 AWS Step Functions and Q&A</h3>
 
       <p>AWS provides Step Functions as a managed Saga orchestration service. It allows defining a workflow of Lambda
@@ -1337,6 +1519,52 @@ class SummaryAgent:
         compensating-transaction chaining. Interested readers can explore the AWS Step Functions console (with a
         free-tier account) to see sample microservices and Agent TKI workflows that create Lambda functions, DynamoDB
         tables, and other resources behind the scenes.</p>
+
+      <div class="key-concept">
+        <p><strong>How a managed orchestrator survives its own crash: execution history and workflow types</strong>
+          A hand-written orchestrator (Section 8.2) persists progress in a JSON state file; a managed workflow engine
+          replaces that file with a durable, append-only <em>execution history</em> — a record of every state entered
+          and every task outcome. If the orchestrating process dies, the engine resumes the execution from the last
+          recorded transition instead of restarting the Saga, which is exactly the checkpoint-and-resume property a
+          production Saga orchestrator needs. AWS Step Functions exposes this in two workflow types:</p>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Property</th>
+              <th>Standard Workflow</th>
+              <th>Express Workflow</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Step execution guarantee</td>
+              <td>Exactly-once per step</td>
+              <td>At-least-once per step</td>
+            </tr>
+            <tr>
+              <td>Maximum duration</td>
+              <td>Up to one year — suited to long-running Sagas and human-in-the-loop steps</td>
+              <td>Up to five minutes — suited to high-event-rate processing</td>
+            </tr>
+            <tr>
+              <td>Execution history</td>
+              <td>Retained and visualizable/debuggable in the console</td>
+              <td>Sent to CloudWatch; not retained in Step Functions</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <p>Three mechanisms commonly implement the Saga's control flow on such an engine: a <strong>Retry</strong>
+          policy re-executes a failed task (the retry-first rule of Section 8.1.2); a <strong>Catch</strong> handler
+          routes a terminal failure to a compensating branch that invokes \(C_{k-1}, \ldots, C_1\) in reverse order;
+          and a <strong>callback/task-token</strong> state pauses the execution indefinitely until an external agent or
+          human returns its result — the natural home for the pause-for-review decision. <strong>Worked trace:</strong>
+          if the orchestrator process dies after the Review Agent completes but before Summary is invoked, the recorded
+          history shows Validation and Review as completed transitions; on recovery the engine resumes at Summary
+          rather than re-running the LLM-backed Review step (and spending its tokens and changing its output) a second
+          time.</p>
+      </div>
 
       <div class="important-note">
         <p><strong>Q:</strong> In the Agent TKI context, can agents execute in parallel?

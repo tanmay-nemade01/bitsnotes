@@ -407,6 +407,18 @@ LIMIT 10 OFFSET 10;</code></pre>
 <div class="warning-box">
   <p><strong>Assumption:</strong> <code>OFFSET</code> counts rows from the current result of the query, not from any permanent storage position. Deleting or inserting rows between page requests shifts every window, so deep <code>OFFSET</code> pagination on live tables can skip or repeat rows. For tables that change under you, prefer keyset pagination (Section 42.1.9).</p>
 </div>
+<div class="key-concept">
+  <p><strong>Keyset (seek) pagination — the mechanism behind that warning.</strong> <code>OFFSET</code> is positional: page \(p\) re-sorts the result and discards the first \((p-1)\cdot k\) rows on every request, so the rows produced-and-skipped grow with the page number, and any insert or delete before the window shifts every later page. <em>Keyset pagination</em> instead stores the sort key of the last row already seen — the <em>cursor</em> — and asks for the rows strictly after that key. Because the comparison is against stored values rather than a counted position, rows inserted or deleted behind the cursor do not move the window, and the engine can seek directly to the cursor position in the sort order instead of counting past every skipped row.</p>
+  <p>Continuing the lecture's newest-first paging of symbol 1: page 1 (<code>ORDER BY price_date DESC, price_id DESC LIMIT 10</code>) ends at some row with, say, <code>price_date = '2020-08-17'</code> and its <code>price_id</code> value \(i_{\text{last}}\). The client keeps that pair and requests the next page with a <em>row comparison</em> against it — a single lexicographic comparison over the whole sort key, both components descending:</p>
+  <pre><code>SELECT *
+FROM stock_prices
+WHERE symbol_id = 1
+  AND (price_date, price_id) &lt; ('2020-08-17', :last_price_id)
+ORDER BY price_date DESC, price_id DESC
+LIMIT 10;</code></pre>
+  <p><strong>Worked trace:</strong> no <code>OFFSET</code> is computed at all. The predicate keeps exactly the rows whose \((price\_date, price\_id)\) pair sorts after the cursor pair, so the query returns the same 10 rows the lecture's <code>LIMIT 10 OFFSET 10</code> produced (starting <code>2020-08-14</code>), but repeated requests cost roughly the same however deep the paging goes, whereas <code>OFFSET</code> page 500 must still skip 4,990 sorted rows to return 10. The unique <code>price_id</code> tiebreaker is essential: comparing on <code>price_date</code> alone would silently drop every other row sharing the cursor's date.</p>
+  <p><strong>Scope and trade-offs:</strong> keyset paging is sequential — there is no cheaper "jump straight to page 37", because page 37 is defined only by walking the cursor, and paging backwards needs the reversed comparison with the sort order flipped and the result re-reversed by the client. Use <code>OFFSET</code> for shallow, random-access browsing of stable tables (exactly this section's use); use the cursor form for deep feeds, infinite scroll, and live tables that gain rows while a client is paging.</p>
+</div>
 <h3 id="42.1.5-worked-examples">42.1.5 Worked Examples</h3>
 <div class="example-box">
   <p><strong>Example 42.1.1 — Browsing stock prices for symbol 1.</strong> We run <code>SELECT * FROM stock_prices WHERE symbol_id = 1;</code>. The database scans the table, keeps the 2,682 rows with <code>symbol_id = 1</code>, and returns all nine columns. <strong>Answer: 2,682 unordered rows.</strong> Sense-check: one symbol over roughly ten years of ~260 trading days per year gives about 2,600 rows, so the count looks right.</p>
@@ -476,6 +488,32 @@ LIMIT 10 OFFSET 10;</code></pre>
   </tbody>
 </table>
 <p>Two extras worth knowing. First, the standard-SQL <code>OFFSET n ROWS FETCH NEXT k ROWS ONLY</code> form also works in PostgreSQL, so <code>FETCH FIRST 10 ROWS ONLY</code> is a portable spelling of <code>LIMIT 10</code>. Second, SQL Server's <code>TOP</code> cannot skip — there is no <code>TOP ... OFFSET</code> — so pages there must use the <code>OFFSET/FETCH</code> form. Oracle's older <code>ROWNUM</code> trick (<code>WHERE rownum <= 10</code>) applies before sorting and so returns the wrong 10 rows unless wrapped in a subquery; prefer <code>FETCH FIRST</code>.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Row Limiting With Ties:</strong> The table above always returns <em>exactly</em> \(n\) rows, cutting straight through a tie at the boundary. The standard <code>FETCH</code> form has a second ending, <code>WITH TIES</code>, which returns the first \(n\) rows <em>plus every additional row tied with the \(n\)-th row on all <code>ORDER BY</code> expressions</em>. <code>ORDER BY</code> is mandatory with it, because "tied" is defined by the sort key:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Engine form</th>
+        <th>Query on <code>stock_prices</code></th>
+        <th>Boundary behaviour</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>PostgreSQL and other standard-FETCH engines</td>
+        <td><code>... ORDER BY price_date DESC FETCH FIRST 10 ROWS WITH TIES</code></td>
+        <td>At least 10 rows; every further row whose <code>price_date</code> equals the 10th row's date is also returned</td>
+      </tr>
+      <tr>
+        <td>SQL Server (<code>TOP</code> spelling)</td>
+        <td><code>SELECT TOP (10) WITH TIES * ... ORDER BY price_date DESC</code></td>
+        <td>Same expansion, expressed in the <code>TOP</code> dialect; an <code>ORDER BY</code> clause is required</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> suppose the newest-first <code>price_date</code> sequence begins \(2020\text{-}08\text{-}28,\ 2020\text{-}08\text{-}28,\ 2020\text{-}08\text{-}27,\dots\) because two ticks share the newest date. <code>FETCH FIRST 1 ROWS WITH TIES</code> returns <em>both</em> <code>2020-08-28</code> rows, while <code>FETCH FIRST 1 ROWS ONLY</code> arbitrarily returns just one of them; <code>FETCH FIRST 2 ROWS WITH TIES</code> still returns exactly those two, because the next date (\(2020\text{-}08\text{-}27\)) does not tie with the second row. The result size is therefore data-dependent — anywhere from \(n\) upward, with no upper bound if the \(n\)-th sort-key value repeats many times.</p>
+  <p><strong>Diagnostic:</strong> if the <code>ORDER BY</code> ends in a unique tiebreaker such as <code>price_id</code> (the stabilizer recommended in Section 42.1.4), no two rows ever tie on the full key and <code>WITH TIES</code> silently degenerates to <code>ONLY</code>. Reserve <code>WITH TIES</code> for rankings where peers at the cut-off genuinely belong together — "top 10 dates, including every stock that traded on the 10th date" — and never use it to paper over non-deterministic ordering.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> <code>ORDER BY</code> fixes the sequence, <code>DESC</code> puts the newest first, <code>LIMIT</code> trims to a page, and <code>OFFSET</code> skips to the page you want, with page \(p\) of size \(k\) starting at row \((p-1)\cdot k + 1\). With row edges mastered, the next section answers the harder question: the first and last date for every stock at once.</p>
 </div>
@@ -521,6 +559,21 @@ GROUP BY symbol_id;</code></pre>
   <p><strong>Example 42.2.5 — Verifying latest dates with descending single-symbol queries.</strong> We run <code>SELECT * FROM stock_prices WHERE symbol_id = 11 ORDER BY price_date DESC;</code> — top row <code>2020-08-28</code>; same for symbol 8. <strong>Answer: aggregate maxima confirmed.</strong> Sense-check: ascending checks verify minima, descending checks verify maxima — always match the sort direction to the extreme.</p>
 </div>
 <p>The alias in Example 42.2.4 deserves a note: <code>MAX(price_date) AS price_date</code> renames the output column only. Aliases are cosmetic labels on the result; they change nothing about how grouping or aggregation works.</p>
+<div class="key-concept">
+  <p><strong>Portable pattern — the extremes join-back.</strong> <code>DISTINCT ON</code> above is PostgreSQL-only, and window functions are covered in Lecture 27, but there is a standard-SQL way to recover the <em>full</em> boundary row on any engine: compute the per-group extreme in a derived table, then join the base table back to it on the grouping column <em>and</em> the extreme value. For the latest record of every symbol:</p>
+  <pre><code>WITH extremes AS (
+    SELECT symbol_id, MAX(price_date) AS max_date
+    FROM stock_prices
+    GROUP BY symbol_id
+)
+SELECT s.*
+FROM stock_prices AS s
+JOIN extremes AS e
+  ON e.symbol_id = s.symbol_id
+ AND e.max_date = s.price_date;</code></pre>
+  <p><strong>How it works:</strong> the inner query is exactly Example 42.2.4, producing one \((symbol\_id, max\_date)\) pair per symbol — a small summary table. The join then treats that summary as a lookup: a base row survives only if its own <code>price_date</code> equals its symbol's maximum, which is precisely the definition of the latest record, with <code>open</code>, <code>high</code>, <code>low</code>, and <code>close</code> carried along. Replacing <code>MAX</code> with <code>MIN</code> (and <code>max_date</code> with a minimum date) gives the earliest full record instead, reproducing the lecture's verified dates such as symbol 8's <code>2014-03-27</code> start.</p>
+  <p><strong>Pitfall — tie fan-out:</strong> the join condition matches on <em>date value</em>, not on one chosen row. If two ticks for the same symbol share the extreme <code>price_date</code>, both survive the join and the result has <em>more</em> than one row for that symbol — the join-back equivalent of the tie problem in Section 42.1.4. The daily-grain <code>stock_prices</code> data (one row per symbol per trading day) hides this, but on intraday ticks the pattern must be paired with a unique-row selector (a <code>DISTINCT ON</code>, a window ranking, or a further filter on <code>price_id</code>) before it can promise one row per group. Prefer the join-back when portability matters and the extreme key is unique per group; prefer <code>DISTINCT ON</code> in PostgreSQL when ties must be broken deterministically in a single pass.</p>
+</div>
 <h3 id="42.2.4-student-questions-and-answers">42.2.4 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Can we use column aliases in the <code>GROUP BY</code> clause or in later queries?</p>
@@ -629,6 +682,52 @@ ORDER BY price_date DESC;</code></pre>
 </div>
 <h3 id="42.3.5-industry-applications">42.3.5 Industry Applications</h3>
 <p>Quantitative desks apply root transforms like <code>cbrt</code> during feature engineering: compressing prices into tighter ranges tames positive skew, stabilizes gradients, and speeds neural-network convergence on trading models. Doing it in SQL keeps the transform inside the data warehouse — versioned, auditable, and applied identically in training and serving — rather than buried in a notebook.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Power-Transformation Family:</strong> Section 42.3.4 contrasts cube root with the logarithm, but both are members of one family, the <em>power transformations</em> \(x \mapsto x^{\lambda}\) (with \(\lambda = 0\) interpreted as \(\ln x\)). Choosing within the family is a three-way decision — how much compression, on what domain, for which data:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Transform</th>
+        <th>Domain</th>
+        <th>Compression of large values</th>
+        <th>Fit for price-like data</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Square root</strong> \(x^{1/2}\)</td>
+        <td>\(x \ge 0\) in SQL dialects</td>
+        <td>Mild — exponent \(\tfrac{1}{2}\)</td>
+        <td>Counts and variances that grow proportionally with the mean; weaker de-skewing than <code>cbrt</code> for prices spanning orders of magnitude</td>
+      </tr>
+      <tr>
+        <td><strong>Cube root</strong> \(x^{1/3}\) (this lecture)</td>
+        <td>All reals, sign-preserving</td>
+        <td>Moderate — exponent \(\tfrac{1}{3}\)</td>
+        <td>Heavy-tailed prices that include zero or negative <em>returns/spreads</em>, where a logarithm would drop or distort rows</td>
+      </tr>
+      <tr>
+        <td><strong>Logarithm</strong> \(\ln x\)</td>
+        <td>Strictly positive (\(x &gt; 0\))</td>
+        <td>Strong — the \(\lambda = 0\) limit</td>
+        <td>Strictly positive, roughly log-normal levels such as <code>close</code>; undefined at zero, so unsuitable for returns that can be zero or negative</td>
+      </tr>
+      <tr>
+        <td><strong>Box–Cox</strong> \((x^{\lambda} - 1)/\lambda\)</td>
+        <td>Strictly positive (\(x &gt; 0\))</td>
+        <td>Data-chosen \(\lambda\), fitted by maximum likelihood</td>
+        <td>When the compression strength itself should be estimated from the sample rather than fixed in advance; still requires positive inputs</td>
+      </tr>
+      <tr>
+        <td><strong>Yeo–Johnson</strong></td>
+        <td>Positive, zero, and negative values</td>
+        <td>Data-chosen \(\lambda\), fitted by maximum likelihood</td>
+        <td>The Box–Cox idea extended to signed data such as <code>return_day</code> and <code>change_for_day</code>, at the price of a piecewise formula that must be implemented identically in SQL and in the modelling code</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Selection rule:</strong> equal exponents preserve ranking, so every transform above is monotone — none of them changes which trading day is largest, only how far the extremes stretch the scale a model sees. Pick \(\lambda = \tfrac{1}{3}\) (<code>cbrt</code>) when signs must survive and the strength is not in question; pick a fitted \(\lambda\) (Box–Cox, or Yeo–Johnson for signed columns) only when the sample size justifies estimating it, and then freeze that fitted value in the warehouse query so training and serving apply byte-identical transforms.</p>
+</div>
 <h3 id="42.3.7-cross-database-cube-root-and-power-variants">42.3.7 Cross-Database Cube-Root and Power Variants</h3>
 <p>PostgreSQL is generous here: it offers both the <code>cbrt()</code> function and the <code>||/</code> cube-root operator, so <code>SELECT ||/ 10;</code> and <code>SELECT cbrt(10);</code> compute the same value (likewise <code>|/ 10</code> and <code>sqrt(10)</code> for square roots). When only one dialect's syntax is allowed, prefer <code>cbrt()</code> — it reads clearly everywhere the function exists.</p>
 <table>
@@ -673,6 +772,15 @@ ORDER BY price_date DESC;</code></pre>
   </tbody>
 </table>
 <p>The portable-but-careful pattern is <code>POWER(x, 1.0/3.0)</code>, which runs almost everywhere but fails or goes <code>NULL</code> on negative inputs in most dialects. Where the data can be negative — returns, spreads, differences — reach for the native <code>CBRT()</code> first and test on your platform's literal (<code>SELECT CBRT(-8)</code>) before trusting a whole-column transform.</p>
+<div class="important-note">
+  <p><strong>Worked pattern — a sign-preserving cube root from <code>POWER</code> alone.</strong> On an engine with no native <code>CBRT()</code> (SQL Server is the standard case; older MySQL versions likewise offer only <code>POWER</code>), the fractional-power failure on negatives can be repaired by taking the root of the <em>magnitude</em> and re-attaching the sign that cubing preserves:</p>
+  <p>\[ \operatorname{scbrt}(x) = \operatorname{SIGN}(x) \cdot |x|^{\frac{1}{3}} = \operatorname{SIGN}(x) \cdot \operatorname{POWER}(\operatorname{ABS}(x),\ 1.0/3.0) \]</p>
+  <pre><code>SELECT close,
+       SIGN(close) * POWER(ABS(close), 1.0 / 3.0) AS signed_cube_root
+FROM stock_prices;</code></pre>
+  <p><strong>Trace:</strong> for \(x = -8\), \(\operatorname{SIGN}(-8) = -1\) and \(\operatorname{POWER}(8, 1.0/3.0) = 2.0\), giving \(-2\) — the same answer native <code>cbrt(-8)</code> returns. For the lecture's \(x = 13.59\), the sign is \(+1\) and the result is the familiar \(2.3860\). At \(x = 0\) the sign factor is \(0\), so the product is \(0\) rather than an error. A <code>NULL</code> input propagates to <code>NULL</code> through both <code>SIGN</code> and <code>POWER</code>, matching the native function's null behaviour, so no <code>CASE</code> guard is needed for missing values.</p>
+  <p><strong>Two traps this pattern must still avoid.</strong> First, the exponent must be written <code>1.0 / 3.0</code>, never <code>1 / 3</code>: where both literals are integers, division truncates (PostgreSQL, for example, evaluates <code>1 / 3</code> to \(0\)), and <code>POWER(x, 0)</code> degenerates to \(1.0\) for every positive \(x\) — a silently constant column. Secondly, this construction is a compatibility fallback, not an improvement: it costs an <code>ABS</code> and a <code>SIGN</code> per row and reads worse than <code>CBRT(close)</code>, so use it only where the native function is genuinely absent, and keep the literal test (<code>SELECT SIGN(-8) * POWER(ABS(-8), 1.0/3.0)</code> must return \(-2\)) before applying it to a column.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> <code>cbrt</code> is PostgreSQL's one-call cube root — defined on all reals, sign-preserving, and verified literal-first before column-wide use, with a native <code>CBRT()</code> twin in most other databases and <code>POWER(x, 1/3)</code> as the portable fallback. That closes the lecture's three arcs: paging rows, summarizing groups, and transforming values in place.</p>
 </div>

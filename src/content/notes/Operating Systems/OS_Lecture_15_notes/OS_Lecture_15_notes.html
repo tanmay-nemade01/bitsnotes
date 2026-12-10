@@ -604,6 +604,17 @@
 <div class="important-note">
   <p><strong>System detail — ext4 and jbd2.</strong> In ext4 the journal (usually inode 8, often a whole block group) is maintained by jbd2. A transaction is laid out as a descriptor block, the data blocks it describes, and a final commit block; if the commit record is missing or its checksum fails, the transaction is discarded during replay. By default ext4 journals <em>metadata only</em> (<code>data=ordered</code>), so file data blocks are not guaranteed consistent after a crash; <code>data=journal</code> routes all data through the log (safest but slower), and <code>data=writeback</code> flushes neither before the metadata commit. An external journal on a separate spindle cuts head contention and seek time — trading hardware for recovery speed.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the third recovery strategy: copy-on-write.</strong> Consistency checking repairs structures after damage, and journaling replays committed metadata changes after a crash. A third Silberschatz strategy, used by the WAFL and ZFS file systems, avoids both: <em>never overwrite a block that live metadata still points to</em>. A transaction instead follows four steps:</p>
+  <ol>
+    <li>Write every changed data block and every changed metadata block into <em>newly allocated free blocks</em> — the old versions stay untouched.</li>
+    <li>Build the new versions of the metadata path (new inode or directory blocks, new root structures) pointing at those new blocks.</li>
+    <li>Flip one root pointer — the volume's root-inode pointer — from the old tree to the new tree. That single pointer update is the transaction's commit point.</li>
+    <li>Reclaim the superseded blocks for reuse only after the flip is durable.</li>
+  </ol>
+  <p><strong>Crash trace.</strong> Crash <em>before</em> the flip: recovery follows the old root and sees the old, fully consistent tree; the half-written new blocks are simply unreferenced garbage awaiting reclamation. Crash <em>after</em> the flip: the new root points only at blocks that were completely written before the flip, so the new tree is already consistent — there is nothing to replay and, in the ideal case where the pointer update is atomic, no consistency check either. ZFS goes one step further and checksums every metadata and data block, so a torn or silently corrupted block is detected rather than trusted; with that end-to-end checking it needs no consistency checker at all.</p>
+  <p><strong>Costs.</strong> Updates can no longer be done in place, so a small change may rewrite a whole metadata path; old and new copies coexist during the transaction, doubling its transient space; and versions scattered by repeated write-to-new-place allocation fragment the layout. WAFL in practice still ships a consistency checker, because failures outside the transaction model (media corruption, firmware bugs) can damage structures the flip never protected.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Takeaway:</strong> mounting is a privileged operation that attaches a checked file system to a mount point inside an existing tree (marked by a flag in the inode in UNIX, a drive letter in Windows). The VFS is the uniform interface layer — four object types (inode, file, superblock, dentry) — that lets one operating system host many file systems, local and remote, behind a single set of system calls.</p>
 </div>
@@ -664,6 +675,22 @@
     <li><strong>Index tax (indexed).</strong> Every file pays for a whole index block even if the file fits in one data block; access to a large file may require reading several index blocks before the data.</li>
     <li><strong>Sorting assumption.</strong> The "indexing wins for large sorted records" rule assumes the data is actually kept sorted; unsorted data must be searched inside the block, and that search is overhead the professor explicitly counts.</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — extent-based allocation.</strong> The taxonomy so far forces a choice: one contiguous run (fast, but a neighbour blocks growth), one pointer per block (growth-friendly, but a chain to walk), or one pointer per block in an index (random access, but a pointer tax on every block). Modern file systems add a fourth structure that the contiguous warning box named in passing: the <em>extent</em>. An extent is a contiguous chunk described by a triple — <em>(logical offset in the file, physical starting block, length in blocks)</em> — and a file is a list of extents. Reading a logical block means finding the extent that covers it and doing one addition:</p>
+  <p>\[ \text{physical block} = \text{extent start} + (\text{logical block} - \text{extent logical offset}) \]</p>
+  <p><strong>Worked trace.</strong> Suppose a file's extents are \((0 \rightarrow 500,\ \text{len }100)\) and \((100 \rightarrow 900,\ \text{len }50)\): logical blocks 0–99 live at physical blocks 500–599, logical blocks 100–149 at 900–949. To read logical block 130, the middle extent arithmetic gives \(900 + (130 - 100) = 930\). Growth needs no relocation: when the file outgrows its second extent, the allocator appends a third extent wherever a suitable hole exists — the exact operation that contiguous allocation could not do in place. Shrinking releases whole extents from the tail.</p>
+  <p><strong>How ext4 realizes it.</strong> ext4 replaces the 12-pointer UNIX inode scheme of §15.4.4 with an <em>extent tree</em>. The tree root sits in the inode's own block-mapping field, so the first four extents are recorded with no extra metadata blocks; interior nodes index down to leaf nodes, and each leaf entry is one extent. A contiguous run of 1,000 blocks costs a single extent entry with length 1,000, where the old scheme needed an indirect block holding 1,000 individual pointers — metadata shrinks as files grow more contiguous, and one extent entry can describe up to 32,768 blocks. The textbook's modified-contiguous scheme (a location, a block count, and a link to the next extent, as in the Veritas file system) is the same idea in linked rather than tree form.</p>
+  <p><strong>Costs.</strong> Extent metadata grows with fragmentation: a file written in many interleaved appends can accumulate thousands of small extents, and reading it becomes a tree descent per extent instead of one formula. Variable-size extents also reintroduce external fragmentation at extent granularity — holes of the wrong sizes for the next file. Extents buy contiguous-style speed only when the allocator actually obtains long runs, which is a placement problem, not just a data-structure problem.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — placement policy: block groups and delayed allocation.</strong> Section 15.4 answered <em>how a file's blocks are described</em> (contiguous run, chain, index, extents). A second, independent decision decides <em>where on the disk those blocks go</em>, and it controls seek time just as much. The textbook's efficiency rule is locality: keep a file's data blocks near its inode block, so opening the file costs one short seek instead of a seek to the inode followed by a long seek across the disk. Real allocators institutionalize this by dividing the volume into <em>block groups</em> — ext4 uses groups of 128 MiB — and applying placement rules per group:</p>
+  <ul>
+    <li>A new file's data blocks are preferentially allocated in the <strong>same block group as its inode</strong>, and the inodes (and files) of one directory are preferentially kept in that directory's group, since files in a directory are likely to be used together.</li>
+    <li>New top-level directories are deliberately <strong>spread into the least-loaded group</strong>, so the hierarchy does not pile every future subtree into one corner of the disk.</li>
+    <li>The <strong>multi-block allocator</strong> speculatively reserves 8 KiB at file creation in case the data is written immediately (freed unused at close), so a small file usually lands as one extent instead of block-by-block fragments.</li>
+  </ul>
+  <p><strong>Delayed allocation</strong> strengthens the same idea: when a file is written, the allocator defers choosing exact block locations until the dirty data is actually written back — on the commit timeout, on <code>sync()</code>, or under memory pressure. By then it can see the whole write stream and place it as one long run (one extent, one seek), instead of committing to fragments one write at a time. The trade-off is a crash window: placement decisions — and the space reservations behind them — exist only in memory until writeback, so a crash before writeback loses the buffered data rather than merely scattering it. Locality also survives the move to flash: with no arm to move, keeping blocks together still helps by enlarging each transfer request (fewer requests) and by concentrating a file's rewrites onto fewer erase units.</p>
 </div>
 
 <h2 id="15.5-free-space-management">15.5 Free Space Management</h2>
@@ -777,6 +804,53 @@
   <p><strong>A:</strong> Which course did you study it in? ... Which platform are you working on? ... So you work on cloud development and you use RPC there, mainly in Golang, and you find it more secure than HTTP. These are general concepts — they are not related to any one particular language. Others — is there any doubt?</p>
 </div>
 <p>The professor's answer makes the course-agnostic point: RPC is a <em>general</em> mechanism, not a language feature. The student's example is exactly how RPC is used today — cloud development platforms use RPC (for example in Golang services) as a communication mechanism that practitioners often find more secure than plain HTTP — but the underlying idea (call a function that executes on a remote machine, with the stub on your side and the skeleton on the other) is the same one NFS uses and the same one Java's RMI illustrates.</p>
+<h3 id="15.6.8-modern-nfs-version-4" class="subsection-title">15.6.8 Modern NFSv4: Compound Operations, Leases, and Delegation</h3>
+<p>Everything in §§15.6.1–15.6.6 describes the classic NFS model (versions 2 and 3): a separate MOUNT protocol, a stateless server, no integrated locking, and one RPC per path component. NFS version 4, defined by the IETF as a standards-track protocol, keeps the RPC/XDR foundation and the file-handle idea but deliberately revises each of those choices where the classic design hurt at Internet scale. The contrast, aspect by aspect:</p>
+<table>
+  <thead>
+    <tr><th>Aspect</th><th>Classic NFS (v2/v3, §§15.6.1–15.6.6)</th><th>NFSv4 revision</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Getting started</strong></td>
+      <td>A separate <strong>MOUNT protocol</strong> maps a pathname to the root file handle before any file operation</td>
+      <td>Mount is <strong>integrated</strong>: the server publishes a root file handle and a pseudo-file-system namespace gluing its exports together — one protocol instead of two</td>
+    </tr>
+    <tr>
+      <td><strong>Request shape</strong></td>
+      <td>One RPC per procedure, and per §15.6.5 one lookup RPC per path component</td>
+      <td>A <strong>COMPOUND</strong> RPC carries a sequence of operations (for example LOOKUP, then OPEN, then READ) evaluated in order with the current file handle passed between them — one round trip instead of three, and no logical OR/AND: the first failure ends the sequence and returns results so far</td>
+    </tr>
+    <tr>
+      <td><strong>Server state</strong></td>
+      <td><strong>Stateless</strong>: every request repeats full arguments; a crash needs no recovery (§15.6.3)</td>
+      <td><strong>Lease-based state</strong> for opens and locks: the client registers an identity, the server holds its state for a fixed lease period, and the client renews by RENEW or ordinary traffic. State buys crash-visible locking at the price of post-crash grace-period reclaim procedures</td>
+    </tr>
+    <tr>
+      <td><strong>Locking</strong></td>
+      <td>No concurrency control in NFS itself; coordination is external (§15.6.3)</td>
+      <td><strong>Byte-range locking integrated</strong> into the protocol (replacing the separate Network Lock Manager), with server-held lock state tied to the client's lease</td>
+    </tr>
+    <tr>
+      <td><strong>Security</strong></td>
+      <td>Weak, optional RPC authentication flavours</td>
+      <td><strong>RPCSEC_GSS with negotiation built in</strong> (SECINFO lets the client ask which mechanisms the server requires): authentication, integrity, and privacy — including Kerberos V5 — chosen per session, not bolted on</td>
+    </tr>
+    <tr>
+      <td><strong>Caching</strong></td>
+      <td>Client caches revalidated by timeout (§15.6.6); staleness up to the timeout is accepted</td>
+      <td>Server-granted <strong>delegations</strong>: a read or write delegation guarantees the client exclusive semantics for that file until the server recalls it by callback (CB_RECALL), so the client can service OPEN/READ/WRITE locally — but only if a server-to-client callback path exists at all</td>
+    </tr>
+    <tr>
+      <td><strong>Namespace</strong></td>
+      <td>Each mount is configured on the client (§15.6.1)</td>
+      <td><strong>Referrals and migration</strong>: location attributes let a server direct the client to a file system on another server, or move a file system between servers non-disruptively, so one logical namespace can span machines</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfalls of the v4 model.</strong> Stateful does not mean stateful-everywhere-safe: after a server crash, clients must reclaim open/lock state inside a grace period or lose it, and a client that lets its lease lapse silently forfeits its locks. Delegations invert §15.6.3's simplicity — the server must track which client holds what and reach it by callback, so delegation is refused when no callback path exists (for example behind a firewall that permits only client-initiated connections). And compound's economy has a floor: operations still execute sequentially in order, so a long LOOKUP chain inside one COMPOUND saves round trips but not server-side work per component.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Takeaway:</strong> NFS shares directories across independent workstations by <strong>mounting a remote directory on top of a local one</strong> (super-user operation), identifying remote files with <strong>file handles</strong> (file-system identifier + inode), serving requests from <strong>stateless servers</strong> that repeat full arguments and offer no concurrency control, and paying <strong>one RPC per path component</strong> — mitigated by attribute, block, and directory-name caches with a 60-second attribute revalidation and read-ahead/delayed-write transfer.</p>
 </div>
@@ -946,6 +1020,27 @@
   <p><strong>Why an SSD feels so much faster.</strong> A hard disk drive spends its time moving: the arm seeks, the platter rotates. An SSD has neither — <strong>no seek time and no rotation delay</strong> — those delays do not exist, so it operates directly and is faster compared to hard disk drives. Every formula of §15.7 and §15.8 simplifies drastically: the seek term and the latency term vanish, and what remains is effectively the transfer itself. That is why the professor notes that some systems load the operating system from an SSD: boot time is dominated by thousands of small reads, exactly the workload where removing seek and latency helps most.</p>
 </div>
 <p>Real-world: SSD boot drives are standard in modern systems precisely because the OS loads faster without seek time and rotational latency. The trade-off the professor states is the enduring one — price per gigabyte is higher and capacity per drive is smaller for the same money — which is why big storage pools still mix media: an SSD for the hot, frequently-read data (the OS, active files) and magnetic disks for bulk storage.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — inside an SSD: why "no seek time" is not "free writes".</strong> The operating system sees a logical-block device exactly like a hard disk, but underneath, NAND flash obeys rules a disk never had. Raw flash is erased in large <em>eraseblocks</em> (typically about 128 KiB units, against 512-byte blocks), and <strong>the whole eraseblock must be erased before any part of it can be rewritten</strong> — there is no in-place overwrite of a single page. The device firmware therefore runs a <em>flash translation layer</em> (FTL) that maintains a mapping from each logical block the OS writes to a physical page somewhere on the device, and every update is handled out of place:</p>
+  <ol>
+    <li>The new data is written to a page in already-erased space; the FTL updates the mapping to point at the new page.</li>
+    <li>The old page is now <em>invalid</em> — stale garbage occupying an eraseblock the FTL cannot reuse until the entire block is erased.</li>
+    <li>When free erased space runs low, <strong>garbage collection</strong> picks a victim eraseblock, copies its still-valid pages elsewhere, and erases the whole block to reclaim it. Victim choice matters: a greedy policy picks the block with the fewest valid pages; a cost-benefit policy also weighs block age, because oldest blocks tend to hold data unlikely to be invalidated soon.</li>
+  </ol>
+  <p><strong>Worked trace — write amplification.</strong> Relocated valid pages are extra NAND writes the host never asked for. Define \(\text{WA} = \frac{\text{pages actually written to NAND}}{\text{pages the host wrote}}\). If in some interval the host writes 1,000 pages and garbage collection relocates 120 valid pages while reclaiming victims, the device writes 1,120 pages, so \(\text{WA} = 1120/1000 = 1.12\). On a nearly full device whose victims are half-valid, the same 1,000 host pages can force several hundred relocations, and WA — hence latency and wear per host write — climbs sharply. This is why an SSD's random-write speed degrades as it fills, a failure mode with no analogue in the §15.8 access-time formula.</p>
+  <p><strong>Wear and TRIM.</strong> Eraseblocks wear out after a finite number of erase cycles — the kernel's flash documentation puts single-level cells orders of magnitude above multi-level cells, which are rated in the rough range of 1K–10K erase cycles — so the FTL also performs <em>wear leveling</em>, spreading erases across the device instead of burning out the same hot blocks. Denser multi-bit cells (MLC and today's TLC/QLC variants) buy capacity per chip exactly by spending this endurance. Finally, file systems can help garbage collection with the <em>discard/TRIM</em> command: when files are deleted, the file system tells the device which logical ranges are no longer valid, so the FTL stops treating those pages as live data to preserve and relocate. Without discard, deleted data still looks valid to the FTL and is pointlessly copied by every collection cycle.</p>
+  <table>
+    <thead>
+      <tr><th>Operation</th><th>Magnetic disk (§§15.7–15.8)</th><th>NAND SSD (this note)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Overwrite one block</td><td>In place, after seek + rotational latency</td><td>Out of place: write new page elsewhere, update FTL map, abandon old page as garbage</td></tr>
+      <tr><td>Cost that replaces seek</td><td>Positioning dominates; transfer is tiny (§15.8.4)</td><td>Garbage-collection relocation and erase latency; grows with fill level (WA above)</td></tr>
+      <tr><td>Repeated hotspot writes</td><td>No wear mechanism at this layer</td><td>Accelerated erase cycles on hot blocks unless wear leveling spreads them</td></tr>
+      <tr><td>File deletion</td><td>Bookkeeping only (§15.5)</td><td>Discard/TRIM informs the FTL; otherwise GC keeps relocating dead pages</td></tr>
+    </tbody>
+  </table>
+</div>
 <h3 id="15.9.2-magnetic-tape">15.9.2 Magnetic Tape</h3>
 <p><em>Magnetic tape</em> is very old — it was the first secondary storage medium. It evolved from open reels to cartridges, and it is capable of holding a large quantity of data; it is also permanent. The problem is the time taken to access the information: the professor states it is about a thousand times slower than the disk — "thousand times less" — so imagine how slow that is. In order to speed up operations, the industry went for magnetic disks and solid-state types instead.</p>
 <div class="warning-box">
@@ -963,6 +1058,10 @@
 <p>The number of sectors per track is tied to the disk's rotation scheme. <em>Constant angular velocity</em> (CAV) means the number of sectors per track is uniform — every track holds the same number of sectors. <em>Constant linear velocity</em> (CLV) describes the bits: if the number of bits per track is uniform, we call that constant linear velocity. So: <strong>uniform sectors per track → constant angular velocity; uniform bits per track → constant linear velocity.</strong></p>
 <div class="important-note">
   <p><strong>The two speeds, one sentence each.</strong> Under CAV the disk spins at a constant speed (constant angle per second), so to keep the same data rate on every track, the bit density must drop on the long outer tracks — so <em>outer tracks hold more sectors, inner tracks hold fewer</em> (the professor's observation in §15.7.1), and the storage capacity is limited by what the innermost track can hold. Hard disks use CAV. Under CLV the <em>linear</em> speed of the surface under the head stays constant (constant length per second), so the bit density is uniform and the disk must change its rotation speed — spinning slower over the long outer tracks and faster over the short inner ones — which is why CD-ROM and DVD-ROM drives use it. The professor's summary line: CAV is about uniform sector counts, CLV is about uniform bit counts.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — zone bit recording reconciles §15.7.1 with §15.10.2.</strong> Section 15.7.1 observed that outer tracks hold <em>more</em> sectors than inner tracks, while the CAV definition above speaks of uniform sectors per track. Both are describing real hard disks, because drives split the surface into <em>zones</em> and step the sectors-per-track count at each zone boundary — <em>multiple zoned recording</em>. The spindle still turns at one constant angular velocity, but tracks in the outermost zone typically hold about 40% more sectors than tracks in the innermost zone, approximating a constant linear bit density: circumference grows with radius, so a longer outer track can carry proportionally more bits at the same bits-per-inch. CD/DVD media take the CLV route instead, changing rotation speed and holding bits-per-track uniform.</p>
+  <p><strong>Worked calculation.</strong> Take a 7200 RPM drive (\(120\) revolutions per second) with 512-byte sectors. An inner-zone track with 200 sectors holds \(200 \times 512 = 102{,}400\) bytes per revolution, giving a per-surface transfer rate of \(102{,}400 \times 120 \approx 12.29\ \text{MB/s}\) from §15.7.3's formula \(\text{track capacity} \times \text{rotations per second}\). An outer-zone track with 40% more sectors (280) holds \(280 \times 512 = 143{,}360\) bytes per revolution, hence \(143{,}360 \times 120 \approx 17.20\ \text{MB/s}\) — the same RPM delivers a higher rate purely because the zone is farther out. Two consequences follow for §15.10.1: the transfer-rate formula must be evaluated per zone, not once per drive; and there is no single sectors-per-track divisor converting a logical block number into a cylinder/head/sector address, which is why the drive firmware performs that translation (hiding even defective-sector substitutions) behind the flat logical-block interface.</p>
 </div>
 <h3 id="15.10.3-host-attached-storage">15.10.3 Host Attached Storage</h3>
 <p>Disk attachment comes in three types. The first is <em>host attached storage</em> — storage that is like local storage, present in each and every system, connected through the I/O buses. We can have up to 16 devices on one cable. Each target SCSI device performs up to eight logical units — the blocks it serves. The architecture for sending and receiving information is done with the help of Fibre Channel; one variant is the arbitrated Fibre Channel. The address space that can be fabricated is a 24-bit address space, and this is the basis for the other storage area networks. When the host sends an I/O, the request is directed to the bus ID, the device ID, and the logical unit — everything has to be mentioned.</p>

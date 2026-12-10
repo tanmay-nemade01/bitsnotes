@@ -492,6 +492,17 @@
       </tbody>
     </table>
     <p>Read the table as a message path and the design clicks: a client sends a request through an adapter; the adapter speaks either to an external server or straight to the microkernel; the microkernel either answers from its own essential functionality or delegates to an internal server; the reply travels back along the same path. No component talks around the kernel, which is exactly why replacing any single component never disturbs the rest.</p>
+
+    <div class="important-note">
+      <p><strong>Mechanism — how a request actually crosses:</strong> The lecture's "small indirection cost" is inter-process communication (IPC), and it has concrete steps. When a client calls an external server that lives in a separate address space, the call cannot be a plain function call, because the two sides share no memory:</p>
+      <ol>
+        <li><strong>Marshal.</strong> A generated stub on the client side packs the request — operation name plus arguments — into a flat message buffer.</li>
+        <li><strong>Kernel transfer.</strong> The microkernel copies that message across the protection boundary and switches execution to the server's address space. This copy-and-switch is the per-request overhead.</li>
+        <li><strong>Serve and reply.</strong> The server's skeleton unpacks the message, runs the operation, packs the reply, and the kernel carries it back along the reverse path.</li>
+      </ol>
+      <p><strong>Consequence — fault isolation:</strong> Because every external server is just a process reached only through these messages, a crashing server cannot corrupt the kernel or its neighbours; the kernel simply restarts that one server. Real microkernels are designed around exactly this containment — in seL4, for example, a faulty component's bugs "cannot propagate to the rest of the system" and legacy code "cannot affect" a separate crypto component, because all communication is forced through enforced boundaries. That is the design dividend that pays for the IPC cost: services can be replaced, restarted, or even re-implemented one at a time while the core keeps running.</p>
+      <p><strong>Cost reading:</strong> the per-request price is roughly the message copy plus one context switch per crossing, so chatty fine-grained calls hurt most — which is why microkernel interfaces batch work into coarse operations rather than exposing hundreds of tiny ones.</p>
+    </div>
     <p>Reference material lists step-by-step implementation guidance plus variants of this arrangement; walk through those steps when you build one.</p>
     <div class="diagram-container my-6 text-center">
       <svg viewBox="0 0 480 430" class="diagram-svg" role="img" aria-label="Concentric rings: the microkernel with its internal servers at the centre, then a ring of external servers, then adapters, then clients, with hardware underneath touching only the centre." xmlns="http://www.w3.org/2000/svg">
@@ -613,6 +624,36 @@
       <li><strong>Metaobject protocol</strong> — the defined boundary both levels share. Base-level objects call through it to discover their own structure; tools call through it to observe or adjust the running system.</li>
     </ul>
     <p>Software evolves over time, and this architecture is how it stays possible: you should be able to adapt, to make changes, and to see what is happening inside the software while it runs.</p>
+    <div class="key-concept">
+      <p><strong>Formal refinement — causal connection, introspection, intercession:</strong> Three ideas are bundled inside the word "reflection," and separating them shows exactly what a given language does or does not support:</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Mechanism</th>
+            <th>What it does</th>
+            <th>Concrete form</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Introspection</strong></td>
+            <td>Read the base level's structure without changing it: list a class's methods, a table's columns, an object's fields.</td>
+            <td>Java: <code>Class.getDeclaredMethods()</code>; SQL: querying the system catalog tables.</td>
+          </tr>
+          <tr>
+            <td><strong>Intercession</strong></td>
+            <td>Act on the underlying object through its metaobject: invoke a method you discovered, set a field, build an instance — behavior changes, not just display.</td>
+            <td>Java: <code>Method.invoke(...)</code> on a reflectively obtained method; <code>setAccessible(...)</code> to override access checks.</td>
+          </tr>
+          <tr>
+            <td><strong>Causal connection</strong></td>
+            <td>The invariant that makes the first two <em>reflection</em> rather than documentation: a change to a metaobject automatically changes the corresponding base-level behavior, and base-level change is visible in the metaobject — they are two views of one running system, not a snapshot copy.</td>
+            <td>Editing the saved check-printing template changes the next print run with no recompilation; a stored copy of the layout that printing never consults would fail this test.</td>
+          </tr>
+        </tbody>
+      </table>
+      <p><strong>Reading the spectrum:</strong> a system offering only introspection supports documentation, debuggers, and object inspectors; adding intercession enables frameworks (dependency-injection containers, ORMs, serializers) that must <em>drive</em> application code reflectively. That is the content behind the lecture's warning that "supports reflection" varies in degree — and behind its security corollary: because intercession can bypass ordinary access rules, reflective access is permission-checked in real platforms (Java requires a <code>ReflectPermission</code> to suppress access checks), so reflective designs must treat the metaobject protocol as a privileged surface.</p>
+    </div>
     <div class="diagram-container my-6 text-center">
       <pre class="mermaid">
 flowchart TB
@@ -741,6 +782,15 @@ flowchart TB
       </table>
       <p><strong>Design consequence:</strong> Isolation is a dial, not a switch. A higher level buys consistency but holds locks longer and lowers concurrency; a lower level improves throughput by allowing more of the anomalies above. An engine may guarantee more than the standard minimum, so check its documented behavior. Keep transactions short and pick the weakest level whose permitted anomalies the application can tolerate.</p>
     </div>
+    <div class="example-box">
+      <p><strong>Worked calculation — when does the server queue saturate?</strong> The lecture's queue is a capacity question with a sharp edge. Let \(\lambda\) be the arrival rate (requests per second) and \(\mu\) the rate one server worker can finish requests. A single sequential worker completes at most</p>
+      <p>\[ \mu = \frac{1}{\text{mean service time}} \]</p>
+      <p><strong>Sequential check:</strong> suppose one booking request takes \(10\,\text{ms}\) of server work, so \(\mu = 1/0.010 = 100\) requests/s. If clients arrive at \(\lambda = 120\) requests/s, arrivals outrun service by \(20\) requests every second — the queue grows by about \(72{,}000\) requests per hour and response times climb without bound. No tuning of the queue discipline fixes this; the only fixes are faster service or more concurrent workers. This is the textbook sequential-service rule: a purely sequential server should be used only if it can adequately handle the transaction rate.</p>
+      <p><strong>Concurrent check:</strong> run \(c = 2\) workers instead. Capacity becomes \(c\mu = 200\) requests/s against \(\lambda = 120\) requests/s, giving utilisation \(\rho = \lambda/(c\mu) = 120/200 = 0.6\) — comfortably stable, with headroom for bursts. The general stability condition is</p>
+      <p>\[ \lambda &lt; c \cdot \mu \]</p>
+      <p>violated only at saturation, where backlog grows linearly forever.</p>
+      <p><strong>Reading the queue with Little's law:</strong> for any stable system, the mean number of requests in the system \(L\), the arrival rate \(\lambda\), and the mean time a request spends inside \(W\) obey \(L = \lambda W\). If monitoring shows this server averaging \(W = 0.5\,\text{s}\) per request at \(\lambda = 120\,\text{s}^{-1}\), then \(L = 120 \times 0.5 = 60\) requests are in the system on average — a useful capacity-planning readout that needs no assumption about arrival patterns. Sense-check: doubling \(\lambda\) at fixed \(W\) doubles the in-system count, which is why queue depth is the earliest visible symptom of an undersized server.</p>
+    </div>
     <h3 id="11.4.2-atomic-updates-the-ticket-booking-walkthrough">11.4.2 Atomic Updates: The Ticket-Booking Walkthrough</h3>
     <p>Atomicity says every update happens completely or not at all. Typically, any logical transaction in a persistent space — and persistent space means either a database or a filesystem — should update every aspect of the transaction or nothing at all.</p>
     <div class="example-box">
@@ -829,6 +879,46 @@ flowchart TB
       </tbody>
     </table>
     <p>When to pick which: pick client–server when many users must see one consistent shared state; pick peer-to-peer when participants mostly exchange with each other directly and can tolerate loose coordination.</p>
+    <div class="important-note">
+      <p><strong>Beyond the Lecture — the discovery problem and its four standard answers:</strong> With no centre, every peer-to-peer design must first solve "who holds this item?" before any transfer happens. The standard taxonomy of answers:</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Discovery design</th>
+            <th>How lookup works</th>
+            <th>Strength</th>
+            <th>Trade-off / failure mode</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Centralized index</strong> (Napster-style)</td>
+            <td>Each peer registers its files with one index server; queries go to the index, transfers go peer-to-peer.</td>
+            <td>Fast, exact answers; simple keyword search</td>
+            <td>The index is a single point of failure and control — the system is only as peer-to-peer as its transfers</td>
+          </tr>
+          <tr>
+            <td><strong>Flooding</strong> (early Gnutella)</td>
+            <td>The query is forwarded to every neighbour, who forwards to theirs, until a time-to-live expires.</td>
+            <td>No centre at all; trivially robust to churn</td>
+            <td>Traffic explodes with network size; most queries find nothing — discovery cost dominates transfer</td>
+          </tr>
+          <tr>
+            <td><strong>Hybrid / supernodes</strong></td>
+            <td>Capable peers form a partial index layer; ordinary peers attach to a supernode. Later Gnutella and Skype-style designs live here.</td>
+            <td>Near-index efficiency without one fragile centre</td>
+            <td>Supernodes become attractive targets; heterogeneous peer capability must be managed</td>
+          </tr>
+          <tr>
+            <td><strong>Structured overlay — DHT</strong> (Chord, Kademlia, Pastry)</td>
+            <td>Keys and node IDs live in one shared keyspace (e.g., \(160\)-bit hashes). Consistent hashing assigns each key to a responsible node; each node keeps only \(O(\log n)\) routing neighbours for \(n\) nodes, so lookup routes in about \(O(\log n)\) hops, and joining or leaving moves only the keys near that node's position.</td>
+            <td>Decentralized like flooding, but with guaranteed exact lookup at logarithmic cost</td>
+            <td>Exact-match keys only — hashing a filename finds that file, but "show me files about boats" keyword search is not what a DHT gives you</td>
+          </tr>
+        </tbody>
+      </table>
+      <p><strong>Design reading:</strong> the four rows are one trade-off axis — how much coordination structure you are willing to maintain in exchange for lookup cost. Pure flooding maintains none and pays in traffic; a DHT maintains \(O(\log n)\) links per node and pays in routing-table upkeep under churn; the centralized index maintains everything in one place and pays in fragility. Choosing a peer-to-peer design is choosing a point on that axis, not choosing between "peer-to-peer" and "not."</p>
+    </div>
     <h3 id="11.5.2-publisher-subscriber-mechanics">11.5.2 Publisher–Subscriber Mechanics</h3>
     <p>Publisher–subscriber fits a different situation: you have a lot of information which is required by a lot of people; the information is generated in various places and is required by different people differently. Whenever such a situation exists, a newspaper agency — called the publisher — steps in. It has people who collect news, and it registers subscribers. Whenever there is an adequate amount of information to share, it reaches out to the subscribers and asks them to collect their share of the publication. The publisher collates information.</p>
     <div class="important-note">
@@ -844,6 +934,36 @@ flowchart TB
       <li>Each subscriber executes its own read event, pulling exactly the slice it needs, in the form it needs.</li>
       <li>The publisher neither knows nor cares what any subscriber took.</li>
     </ol>
+    <div class="key-concept">
+      <p><strong>Variants the baseline mechanics hide:</strong> The five-step cycle above is one point in a wider design space. Three dimensions decide how real publish–subscribe systems differ:</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Dimension</th>
+            <th>Variants</th>
+            <th>Consequence</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>What the subscriber names</strong></td>
+            <td><strong>Topic-based:</strong> subscribe to a named channel, often with wildcards — <code>orders/new</code>, <code>orders/*</code>, <code>MyCorp/Prod/**</code>. <strong>Content-based:</strong> subscribe with a predicate over the message itself — "notify me when <code>price &lt; 100</code> and <code>region = EU</code>."</td>
+            <td>Topics keep routing cheap and publisher-side simple; content predicates are expressive but force the channel to evaluate a predicate per message per subscriber.</td>
+          </tr>
+          <tr>
+            <td><strong>Delivery copy semantics</strong></td>
+            <td>A publish–subscribe channel splits one input into one output channel <em>per subscriber</em>; each subscriber receives its own copy, consumes it once, and the event is gone only after <em>every</em> subscriber has been notified. This is the opposite of point-to-point channels, where consuming consumers compete for one message.</td>
+            <td>Subscribers cannot starve each other, but a slow subscriber's copy accumulates independently — see durability below.</td>
+          </tr>
+          <tr>
+            <td><strong>What happens while disconnected</strong></td>
+            <td><strong>Non-durable subscriber:</strong> messages published during a disconnect are simply missed ("you snooze, you lose"). <strong>Durable subscriber:</strong> the subscription survives disconnect as an <em>inactive</em> subscription; the system saves matching messages and delivers them on reconnect. Typical for subscribers that crash or undergo maintenance.</td>
+            <td>Durability buys reliability at a price: a durable subscriber that never reconnects keeps accumulating saved messages indefinitely unless retention limits or message expiration bound the backlog.</td>
+          </tr>
+        </tbody>
+      </table>
+      <p><strong>Design reading:</strong> the lecture's publisher "does not customize" — but the channel still makes three real decisions on its behalf: which messages match (topic or content), how many copies exist (one per subscriber), and how long an absent subscriber's copies are kept (non-durable loss versus durable retention). Naming those three choices is what separates specifying a publish–subscribe system from merely invoking one.</p>
+    </div>
     <h3 id="11.5.3-publisher-subscriber-inside-mvc">11.5.3 Publisher–Subscriber Inside MVC</h3>
     <p>The publisher is also the basis for model-view-controller: MVC in a way implements the publisher–subscriber pattern. Data comes in from the action handler and is stored. The publisher notifies all subscribers that there is an update, and the very action that causes the notification can be used to call an event which picks up the data from the publisher. So the notification makes a call to the subscriber to read data from the publisher — and every subscriber may be differently coded, depending on what that subscriber wishes to read. The publisher never tracks those differences; all it does is tell the subscriber to execute the read event, and the read events are coded separately for each subscriber.</p>
     <p>Map the roles to make the claim concrete: the <em>model</em> acts as publisher (it holds the data after the action handler stores it); each <em>view</em> is a subscriber registered with the model; a data change triggers notification; each view then runs its own update routine, reading whichever parts of the model it displays. One screen might redraw a chart while another refreshes a table — same notification, different read events. This is also the cleanest evidence for the claim that one pattern can use another: MVC <em>is</em> publish-subscribe wearing application clothing.</p>
@@ -928,6 +1048,20 @@ flowchart TB
       <li><strong>Deliver</strong> — store the reduced output for ready use, or consume it directly.</li>
     </ol>
     <p>An extract-transform-load framing works too. Elements are mapped: multiple instances deployed across multiple processes perform the extraction — that is the map function. Multiple reduce instances across processes perform the load function of the extract-transform-load pipeline. The infrastructure framework is responsible for deploying map and reduce instances, shepherding the data between them, and detecting and recovering from failure — that is the coordinator. Deployment relations matter: an instance of a map or reduce is deployed on different processes, and instantiate-monitor-control captures the relation between the infrastructure and the map-reduce setup. Whatever data has to exist does so as a set of files.</p>
+    <div class="important-note">
+      <p><strong>Mechanism — the steps the five-step list compresses:</strong> Between local sorting and reducing sits the phase the lecture's list folds away: the <strong>shuffle</strong>. Mappers cannot know which reducer needs which key, so the framework itself moves data:</p>
+      <ol>
+        <li><strong>Partition (on the mapper).</strong> Each emitted pair is assigned to one of \(R\) reducers by a partitioner, conventionally \[ p = \mathrm{hash}(k) \bmod R \] so that every pair with the same key \(k\) lands on the <em>same</em> reducer — the invariant reduce correctness depends on. A custom partitioner may override this when keys need deliberately uneven treatment.</li>
+        <li><strong>Shuffle (over the network).</strong> Each reducer fetches its partition from <em>every</em> mapper. This all-to-all transfer is the expensive phase — it is why MapReduce nodes "don't intercommunicate except through sorts and shuffles" — and it is also why a framework, not the programmer, owns it.</li>
+        <li><strong>Sort and group (on the reducer).</strong> Fetched pairs are merged and grouped so <code>reduce(k, values)</code> receives all values for one key together.</li>
+      </ol>
+      <p><strong>Combiner — reduce a little, early, locally:</strong> when the reduce operation can be applied partially (summing counts can; a median generally cannot), the same function may run on the mapper's own output before anything crosses the network. Trace the traffic effect: a mapper emitting <code>the→1</code> five times sends five pairs without a combiner, but one pair, <code>the→5</code>, with one — the shuffle moves identical totals in a fifth of the records. The combiner changes only where aggregation happens, never the final result.</p>
+      <p><strong>Two failure modes the fault-tolerance story must also cover:</strong></p>
+      <ul>
+        <li><strong>Data skew.</strong> Hash partitioning balances keys only statistically. A single hot key — say one celebrity name valued in a crawl-frequency job — funnels a disproportionate share of pairs to one reducer, which becomes the job's bottleneck while the others idle. Standard remedies: a custom partitioner, key salting (split the hot key into randomized sub-keys, aggregate, then merge), or a pre-pass job.</li>
+        <li><strong>Stragglers.</strong> A task on a slow or overloaded node finishes long after its peers, yet the job cannot complete until it does. Frameworks therefore allow <em>speculative execution</em>: duplicate a lagging task on a freer node and keep whichever attempt finishes first — safe precisely because map and reduce tasks are deterministic and side-effect-free, the statelessness property established above.</li>
+      </ul>
+    </div>
     <p>One property makes this all work: the map functions are stateless. They do not communicate with each other; they work independently all over the place. The only thing common between map and reduce is the key-value pair shape.</p>
     <p>Because a map instance shares nothing with its siblings, you may run one copy or ten thousand copies, on any machine, in any order, twice if unsure — the result is identical. That is precisely what makes both the parallelism and the fault tolerance of the next subsection possible.</p>
     <div class="example-box">
@@ -1138,6 +1272,40 @@ flowchart TB
     </ol>
     <p>Four different machines participated, each running exactly one layer's concern — and each could be replaced, scaled, or crashed independently of the others.</p>
     <p>Once you map individual layers onto different machines physically, they are computationally independent, and separating them helps you handle the load — specialized infrastructure and equipment are designed to handle each type of load. Such an arrangement is called a multi-tiered pattern. Reference material shows the canonical labels — client tier, web tier, application tier (in Java shops, the EJB server), and the database/back-end tier — each running on its own machines; smaller deployments collapse them into two or three tiers by co-locating layers. So multi-tier is not just dividing the software into layers; it is basically about mapping — mapping the layers of software to hardware.</p>
+    <div class="important-note">
+      <p><strong>Choosing the tier count — and the state problem each new tier creates:</strong> "Two-tier," "three-tier," and "n-tier" are not sizes of the same design; they are different placements of the same layers, each justified by a different pressure:</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Placement</th>
+            <th>What lands where</th>
+            <th>Choose it when</th>
+            <th>Price paid</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Two-tier</strong></td>
+            <td>Client tier carries presentation <em>and</em> business logic (a thick client, or a web server in the client tier); a separate machine hosts the database tier.</td>
+            <td>Standalone clients or simple client/server access to a database; few clients, one site.</td>
+            <td>Business rules are duplicated or unchangeable on every client; client upgrades become deployment events.</td>
+          </tr>
+          <tr>
+            <td><strong>Three-tier</strong></td>
+            <td>Client, web/application tier (business logic), and database tier each on separate servers — the canonical web placement traced above.</td>
+            <td>Internet or enterprise applications where rules must change in one place and the application tier must scale independently.</td>
+            <td>Every request now crosses two physical boundaries: two serialization points, two network hops, two failure domains.</td>
+          </tr>
+          <tr>
+            <td><strong>N-tier</strong></td>
+            <td>Web/presentation tier in a perimeter network, business/application tier on a separate internal subnet behind a firewall, database tier further inside; further specialized tiers (services, integration) can be added.</td>
+            <td>Security requirements forbid exposing business logic at the perimeter, or a heavyweight component must be offloaded to its own hardware.</td>
+            <td>More boundaries than the first two: each crossing adds serialization and latency, and deployment complexity grows — so tiers should be added only when load, security, or organizational pressure genuinely demands them.</td>
+          </tr>
+        </tbody>
+      </table>
+      <p><strong>The session-state consequence:</strong> splitting tiers forces an explicit answer to a question a single machine never asks — <em>where does per-user session state live, now that the next request may land on a different machine?</em> The standard answers are: keep the user pinned to one application server (<strong>sticky sessions</strong> — simple, but that server is then a single point of failure for its users); <strong>replicate</strong> session state to peers (available anywhere, but every update is broadcast); or <strong>externalize</strong> state into a shared store such as a cache or database tier (any server can serve any user, at the cost of a store read per request). Whichever is chosen, it is a direct, unavoidable consequence of the tier mapping — a cost that must be budgeted when tiers are added, not discovered after deployment.</p>
+    </div>
     <div class="warning-box">
       <p><strong>Scope:</strong> Tier separation buys independence and specialized hardware per load type, but every crossing of a physical boundary costs serialization — data must be packed, transmitted, and unpacked. <strong>Assumption:</strong> the per-request network cost is small compared with the work done. What goes wrong if violated: chatty designs that cross the network hundreds of times per operation get slower with every tier you add — which is why you add tiers only when load, security, or organizational boundaries genuinely demand them.</p>
     </div>

@@ -562,6 +562,26 @@
   </table>
   <p><strong>Worked trace.</strong> <code>ALTER ROLE tech SET statement_timeout = '30s';</code> caps long queries for every fresh <code>tech</code> session. In a per-role setup like 43.10, <code>ALTER ROLE sales IN DATABASE hr SET app.username = 'sales';</code> pre-seeds the marker that the <code>current_setting</code> policy reads, so the app need not type <code>SET</code> by hand — but a pooled app behind one login (43.11) still needs a per-checkout <code>SET</code>, since every checkout is the same role. Two rules matter: the default is read at login, so a mid-session <code>SET ROLE</code> does not re-apply it, and a role-specific setting in <code>hr</code> outranks the all-database role setting.</p>
 </div>
+
+<!-- Supplement: predefined roles (official PostgreSQL predefined-roles documentation) -->
+<div class="important-note">
+  <p><strong>Predefined roles — broad powers without <code>SUPERUSER</code>.</strong> The five attributes above build custom roles from scratch, but the server also ships named roles that bundle a capability, granted with the ordinary <code>GRANT role_name TO member;</code> form. Each is narrower than superuser, and the narrowness is the point — except for the last family. Note the version line: the demo server is PostgreSQL 12, and <code>pg_read_all_data</code> / <code>pg_write_all_data</code> arrive only in PostgreSQL 14, so they extend the model rather than appearing in the demo.</p>
+  <table>
+    <thead>
+      <tr><th>Predefined role</th><th>Power it bundles</th><th>Guard rail</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>pg_read_all_data</code> (PG 14+)</td><td>Reads all data — tables, views, sequences, large objects — as if holding <code>SELECT</code> on each plus <code>USAGE</code> on every schema</td><td>Does <strong>not</strong> bypass row-level security; RLS tables still filter its rows</td></tr>
+      <tr><td><code>pg_write_all_data</code> (PG 14+)</td><td>Writes all data as if holding <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code> on each object plus schema <code>USAGE</code></td><td>Same RLS limit: no bypass without separate action (see below)</td></tr>
+      <tr><td><code>pg_monitor</code></td><td>Monitoring bundle: it is itself a member of <code>pg_read_all_settings</code>, <code>pg_read_all_stats</code>, and <code>pg_stat_scan_tables</code>, exposing settings and statistics views normally restricted to superusers</td><td>Reads server instrumentation, not user data — the safe standing grant for an on-call role</td></tr>
+      <tr><td><code>pg_signal_backend</code></td><td>Signals another backend to cancel a query or terminate its session</td><td>Cannot signal backends owned by a superuser</td></tr>
+      <tr><td><code>pg_checkpoint</code></td><td>Runs the <code>CHECKPOINT</code> command only</td><td>One command wide; the model of a least-privilege bundle</td></tr>
+      <tr><td><code>pg_database_owner</code></td><td>Exactly one implicit member: the current database owner. It cannot be granted to any role, but it can receive grants and own objects, and initially owns the <code>public</code> schema of each database</td><td>The template-database trick: grant once in a template, every database cloned from it inherits the rights for its own owner</td></tr>
+      <tr><td><code>pg_read_server_files</code>, <code>pg_write_server_files</code>, <code>pg_execute_server_program</code></td><td>Read, write, or execute programs on the server filesystem as the OS user running PostgreSQL, via <code>COPY</code> and file-access functions, bypassing database-level permission checks</td><td><strong>Superuser-equivalent:</strong> the documentation warns these roles “could be used to gain superuser-level access” — treat granting one as granting the server</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — read-everything still respects row policies.</strong> <code>GRANT pg_read_all_data TO auditor;</code> lets <code>auditor</code> run <code>SELECT</code> on any table with no per-table grants at all. On <code>jobs</code> with row control enabled (43.9), the same query still returns only the rows its policies allow, because this role explicitly does not bypass RLS. To lift that filter the administrator must set the <code>BYPASSRLS</code> attribute on the role that actually runs the query — membership attributes such as <code>BYPASSRLS</code> are not inherited through group membership the way table rights are, so granting a group that holds it is not enough unless the session adopts that role with <code>SET ROLE</code>. The pairing to remember: <code>pg_read_all_data</code> answers “which tables may I read?”, <code>BYPASSRLS</code> answers “which row filters apply to me?” — two independent switches.</p>
+</div>
 <p>A first group called <code>hr</code> was built with no superuser power, no database build power, no role build power, and no sign-in. A second group called <code>programmers</code> was built the same way. After building, a refresh of the login and group roles node in the admin tool shows both roles with the group icon. Opening properties and then the definition view confirms the stored flags: no sign-in, no superuser, no role build, no database build.</p>
 <div class="example-box">
   <p><strong>Worked example — two group roles with no powers.</strong> Setup: a privileged account on a server with several databases.</p>
@@ -629,6 +649,31 @@ GRANT programmers TO linda;</code></pre>
   </table>
   <p><strong>Worked trace from the companion hierarchy.</strong> Take <code>app</code> holding <code>SELECT ON jobs</code> and build <code>critical</code> as <code>CREATE ROLE critical WITH LOGIN NOINHERIT IN ROLE app;</code>. Signing in as <code>critical</code> gives its own <code>LOGIN</code> but not <code>app</code>'s table rights, so <code>SELECT * FROM jobs</code> is denied. <code>SET ROLE app;</code> makes the same query pass; <code>RESET ROLE;</code> restores the original rights.</p>
   <p><strong>Attribute boundary (a common misconception):</strong> <code>LOGIN</code>, <code>SUPERUSER</code>, <code>CREATEDB</code>, and <code>CREATEROLE</code> are never inherited the way table rights are — a member must <code>SET ROLE</code> to a role holding one to exercise it. PostgreSQL 16 and later let each grant override the defaults with <code>WITH INHERIT TRUE/FALSE</code> and <code>WITH SET TRUE/FALSE</code>, so a chain of memberships can be broken at a chosen link without changing the role attribute.</p>
+</div>
+
+<!-- Supplement: pg_hba.conf authentication gate (official PostgreSQL client-authentication documentation) -->
+<div class="important-note">
+  <p><strong>The gate before <code>CONNECT</code> — authentication in <code>pg_hba.conf</code>.</strong> Section 43.1 placed network rules outside the six-level model, and they sit there for a reason: before any <code>CONNECT</code> privilege is even consulted, the server must establish who the client is. That decision lives in the <code>pg_hba.conf</code> file in the data directory — one record per line, fields for connection type, database, user, client address, and authentication method. Records are examined in file order and the <strong>first matching record wins</strong>: there is no fall-through, so if that record's authentication fails the connection is refused even when a later record would have passed, and if no record matches access is denied outright. Editing the file on a running server requires a reload (<code>pg_ctl reload</code> or <code>SELECT pg_reload_conf();</code>) before new connections see the change. Only after this gate passes does the database-level <code>CONNECT</code> check of 43.5 run — <code>pg_hba.conf</code> decides <em>whether a session may start</em>, grants decide <em>what the session may do</em>.</p>
+  <table>
+    <thead>
+      <tr><th>Method</th><th>Where it applies</th><th>Guard rail</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>peer</code></td><td>Local Unix-socket connections; the OS user name must match the database role</td><td>Local only — the default line for same-machine administration</td></tr>
+      <tr><td><code>scram-sha-256</code></td><td>Remote password login; challenge–response proof with a cryptographically hashed verifier stored on the server (RFC 7677)</td><td>The preferred remote method; needs a SCRAM verifier and a client library that supports it</td></tr>
+      <tr><td><code>md5</code></td><td>Legacy password login. If the stored verifier is SCRAM, an <code>md5</code> line automatically upgrades to SCRAM authentication instead</td><td>MD5 verifiers are deprecated: migrate by setting <code>password_encryption = 'scram-sha-256'</code>, having users reset passwords, then switching the lines</td></tr>
+      <tr><td><code>password</code></td><td>Password sent in clear text over the connection</td><td>Only safe inside SSL (<code>hostssl</code> records); never on an untrusted network</td></tr>
+      <tr><td><code>cert</code>, or <code>hostssl</code> with <code>clientcert</code></td><td>SSL connection whose client certificate identifies the role, by common name or distinguished name</td><td>Requires a certificate authority; the strongest option when PKI already exists</td></tr>
+      <tr><td><code>gss</code> / <code>sspi</code> / <code>ldap</code> / <code>pam</code> / <code>oauth</code></td><td>External identity systems: Kerberos-style GSSAPI, Windows SSPI, an LDAP directory, OS PAM, or an OAuth 2.0 provider</td><td>Identity lives outside the database; roles still accumulate ordinary PostgreSQL grants afterwards</td></tr>
+      <tr><td><code>trust</code> and <code>reject</code></td><td><code>trust</code> lets anyone who can reach the server log in as any role with no proof; <code>reject</code> refuses matching connections unconditionally</td><td><code>trust</code> is a local-development default and a production hazard; a leading <code>reject</code> line is the standard way to carve one blocked host out of a wider allow range, precisely because first match wins</td></tr>
+    </tbody>
+  </table>
+  <pre><code>local   all   all   peer
+hostssl all   all   10.0.0.0/8   scram-sha-256
+host    all   all   192.0.2.7/32 reject
+host    all   all   10.0.0.0/8   scram-sha-256</code></pre>
+  <p><strong>Worked trace — a correct password that still fails.</strong> <code>john</code> connects from a remote host with the right password, but no <code>host</code> or <code>hostssl</code> record matches his address and role, or his address matches the <code>reject</code> line placed first. The attempt dies at the authentication gate: no session starts, so the <code>CONNECT</code> grant on <code>hr</code> and every schema and table right behind it are never consulted. Diagnosis therefore runs in connection order — <code>pg_hba.conf</code> match and method first, <code>CONNECT</code> privilege second, then the schema-to-row chain.</p>
+  <p><strong>Where the verifier comes from.</strong> A role's stored password form is fixed by the <code>password_encryption</code> parameter <em>at the moment the password is set</em> and kept in <code>pg_authid</code>: <code>scram-sha-256</code> stores a SCRAM verifier (usable with the <code>scram-sha-256</code>, <code>md5</code> upgrade path, and <code>password</code> methods), the legacy <code>md5</code> setting stores an MD5 hash usable only with <code>md5</code> and <code>password</code>. Changing the parameter alone rehashes nothing — existing passwords keep their old form until reset. Roles with no password set (<code>PASSWORD NULL</code>) always fail password authentication. One more clause completes the password picture from 43.3: <code>VALID UNTIL 'timestamp'</code> expires the <em>password only</em> after that moment, and the expiry is not enforced at all when the login uses a non-password method such as <code>peer</code> or <code>cert</code> — an expired password never blocks a certificate login.</p>
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> <code>GRANT group TO user</code> passes membership, not object rights directly. The member gains whatever the group holds, now and in the future, as long as <code>INHERIT</code> is on. <strong>Assumption:</strong> the demo runs each revoke as a superuser or database owner. An ordinary role cannot revoke rights it does not own.</p>
@@ -775,6 +820,21 @@ GRANT UPDATE ON TABLE employees TO tech;
 GRANT DELETE ON TABLE employees TO tech;</code></pre>
   <p>Wide reads for view-only groups are common, while wide writes are risky. <code>TRUNCATE</code> and <code>TRIGGER</code> deserve the most care among the seven, since one can wipe data fast and the other can add auto-run logic.</p>
 </div>
+
+<!-- Supplement: ALTER DEFAULT PRIVILEGES mechanism (official PostgreSQL documentation) -->
+<div class="key-concept">
+  <p><strong>Future objects — <code>ALTER DEFAULT PRIVILEGES</code>, the remedy named above made concrete.</strong> The wide grant form reaches only tables that exist at grant time, and this lecture has pointed at <code>ALTER DEFAULT PRIVILEGES</code> three times as the follow-up. The mechanism is the mirror image: it sets the privileges that will be stamped onto objects <em>created later</em>, and it never touches objects that already exist. Two scopes shape it — <code>FOR ROLE</code> names the creator role whose future objects are affected, and <code>IN SCHEMA</code> limits the rule to one schema:</p>
+  <pre><code>ALTER DEFAULT PRIVILEGES FOR ROLE tech IN SCHEMA public
+  GRANT SELECT ON TABLES TO sales;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+  GRANT INSERT ON TABLES TO tech;</code></pre>
+  <p><strong>Worked trace.</strong> With the first line in place, <code>tech</code> creates a new table <code>orders</code> in <code>public</code> next week: <code>sales</code> can <code>SELECT</code> from it immediately, with no fresh <code>GRANT ... ON ALL TABLES</code> run and no gap window. A table created before the line was issued keeps exactly the grants it already had. The lock-first habit applies here with full force — the same command shape with <code>TO PUBLIC</code> would silently stamp read access onto every future table, recreating the open-by-default problem one creation at a time.</p>
+  <ul>
+    <li><strong>Only the creator's defaults count.</strong> At creation time, the applicable defaults are those of the current role creating the object. Membership does not inherit them: if <code>tech</code> is a member of a group with default-privilege rules, objects <code>tech</code> creates personally do not pick those rules up — the creating session must be acting as that role (for example after <code>SET ROLE</code>) for its defaults to apply.</li>
+    <li><strong>Schema rules add to global rules; they cannot subtract.</strong> A per-schema <code>GRANT</code> stacks on top of the global defaults for that object type. A per-schema <code>REVOKE</code> can only undo an earlier per-schema <code>GRANT</code> — it cannot remove a privilege granted globally or by built-in default. The sharpest case is functions: new functions carry <code>EXECUTE</code> for <code>PUBLIC</code> by default, and removing that requires the global form, <code>ALTER DEFAULT PRIVILEGES FOR ROLE admin REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;</code> — the same line limited to one schema has no effect.</li>
+    <li><strong>Inspect before you add.</strong> The psql command <code>\ddp</code> lists the default-privilege assignments currently in force, in the same notation as <code>\dp</code> (43.13), so the rule set can be audited before another line is added.</li>
+  </ul>
+</div>
 <p>Checks as <code>sales</code> with password <code>welcome</code> showed reads pass and writes fail. <code>SELECT * FROM countries</code> and <code>SELECT * FROM employees LIMIT 2</code> both returned rows. But <code>INSERT INTO regions (region_name) VALUES ('test')</code> ended with permission denied for table <code>regions</code>, since <code>sales</code> holds read only.</p>
 <p>Checks as <code>tech</code> showed the same split in a finer way. <code>SELECT * FROM regions</code> passed. <code>INSERT INTO regions (region_name) VALUES ('test')</code> failed, since <code>tech</code> holds write rights only on <code>employees</code>, not on <code>regions</code>. The <code>employees</code> table needs a full key — employee id, last name, email, hire date and job id are required — so a short insert with only first name fails on a row rule, not on rights. To keep the demo simple, write rights were also added on <code>regions</code>:</p>
 <pre><code>GRANT INSERT ON TABLE regions TO tech;
@@ -798,6 +858,24 @@ GRANT DELETE ON TABLE regions TO tech;</code></pre>
   <p><strong>Pitfalls.</strong> Handing wide write rights (<code>INSERT/UPDATE/DELETE</code> on all tables) to everyone for convenience — one mistake rewrites the whole schema. Confusing a constraint failure with a rights failure on <code>employees</code> — missing <code>NOT NULL</code> columns fail even with full rights. Granting <code>TRUNCATE</code> beside <code>DELETE</code> without thought — <code>TRUNCATE</code> skips row filters and is far faster and more final.</p>
 </div>
 <p>The closing caution stands: avoid handing wide write rights on all tables to everyone. Plan per group and per table.</p>
+
+<!-- Supplement: privileges on sequences, functions and types (official PostgreSQL privileges documentation) -->
+<div class="important-note">
+  <p><strong>Beyond tables — sequences, functions, and types carry their own privileges.</strong> The six-level ladder in 43.1 names tables, columns, and rows, but three object classes a working schema creates every day are governed by separate privilege types, so a table grant never silently covers them. Each class has its own lock, checked independently at use time:</p>
+  <table>
+    <thead>
+      <tr><th>Object class</th><th>Grantable privileges</th><th>What breaks when the lock is missing</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Sequence</td><td><code>USAGE</code> allows <code>currval</code> and <code>nextval</code>; <code>SELECT</code> allows <code>currval</code>; <code>UPDATE</code> allows <code>nextval</code> and <code>setval</code></td><td>An <code>INSERT</code> into a <code>SERIAL</code>-keyed table fails with permission denied for the sequence, even when <code>INSERT</code> on the table itself was granted — the table lock passed, the sequence lock did not</td></tr>
+      <tr><td>Function, aggregate, procedure (routine)</td><td><code>EXECUTE</code> only — it is the single privilege type applicable to routines, and it also covers operators built on the function</td><td>Permission denied for the function on call. Note the open default: brand-new routines grant <code>EXECUTE</code> to <code>PUBLIC</code>, so the lock-first pattern of 43.3 applies — revoke or narrow it deliberately (see the default-privileges block above)</td></tr>
+      <tr><td>Type and domain</td><td><code>USAGE</code> — permission to use the type when creating tables, functions, and other dependent objects</td><td>Creating an object that depends on a custom domain or type fails until <code>USAGE</code> is granted; <code>USAGE</code> also defaults to <code>PUBLIC</code> for types and domains</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — the SERIAL insert that fails on the wrong lock.</strong> <code>tech</code> holds <code>INSERT</code> on <code>employees</code> from 43.7, but the identity column draws numbers from the sequence <code>employees_employee_id_seq</code> that nobody granted. The insert starts, the table check passes, and <code>nextval</code> is refused: permission denied for sequence. The one-line repair follows the class rules above:</p>
+  <pre><code>GRANT USAGE, SELECT ON SEQUENCE employees_employee_id_seq TO tech;</code></pre>
+  <p><code>USAGE</code> alone would already authorise both <code>currval</code> and <code>nextval</code>; adding <code>SELECT</code> is the belt-and-braces form seen in administration scripts. The general lesson extends the grant-chain rule of 43.1 by one clause: <code>CONNECT</code> plus <code>USAGE</code> plus table rights open the table, but every auxiliary object the statement touches — sequence, routine, type — presents its own lock at the moment of use.</p>
+</div>
 
 <h2 id="43.8-column-level-security">43.8 Column Level Security</h2>
 <div class="important-note">
@@ -882,6 +960,31 @@ GRANT DELETE ON TABLE regions TO tech;</code></pre>
 </div>
 <div class="warning-box">
   <p><strong>Pitfalls.</strong> Enabling row control and stopping before any policy — every user including the owner sees zero rows. Stacking many permissive policies without realizing they <code>OR</code> — the visible set only grows. Forgetting <code>FOR SELECT</code> versus <code>FOR ALL</code> scope — a read policy never covers writes.</p>
+</div>
+
+<!-- Supplement: WITH CHECK, per-command policies, bypass and leak channels (official PostgreSQL row-security documentation) -->
+<div class="key-concept">
+  <p><strong>The second expression — <code>USING</code> filters old rows, <code>WITH CHECK</code> polices new rows.</strong> Every policy built so far in 43.9–43.11 uses one expression, and 43.9's scope note warned that separate policies are needed per command. The full mechanism has two expressions with opposite failure behaviour. <code>USING</code> decides which <em>existing</em> rows a command may see: a row failing it is silently invisible — filtered, no error. <code>WITH CHECK</code> decides which <em>proposed new</em> rows an <code>INSERT</code> or <code>UPDATE</code> may store: a row failing it aborts the whole command with an error. Both expressions must return true — false <em>or null</em> fails the check.</p>
+  <table>
+    <thead>
+      <tr><th><code>FOR</code> scope</th><th><code>USING</code> (existing rows)</th><th><code>WITH CHECK</code> (new rows)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ALL</code> (default)</td><td>Filters rows for <code>SELECT</code>, <code>UPDATE</code>, <code>DELETE</code></td><td>If omitted, the <code>USING</code> expression is reused for <code>INSERT</code>/<code>UPDATE</code> — this is why the <code>CURRENT_USER</code> policies of 43.10 also rejected foreign inserts. An explicit <code>WITH CHECK</code> may be stricter than <code>USING</code></td></tr>
+      <tr><td><code>SELECT</code></td><td>Filters returned rows; also gates rows an <code>UPDATE</code>/<code>DELETE</code> may read</td><td>Not allowed — there is no new row</td></tr>
+      <tr><td><code>INSERT</code></td><td>Not allowed — there is no existing row</td><td>Every proposed row must pass, or the command errors out</td></tr>
+      <tr><td><code>UPDATE</code></td><td>Filters which existing rows the update can see</td><td>Checks the <em>proposed</em> row, after <code>BEFORE</code> triggers fire and before other constraints; failure errors the command</td></tr>
+      <tr><td><code>DELETE</code></td><td>Filters which rows the delete can see</td><td>Not allowed — there is no new row</td></tr>
+    </tbody>
+  </table>
+  <p>When several policies apply, the combination rule of 43.9 gains one clause: within one command type, permissive expressions join with <code>OR</code> and every restrictive expression must also pass (<code>AND</code>); across different command types — a <code>SELECT</code> policy and an <code>UPDATE</code> policy both engaged by one <code>UPDATE</code> statement — the results combine with <code>AND</code> as well:</p>
+  <p>\[ \left( \text{PERMISSIVE}_1 \lor \text{PERMISSIVE}_2 \lor \cdots \right) \land \text{RESTRICTIVE}_1 \land \cdots \]</p>
+  <p><strong>Worked trace — silent filter versus loud error.</strong> On <code>t_user_data</code> from 43.10, sharpen the update rule:</p>
+  <pre><code>CREATE POLICY p_userdata_update ON t_user_data FOR UPDATE TO PUBLIC
+  USING (username = CURRENT_USER)
+  WITH CHECK (username = CURRENT_USER AND tag &lt;&gt; 'blocked');</code></pre>
+  <p>As <code>sales</code>, <code>UPDATE t_user_data SET tag = 'x' WHERE username = 'tech';</code> silently changes <strong>0 rows</strong> — <code>USING</code> filtered the foreign row out before the update ever saw it. But <code>UPDATE t_user_data SET username = 'tech' WHERE username = 'sales';</code> targets a visible row and proposes a new row owned by someone else: <code>WITH CHECK</code> fails on the proposed row and the command <strong>aborts with a row-level security error</strong>. Same table, same policy family, opposite surface behaviour — filtering hides, checking accuses. (This policy <code>WITH CHECK</code> is unrelated to the <code>WITH CHECK OPTION</code> of views in Lecture 23; same words, different mechanism.)</p>
+  <p><strong>Who bypasses, and where rows leak anyway.</strong> Three bypass routes exist beyond ordinary policies. Superusers and roles holding the <code>BYPASSRLS</code> attribute always bypass every policy — this is the switch the testing pitfalls in 43.10 keep circling. The table <em>owner</em> normally bypasses row security too, unless the owner opts in with <code>ALTER TABLE ... FORCE ROW LEVEL SECURITY;</code>, which subjects even the owner to the policies. And <code>pg_read_all_data</code> from 43.2, despite its name, does <strong>not</strong> bypass. Two leak channels sit beside the bypasses: policy expressions are evaluated <em>before</em> user-supplied qualifications and functions, except that functions and operators marked <code>LEAKPROOF</code> may be pushed ahead of the policy check — so user functions cannot be used to probe hidden rows, but anything marked leakproof runs first by design. And referential-integrity plus unique checks always bypass row security: inserting a duplicate primary key that belongs to a hidden row fails, revealing that the value exists — a covert channel through which carefully designed keys (surrogate keys with no external meaning) leak less than natural keys.</p>
 </div>
 
 <h2 id="43.10-row-policies-with-current-user">43.10 Row Policies With CURRENT USER</h2>
@@ -1074,6 +1177,33 @@ INSERT INTO e_users (email) VALUES (pgp_sym_encrypt('a2@b1.com', 'long-secret-ke
 </div>
 <div class="warning-box">
   <p><strong>Pitfalls.</strong> Guard the key on the wire: send it over SSL or a private net, never in the open — a sniffed key undoes every byte. Remember scrambling happens inside the database, so plain facts cross the link and can sit in memory; memory-dump theft is a true risk, which client-side encryption would avoid. Expect slower sorts and filters: unscramble runs per row across the table, so sort or filter on a scrambled column runs slowly — keep searchable columns plain and encrypt only the sensitive payload.</p>
+</div>
+
+<!-- Supplement: pgcrypto public-key encryption and HMAC blind index (official PostgreSQL pgcrypto documentation) -->
+<div class="important-note">
+  <p><strong>Beyond symmetric — public-key encryption and a searchable encrypted column.</strong> Section 43.15 covers the symmetric pair, where one shared secret both scrambles and unscrambles. The pgcrypto family has three further tools, and two of them answer dead-ends this section named: duplicates that <code>UNIQUE</code> cannot catch, and lookups forced to decrypt every row.</p>
+  <table>
+    <thead>
+      <tr><th>Tool</th><th>Mechanism</th><th>Use and limit</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>pgp_pub_encrypt</code> / <code>pgp_pub_decrypt</code></td><td>A fresh random session key encrypts the data; the public key encrypts that session key. Decryption needs the matching secret key, plus its password if the secret key is protected. Keys are generated outside the database (for example with GnuPG), exported in ASCII-armored form, and loaded with <code>dearmor()</code> — passing a secret key to the encrypt function is an error</td><td>The database and application can encrypt without ever holding the secret key; only the secret-key holder reads plaintext. There is no signing support, so authenticity of the sender is not provided</td></tr>
+      <tr><td><code>hmac(data, key, 'sha256')</code></td><td>A keyed hash: the digest can only be recalculated by someone holding the key, and altering the data invalidates the match</td><td>The blind index below. Deterministic by design — that is the feature, and the exposure</td></tr>
+      <tr><td><code>digest(data, 'sha256')</code></td><td>An unkeyed hash — anyone can recompute it from a guessed input</td><td>Fine for integrity checks; weak as a lookup token for low-entropy values such as mail addresses, because a holder of the hashes can dictionary-test guesses offline</td></tr>
+      <tr><td><code>crypt(password, salt)</code> with <code>gen_salt(...)</code></td><td>Slow, randomly salted one-way password hashing (adaptive algorithms such as <code>bf</code> and <code>sha512crypt</code>)</td><td>Verifies a presented password without ever recovering it. This is hashing, not encryption — a different job from the role passwords of 43.3, which the server stores as SCRAM verifiers</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — a blind index makes the scrambled column searchable and dedupable.</strong> Add a second column holding a keyed fingerprint of the <em>plain</em> mail, computed at write time with the same normalisation (trimmed, lower-cased) on every write and every lookup:</p>
+  <pre><code>ALTER TABLE e_users ADD COLUMN email_hmac bytea;
+INSERT INTO e_users (email, email_hmac) VALUES
+  (pgp_sym_encrypt('a1@b1.com', 'long-secret-key'),
+   hmac('a1@b1.com', 'lookup-secret', 'sha256'));
+CREATE UNIQUE INDEX e_users_email_hmac_idx ON e_users (email_hmac);</code></pre>
+  <p>Inserting the same mail a second time now fails on the unique index — even though its cipher bytes differ, because the symmetric write uses a fresh random session key per call while the HMAC of the same plain mail under the same lookup key is identical. A lookup by mail becomes an indexed equality on the fingerprint, and only the single matched row is decrypted:</p>
+  <pre><code>SELECT pgp_sym_decrypt(email::bytea, 'long-secret-key')
+FROM e_users
+WHERE email_hmac = hmac('a1@b1.com', 'lookup-secret', 'sha256');</code></pre>
+  <p>Two care points complete the pattern. The lookup key and the encryption key are <em>different</em> secrets, and both belong outside the database, outside logs, and outside the notes — the same key-hygiene rule as 43.15, now doubled. And a holder of the lookup key plus the blind-index column can dictionary-test candidate mails offline, so the fingerprint column reveals equality patterns to anyone who obtains both; it buys searchability at the price of that controlled leak, which is exactly the trade-off to state before adopting it.</p>
 </div>
 
 

@@ -644,6 +644,35 @@
 <div class="key-concept">
   <p><strong>Change data capture (definition):</strong> the practice of capturing every insert, update, or delete applied to a source database and replicating that change to other environments. Instead of re-copying whole tables, CDC moves only the rows that changed — which is why it is the standard way to keep a data warehouse, a data lake, or a search index in sync with an operational database.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — How CDC Detects Changes: Log-Based and Query-Based Methods:</strong> the mechanisms named above (replication, triggers, stored procedures, queues) describe <em>that</em> changes are captured, but not <em>how</em> a change is detected. Two standard detection methods sit underneath them, and a third pattern connects them to the warehouse:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>CDC detection method</th>
+        <th>How it detects a change</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Log-based CDC</strong></td>
+        <td>A connector reads the database's own transaction log — the MySQL binary log (binlog) or the PostgreSQL write-ahead log (WAL) / logical replication stream — which already records every committed INSERT, UPDATE, and DELETE, and translates each log entry into a change event</td>
+        <td>Captures every committed change, including hard deletes, with before/after row images; near-real-time because the log is written as changes commit; no extra queries or triggers load the operational database</td>
+        <td>Needs permission to read the log and log configuration (for example, row-format binlogging); the log only exists while the database runs, so capture must start from a known position</td>
+      </tr>
+      <tr>
+        <td><strong>Query-based CDC (polling)</strong></td>
+        <td>Repeatedly query the source with an advancing cursor — typically <code>WHERE updated_at &gt; last_seen</code>, or an increasing surrogate key — and extract only the rows past the cursor</td>
+        <td>Simple and portable: works over plain SQL or an API with no log access and no database changes; easy to reason about</td>
+        <td>Blind to hard deletes (a deleted row no longer matches any query), depends on a trustworthy cursor column being maintained on every update, and adds polling load plus up-to-one-poll-interval latency</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Snapshot-then-stream pattern:</strong> log-based capture never starts from the log alone. The standard sequence is: (1) enable and configure binary logging on the source, (2) run an initial full extraction and load so the warehouse holds the current state of every table, (3) extract from the log continuously from that point onward, and (4) translate and load the change events into the warehouse. Frameworks such as Debezium industrialize step 3: its MySQL connector reads the binlog through a client library, its PostgreSQL connector reads the logical replication stream, and the resulting change events are published to Kafka topics that sink connectors apply to warehouses, lakes, or search indexes.</p>
+  <p><strong>Worked trace:</strong> a customer updates a rating from 4 to 5 stars in the operational database. Under query-based polling, nothing happens until the next poll, which finds the row because its <code>updated_at</code> cursor advanced. Under log-based CDC, the committed UPDATE is written to the binlog/WAL at a log position, the connector immediately emits a change event carrying the before-image (rating 4) and after-image (rating 5), and the sink applies that one change to the warehouse row. Sense-check: in both methods the warehouse ends at rating 5, but only the log-based method would also have captured the change had the row been deleted instead of updated — the deleted row leaves no trace for a polling query to find.</p>
+</div>
 <p>After ingestion and CDC, the data lands in a <strong>landing area</strong>, and from there the ETL runs: transformation, then push into a data lake or push into the warehouse in a conformed form. Curated — some data needs more curation. Data curation is defined in more detail in the transformation section.</p>
 <h3 id="5.3.5-big-data-ingestion-sqoop-flume-and-hdfs">5.3.5 Big Data Ingestion: Sqoop, Flume, and HDFS</h3>
 <p>The professor showed a big-data (Hadoop) diagram on the fly: lots and lots of data coming in from one side, with a <strong>Flume</strong> on the ingestion side pushing data into the storage part — the Hadoop Distributed File System, known by the standard name <strong>HDFS</strong> — which is the storage layer where you push the data. This is where the data warehouse and the data lake live. The choice of tool depends on the data's shape: if the data comes in a structured format, you can use <strong>Sqoop</strong> — "like an ice cream scoop": one scoop, two scoops, very formatted, very structured, just push the data. If the data has no standard structure — streaming data — you use <strong>Flume</strong>, which can push the data into the big data system.</p>
@@ -704,6 +733,40 @@
   </table>
   <p><strong>Worked reading:</strong> customer 100 moved from USA to UK on 2020-06-20. An order dated 2020-07-12 joins to the <code>UK</code> row, because <code>ValidFrom &le; order date &lt; Expired</code>, so the analyst attributes it to the location <em>at the time of the order</em> — history a plain full-refresh overwrite would erase. The far-future expiry marks the current row and avoids <code>NULL</code> edge cases in queries.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Completing the SCD Types: Type 1, Type 3, and Hybrids:</strong> Type 2 above is the middle of three standard responses to a changed dimension attribute. The other two complete the decision every warehouse designer must make per attribute:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>SCD type</th>
+        <th>How the change is stored</th>
+        <th>Use it when</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Type 1 — Overwrite</strong></td>
+        <td>The existing row(s) are overwritten in place; one row per business key is kept</td>
+        <td>The change corrects an error, or history for that attribute has no analytical value</td>
+        <td>Destroys history: past reports re-state on the new value, and precomputed aggregates depending on the field must be recomputed. In regulated reporting (financial close, legal compliance) Type 1 may be prohibited outright</td>
+      </tr>
+      <tr>
+        <td><strong>Type 3 — Previous value</strong></td>
+        <td>One row per key is kept, but an extra column stores the immediately previous value alongside the current one</td>
+        <td>Only the current-versus-previous comparison matters — for example, this year's category against last year's</td>
+        <td>Retains limited history only: once a third change arrives, the oldest value is overwritten. Queries must consciously choose the current or previous column</td>
+      </tr>
+      <tr>
+        <td><strong>Hybrid (Type 1 + Type 2)</strong></td>
+        <td>Different attributes of the same dimension follow different types — misspellings are corrected Type 1 style while genuine moves add Type 2 rows</td>
+        <td>Most real dimensions: some attributes are corrections, others are true historical changes</td>
+        <td>A Type 1 correction must overwrite <em>all</em> history rows for that key, because Type 1 applies to the attribute everywhere — missing one copy silently corrupts the dimension</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked reading — a Type 3 dimension:</strong> a product dimension keeps <code>Category</code> (current) and <code>PreviousCategory</code> beside it. A product reclassified from Electronics to Audio updates one row: <code>Category = Audio</code>, <code>PreviousCategory = Electronics</code>. An analyst can still report "sales of products now in Audio that were Electronics last year" from the single row, but once the product is reclassified again, Electronics is gone — that bounded memory is exactly what separates Type 3 from the full history Type 2 preserves above.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -733,6 +796,34 @@
 <p>Why the <em>lake house</em>? Because it combines a data warehouse and a data lake. The benefits listed: cheap storage, SQL analytics, machine learning, and governance. The popular architecture in the industry right now: <strong>S3 + Delta Lake + Databricks</strong> — Amazon S3 as cheap storage, Delta Lake for reliability and performance on top of it, and Databricks for processing. The professor described this as combining AWS, Delta Lake, and Databricks into a hybrid or ensemble architecture. So when you plan the storage layer you have three choices: build a data warehouse, build a data lake, or build a lake house — a combination of the two.</p>
 <div class="key-concept">
   <p><strong>Lake house (definition):</strong> an architecture that combines a data warehouse and a data lake into one system. It stores data cheaply in lake-style object storage, but adds warehouse-style features on top — SQL analytics, transaction and file-management guarantees (what Delta Lake provides), machine learning, and governance. The result is one platform that serves both the analyst who wants clean SQL tables and the data scientist who wants raw files.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Open Table Formats Beyond Delta Lake: Iceberg and Hudi:</strong> Delta Lake is one of three open table formats that turn object storage into a lake house. The format layer is what supplies the transaction and file-management guarantees named above, and all three formats share one mechanism: a <em>snapshot</em> — an immutable, versioned pointer to a set of data files plus schema and partition metadata. A write never modifies files in place; it commits a new snapshot, which is what makes rollback and time-travel queries possible. Two further formats complete the landscape:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Open table format</th>
+        <th>Distinguishing mechanism</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Apache Iceberg</strong></td>
+        <td>Hidden partitioning: the engine derives partition values from table data and skips unnecessary partitions and files automatically, with no extra filters in queries. Schema evolution (add, rename, reorder, retype columns) never requires rewriting the table</td>
+        <td>Multiple engines (Spark, Trino, Flink, Presto) can safely work on the same table at the same time; merge/update/delete is supported via delete deltas or file rewrites; time travel is <code>FOR VERSION AS OF</code> / <code>FOR TIMESTAMP AS OF</code></td>
+        <td>Partition layout evolution and data compaction are the operator's responsibility; delete-delta files must eventually be merged back for read speed</td>
+      </tr>
+      <tr>
+        <td><strong>Apache Hudi</strong></td>
+        <td>Pioneered transactional data lakes. Tables are managed through a timeline of transactions and come in two types: <code>COPY_ON_WRITE</code> (updates rewrite data files, reads stay fast) and <code>MERGE_ON_READ</code> (updates land in log files merged at read time, writes stay fast)</td>
+        <td>Efficient upserts and deletes built for incremental, streaming-style ingestion — including record-level indexing to find the rows an update touches; query types include snapshot, incremental (only changes since a point in time), and read-optimized</td>
+        <td><code>MERGE_ON_READ</code> log files accumulate and need periodic compaction back into columnar files; <code>COPY_ON_WRITE</code> pays rewrite cost on every update</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — time travel on a snapshot:</strong> a lake-house table holds January sales under snapshot 1. In February a correction restates three January rows; the correction commits as snapshot 2 pointing at new data files, while snapshot 1's files remain untouched. A finance audit in March can query <code>FOR TIMESTAMP AS OF</code> a January date and reproduce exactly the numbers that were reported in January — or roll the table back to snapshot 1 to undo a bad load. Sense-check: none of this exists on raw object storage, where overwriting a file destroys the earlier version; the snapshot metadata, not the storage, is what makes the lake house behave like a warehouse table.</p>
 </div>
 <div class="warning-box">
   <p><strong>Scope — choosing among the three storage options:</strong></p>
@@ -927,6 +1018,20 @@
     <li><strong>Forgetting to scan before modeling.</strong> The whole point of the heat map is to scan the full feature set early — correlated features can distort models, and the map surfaces those pairs in seconds.</li>
   </ul>
 </div>
+<div class="key-concept">
+  <p><strong>Spearman rank correlation (definition):</strong> the rank-based companion to Pearson's \(r\) above. Each variable is first converted to ranks — smallest value rank 1, next rank 2, and so on, with tied values receiving the average of the ranks they span — and Pearson's formula is then applied to the ranks. The result, written \(\rho\) (rho), also lives in \([-1, 1]\), but it measures <em>monotonic</em> association rather than straight-line association: \(\rho = 1\) or \(\rho = -1\) means one variable always rises (or always falls) as the other rises, however curved the spacing. When there are no ties, \(\rho\) has the shortcut form</p>
+  <p>\[ \rho = 1 - \frac{6 \sum_{i=1}^{n} d_i^2}{n(n^2 - 1)} \]</p>
+  <p>where \(d_i\) is the difference between the two ranks of observation \(i\) and \(n\) is the number of rows. Reach for \(\rho\) when the relationship is monotonic but curved, when data are ordinal (ranks, grades, positions rather than measurements), or when a few extreme values would dominate Pearson's means-based arithmetic — ranks compress those extremes to their order alone.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked example — perfect monotonic, imperfect linear.</strong> Take five observations of two features, \(x = (1, 2, 3, 4, 5)\) and \(y = (2, 4, 5, 9, 20)\): \(y\) always increases with \(x\), but the gaps between successive \(y\) values stretch from 2 to 11.</p>
+  <ol>
+    <li><strong>Ranks of \(x\):</strong> \(1, 2, 3, 4, 5\). <strong>Ranks of \(y\):</strong> \(1, 2, 3, 4, 5\) — the ordering is identical.</li>
+    <li><strong>Rank differences:</strong> every \(d_i = 0\), so \(\sum d_i^2 = 0\) and \(\rho = 1 - 0 = 1.00\).</li>
+    <li><strong>Pearson for comparison:</strong> applying the formula from 5.6.5 to the raw values gives \(r \approx 0.90\) — high, but visibly short of perfect, because the stretching gaps bend the scatter away from a straight line.</li>
+  </ol>
+  <p><strong>Result (bolded):</strong> \(\rho = 1.00\) against \(r \approx 0.90\) on the same data. <strong>Sense-check:</strong> nothing ever reverses direction as \(x\) grows, so a monotonic measure must say "perfect"; the straight-line measure correctly reports that the <em>spacing</em> is not linear. Reporting both is how a curved-but-real relationship survives an \(r \approx 0\) trap instead of being discarded as "no correlation".</p>
+</div>
 <h3 id="5.6.6-data-curation">5.6.6 Data Curation</h3>
 <p>Why does data have to be curated? A student's answer: for a specific purpose. Curation exists to improve the quality of data for the purpose at hand. The benefits of effective data curation (explicitly flagged for the exam — the professor announced he will prepare a data curation question for the examination): you <strong>enrich the data</strong>, you <strong>improve the data quality</strong>, and you <strong>enhance decision making</strong>.</p>
 <div class="key-concept">
@@ -1041,6 +1146,34 @@
 <p>You do need to perform cleaning and filtering along the way, and you want a proper environment to ensure that data-driven business is handled nicely — an error-proof operational environment.</p>
 <div class="important-note">
   <p><strong>Intuition — the airport baggage system:</strong> baggage starts at check-in counters (sources), moves on conveyor belts (the pipeline), passes through sorting machines and security (cleaning and filtering), and arrives at the aircraft or carousel (destination) with every transfer logged. A pipeline is the conveyor system of the data stack — and, like baggage, the data can be rerouted, merged with other baggage, or delayed, so the system must track what happened to each item along the way.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Reverse ETL: Processed Data Flows Back Out:</strong> every pipeline described so far moves data in one direction — from operational sources into the platform. <em>Reverse ETL</em> is the missing opposite direction: it takes processed data from the output side of the platform — transformed tables, scored models, computed metrics — and feeds it back into the operational systems people actually work in: CRM platforms, customer data platforms, ad platforms, and support tools. (Vendors such as Hightouch and Census are built entirely around this direction.)</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Direction</th>
+        <th>Origin → Destination</th>
+        <th>Typical payload</th>
+        <th>Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Forward ETL / ELT</strong> (covered in 5.3–5.10)</td>
+        <td>Operational sources → warehouse or lake</td>
+        <td>Raw or change-only rows, synced for analysis</td>
+        <td>Salesforce accounts synced into Snowflake</td>
+      </tr>
+      <tr>
+        <td><strong>Reverse ETL</strong></td>
+        <td>Warehouse or lake (after transformation) → operational SaaS</td>
+        <td>Derived values: risk scores, segments, bids, computed metrics</td>
+        <td>Churn scores written back to a CRM; calculated bids uploaded to Google Ads</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> a nightly model in the warehouse scores every customer for churn. Forward pipelines are not involved in what happens next: a reverse ETL job reads the score and segment columns, matches each customer to their CRM record by key, and upserts the segment — so the campaign team sees "high churn risk" inside the tool they already use, without exporting a spreadsheet. Sense-check: the same contract disciplines apply in reverse as in 5.12.4 — the write-back must be keyed and re-runnable, because a badly segmented audience pushed into a live CRM or ad platform is visible to customers, not just to analysts. That visibility is why reverse ETL, long treated as an unnamed antipattern of manual uploads, is now governed like any other pipeline.</p>
 </div>
 <h3 id="5.9.2-workflows-and-dependencies">5.9.2 Workflows and Dependencies</h3>
 <p>A <em>workflow</em> defines the sequence of processes or tasks and the dependencies between them in the data pipeline: between customer data, order data, and the other datasets, what depends on what. You need to ensure the dependency is honored — that a task runs only after the data it needs has been processed. This dependency structure is what makes a pipeline more than a random collection of scripts.</p>
@@ -1193,6 +1326,36 @@
   <p><strong>Stream processing pipeline (definition):</strong> a pipeline that handles real-time data — ride-hailing, traffic, satellite, sensor, video, and audio streams — as it arrives, rather than in scheduled batches. Data that flows continuously with a time component is called <em>temporal data</em> or <em>time series data</em>, and streaming is the mechanism designed for it.</p>
 </div>
 <p>Real-world: mobile apps syncing their state, Facebook feeds, Twitter, LinkedIn updates, live news — all of these are stream patterns.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Event Time, Processing Time, and Window Assigners:</strong> a stream engine rarely processes one event at a time in isolation; analytics usually aggregate events into <em>windows</em>. Before windows can be defined, "now" must be pinned down, because a stream carries several clocks: <em>event time</em> is when the event was generated at the source (its own timestamp), <em>ingestion time</em> is when it entered the platform, and <em>processing time</em> is the engine's wall clock when it handles the event. Window assigners then group events by one of these clocks in three standard ways:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Window assigner</th>
+        <th>How windows are formed</th>
+        <th>Typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Tumbling</strong></td>
+        <td>Fixed-size, non-overlapping windows; each element lands in exactly one window (for example, consecutive 10-minute buckets aligned to the clock)</td>
+        <td>Regular periodic reporting: KPIs per 10 minutes, per hour, per day</td>
+      </tr>
+      <tr>
+        <td><strong>Sliding</strong></td>
+        <td>Fixed-size windows restarted at a shorter <em>slide</em> interval; when the slide is smaller than the size, windows overlap and one element is assigned to multiple windows (for example, 10-minute windows sliding every 5 minutes — every 5 minutes a window holding the last 10 minutes of events)</td>
+        <td>Rolling metrics that always look back over a trailing span, refreshed frequently</td>
+      </tr>
+      <tr>
+        <td><strong>Session</strong></td>
+        <td>No fixed boundaries: a window grows with each event and closes only after a configured gap of inactivity (for example, 10 minutes with no events)</td>
+        <td>Activity bursts that have no natural clock alignment: a user's app session, a burst of sensor alarms</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Watermarks — when a window is complete:</strong> in event-time mode the engine cannot fire a window the moment an event arrives, because an event timestamped inside the window might still be in flight. A <em>watermark</em> is the engine's signal that event time has progressed to a stated point; a window's trigger fires when the watermark passes the end of the window, and only then is the aggregate emitted as final. <strong>Worked trace:</strong> sensor readings carry event times 12:02, 12:07, and 12:13 and reach the engine at 12:20 (processing time). Under 10-minute tumbling event-time windows, the first two readings fall in \([12{:}00, 12{:}10)\) and the third in \([12{:}10, 12{:}20)\) — bucketed by when they <em>happened</em>, not when they arrived. Under processing-time windows all three would land in the 12:20 bucket. Sense-check: which clock is correct is a business decision about the question being asked — "readings per event-time interval" versus "readings processed per interval" — and the window assigner is where that decision becomes executable.</p>
+</div>
 <h3 id="5.12.2-change-data-capture-and-rss">5.12.2 Change Data Capture and RSS</h3>
 <p>The stream pipeline connects back to <strong>CDC</strong> (change data capture), introduced in the ingestion section: some data keeps getting updated, and you want your mobile application synced. CDC captures inserts, updates, and deletes and streams them onward. The professor drew the analogy with <strong>RSS</strong> — Really Simple Syndication — the format that powers live update subscriptions: whichever latest updates or changes happen, they get captured, transformed, and delivered to subscribers.</p>
 <p>CDC follows the same <strong>publisher–subscriber</strong> model as RSS: you subscribe to what you care about — a particular event, a particular sensor, one person's speech — and you get only those updates. And you can control exactly what you capture with a trigger: if the employee's salary column is updated, a trigger captures only that change and notifies the HR people. You can create specific triggers and specific procedures to capture specific data changes and then send notifications — that is CDC customized to your concern.</p>

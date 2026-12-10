@@ -319,6 +319,48 @@
 <div class="example-box">
   <p><strong>Worked example — Credit scoring (Sibyl score):</strong> Credit scoring algorithms like Sibyl score are black boxes controlled by private companies. They determine whether someone gets a loan, but the algorithm is never published. You cannot explain why someone was denied. The book <em>Weapons of Math Destruction</em> by Cathy O'Neil discusses how such opaque algorithms cause harm — for example, an ML model scored schools based on performance, the algorithm was a black box, schools gamed it, and a toxic culture developed, defeating the entire purpose. When the model is opaque, the humans interacting with it optimize for the metric rather than the underlying goal — a phenomenon known as Goodhart's Law.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Post-hoc interpretability — explaining a black-box alert (LIME, SHAP, permutation importance):</strong> The models above are <em>intrinsically</em> interpretable — a decision tree path or hierarchical score can be read directly. When the detector is opaque (neural network, ensemble, autoencoder), explanation must be added <em>post-hoc</em> by an explanation model. Two scopes matter in a SOC: <em>local</em> explanations justify one alert, while <em>global</em> explanations rank features across all alerts.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Method</th>
+        <th>Scope</th>
+        <th>Mechanism</th>
+        <th>Use and Caution</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>LIME</strong></td>
+        <td>Local</td>
+        <td>Perturb one alert's segments/features, re-score the perturbed copies, and fit a sparse linear surrogate that approximates the black box only near that alert. Surrogate coefficients show which segments pushed the alert toward malicious.</td>
+        <td>Answers "why this alert?" for an analyst. Fidelity is only local, and repeated sampling can wobble the explanation.</td>
+      </tr>
+      <tr>
+        <td><strong>SHAP</strong></td>
+        <td>Local, aggregatable to global</td>
+        <td>Additive feature attributions \(\phi_i\) derived from Shapley values: each feature is credited with its average marginal contribution over all feature orderings.</td>
+        <td>Contributions sum back to the model output, so drivers can be ranked and audited. Exact computation is expensive and usually approximated.</td>
+      </tr>
+      <tr>
+        <td><strong>Permutation importance</strong></td>
+        <td>Global</td>
+        <td>Shuffle one feature's values across a validation set and measure how much the score degrades.</td>
+        <td>Ranks features overall for feature pruning. Correlated features (bytes and duration) share or dilute importance.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>SHAP uses an additive explanation model over present features \(z'_i \in \{0,1\}\):</p>
+  \[
+  g(z') = \phi_0 + \sum_{i=1}^{M} \phi_i z'_i
+  \qquad\text{with local accuracy}\qquad
+  f(x) = \phi_0 + \sum_{i=1}^{M} \phi_i x'_i
+  \]
+  <p>Here \(\phi_0 = \mathbb{E}[f(z)]\) is the base value when no feature is known, and local accuracy requires the attributions to reconstruct the actual output \(f(x)\). A feature absent from the input receives \(\phi_i = 0\) (missingness), and attributions must not decrease when a feature's true contribution increases (consistency).</p>
+  <p><strong>Worked trace:</strong> a detector scores an outbound transfer at \(f(x) = 0.92\) against a base value \(\phi_0 = 0.10\). SHAP attributions are outbound bytes \(\phi_{\text{bytes}} = +0.55\), new external recipient \(\phi_{\text{recipient}} = +0.20\), and 3 AM hour \(\phi_{\text{hour}} = +0.07\). The sum \(0.10 + 0.55 + 0.20 + 0.07 = 0.92\) reconstructs the score, and the analyst can act on the ranked drivers instead of investigating a bare "anomaly score: 0.92."</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfall — New shiny object syndrome:</strong> Do not pick an algorithm because it is the latest paper from Google or the fanciest model in the market. Be skeptical. Define the problem well first. LLMs in vulnerability prioritization may or may not make sense — dig up the analysis and take an informed decision.</p>
 </div>
@@ -511,6 +553,67 @@ model.fit(X_train, y_train)          # SMOTE sees training data only
 y_pred = model.predict(X_test)       # test set keeps its real base rate</code></pre>
   <p><strong>Security consequence:</strong> an offline score obtained with leaked synthetic attacks will not survive contact with production traffic, where the true base rate is ~0.01%. The same discipline applies to every transformation fitted on data — normalization, feature selection, and the scaler example in the companion network-traffic chapter. Split first, fit on train only, and use a pipeline so the rule is enforced mechanically.</p>
 </div>
+
+<div class="example-box">
+  <p><strong>Worked trace — the SMOTE interpolation formula:</strong> Section 6.3.2 described synthetic generation qualitatively ("along the line segment"). Formally, for a minority sample \(x_i\), pick one of its \(k\) nearest minority neighbours \(x_{zi}\) at random, draw \(\lambda \sim U(0,1)\), and generate:</p>
+  \[
+  x_{\text{new}} = x_i + \lambda\,(x_{zi} - x_i)
+  \]
+  <p><strong>Step-by-step trace:</strong> use two numeric features, (failed logins per hour, distinct source IPs). Take minority point \(x_i = (2, 1)\) and chosen neighbour \(x_{zi} = (10, 4)\), with \(\lambda = 0.25\):</p>
+  <ol>
+    <li>Failed-logins feature: \(2 + 0.25 \times (10 - 2) = 4.00\)</li>
+    <li>Distinct-IPs feature: \(1 + 0.25 \times (4 - 1) = 1.75\)</li>
+    <li>Synthetic attack sample: \(x_{\text{new}} = (4.00,\ 1.75)\), labelled malicious and added to the training fold only.</li>
+  </ol>
+  <p>Each further synthetic point draws a fresh neighbour and a fresh \(\lambda\), so points spread along segments between existing attacks rather than duplicating them. In imbalanced-learn, \(k\) is `k_neighbors` (default \(5\)), and `sampling_strategy` states the target minority-to-majority ratio after resampling — for example, the \(0.5\) in the code above balances the minority class to 50% of the majority count. Interpolation is defined for numeric features; its limits on categorical security logs are covered next.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond vanilla SMOTE — choosing a resampling variant:</strong> Vanilla SMOTE treats every minority point alike. Production resamplers differ in <em>which</em> minority points generate synthetics, <em>how many</em> each generates, and whether majority points are deleted or cleaned afterwards:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>Mechanism</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Borderline-SMOTE</strong></td>
+        <td>Only minority points "in danger" — at least half of their \(m\) nearest neighbours belong to the majority class — generate synthetics</td>
+        <td>Concentrates new attacks on the decision border where benign and malicious traffic overlap</td>
+        <td>Can amplify mislabelled border attacks and noise points</td>
+      </tr>
+      <tr>
+        <td><strong>ADASYN</strong></td>
+        <td>Number of synthetics per point is proportional to how many of its neighbours are majority-class, i.e. how hard it is to classify</td>
+        <td>Allocates more synthetic mass to hard-to-learn minority regions</td>
+        <td>Can focus almost entirely on outliers, distorting the boundary</td>
+      </tr>
+      <tr>
+        <td><strong>SMOTE + cleaning (e.g. SMOTE-ENN, Tomek-link removal)</strong></td>
+        <td>Generate synthetics, then delete points whose neighbours mostly disagree with their label, or remove Tomek-link pairs (nearest-neighbour pairs of opposite classes)</td>
+        <td>Removes synthetic points that landed inside majority territory and noisy border pairs</td>
+        <td>Deletion can also remove genuine rare attack variants; validate on untouched test data</td>
+      </tr>
+      <tr>
+        <td><strong>Random / informed undersampling</strong></td>
+        <td>Drop majority samples at random, or informedly (Tomek-link removal, cluster-centroid thinning) instead of fabricating minority points</td>
+        <td>No invented packets; smaller, faster training sets</td>
+        <td>Discards majority diversity — a single undersample throws information away permanently</td>
+      </tr>
+      <tr>
+        <td><strong>Hybrid over-then-under</strong></td>
+        <td>SMOTE the minority to an intermediate ratio, then undersample the majority to close the remaining gap</td>
+        <td>Mutes the side effects of each operation applied alone</td>
+        <td>Two ratios to tune; the whole combination still belongs inside the training fold</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Edge case — categorical security features:</strong> Interpolating one-hot encoded fields produces impossible packets: a synthetic log with \(\text{protocol} = 0.37 \times \text{SSH} + 0.63 \times \text{HTTP}\) is not a real log line. Vanilla SMOTE-family samplers (except random oversampling) cannot handle categorical features directly. For categorical-heavy logs, either use SMOTE-NC, which assigns the majority category among neighbours instead of interpolating it, or fall back to random oversampling and rely on cost-sensitive learning (Section 6.3.1) for the remaining imbalance.</p>
+</div>
 <h3 id="6.3.3-algorithm-inherent-approaches">6.3.3 Algorithm-Inherent Approaches</h3>
 <p>Some algorithms inherently handle imbalance because they are designed for anomaly detection:</p>
 <ul>
@@ -555,6 +658,42 @@ y_pred = model.predict(X_test)       # test set keeps its real base rate</code><
   </ol>
   <p>Ensemble algorithms include bagging (bootstrap aggregating — random forests are an example), boosting (each new model focuses on the previous model's mistakes), and stacking (a meta-classifier combines base model outputs).</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Imbalance-specific ensembles — where balancing happens inside the ensemble:</strong> Section 6.3.2 resamples the dataset <em>once</em>, before training. A single undersample permanently discards majority diversity, and a single oversample repeats the same few attacks. Imbalance-specific ensembles instead re-balance <em>inside each member</em>, drawing a different majority subsample per member so the aggregate still covers the full benign distribution:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Method</th>
+        <th>Where Balancing Happens</th>
+        <th>Majority Information</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Balanced Random Forest</strong></td>
+        <td>Each tree is trained on its own balanced bootstrap sample (majority subsampled per tree)</td>
+        <td>Different benign subsets per tree; coverage recovered across the forest</td>
+      </tr>
+      <tr>
+        <td><strong>RUSBoost</strong></td>
+        <td>Majority class is randomly under-sampled afresh before each boosting round</td>
+        <td>Successive rounds see different benign points instead of one depleted set</td>
+      </tr>
+      <tr>
+        <td><strong>EasyEnsemble</strong></td>
+        <td>Several AdaBoost learners are each trained on a different balanced bootstrap, then averaged</td>
+        <td>Exploratory undersampling repeated per learner to reduce information loss</td>
+      </tr>
+      <tr>
+        <td><strong>Balanced Bagging</strong></td>
+        <td>Each bootstrap sample is further resampled to the target class ratio before fitting the base learner</td>
+        <td>Base learner stays interchangeable; balancing is a wrapper, not a new learner</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>When this helps and when it cannot:</strong> prefer member-wise balancing when benign traffic is huge and diverse (network flows) but attacks are scarce — diversity across members is exactly what a single undersample destroys. It cannot create information that is absent: with only a handful of distinct attacks, every balanced member reuses those same attacks, so member diversity collapses. Balancing inside members is also still a fitted, data-dependent step — the samplers must be fit on the training fold only, under the same split-first rule as Section 6.3.2.</p>
+</div>
 <h3 id="6.3.5-evaluation-metrics">6.3.5 Evaluation Metrics</h3>
 <p>Beyond accuracy, you need the full confusion matrix: true positives, false positives, true negatives, false negatives. The F1 score (harmonic mean of precision and recall) and area under the ROC curve (AUC-ROC) are essential. Recall is particularly important in security — you want to minimize false negatives (missed attacks). These metrics will be covered in detail when we reach specific algorithms.</p>
 <div class="key-concept">
@@ -566,6 +705,40 @@ y_pred = model.predict(X_test)       # test set keeps its real base rate</code><
 <p><em>Probability calibration</em> (Platt scaling, isotonic regression) are more advanced approaches for refining model outputs. These are not to be feared — they exist as tools for when simpler approaches are insufficient.</p>
 <div class="key-concept">
   <p><strong>Probability calibration explained:</strong> Many ML models output scores that are not true probabilities — a random forest might output 0.73 for a sample, but that does not mean there is a 73% chance it is malicious. Platt scaling and isotonic regression are post-processing techniques that map these raw scores to calibrated probabilities. This matters in security because you often combine scores from multiple models (ensemble), and combining uncalibrated scores produces unreliable results. Calibration is a refinement step, not a replacement for the core techniques above.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Choosing and checking a calibrator — Platt scaling versus isotonic regression:</strong> Section 6.3.6 named the two calibrators; they differ in rigidity, data hunger, and effect on ranking. Both map a raw score \(f\) to a calibrated probability, but they must be fit on scores the base model did <em>not</em> train on — fitting a calibrator on training predictions produces overconfident probabilities near 0 and 1. Cross-fitted calibration (for example, scikit-learn's <code>CalibratedClassifierCV</code>) trains the base model on one split, fits the calibrator on a held-out split, and repeats across folds.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Calibrator</th>
+        <th>Form</th>
+        <th>Prefer When</th>
+        <th>Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Platt scaling (sigmoid)</strong></td>
+        <td>Two-parameter logistic map \(p(y{=}1 \mid f) = 1 / (1 + \exp(Af + B))\)</td>
+        <td>Small calibration sets, and very imbalanced problems where the extra intercept \(B\) can shift majority-biased scores</td>
+        <td>Assumes the distortion is sigmoid-shaped; strictly monotonic, so ranking and AUC are preserved</td>
+      </tr>
+      <tr>
+        <td><strong>Isotonic regression</strong></td>
+        <td>Non-parametric, step-wise non-decreasing fit minimising squared error subject to monotonicity</td>
+        <td>Large calibration sets (roughly 1,000+ samples as a working guide) with non-sigmoid distortion</td>
+        <td>Overfits small samples and introduces step ties, which can perturb ranking metrics</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Diagnostics:</strong> a reliability diagram bins predicted probabilities and plots the mean predicted probability \(\bar{p}_b\) against the observed positive fraction \(\bar{y}_b\) in each bin \(b\); perfect calibration lies on the diagonal. Two scalar summaries complement the plot. The expected calibration error weights the per-bin gap by bin size:</p>
+  \[
+  \text{ECE} = \sum_b \frac{n_b}{n}\,\left|\bar{p}_b - \bar{y}_b\right|
+  \]
+  <p>The Brier score is a strictly proper scoring rule, \(\text{BS} = \frac{1}{n}\sum_i (p_i - y_i)^2\), but it rewards discrimination as well as calibration, so a lower Brier score alone does not prove better calibration.</p>
+  <p><strong>Worked ECE trace:</strong> bin 1 holds \(n_1 = 900\) alerts with \(\bar{p}_1 = 0.02\) and observed rate \(\bar{y}_1 = 0.01\); bin 2 holds \(n_2 = 100\) alerts with \(\bar{p}_2 = 0.40\) and \(\bar{y}_2 = 0.30\). Then \(\text{ECE} = \frac{900}{1000}|0.02 - 0.01| + \frac{100}{1000}|0.40 - 0.30| = 0.009 + 0.010 = 0.019\). <strong>Security edge case:</strong> at a 0.01% attack base rate, a calibration set may contain only a handful of positives, so high-probability bins are estimated from very few attacks. Report bin counts alongside ECE, and prefer the rigid sigmoid calibrator in that regime.</p>
 </div>
 <div class="warning-box">
   <p><strong>Critical insight:</strong> The class imbalance problem must be addressed <em>before</em> selecting an ML algorithm. If your dataset is severely imbalanced and you do not handle it, no algorithm choice will save you. The rest of the pipeline is wasted. Start with imbalance handling (this section), then move to algorithm selection (Section 6.2), then to supervised vs. unsupervised (Section 6.4).</p>
@@ -662,6 +835,48 @@ y_pred = model.predict(X_test)       # test set keeps its real base rate</code><
 <p><strong>The four criteria apply everywhere:</strong> Whether you choose supervised, unsupervised, or hybrid, the four selection criteria — interpretability versus performance, real-time versus batch, labeled versus unlabeled data, and imbalanced data handling — all constrain and guide your choice. Do not start with "what is the latest algorithm." Start with "what is my problem context."</p>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Supervised learning excels when labeled data is available and known attacks are the threat — low false positives, high interpretability, but vulnerable to novel attacks and concept drift. Unsupervised learning excels when labels are scarce and unknown attacks are the threat — but suffers from high false positives and the anomalous-vs-malicious problem. In practice, hybrid approaches dominate: unsupervised pre-clustering with supervised refinement, active learning, and ensemble fusion. The four selection criteria from Section 6.2 always apply.</p>
+</div>
+
+<h3 id="6.4.5-semi-supervised-and-positive-unlabeled-learning">6.4.5 Semi-Supervised and Positive-Unlabeled Learning for Scarce Labels</h3>
+<p>Section 6.4.4 named active and semi-supervised learning in passing. Label scarcity in security takes distinct shapes — a few confirmed attacks plus bulk unlabeled traffic, or a small labelled seed plus abundant unlabelled flows — and each shape has a matching method:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Method</th>
+      <th>Labels Available</th>
+      <th>Mechanism</th>
+      <th>Security Fit / Failure Mode</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Self-training</strong></td>
+      <td>Small labelled set (both classes) + large unlabelled set</td>
+      <td>Train on labelled data, pseudo-label the highest-confidence unlabelled points, add them to training, and iterate</td>
+      <td>Bootstraps a usable training set cheaply; early errors are reinforced (confirmation bias), so keep the confidence threshold high</td>
+    </tr>
+    <tr>
+      <td><strong>Label propagation / spreading</strong></td>
+      <td>Few labelled seeds + similarity graph over labelled and unlabelled points</td>
+      <td>Labels diffuse along the data manifold from seeds to their nearest neighbours until the graph is consistently labelled</td>
+      <td>Fits clustered traffic where similar flows share behaviour; a poisoned or wrong seed propagates confidently</td>
+    </tr>
+    <tr>
+      <td><strong>PU learning</strong></td>
+      <td>Confirmed positives \(P\) only + unlabelled set \(U\) containing hidden positives</td>
+      <td>Train a classifier \(g(x) = p(s{=}1 \mid x)\) for labelled-vs-unlabelled, then recover \(p(y{=}1 \mid x) = p(s{=}1 \mid x) / c\) with \(c = p(s{=}1 \mid y{=}1)\)</td>
+      <td>Fits blocklist- or honeypot-confirmed attacks scored against bulk traffic; fails when confirmed positives are a biased subset (see below)</td>
+    </tr>
+    <tr>
+      <td><strong>Active learning</strong></td>
+      <td>Small labelled set + a limited analyst labelling budget</td>
+      <td>The model selects the unlabelled points it is least confident about, an analyst labels those, and the model retrains</td>
+      <td>Spends scarce expert labels exactly on the decision boundary; needs a working human feedback loop</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfall — treating unlabelled as benign, and the SCAR assumption:</strong> The common shortcut relabels \(U\) as "benign" and trains supervised P-vs-U. That contaminates the negative class with undetected attacks. PU learning avoids the shortcut only under the <em>selected completely at random</em> (SCAR) assumption: the labelling probability \(c = p(s{=}1 \mid y{=}1, x)\) is constant, i.e. confirmed attacks are a random sample of all attacks. In security this routinely fails — blocklists and signatures confirm predominantly <em>known</em> attacks, while novel attacks stay in \(U\) — so \(c\) is not constant and the correction \(p(y{=}1 \mid x) = p(s{=}1 \mid x) / c\) is biased. State the assumption explicitly, and prefer PU framing only when the confirmation process plausibly samples attacks representatively; otherwise use self-training or active learning with analyst-verified labels.</p>
 </div>
 
 <h2 id="6.6-key-industry-applications">6.6 Key Industry Applications</h2>

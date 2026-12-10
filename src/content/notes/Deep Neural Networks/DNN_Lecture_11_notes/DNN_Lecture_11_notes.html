@@ -1692,6 +1692,62 @@ flowchart LR
     channels to class scores at every pixel, replacing FC layers entirely.</li>
   </ul>
 
+  <div class="important-note">
+    <p><strong>Beyond the Lecture — Depthwise Separable Convolution (MobileNet):</strong>
+    The MobileNet bullet above names 1×1 pointwise convolutions but omits the other half
+    of the factorization. A standard convolution does two jobs at once: it <em>filters</em>
+    spatially and <em>combines</em> channels. A depthwise separable convolution splits
+    them into two layers. (1) A <strong>depthwise</strong> convolution applies a single
+    \(D_K \times D_K\) filter to each input channel separately — \(M\) input channels
+    produce \(M\) filtered maps, with no channel mixing at all. (2) A <strong>pointwise</strong>
+    1×1 convolution then linearly combines those maps into \(N\) new channels. Filtering
+    and combining are decoupled, which is where the savings come from.</p>
+    <p>For a \(D_F \times D_F \times M\) input, a \(D_K \times D_K\) kernel, and \(N\)
+    output channels, the multiply–add counts are:</p>
+    \[
+    \text{Standard: } D_K^2 \cdot M \cdot N \cdot D_F^2
+    \qquad
+    \text{Separable: } D_K^2 \cdot M \cdot D_F^2 + M \cdot N \cdot D_F^2
+    \]
+    \[
+    \frac{\text{Separable}}{\text{Standard}} = \frac{1}{N} + \frac{1}{D_K^2}
+    \]
+    <p><strong>Worked trace</strong> (the MobileNet paper's internal layer:
+    \(D_K = 3\), \(M = N = 512\), \(D_F = 14\)):</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Quantity</th>
+          <th>Standard 3×3 convolution</th>
+          <th>Depthwise separable</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Weights</td>
+          <td>\(3^2 \cdot 512 \cdot 512 = 2{,}359{,}296\)</td>
+          <td>\(4{,}608\) (depthwise) \(+ 262{,}144\) (pointwise) \(= 266{,}752\)</td>
+        </tr>
+        <tr>
+          <td>Cost ratio</td>
+          <td>1</td>
+          <td>\(1/512 + 1/9 \approx 0.113\) — about <strong>8.8× fewer</strong> operations</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>Two practical consequences follow. First, most of the remaining computation sits
+    in the dense 1×1 pointwise step, which implementations map directly onto optimized
+    matrix-multiply kernels — the factorization was chosen for hardware, not just for
+    parameter counts. Second, mobile architectures layer two further shrinking knobs on
+    top: a width multiplier \(\alpha\) that thins every layer's channels (cost scales
+    roughly as \(\alpha^2\)) and a lower input resolution (cost scales as \(\rho^2\)).
+    The trade-off is real but small: the factorized MobileNet loses only about one
+    point of ImageNet accuracy against its full-convolution counterpart while using
+    roughly an eighth of the computation. Note also that the very first layer of
+    MobileNet stays a full convolution — factorization is applied to the internal
+    layers, where channel counts are large.</p>
+  </div>
+
   <h3 class="subsection-title">11.4.9 Recap + Bridge for 1×1 Convolution</h3>
 
   <div class="key-takeaway">
@@ -2344,6 +2400,67 @@ flowchart TD
     </ul>
   </div>
 
+  <div class="key-concept">
+    <p><strong>Extension — DenseNet: Concatenation Instead of Addition.</strong>
+    ResNet merges the shortcut and the transformed branch by <em>addition</em>, which
+    requires identical shapes and blends the two signals into one tensor. DenseNet
+    (Huang et al., 2017) merges by <em>concatenation</em> along the channel dimension
+    instead: every layer receives the feature maps of <em>all</em> preceding layers as
+    its input, so nothing is blended away — earlier features stay individually
+    addressable by later layers. A network with \(L\) layers therefore has
+    \(L(L+1)/2\) direct connections, against \(L\) in a plain chain:</p>
+    \[
+    x_l = H_l\left(\left[x_0,\, x_1,\, \dots,\, x_{l-1}\right]\right)
+    \]
+    <p>where \([\,\cdot\,]\) denotes channel concatenation and \(H_l\) is one composite
+    layer. Each layer is deliberately kept narrow: it produces only \(k\) new feature
+    maps, where \(k\) is the <strong>growth rate</strong>. The input width then grows
+    arithmetically — layer \(l\) sees \(k_0 + (l-1)k\) channels if the block starts
+    with \(k_0\). Concrete trace: a dense block with growth rate \(k = 10\) applied
+    twice to a 3-channel input ends with \(3 + 10 + 10 = 23\) channels, because each
+    layer appends its own \(k\) maps to everything before it.</p>
+    <p>Uncontrolled concatenation would explode the channel count, so dense blocks are
+    separated by <strong>transition layers</strong>: a 1×1 convolution compresses the
+    channels back down, and a stride-2 average pool halves height and width (in the
+    trace above, a transition to 10 output channels maps \(23 \times 8 \times 8\) to
+    \(10 \times 4 \times 4\)).</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Aspect</th>
+          <th>ResNet (addition)</th>
+          <th>DenseNet (concatenation)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Merge operation</td>
+          <td>\(F(x) + x\), shapes must match</td>
+          <td>\([x_0, \dots, x_{l-1}]\), channels accumulate</td>
+        </tr>
+        <tr>
+          <td>What later layers see</td>
+          <td>One blended tensor per block</td>
+          <td>Every earlier feature map, separately</td>
+        </tr>
+        <tr>
+          <td>Parameter economy</td>
+          <td>Each block re-derives corrections</td>
+          <td>Small \(k\) per layer; features reused rather than relearned</td>
+        </tr>
+        <tr>
+          <td>Main cost</td>
+          <td>Projection shortcuts when shapes change</td>
+          <td>All intermediate maps must be kept alive — high activation memory</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>The design pays for its memory hunger with the same gradient benefits as
+    ResNet — short paths from the loss to every layer — plus explicit feature reuse:
+    a layer that needs an edge detector's output from block 1 can read it directly
+    instead of hoping it survived thirty transformations.</p>
+  </div>
+
   <h3 class="subsection-title">11.6.9 Visual Intuition</h3>
 
   <div class="diagram-container my-6 text-center">
@@ -2634,6 +2751,61 @@ flowchart LR
   goes wrong, you know what is wrong. Perhaps you have not scaled correctly. Or perhaps it
   expects an RGB channel but you gave a grayscale image instead."</p>
 
+  <div class="important-note">
+    <p><strong>Diagnostic — Detecting Negative Transfer Before You Commit:</strong>
+    The decision table above assumes the source features help. They do not always:
+    when source and target domains differ enough, transferred weights can perform
+    <em>worse</em> than training from scratch — negative transfer. Do not guess which
+    regime you are in; probe it. A reliable three-step diagnostic:</p>
+    <ol>
+      <li><strong>Linear-probe baseline.</strong> Freeze the pre-trained base, train
+      only a new head, and compare validation accuracy against a from-scratch model
+      of comparable size trained on the same split. Positive transfer looks like the
+      textbook hot-dog experiment: a fine-tuned ResNet-18 reaches 94.0% test accuracy
+      where the identical randomly initialized network reaches 85.0%. If your probe
+      instead lands <em>below</em> the scratch baseline, the frozen features are
+      actively misleading the head — that is negative transfer measured, not
+      suspected.</li>
+      <li><strong>Layer sweep.</strong> Transferability is layer-dependent: early
+      layers capture general features (edges, textures) while late layers specialize
+      to the source task (Yosinski et al.'s layer-transfer experiments). Copy the
+      first \(k\) layers and retrain the rest from random init, sweeping \(k\). The
+      best \(k\) tells you where general features end and source-specific features
+      begin for <em>your</em> domain gap.</li>
+      <li><strong>Act on the result.</strong> If even the shallowest probe fails,
+      the source representation does not transfer — fall back to the alternatives
+      in 11.7.6 (train from scratch, or self-supervised pretraining on in-domain
+      data) instead of forcing the pre-trained model.</li>
+    </ol>
+    <p><strong>Safer fine-tuning protocol — discriminative rates and gradual
+    unfreezing.</strong> Even when transfer helps, naive full fine-tuning at one
+    learning rate can destroy it: large updates overwrite the pre-trained features
+    (<em>catastrophic forgetting</em>). Two complementary safeguards, both developed
+    for fine-tuning general pretrained models:</p>
+    <ul>
+      <li><strong>Discriminative fine-tuning:</strong> give each layer its own
+      learning rate, largest at the (randomly initialized) head and decaying toward
+      the input:
+      \[
+      \theta_t^l = \theta_{t-1}^l - \eta^l \, \nabla_{\theta^l} J(\theta),
+      \qquad \eta^{l-1} = \eta^l / 2.6
+      \]
+      The divisor 2.6 was tuned empirically in the original study — treat the
+      <em>per-layer decay principle</em>, not the exact constant, as the transferable
+      rule. The CNN counterpart is simpler: fine-tune pre-trained layers with a small
+      base rate \(\eta\) and the new head at \(10\eta\), since the head starts from
+      random values while the body starts near a good solution.</li>
+      <li><strong>Gradual unfreezing:</strong> train the head alone for an epoch,
+      then unfreeze the next-deepest block and continue, working downward one block
+      at a time until the whole network is thawed. Early epochs can only disturb the
+      least general (latest) layers, so the general features survive long enough to
+      prove themselves on the target data.</li>
+    </ul>
+    <p>Together with the probe above, this replaces the table's qualitative advice
+    ("use a very small learning rate") with a protocol whose failure — probe at or
+    below scratch — is visible before you spend the compute.</p>
+  </div>
+
   <h3 class="subsection-title">11.7.8 Student Q&amp;A</h3>
 
   <blockquote>
@@ -2818,6 +2990,82 @@ flowchart LR
     </tbody>
   </table>
 
+  <div class="important-note">
+    <p><strong>Beyond YOLO vs R-CNN — The Wider Detector Landscape:</strong> The table
+    above contrasts the two historical endpoints: one pass, no explicit proposals
+    (YOLO), versus propose-then-classify (R-CNN). Production detectors evolved along
+    three axes — how proposals are generated, how densely locations are sampled, and
+    how the training loss handles imbalance. The missing families:</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Family</th>
+          <th>How candidates are produced</th>
+          <th>Gap it closes</th>
+          <th>Main cost</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Fast R-CNN</strong> (two-stage)</td>
+          <td>One CNN pass over the whole image; each proposal is cropped from the
+          shared feature map by <strong>RoI pooling</strong> into a fixed-size grid
+          before classification</td>
+          <td>Removes the original R-CNN's separate CNN forward pass per region —
+          the dominant cost when ~2,000 proposals are involved</td>
+          <td>Still depends on external (selective-search) proposals</td>
+        </tr>
+        <tr>
+          <td><strong>Faster R-CNN</strong> (two-stage)</td>
+          <td>A <strong>Region Proposal Network</strong> slides over the feature map,
+          scores anchors as object/background, and regresses their boxes; the whole
+          detector including the RPN trains end-to-end</td>
+          <td>Replaces hand-crafted selective search with learned proposals; far
+          fewer, higher-quality regions need survive to the second stage</td>
+          <td>Two-stage latency remains; anchor scales/ratios must be designed</td>
+        </tr>
+        <tr>
+          <td><strong>SSD</strong> (one-stage, multi-scale)</td>
+          <td>Base network plus extra feature-map blocks at decreasing resolutions;
+          at every location and scale, default boxes predict class scores and box
+          offsets in a single pass</td>
+          <td>Keeps YOLO's single-pass speed while covering object scales with
+          dedicated feature maps instead of one coarse output grid</td>
+          <td>Very large anchor sets; scales and aspect ratios are hand-set</td>
+        </tr>
+        <tr>
+          <td><strong>RetinaNet</strong> (one-stage, dense)</td>
+          <td>Dense anchors at every location on a feature-pyramid backbone, trained
+          with <strong>focal loss</strong> (below)</td>
+          <td>Attacks the reason one-stage detectors trailed two-stage ones: millions
+          of easy background anchors drowning the few hard foreground examples</td>
+          <td>Dense-anchor compute; focal-loss hyperparameters \(\gamma\) and
+          \(\alpha\) to tune</td>
+        </tr>
+        <tr>
+          <td><strong>FPN</strong> (mechanism, not a detector)</td>
+          <td>A top-down pathway with lateral 1×1 connections merges deep, semantic
+          feature maps into every level of the pyramid</td>
+          <td>Small objects previously got only shallow, low-level features at fine
+          resolution — FPN gives every scale strong semantics</td>
+          <td>Extra pyramid memory and compute at each level</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>The focal-loss mechanism deserves the formula. With \(p_j\) the predicted
+    probability of the true class \(j\):</p>
+    \[
+    \mathrm{FL}(p_j) = -\alpha\,(1 - p_j)^{\gamma} \log p_j
+    \]
+    <p>Standard cross-entropy is \(-\log p_j\). The factor \((1 - p_j)^{\gamma}\)
+    reshapes it: for a well-classified example (\(p_j \to 1\)) the loss contribution
+    is driven toward zero, so training concentrates on the sparse set of hard,
+    misclassified examples instead of the vast mass of easy negatives. Setting
+    \(\gamma = 0\) recovers cross-entropy (up to the balancing weight \(\alpha\)).
+    This single change let a dense one-stage detector match two-stage accuracy at
+    one-stage speed.</p>
+  </div>
+
   <h4 class="subsubsection-title">Bounding Box Evaluation: IoU and Non-Max Suppression</h4>
 
   <div class="key-concept">
@@ -2850,6 +3098,106 @@ flowchart LR
     <li><strong>Speed-accuracy trade-off:</strong> Two-stage = slower but better; single-shot
     = faster but misses fine details.</li>
   </ul>
+
+  <div class="example-box">
+    <p><strong>Worked Trace — Greedy Non-Maximum Suppression:</strong> The procedure
+    above is usually stated in one sentence; executed step by step it is a greedy
+    loop. Rank all predicted boxes by confidence \(\epsilon\)-style score in
+    descending order, keep the top box as a basis, delete every remaining box whose
+    IoU with it exceeds a threshold (here \(\epsilon = 0.5\)), then repeat with the
+    next survivor. Four candidate boxes for the same scene (coordinates
+    \([x_1, y_1, x_2, y_2]\)):</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Box</th>
+          <th>Coordinates</th>
+          <th>Confidence</th>
+          <th>IoU with Box A</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>A</td>
+          <td>[0.10, 0.08, 0.52, 0.92]</td>
+          <td>0.90</td>
+          <td>— (kept first)</td>
+        </tr>
+        <tr>
+          <td>B</td>
+          <td>[0.08, 0.20, 0.56, 0.95]</td>
+          <td>0.80</td>
+          <td>\(0.3024 / 0.4104 \approx 0.74\) → suppressed</td>
+        </tr>
+        <tr>
+          <td>C</td>
+          <td>[0.15, 0.30, 0.62, 0.91]</td>
+          <td>0.70</td>
+          <td>\(0.2257 / 0.4138 \approx 0.55\) → suppressed</td>
+        </tr>
+        <tr>
+          <td>D</td>
+          <td>[0.55, 0.20, 0.90, 0.88]</td>
+          <td>0.60</td>
+          <td>\(0.00\) (no overlap) → kept</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>Execution: A is the highest-confidence basis, so B and C — near-duplicates of
+    the same object — are removed, while D survives untouched. D then becomes the
+    next basis; nothing overlaps it, so the loop ends with final detections
+    \(\{A, D\}\). Note the failure edge from the pitfalls above: had C been a
+    <em>different</em> adjacent object with IoU 0.55 against A, this same trace would
+    have wrongly deleted it — which is why the threshold \(\epsilon\) is a tuned
+    operating parameter, not a constant of nature.</p>
+    <p><strong>From IoU to mAP.</strong> IoU alone grades one box; corpus-level
+    detection quality needs a ranking metric. Fix a match threshold (IoU ≥ 0.5, say):
+    a detection is a true positive if it matches an unmatched ground-truth box,
+    otherwise a false positive. Sweeping the confidence threshold traces a
+    precision–recall curve, and <strong>Average Precision (AP)</strong> is the area
+    under its interpolated envelope. Small trace — 2 ground-truth dogs, detections
+    ranked TP, FP, TP, FP:</p>
+    <table>
+      <thead>
+        <tr>
+          <th>After detection</th>
+          <th>Precision</th>
+          <th>Recall</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>1 (TP)</td>
+          <td>\(1/1 = 1.00\)</td>
+          <td>\(1/2 = 0.50\)</td>
+        </tr>
+        <tr>
+          <td>2 (FP)</td>
+          <td>\(1/2 = 0.50\)</td>
+          <td>\(1/2 = 0.50\)</td>
+        </tr>
+        <tr>
+          <td>3 (TP)</td>
+          <td>\(2/3 \approx 0.67\)</td>
+          <td>\(2/2 = 1.00\)</td>
+        </tr>
+        <tr>
+          <td>4 (FP)</td>
+          <td>\(2/4 = 0.50\)</td>
+          <td>\(2/2 = 1.00\)</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>Interpolated AP multiplies each recall gain by the best precision achieved at
+    that recall or beyond: recall jumps \(0 \to 0.5\) at precision \(1.00\), and
+    \(0.5 \to 1.0\) at interpolated precision \(0.67\), giving
+    \(\mathrm{AP} \approx 0.5 \times 1.00 + 0.5 \times 0.67 = 0.83\). The trailing FP
+    adds no recall, hence no area. <strong>mAP</strong> is the mean of AP over all
+    classes — e.g. dog AP \(0.83\) and cat AP \(0.61\) give
+    \(\mathrm{mAP} = (0.83 + 0.61)/2 = 0.72\) — and the COCO benchmark further
+    averages AP over IoU thresholds \(0.50 : 0.05 : 0.95\), rewarding detectors whose
+    boxes are precisely placed, not merely overlapping.</p>
+  </div>
 
   <h3 class="subsection-title">11.8.4 Semantic Segmentation</h3>
 
@@ -2901,6 +3249,51 @@ flowchart LR
     <li><strong>Computational cost:</strong> Processing every pixel is more expensive than
     processing one label per image.</li>
   </ul>
+
+  <div class="important-note">
+    <p><strong>Complement to FCN — U-Net: Symmetric Encoder–Decoder with Copy-and-Crop
+    Skips.</strong> The FCN above upsamples a single contracted feature map, so fine
+    boundary detail lost to pooling must be hallucinated back by the upsampling
+    layers. U-Net (Ronneberger et al., 2015), designed for biomedical segmentation
+    from very few annotated images, instead pairs the contracting path with a
+    <em>symmetric</em> expanding path and wires matching resolutions together
+    side-to-side:</p>
+    <ul>
+      <li><strong>Contracting path:</strong> repeated blocks of two unpadded
+      3×3 convolutions + ReLU, followed by 2×2 max-pooling (stride 2); channels
+      double at every step. This captures context at progressively coarser
+      resolution.</li>
+      <li><strong>Expansive path:</strong> at each step, upsample, apply a 2×2
+      up-convolution that halves the channel count, then
+      <strong>concatenate</strong> with the correspondingly cropped feature map
+      copied across from the contracting path, then two 3×3 convolutions + ReLU.
+      A final 1×1 convolution maps each 64-component feature vector to the class
+      scores; the reference network has 23 convolutional layers and no fully
+      connected layers.</li>
+    </ul>
+    <p><strong>Why concatenation, and why cropped?</strong> Because the contracting
+    convolutions are unpadded, each one erodes the border — encoder and decoder maps
+    at the "same" level differ in size until the encoder map is cropped to match.
+    Concatenation (rather than ResNet-style addition) then stacks the two channel
+    sets side by side: the decoder keeps both its semantic context <em>and</em> the
+    encoder's high-resolution localization detail as separate inputs, and the
+    following convolutions learn to assemble a precise output from the pair. That
+    separation is what buys boundary accuracy — addition would force the two
+    signals into one blended tensor of the smaller channel count.</p>
+    <p><strong>Loss under imbalance — Dice.</strong> In the medical images U-Net
+    targets, foreground may be a tiny fraction of pixels, so per-pixel
+    cross-entropy is dominated by easy background. V-Net introduced training
+    directly on the Dice overlap between predicted set \(P\) and truth \(G\):</p>
+    \[
+    \mathrm{Dice}(P, G) = \frac{2\,|P \cap G|}{|P| + |G|},
+    \qquad \mathcal{L}_{\mathrm{Dice}} = 1 - \mathrm{Dice}(P, G)
+    \]
+    <p>Trace: a prediction marking \(|P| = 8\) foreground pixels against
+    \(|G| = 10\) true pixels, overlapping on \(|P \cap G| = 6\), scores
+    \(\mathrm{Dice} = 12/18 \approx 0.67\), a loss of \(0.33\) — computed on the
+    foreground overlap itself, so flooding the image with correct background
+    predictions cannot inflate the score the way plain pixel accuracy can.</p>
+  </div>
 
   <h3 class="subsection-title">11.8.5 Student Q&amp;A on Transposed Convolution</h3>
 

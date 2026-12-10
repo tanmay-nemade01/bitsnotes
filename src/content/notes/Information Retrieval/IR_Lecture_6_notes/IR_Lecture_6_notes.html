@@ -417,6 +417,36 @@
   <p>Sense-check: 100 seeks at 5 ms each is half a second by itself. That half second dominates, so 0.7 seconds total is in the right range.</p>
 </div>
 <p>Scattered small writes and reads pay seek cost again and again. Large sequential blocks pay it once. In large-scale index construction we process and write data in large sequential blocks rather than many scattered pieces. That choice trades a little batching effort for much lower total read time.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — When the Seek Term Vanishes: Flash Devices and the 6.1 Cost Model.</strong> The numbers in 6.1.2 and 6.1.3 are a 2007 hard-disk baseline: a mechanical head must physically move, so each scattered chunk pays a seek \(S\). Solid-state drives built on flash memory have no moving head, and the NVMe interface standardises how host software talks to such devices. The seek term is therefore replaced by a per-request latency that many requests can pay in parallel across independent queues. A revised accounting keeps the same shape but swaps the constants' meaning:</p>
+  <p>\[ T_{total} \approx \frac{n \cdot L}{q} + \text{size} \times B' \]</p>
+  <p>Here \(L\) is the exposed latency of one flash read request, \(q\) is the effective number of requests the device progresses concurrently, and \(B'\) is the per-byte cost at flash transfer speeds. On the hard disk \(q \approx 1\) and \(L\) is dominated by head movement; on flash \(q\) can be much larger than 1, which divides the scattered-access penalty down.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Device model</th>
+        <th>Scattered small reads</th>
+        <th>Large sequential runs</th>
+        <th>Design consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Hard disk (6.1 baseline)</strong></td>
+        <td>Each chunk pays a full mechanical seek; 100 chunks cost 0.5 s of seek alone</td>
+        <td>One seek, then streaming transfer</td>
+        <td>Sequential block design is mandatory, not optional</td>
+      </tr>
+      <tr>
+        <td><strong>Flash SSD / NVMe</strong></td>
+        <td>No head move; penalty is per-request latency, overlapped across parallel queues</td>
+        <td>Still fastest mode: bulk transfer saturates bandwidth</td>
+        <td>Random single-posting reads hurt far less, but block streaming still wins on throughput</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Scope:</strong> keep the 0.205 s versus 0.7 s computation as the hard-disk teaching model, and do not apply the 5 ms seek constant to flash devices. BSBI and SPIMI do not become obsolete on SSDs: sequential runs still minimise request count, and flash also punishes scattered small writes, which must be gathered and rewritten in blocks. The design lesson survives; only the size of the scattered-access penalty changes.</p>
+</div>
 <div class="key-takeaway">
   <p>Recap: memory is fast and small, disk is slow and large. Seek plus transfer sets read cost. Memory hierarchy from registers and cache to disks frames the tradeoff where blocks stay managed for speed. Continuous 10 megabytes costs about 0.2 seconds, scattered across 100 spots costs 0.7 seconds. This leads straight to block-based indexing next, where each block is one large sequential write.</p>
 </div>
@@ -499,6 +529,40 @@
   <p><strong>Scope:</strong> The double sort pays when postings are stored by document identifier and merged by linear scan. If postings were stored by weight for ranked retrieval, insert order would differ and updates would cost more. For Boolean build steps here, document order is the right call.</p>
 </div>
 <p>Sorted postings allow fast intersection for multi-word queries and fast merging of partial indexes. Two ordered lists meet in one linear pass with no hash table and no re-sort.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Other Index Organisations Beyond DocID-Ordered Postings.</strong> Everything so far builds one organisation: non-positional postings sorted by ascending document identifier. The same construction pipelines (BSBI, SPIMI, MapReduce) can build other organisations; what changes is the posting payload and its order, not the block–sort–merge shape. Three standard variants complete the picture:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Organisation</th>
+        <th>Posting payload and order</th>
+        <th>Construction consequence</th>
+        <th>Query or update consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Positional (payload view)</strong></td>
+        <td>Each posting carries term frequency plus word positions, e.g. \((docID, (p_1, p_2, \dots))\), instead of location-free pairs</td>
+        <td>The pipelines sort and merge triples instead of pairs; intermediate volume grows sharply, as sized in 6.7.2</td>
+        <td>Positions are stored so phrase conditions can be checked later; storing them is a construction cost decided here</td>
+      </tr>
+      <tr>
+        <td><strong>Impact-ordered (ranked)</strong></td>
+        <td>Postings sorted by descending weight, highest impact first, instead of by document identifier</td>
+        <td>Sorting must compute a weight per posting before ordering, not just compare identifiers</td>
+        <td>Scanning can stop early once weights become tiny, but a fresh document can insert anywhere in the list, which complicates the dynamic updates of 6.6</td>
+      </tr>
+      <tr>
+        <td><strong>Access-control (ACL) index</strong></td>
+        <td>A second inverted index over a user–document matrix: each user maps to the list of documents they may read</td>
+        <td>Built by inverting the access matrix with the same pipelines, alongside the text index</td>
+        <td>Text results are intersected with the user's access list; permission changes are hard to maintain, and users with broad access have very long lists, so many systems verify access at query time instead</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Takeaway:</strong> "inverted index" names a family, not one layout. Choose the organisation before choosing BSBI or SPIMI, because payload size sets block counts and ordering sets update cost.</p>
+</div>
 <h3 id="6.2.3-preprocessing-choice-with-apostrophes-and-term-identity">6.2.3 Preprocessing Choice With Apostrophes and Term Identity</h3>
 <p>Do apostrophes or commas start a new word?</p>
 <div class="important-note">
@@ -561,6 +625,13 @@
 <p>In short: block, parse, map terms to identifiers, sort inside the block, write, repeat, then merge with a final sort. The helper names mentioned, such as parse-next-block, invert-block, write-block-to-disk, and merge of files \(f_{1}\) to \(f_{n}\), are just labels for those sub-steps.</p>
 <p>Time cost is governed by sorting. Sorting \(T\) pairs costs about \(\Theta(T \log T)\) comparisons in theory, but wall time is often set by parsing text and by the final merge with its disk moves. Space cost is one block in RAM plus sequential files on disk.</p>
 <p>When to use BSBI: static collections on one machine with disk backing, where the vocabulary map still fits in RAM. When to move on: vocabulary too large for the map, or need for term compression on raw strings. Those limits motivate SPIMI next, which drops the global map and writes terms as is.</p>
+<div class="example-box">
+  <p><strong>Worked bound — the merge fan-in limit and multi-pass merging:</strong> Step 6 of 6.3.2 opens all block files at once, one small read buffer per run plus a write buffer. That works for the textbook's ten RCV1 blocks, but each simultaneously open run consumes merge memory, so the number of runs merged in one pass is capped. Let \(T\) be total records, \(M_{block}\) the records per block, \(b_{run}\) the read buffer held per run, and \(M_{merge}\) the memory reserved for merging. Then:</p>
+  <p>\[ r = \left\lceil \frac{T}{M_{block}} \right\rceil, \qquad k_{max} = \left\lfloor \frac{M_{merge}}{b_{run}} \right\rfloor, \qquad p = \left\lceil \log_{k_{max}} r \right\rceil \]</p>
+  <p>Here \(r\) is the number of sorted runs on disk, \(k_{max}\) is the maximum merge fan-in (runs merged at once), and \(p\) is the number of sequential merge passes needed when \(r > k_{max}\). Each pass reads and writes every record once, so total sequential transfer volume is \(p\) reads plus \(p\) writes of the full record set.</p>
+  <p><strong>Trace:</strong> suppose a web-scale build produces \(r = 1000\) runs and merge memory allows \(k_{max} = 10\) open runs. Pass 1 merges groups of 10 runs into 100 larger runs. Pass 2 merges those into 10 runs. Pass 3 merges the final 10 into the finished index. So \(p = \lceil \log_{10} 1000 \rceil = 3\) passes, not one. With the RCV1 toy of 10 blocks, \(k_{max} \ge 10\) gives \(p = 1\), which is why the single simultaneous merge in 6.3.2 looks sufficient there.</p>
+  <p><strong>Final result:</strong> extra passes multiply sequential disk traffic by a small integer \(p\), but they never reintroduce per-comparison seeks. That is the difference from the naive on-disk sort costed in 6.3.1: bounded, predictable, sequential passes versus billions of random head moves. Widely used merge implementations expose exactly this knob — a cap on how many segments are merged at the same time, with merging proceeding in several passes once the cap is exceeded.</p>
+</div>
 <h3 id="6.3.3-worked-example-with-small-vocabulary">6.3.3 Worked Example With Small Vocabulary</h3>
 <p>For ease of understanding the example uses terms, not numeric term identifiers. In the real algorithm data would be term 001 for data and term 002 for science, but words are shown here to keep the sort visible.</p>
 <div class="example-box">
@@ -765,6 +836,46 @@
 <div class="warning-box">
   <p><strong>Scope:</strong> The term-partitioned build described here assumes each range plus its segments fits on one inverter and that all nodes share one term to identifier map. Very frequent terms with huge postings can break that premise. The fix is to split hot terms further or to convert the term-partitioned result into a document-partitioned layout for serving.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Combiner, Hot-Term Skew, and Partitioning by Mass.</strong> Three mechanisms turn the sketch above into a build that survives real key distributions:</p>
+  <ol>
+    <li><strong>Combiner (local pre-aggregation).</strong> A parser need not ship every \((termID, docID)\) pair it emits. Before writing its segment files it may locally group pairs by term within its own split and emit partial postings, exactly as a reducer would for that split. This is safe only when the aggregation is associative and commutative and emits the same key type — summing counts and merging sorted document lists qualify. The gain is reduced mapper-to-reducer transfer; the reducer then merges a few partial lists instead of millions of raw pairs.</li>
+    <li><strong>Hot-term secondary split.</strong> Frequency skew breaks the one-term-range-per-inverter premise at the extreme: if the postings list for one ultra-frequent term is larger than a single machine's disk, no inverter can ever hold its partition. The fix is to split that one term's pairs further by document-identifier sub-range, sending \((term, \text{sub-range})\) pieces to several inverters, and to merge the partial postings in a following job.</li>
+    <li><strong>Choose ranges by posting mass, estimated from data.</strong> Equal letter ranges (A–F, G–P, Q–Z) rarely hold equal work, because term frequencies are heavily skewed. When a new collection's distribution is unknown in advance, first run a cheap counting pass (or sample the splits) to estimate pairs per key, then cut ranges so each inverter receives similar total posting mass, even if the letter ranges come out uneven. Re-estimate as the collection drifts.</li>
+  </ol>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>Failure it prevents</th>
+        <th>Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Combiner on each parser</td>
+        <td>Shipping millions of duplicate-key pairs across the network before reduction</td>
+        <td>Extra local grouping work; only valid for associative, commutative aggregation</td>
+      </tr>
+      <tr>
+        <td>Secondary split for hot terms</td>
+        <td>One term's postings exceeding a single inverter's disk</td>
+        <td>An extra merge job to join the term's partial postings</td>
+      </tr>
+      <tr>
+        <td>Mass-based range choice</td>
+        <td>Idle inverters beside one overloaded inverter (straggler-bound build)</td>
+        <td>A counting or sampling pass before partitioning</td>
+      </tr>
+      <tr>
+        <td>Hash partitioner instead of range partitioner</td>
+        <td>Hot ranges concentrating on one reducer</td>
+        <td>Loses term order in the output, so a dictionary-order pass must be added back</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Range partitioning is retained in this lecture because the final index needs dictionary order; hash partitioning, typically by a hash of the key, is the alternative when order can be restored later and load balance matters more.</p>
+</div>
 <h3 id="6.5.4-term-partitioning-against-document-partitioning">6.5.4 Term Partitioning Against Document Partitioning</h3>
 <p>There are two common ways to spread the final index. The MapReduce walk above used term partitioning. Document partitioning is the common choice in most search engines because it balances load better.</p>
 <p>Term partitioning keeps one range of terms on each machine. The toy final state is A to F postings on disk one, G to P on disk two, Q to Z on disk three. A one-term query is easy. A two-term query can split. The stock example is apple and pi. Apple with A falls on the first disk, pi with P falls on the second disk in G to P. Exact spelling of the second term sounded noisy, but the disk split stands: first-range term plus second-range term forces two disks. The query information retrieval behaves the same way. Information with I sits on the G to P disk, retrieval with R sits on the Q to Z disk. The system must search more than one disk, fetch both posting lists, intersect documents, rank, and then retrieve. That is extra merge work and load imbalance across machines.</p>
@@ -810,6 +921,14 @@
 <div class="warning-box">
   <p><strong>Scope:</strong> The bit-vector trick fits logical deletes with deferred cleanup. It assumes the vector fits in memory and that filtered search stays fast. If deletes pile up, live lists fill with dead entries and query time sags until a real merge or rebuild runs.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked trace — collection statistics under a split index:</strong> Dynamic indexes hide a second maintenance problem. Ranking methods rely on collection-wide counts such as the live document total \(N\) and each term's document frequency \(df\). Once documents live in \(Z_0\) plus several levels \(I_i\), no single dictionary holds the true count: it must be aggregated across every live level, counting a document only when its validity bit is set, \(v[d] = 1\).</p>
+  <p><strong>Step 1 — setup.</strong> Main index holds \(N_{main} = 800{,}000\) live documents. A rare term occurs in \(df_{main} = 2\) of them.</p>
+  <p><strong>Step 2 — burst.</strong> A breaking story (a tropical storm suddenly dominating the news wire) adds 5,000 fresh documents containing that term into the auxiliary index, while the main index is untouched.</p>
+  <p><strong>Step 3 — stale versus true counts.</strong> True live counts are now \(df = 2 + 5{,}000 = 5{,}002\) and \(N = 805{,}000\). A lookup restricted to the main index still reports \(df = 2\): an error factor of roughly \(2{,}500\times\) on the count that rarity weighting depends on. The term looks vanishingly rare when it is in fact suddenly common, so its weight is grossly overstated until statistics are refreshed.</p>
+  <p><strong>Step 4 — correct protocol.</strong> Maintain the global counters as a maintained aggregate: each insert into the auxiliary index increments them, each invalidation \(v[d] = 0\) decrements them, and each merge reconciles per-level counters into the new level's dictionary. Query-time lookup is then one read of the maintained aggregate, but the aggregate must be updated on every change and repaired at merge time, because a deleted document's old posting may still sit in a deep level.</p>
+  <p><strong>Final result:</strong> with multiple indexes plus an invalidation vector, even a simple hit count is no longer a single dictionary lookup. Index maintenance, query processing, and statistics all grow more complex together — a cost of dynamic indexing that never appears in the static builds of 6.3–6.5.</p>
+</div>
 <h3 id="6.6.3-logarithmic-merge-with-doubling-sizes">6.6.3 Logarithmic Merge With Doubling Sizes</h3>
 <p>The heart of the fix is to keep a series of indexes where each level is twice the size of the prior level. Think binary powers \(2^{0}, 2^{1}, 2^{2}\), and so on. Each time memory at one level fills, move and merge upward. That is exponential growth in level capacity, which keeps total merge cost low. Build time drops to about \(\Theta(T \log(T / n))\) because each posting moves once per level, while queries now fan out to about \(\log(T / n)\) indexes.</p>
 <div class="important-note">
@@ -834,6 +953,34 @@
   <p>Sense-check: 30 in binary is 11110, which uses 16 + 8 + 4 + 2. That matches four live levels at the end, so the tray count is right.</p>
 </div>
 <p>Large engines use this pattern because the web changes all the time, from news logs to article archives to sports and weather feeds. Even with dynamic indexing, engines may periodically rebuild the full index from scratch and then switch queries to the fresh index. Until that switch, queries read intake plus all live levels.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Tiered Merging: The Production Relaxation of Strict Logarithmic Merge.</strong> Section 6.6.3 keeps at most one index per power-of-two level, so a posting percolates deterministically upward. Production merge policies relax that rule: several segments of approximately equal size may coexist in one tier, and the policy repeatedly selects the least-cost merge — favouring similar-sized segments, small total merge size, and merges that reclaim many deleted documents. A widely used policy, Apache Lucene's tiered merge policy, defaults to allowing up to 8 segments per tier and merging at most 10 segments at once, with a cap on the size of any merged segment.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Policy</th>
+        <th>Merge rule</th>
+        <th>What it buys</th>
+        <th>What it costs</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Strict logarithmic merge (6.6.3)</strong></td>
+        <td>Exactly one index per level, at sizes \(2^0 n, 2^1 n, 2^2 n, \dots\); full levels cascade upward</td>
+        <td>Each posting moves once per level; at most \(\log(T/n)\) indexes to search</td>
+        <td>Occasional very large cascade merges stall index maintenance</td>
+      </tr>
+      <tr>
+        <td><strong>Tiered merge</strong></td>
+        <td>Multiple similar-size segments per tier; merge chosen by cost score over skew, total size, and deletes reclaimed</td>
+        <td>Merge work spreads smoothly; fresh segments are rewritten fewer times</td>
+        <td>More segments live at once, so queries search more of them; total rewrite volume (write amplification) must be budgeted</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Delete-space trigger.</strong> Tiered policies also answer when dead entries from 6.6.2 force a merge: Lucene's policy sets a maximum percentage of document space that deleted documents may occupy (20% by default) and merges to reclaim space once a segment exceeds it. Lowering the allowance makes the index more space-efficient but rewrites more data — each document rewritten counts toward write amplification, the number of times a document is written over its lifetime. The strict scheme of 6.6.3 has no such knob: cleanup happens only when the cascade reaches that level.</p>
+</div>
 <div class="warning-box">
   <p>Do not merge the small intake straight into a huge main level on every fill. That flat merge repeats huge work. Also do not forget to query all live levels. A fresh document may live only in \(Z_{0}\) and would be missed by a main-only search.</p>
 </div>

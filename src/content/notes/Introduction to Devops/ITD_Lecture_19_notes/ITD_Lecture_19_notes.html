@@ -168,6 +168,40 @@
           <li><strong>One tool for everything is a myth</strong> — configuration management keeps machines in their desired state; it does not load balance traffic, scale instances, or orchestrate containers. Those jobs belong to orchestration tools such as Kubernetes.</li>
         </ul>
       </div>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — keeping secrets out of version-controlled configuration.</strong> Section 19.1.1 stresses that the coded description belongs in version control, but a database password committed in plaintext to that repository is leaked forever — revision history remembers it even after it is deleted from the latest file. Credentials for production resources must be kept confidential and shared only with those who need them, so each tool family provides a way to store the <em>ciphertext</em> in the repository and reveal the plaintext only at apply time:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Mechanism</th>
+              <th>What is stored in version control</th>
+              <th>When plaintext exists</th>
+              <th>Residual risk</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Ansible Vault</strong></td>
+              <td>Variables and files encrypted with a Vault password; the encrypted blob is safe to commit and share, and the password itself is typically retrieved from an external secret manager by a script.</td>
+              <td>Only in memory on the control node during a run, after decryption with the supplied password.</td>
+              <td>Encryption protects data <em>at rest</em> only. Once decrypted, playbook authors must use <code>no_log</code> and output masking, or the secret is echoed into run logs.</td>
+            </tr>
+            <tr>
+              <td><strong>Chef encrypted data bags</strong></td>
+              <td>Data-bag items encrypted with a shared secret (AES-256-CBC family), so confidential values can be managed in source control without plaintext appearing in revision history.</td>
+              <td>Only on a node (or workstation) holding the shared secret file; the Chef server stores ciphertext it cannot search or read.</td>
+              <td>Whoever obtains the shared secret file decrypts everything; the secret file itself must never be committed alongside the ciphertext.</td>
+            </tr>
+            <tr>
+              <td><strong>Deployment-time injection</strong> (tool-neutral)</td>
+              <td>Nothing secret at all — only a reference. The deployment pipeline is given rights to a key store and grants the new machine access to exactly the credentials it needs, at machine-creation time.</td>
+              <td>Only on the target machine, fetched over an authenticated channel at deploy time.</td>
+              <td>Depends on pipeline identity hygiene: a compromised pipeline can mint credentials for every machine it creates.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Puppet caution — secrets also leak through reports.</strong> A Puppet <code>file</code> resource managing a secret-bearing file can set <code>show_diff =&gt; false</code>, because diffs of such files "might otherwise be included in Puppet reports or other insecure outputs." The general rule across all three rows: <em>version-control the ciphertext or the reference, never the plaintext, and never the decryption key next to the ciphertext.</em></p>
+      </div>
       <h3 id="19.1.2-terminology-nodes-and-servers">19.1.2 Terminology: Nodes and Servers</h3>
       <p>Before comparing tools, fix two words so that everything stays unambiguous. A <strong>node</strong> is the infrastructure — the server or machine — on which your application runs. A <strong>server</strong>, in this context, means the configuration management tool's server: the central piece that stores and distributes the configuration. So Chef has a Chef server, Puppet has a Puppet master, and Ansible has an automation engine; the machines being managed are always the nodes.</p>
       <div class="diagram-container my-6 text-center">
@@ -274,6 +308,34 @@
         <li><strong>Chef Run</strong> is a tool for running ad hoc tasks: instead of writing a cookbook with recipes, you create four or five ad hoc commands and run them directly via Chef Run.</li>
         <li><strong>Cookstyle</strong> and <strong>Foodcritic</strong> are the linting companions: they scan your cookbook code for style problems and common errors before the cookbook ships.</li>
       </ul>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — testing a cookbook at three depths.</strong> The list above mixes tools that prove very different things. A cookbook can pass a style lint, pass its unit tests, and still fail to converge on a real machine, because only one depth actually runs the recipe against a machine:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Depth</th>
+              <th>Tool</th>
+              <th>What actually happens</th>
+              <th>What a green result proves — and does not prove</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Unit</strong></td>
+              <td><strong>ChefSpec</strong></td>
+              <td>Runs the cookbook <em>in memory</em> on a development machine. It simulates a convergence and checks that the recipe would make the expected resource calls, but it never actually executes the convergence on a node.</td>
+              <td>Proves recipe logic: attributes computed correctly, right resources declared for the node's platform. Does <em>not</em> prove the package name exists, the service manager starts the service, or the download URL resolves — nothing was really installed.</td>
+            </tr>
+            <tr>
+              <td><strong>Integration</strong></td>
+              <td><strong>Test Kitchen</strong></td>
+              <td>Uses a driver plugin to launch a disposable instance (a local VM, a cloud instance, a container), <strong>really converges</strong> the cookbook on it, then runs verifier tests (InSpec, Serverspec), then destroys the instance.</td>
+              <td>Proves the converged outcome on <em>that</em> platform: package installed, service running, compliance checks passing. Slower and costlier — an instance must boot and converge — so it belongs after the fast unit tests, not instead of them.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Reading the failure modes.</strong> Test Kitchen works in a create → converge → verify → destroy lifecycle, and that lifecycle is exactly the gap ChefSpec leaves open: platforms differ in package names, service names, and init systems, and only a real convergence exposes those differences. A ChefSpec-green cookbook can therefore still fail on a real CentOS node, and a Test Kitchen-green run on Ubuntu proves nothing about a Windows node — each platform in the test matrix needs its own converged instance. The lint tools (Cookstyle, Foodcritic) and the compliance checks (InSpec) sit alongside these two depths: linting proves the code is well formed, InSpec asserts the converged node's state, but neither replaces the converge-and-verify step.</p>
+      </div>
       <h3 id="19.2.6-worked-examples">19.2.6 Worked Examples</h3>
       <div class="example-box">
         <p><strong>Worked example 2 — a cookbook that keeps Apache 2 running.</strong></p>
@@ -307,6 +369,47 @@
       <p>The master compiles the <strong>catalog</strong> using several sources of information, returns the catalog to the agent, and the agent runs that catalog and makes sure the node is back to the desired state. So what does the catalog do? The catalog is what moves the node from its current state to its desired state. For each resource that should be managed on the node, the catalog describes the desired state — whether a resource should be on, whether a resource file should be at a certain location, and so on. The catalog also specifies <strong>dependency information</strong>: which resources must be managed in a certain order. The agent uses this document, which it downloads from the master, to configure the node. The <code>puppet apply</code> command compiles its own catalog on the node — useful for testing a manifest locally without a master.</p>
       <div class="important-note">
         <p><strong>Intuition — the route map analogy.</strong> Think of the catalog as a route map handed to a courier. The map does not describe the courier's current position; it describes the <em>target route</em>: which stops (resources) exist, and in which order the stops must be visited (dependencies). Every time the courier receives the map, they drive the route and end up at the destination — the desired state. If someone detours the courier (a deleted file, a stopped service), the next map delivery puts them back on course. The map is the declaration; the driving is the agent's work.</p>
+      </div>
+      <div class="key-concept">
+        <p><strong>System detail — dependency order is declared, not guessed: the four relationship metaparameters.</strong> Section 19.3.2 says the catalog specifies dependency information, but a catalog whose resources were applied in arbitrary order would be useless: the config file must be written <em>before</em> the service restarts, and the package installed <em>before</em> either. Puppet therefore builds a directed graph of resources (edges are relationships) and applies resources in an order consistent with those edges. Authors declare edges with four metaparameters, which form two mirror-image pairs — each pair has an "incoming" spelling (declared on the dependent resource) and an "outgoing" spelling (declared on the resource others depend on):</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Metaparameter</th>
+              <th>Declared on</th>
+              <th>Ordering effect</th>
+              <th>Refresh effect</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>require</code></td>
+              <td>The dependent resource (e.g. <code>Service['apache']</code> requiring <code>Package['apache']</code>)</td>
+              <td>The required resources are applied <strong>before</strong> this resource.</td>
+              <td><strong>None.</strong> Ordering only — a change to the required resource never restarts this one.</td>
+            </tr>
+            <tr>
+              <td><code>before</code></td>
+              <td>The resource others depend on (the mirror image of <code>require</code>)</td>
+              <td>This resource is applied <strong>before</strong> the named dependents.</td>
+              <td><strong>None.</strong> Ordering only, from the other end.</td>
+            </tr>
+            <tr>
+              <td><code>subscribe</code></td>
+              <td>The dependent resource (e.g. a service subscribing to its config file)</td>
+              <td>The subscribed resources are applied <strong>before</strong> this resource.</td>
+              <td>If Puppet <em>changes</em> a subscribed resource, this resource <strong>refreshes</strong> — services restart, mounts remount; not all types can refresh.</td>
+            </tr>
+            <tr>
+              <td><code>notify</code></td>
+              <td>The resource others depend on (the mirror image of <code>subscribe</code>)</td>
+              <td>This resource is applied <strong>before</strong> the notified resources.</td>
+              <td>If Puppet <em>changes</em> this resource, every notified resource <strong>refreshes</strong>.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>The decisive distinction.</strong> Only <code>subscribe</code> and <code>notify</code> carry refresh events; <code>require</code> and <code>before</code> are pure sequencing. The chaining arrows are the same graph written compactly: <code>A -&gt; B</code> is ordering only, while <code>A ~&gt; B</code> is ordering <em>plus</em> refresh.</p>
+        <p><strong>Worked trace — config change restarts the service exactly once.</strong> Declare <code>Package['apache'] -&gt; File['/etc/apache2/ports.conf'] ~&gt; Service['apache']</code>. Run 1: package installed, file written (changed), so the <code>~&gt;</code> edge fires a refresh and the service starts/restarts <em>after</em> the new config is on disk. Run 2, nothing changed: the file resource reports no change, no refresh event exists, and the service is not restarted — the same conditional-restart logic as Ansible's notify/handler, expressed as a graph edge instead of a handler. A cycle in these edges (<code>A</code> before <code>B</code> before <code>A</code>) makes the catalog unappliable and is rejected at compile time, because no application order can satisfy it.</p>
       </div>
       <h3 id="19.3.3-facter-facts-about-every-node">19.3.3 Facter: Facts About Every Node</h3>
       <p><strong>Facter</strong> is the cross-platform system profiling library in Puppet. It describes the node: what kind of operating system it is, what the architecture is, what the patch level is. The agent has its own Facter to describe what kind of node it is; Facter discovers and reports per-node <strong>facts</strong>, and those facts are available in your Puppet manifest as variables. Before requesting a catalog, the agent uses Facter to collect the system information, sends it to the master, and then requests the catalog.</p>
@@ -404,6 +507,17 @@ flowchart TD
       </div>
       <h3 id="19.4.3-playbooks-plays-tasks-facts-and-handlers">19.4.3 Playbooks, Plays, Tasks, Facts, and Handlers</h3>
       <p>A few terms are used over and over with Ansible. The <strong>playbook</strong> is the entry point for Ansible provisioning: the automation is defined through tasks using YAML format, and that is the playbook. Inside the playbook you write tasks. A <strong>play</strong> is when you are provisioning or executing that playbook — in simple words, the execution of a playbook is a play. A <strong>task</strong> is a block that defines a single server procedure to execute — for example, install a package, and with that package make sure it is on. <strong>Facts</strong>, as with Puppet, are global variables that contain information about the system: what is the network interface, what is the operating system, which architecture family it belongs to, what is the major and minor version of the operating system. <strong>Handlers</strong> are used to trigger service status changes — like restarting or stopping a particular service. The key Ansible idiom is <em>notify → handler</em>: a task marks a change (say, the config file was rewritten) and notifies a handler, which runs only when notified — so a service is restarted only if the configuration actually changed, not on every run.</p>
+      <div class="key-concept">
+        <p><strong>System detail — how one task actually executes.</strong> "Agentless" describes what is <em>persistently installed</em> on the node (nothing), not what runs there during a task. One task execution goes through four steps:</p>
+        <ol>
+          <li><strong>Connection.</strong> The control node picks a connection plugin for the target from the inventory. The default is native OpenSSH; other connection methods exist for local execution and for chroot or container-style targets, so the transport is a property of the target, not of the playbook.</li>
+          <li><strong>Module execution on the target.</strong> Ansible executes each module <em>usually on the remote managed node</em> and collects the return values. The module briefly runs where the work must happen — checking the package database, editing the file, probing the service — and then exits; no agent has been installed and nothing keeps running afterwards.</li>
+          <li><strong>Structured result.</strong> All modules return JSON-format data, including whether anything changed. That <code>changed</code> flag is what the control node acts on: it is reported in the run output and is what lets a <code>notify</code> fire a handler only when a real change occurred.</li>
+          <li><strong>Idempotency is the module's contract.</strong> Modules should avoid making any changes if they detect that the current state already matches the desired final state — the check-then-act logic lives inside the module, which is why a dedicated package or service module can be re-run safely a hundred times.</li>
+        </ol>
+        <p><strong>The exception that proves the rule — <code>command</code> and <code>shell</code>.</strong> These two modules take a raw command string rather than a desired state, so there is no state check inside them: re-running the task re-runs the command every time, and any <code>notify</code> they carry fires on every run. A playbook built from raw commands quietly loses the idempotency the rest of the tool provides — prefer a purpose-built module, and reserve <code>command</code>/<code>shell</code> for operations that have no module.</p>
+        <p><strong>Facts and the push/pull boundary.</strong> Fact gathering is itself module execution over the same connection: the setup-style fact modules run on the target and return the system information as JSON, which the control node caches and exposes to the play. And the push direction is the <em>default</em> deployment mode, not a capability limit — a mode called <code>ansible-pull</code> can invert the system so targets phone home on a schedule, checking out playbooks from a central Git repository and applying them locally. The push-versus-pull axis in a tool comparison therefore describes how each tool is normally driven, not the only way it can be driven.</p>
+      </div>
       <h3 id="19.4.4-worked-example-the-apache-playbook">19.4.4 Worked Example: The Apache Playbook</h3>
       <div class="example-box">
         <p><strong>Worked example 5 — the Apache playbook, read like common English.</strong></p>
@@ -477,6 +591,34 @@ flowchart TD
           </tr>
         </tbody>
       </table>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — completing the comparison.</strong> The table above places only Puppet and Ansible side by side. Read Chef into the same axes first: agent-based and pull-based like Puppet (the Chef client on each node requests its cookbook and run list, section 19.2.4), but with Ruby recipe programs rather than declarative resource manifests — closer to the procedural end of section 19.1.1. Two further canonical families complete the landscape, and neither was analysed in the sections above:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>Agent &amp; transport</th>
+              <th>Where the desired state is evaluated</th>
+              <th>Signature mechanism</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>CFEngine</strong></td>
+              <td>A lightweight agent written in C (<code>cf-agent</code>) runs locally on each managed resource. Before a run (every five minutes by default) it checks a policy hub for policy updates and downloads new policy files when they exist.</td>
+              <td><strong>On the node itself.</strong> The agent is autonomous: all evaluation happens locally, so the node keeps converging on the last successful policy even while the policy hub is unreachable.</td>
+              <td><strong>Promises.</strong> Policy is written as promises about the state of files, packages, processes, and services. Each run reports every promise as <em>kept</em> (already compliant), <em>repaired</em> (drift fixed), or <em>not kept</em> (repair failed) — the desired-state loop of section 19.1, with an explicit per-promise verdict.</td>
+            </tr>
+            <tr>
+              <td><strong>Salt</strong></td>
+              <td>A <code>salt-minion</code> service on each node subscribes to its master over a ZeroMQ message bus: the master <em>publishes</em> jobs, relevant minions execute them, and results are returned to the master. A <code>salt-ssh</code> mode can also drive minionless targets over SSH.</td>
+              <td>Two modes split the work. <strong>Remote execution</strong> runs a one-shot function on targeted minions (targeting can match minion <em>grains</em> — the Salt analogue of Facter facts). <strong>States</strong> declare the desired state in YAML files, and the minion checks and repairs until it complies; a top file maps states to minion groups for a whole-fleet <code>highstate</code> run.</td>
+              <td><strong>Pillar — data flowing the opposite way to grains.</strong> Grains are generated by the minion and reported up; pillar data is defined on the master, distributed down to each minion only as needed, and encrypted with that minion's own key — the channel used for secrets and per-minion configuration values.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Why the extra rows matter.</strong> CFEngine stretches the pull model to its autonomous limit (evaluate locally, survive a dead hub), while Salt stretches the master–minion model into a general remote-execution bus where declarative states are only one of two modes. Placing them on the lecture's axes — agent-based versus agentless, pull versus push, who evaluates, and how readable the language is — shows the axes, not any single tool, doing the classifying work.</p>
+      </div>
       <p>On personal experience — and this matches the professor's framing — coming from a development background with little exposure to configuration or infrastructure, Ansible is the easiest to understand: the YAML files are simpler than the Ruby DSL of Chef, and the UI is great. Chef feels complex at first because of how many tools and services orbit it, and Puppet sits in the middle: easy to understand, but still agent-based, so you have to grasp those concepts too.</p>
       <h3 id="19.4.6-terraform-a-brief-mention">19.4.6 Terraform: A Brief Mention</h3>
       <p>The configuration management story is not only Chef, Puppet, and Ansible: <strong>Terraform</strong> is nowadays grabbing more and more of the market for infrastructure configuration. It is easy to integrate with clouds and easy to understand — many industry experts say so, even for someone who never studied it. It is mentioned here only briefly: the goal of the syllabus coverage is to show what the tools provide in common and when to pick one over another, not to survey every tool in the market and confuse everyone. The useful decision axes to remember: agent-based versus agentless, pull-based versus push-based, and how easy the language is to read.</p>
@@ -571,6 +713,40 @@ flowchart TD
         </table>
         <p><strong>Boundary case — KVM.</strong> KVM is often described as a hybrid: it runs from the Linux kernel and can access hardware directly, so it leans toward Type 1 even though it is loaded through a host OS. That is why the lecture's simpler picture — host OS, then hypervisor, then guests — is a teaching model rather than a universal layout. The durable point is the underlying trade-off: direct hardware access and efficiency on one side, ease of installation on the other.</p>
       </div>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — a second axis: how the hypervisor executes the guest.</strong> The Type 1/Type 2 table classifies hypervisors by <em>where the monitor sits</em>. Virtualization systems are also classified by <em>how guest execution is made safe</em> — three techniques that are orthogonal to placement (a Type 1 monitor such as KVM normally combines the second and third):</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Technique</th>
+              <th>Guest's view of the hardware</th>
+              <th>How sensitive operations are handled</th>
+              <th>Trade-off</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Full virtualization</strong> (trap-and-emulate; binary translation on classic x86)</td>
+              <td>The guest runs a completely unmodified operating system that believes it owns the machine.</td>
+              <td>Sensitive instructions trap to the virtual machine monitor, which emulates their effect. Memory translation is maintained in software <em>shadow page tables</em> that merge the guest's translation with the host's into one hardware walk: guest virtual \(gva \to\) guest physical \(gpa \to\) host physical \(hpa\), encoded by the hypervisor.</td>
+              <td>Runs any guest unmodified, but every trap is a costly exit into the monitor; shadow-page upkeep (write-protecting guest page tables, syncing on changes) is the hypervisor's continuous burden.</td>
+            </tr>
+            <tr>
+              <td><strong>Hardware-assisted virtualization</strong> (Intel VT-x / AMD-V)</td>
+              <td>Still an unmodified guest, but the CPU itself now provides a guest mode separate from host mode, with a second translation stage in hardware (<em>two-dimensional paging</em>: Intel EPT, AMD NPT).</td>
+              <td>The guest's own page tables perform \(gva \to gpa\) as before; hardware then walks EPT/NPT tables for \(gpa \to hpa\), so the hypervisor no longer shadows every guest page table. Only genuinely sensitive events (interrupts, I/O, port access) exit to the monitor.</td>
+              <td>Near-native CPU and memory performance for unmodified guests — at the price of depending on the processor extensions being present and enabled.</td>
+            </tr>
+            <tr>
+              <td><strong>Paravirtualization</strong></td>
+              <td>The guest kernel is <em>modified to know</em> it is virtualized and cooperates with the hypervisor through an explicit interface.</td>
+              <td>Instead of trapping and being emulated, the guest issues <em>hypercalls</em> (a deliberate call instruction, e.g. <code>vmcall</code>) and uses shared pages with the hypervisor; devices are presented through paravirtual drivers rather than emulated hardware.</td>
+              <td>Lowest virtualization overhead — but the guest must be ported to the paravirtual interface, so an arbitrary unmodified OS cannot use it.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Reading the table.</strong> The three rows are one progression of <em>who does the translation work</em>: the monitor in software (shadow paging), the processor in hardware (EPT/NPT), or the guest itself by explicit cooperation (hypercalls). Modern production monitors are hybrids — hardware-assisted execution as the base, with paravirtual drivers layered on top for devices and clocks — which is why "full vs paravirtual" is now a per-device and per-operation choice rather than a whole-system identity.</p>
+      </div>
       <p>The benefits are real: it is <strong>more cost effective</strong> and <strong>easy to scale</strong>. But there are limitations. The <strong>kernel resources are still duplicated</strong>: if the host operating system is Ubuntu, the Ubuntu kernel resources are duplicated inside every virtual machine, because each guest OS carries its own kernel. And <strong>application portability issues are still there</strong>, because each VM is still bounded to the hardware underneath it — the full guest OS travels with the application, which is heavy.</p>
       <h3 id="19.5.5-os-level-kernel-level-virtualization">19.5.5 OS-Level (Kernel-Level) Virtualization</h3>
       <p>Can we avoid duplicating the kernel? That is exactly what <strong>OS-level virtualization</strong> — also called kernel-level or operating-system-level virtualization — does. You have the physical server and the host operating system, and now a <strong>container engine</strong> sits on top of the host OS. The container engine helps you create <strong>containers</strong> — with only the binaries and libraries that are needed — and on top of those, your applications. Application one, application two, application three — these are nothing but containers.</p>
@@ -635,6 +811,52 @@ flowchart TD
           </g>
         </svg>
         <p class="text-xs text-slate-500 mt-2"><strong>Figure:</strong> The two stacks — three guest OS boxes each carrying its own kernel versus three containers holding only binaries, libraries, and the application.</p>
+      </div>
+      <div class="key-concept">
+        <p><strong>System detail — what actually isolates a container.</strong> Section 19.5.5 says containers share the host kernel and carry only binaries and libraries, but it does not say how sharing one kernel still gives each container its own apparent machine. On Linux the answer is two kernel features with opposite jobs: <strong>namespaces</strong> decide what a process can <em>see</em>, and <strong>cgroups</strong> decide how much it may <em>use</em>. A namespace wraps a global system resource in an abstraction that makes it appear to the processes inside that they have their own isolated instance of the resource — and one of the documented uses of namespaces is precisely to implement containers:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Namespace</th>
+              <th>What is isolated</th>
+              <th>Container consequence</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>PID</strong></td>
+              <td>Process IDs</td>
+              <td>Each container numbers its own processes starting from PID 1, even though every process still runs on the one host kernel.</td>
+            </tr>
+            <tr>
+              <td><strong>Mount</strong></td>
+              <td>Mount points</td>
+              <td>Each container has its own view of the filesystem tree — which directories exist and what is mounted where — independent of the host and of sibling containers.</td>
+            </tr>
+            <tr>
+              <td><strong>Network</strong></td>
+              <td>Network devices, stacks, and ports</td>
+              <td>Each container gets its own network interfaces and port space, so two containers can both listen on the same port number without colliding.</td>
+            </tr>
+            <tr>
+              <td><strong>UTS</strong></td>
+              <td>Hostname and NIS domain name</td>
+              <td>A container reports its own hostname, unrelated to the host machine's name.</td>
+            </tr>
+            <tr>
+              <td><strong>IPC</strong></td>
+              <td>System V IPC objects and POSIX message queues</td>
+              <td>Inter-process communication objects created inside one container are invisible to processes outside it.</td>
+            </tr>
+            <tr>
+              <td><strong>User</strong></td>
+              <td>User and group IDs</td>
+              <td>IDs inside the container are mapped to (possibly different) IDs outside it, separating who a process appears to be inside from who it is on the host.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Cgroups — the resource half of the mechanism.</strong> Control groups organise processes into hierarchical groups whose usage of CPU time, memory, and other resources can be limited and monitored through per-resource controllers. The hierarchy matters: limits set on a parent group bound everything beneath it, so a container placed in a cgroup capped at a CPU and memory budget cannot exceed that budget even if the host has capacity idle. Namespaces without cgroups would give an isolated-looking container that could still consume the whole machine; cgroups without namespaces would give a metered group of processes that still see the whole host. A container is what you get when both are applied at once.</p>
+        <p><strong>Naming caution.</strong> A Linux user, mount, or network <em>namespace</em> is a kernel isolation view for processes; it is not the same object as a Kubernetes namespace, which organises cluster objects by name. The shared word hides two different layers of the stack.</p>
       </div>
       <div class="warning-box">
         <p><strong>Pitfalls:</strong></p>
@@ -715,6 +937,62 @@ flowchart LR
         <p><strong>Step 3 — the scaling move.</strong> Want more capacity? Change the number of replicas and assign more compute resources; the service declaration is the single knob for scale.</p>
         <p><strong>Sense-check:</strong> a service is the production-facing declaration of an image — everything the image leaves open (instances, resources, restart behavior, ports, network) is pinned down by the service.</p>
       </div>
+      <div class="key-concept">
+        <p><strong>System detail — an image is a stack of layers, and a container adds one writable layer.</strong> Section 19.6.3 defines the image as a read-only template; the mechanism underneath is a layered (union) filesystem. Docker images consist of layers: each layer is the result of a build instruction in the Dockerfile, layers are stacked sequentially, and each one is a delta representing the changes applied to the previous layer. When a container starts, the storage driver presents that stack through a union mount with two kinds of directories:</p>
+        <ul>
+          <li><strong>Read-only image layers (the <code>lowerdir</code>s).</strong> Every layer of the image sits below, unchanged, shared by every container started from that image. Creating a container does not copy the image — it combines the image's top layer plus one new directory.</li>
+          <li><strong>The writable container layer (the <code>upperdir</code>).</strong> Each container gets its own fresh writable directory on top of the stack. Writes land here, never in the image: the first time a container writes to a file that exists only in the image, the whole file is copied up into the writable layer and modified there (<em>copy-up</em>), so the image copy underneath is untouched. Deleting an image file inside the container creates a <em>whiteout</em> marker in the writable layer that hides the file in the merged view — the image layer still holds its copy.</li>
+        </ul>
+        <p><strong>Consequences.</strong> Three facts students tend to reach for by name fall straight out of this stack. First, containers from one image are cheap to create because only the thin writable layer is new. Second, anything written into the writable layer — logs, scratch files, state built up at run time — lives and dies with that container's layer and is not in the image (which is why data that must survive is kept outside the layer stack). Third, deleting a file in a container does not delete it from the image below: a whiteout only obscures it in that container's view. Layer order also controls build cost, which the trace below makes concrete.</p>
+      </div>
+      <div class="key-concept">
+        <p><strong>System detail — where data lives when the writable layer dies.</strong> Everything written into a container's writable layer disappears with that layer when the container is removed — which is why data that must survive is kept outside the layer stack. Docker offers three distinct ways to do that, and choosing among them is a decision about <em>who owns the storage and how long it lives</em>:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Mechanism</th>
+              <th>Backing store</th>
+              <th>Survives container removal?</th>
+              <th>Deciding trait</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Named volume</strong></td>
+              <td>A directory Docker creates and manages on the host; containers mount it like any directory.</td>
+              <td><strong>Yes</strong> — contents exist outside the container's lifecycle and persist until the volume itself is removed; removing the container is a separate step.</td>
+              <td>The preferred mechanism for persistent container data: backup/migration friendly, portable between Linux and Windows containers, safely shareable between containers, and an <em>empty</em> volume mounted over image files is pre-populated with those files. Its cost: Docker-managed, so host tools do not see the files directly.</td>
+            </tr>
+            <tr>
+              <td><strong>Bind mount</strong></td>
+              <td>An existing file or directory <em>on the host</em>, mounted straight into the container at a chosen path.</td>
+              <td>Yes — it is host storage — but the container is now tied to that host path and layout, and fails on a host lacking the same structure.</td>
+              <td>Right for sharing source code or config between host and container during development — but bind mounts are <strong>writable by default</strong>, so a container process can create, modify or delete host files (use <code>:ro</code> to prevent this). Mounting over an existing container directory also <em>obscures</em> the image's files underneath.</td>
+            </tr>
+            <tr>
+              <td><strong>tmpfs mount</strong></td>
+              <td>Host <em>memory</em>: files are created outside the writable layer but persisted nowhere.</td>
+              <td><strong>No</strong> — the mount is removed when the container stops and nothing written there is persisted.</td>
+              <td>For non-persistent scratch and sensitive transient data, and to avoid slow writable-layer writes. Limits: cannot be shared between containers, and tmpfs usage counts against the container's <strong>memory cgroup limit</strong> — a large tmpfs does not grant extra RAM and can OOM the container.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Reading the choice.</strong> Volume when the data must outlive the container and Docker should manage it; bind mount when the <em>host's</em> files are the point (live development code, host config); tmpfs when the data must outlive nothing. This is the Docker-engine layer of persistence — orchestrators such as Kubernetes build their own managed-volume lifecycle on top of this same mount-versus-layer distinction.</p>
+      </div>
+      <div class="example-box">
+        <p><strong>Worked trace — build-cache invalidation by layer.</strong> Consider a Dockerfile ordered so the slow dependency step sits <em>before</em> the frequently-changing code:</p>
+        <pre><code>FROM python:3.12
+COPY requirements.txt .
+RUN pip install -r requirements.txt
+COPY app/ ./app/
+CMD ["python", "app/main.py"]</code></pre>
+        <ul>
+          <li><strong>Edit only code under <code>app/</code>, rebuild.</strong> The <code>FROM</code>, <code>COPY requirements.txt</code>, and <code>RUN pip install</code> layers are unchanged and are reused from cache; only the <code>COPY app/</code> layer and everything after it rerun. The expensive dependency installation is skipped.</li>
+          <li><strong>Edit <code>requirements.txt</code>, rebuild.</strong> The <code>COPY requirements.txt</code> layer changes, so that layer and <em>every layer after it</em> must rerun — including <code>RUN pip install</code> and <code>COPY app/</code> — even though the application code itself did not change. A changed layer invalidates all downstream layers.</li>
+          <li><strong>Reorder to <code>COPY app/ ./app/</code> before <code>RUN pip install</code>.</strong> Now every code edit invalidates the <code>COPY</code> layer sitting above the dependency step, forcing a reinstall on nearly every rebuild. Same final image, far slower builds.</li>
+        </ul>
+        <p><strong>Sense-check:</strong> the cache key is position, not just content — Docker reuses a layer only when its instruction <em>and</em> all layers below it are unchanged, so stable, expensive steps belong low in the stack and volatile steps high.</p>
+      </div>
       <h3 id="19.6.4-the-dockerfile">19.6.4 The Dockerfile</h3>
       <p>The Dockerfile is nothing but a script describing what exactly you want in the container. It has information about all the resources the container needs — the network interface, the disk drives, the runtime. A typical example reads like a short checklist.</p>
       <div class="example-box">
@@ -738,9 +1016,103 @@ flowchart LR
         <p><strong>Sense-check:</strong> each line of the Dockerfile maps to one aspect of the container's world — base image, files, dependencies, network, environment, startup behavior — and the final line is the one that actually starts the app.</p>
       </div>
       <p>That is what a Dockerfile does: it is written to create an image. Either you do it this way — build your own image from a Dockerfile — or you get an image from the repositories (Docker Hub and friends, covered below).</p>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — the instructions the checklist omits.</strong> Worked example 9 covers seven instructions (FROM, WORKDIR, COPY, RUN, EXPOSE, ENV, CMD). The Dockerfile reference defines eighteen; the four below are the ones that change behaviour at run time and are most often confused:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Instruction</th>
+              <th>What it fixes</th>
+              <th>The trap it avoids — or creates</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>ENTRYPOINT</code></td>
+              <td>The image's <em>fixed executable</em> — the command that always runs when the container starts. Command-line arguments given to <code>docker run</code> are appended after the exec-form ENTRYPOINT and <em>override</em> anything specified by <code>CMD</code>; <code>--entrypoint</code> replaces the ENTRYPOINT itself.</td>
+              <td>Pairing them wrongly: with <code>ENTRYPOINT ["top", "-b"]</code> and <code>CMD ["-c"]</code>, running the container with an extra argument yields <code>top -b &lt;extra&gt;</code> — CMD supplies default arguments, not the program. Worse, the <em>shell form</em> of ENTRYPOINT ignores CMD and run arguments entirely and runs as a subcommand of <code>/bin/sh -c</code>, so the real process is not PID 1 and never receives <code>SIGTERM</code> from <code>docker stop</code>.</td>
+            </tr>
+            <tr>
+              <td><code>ARG</code> (vs <code>ENV</code>)</td>
+              <td>A <em>build-time</em> variable, supplied with <code>--build-arg</code> during the build. Unlike <code>ENV</code>, <code>ARG</code> values are <strong>not persisted into the built image</strong> — though they still influence the build cache at their first use.</td>
+              <td>Putting a runtime setting (or worse, a secret) in <code>ARG</code> and expecting the running container to see it later — it does not, unless deliberately copied into an <code>ENV</code>, which then <em>does</em> persist it in the image config.</td>
+            </tr>
+            <tr>
+              <td><code>USER</code></td>
+              <td>The user (and optionally group) for all subsequent instructions in the stage and for the runtime <code>ENTRYPOINT</code>/<code>CMD</code> — the default when omitted is <code>root</code>.</td>
+              <td>Shipping production containers running as root by default. Setting <code>USER</code> late in the file still leaves earlier <code>RUN</code> steps as root, so file permissions created during the build must be planned around it.</td>
+            </tr>
+            <tr>
+              <td><code>HEALTHCHECK</code></td>
+              <td>A probe command Docker runs periodically inside the container, with <code>--interval</code>, <code>--timeout</code>, <code>--start-period</code> and <code>--retries</code> options. Exit status 0 marks the container <code>healthy</code>; repeated failures mark it <code>unhealthy</code>.</td>
+              <td>Assuming "process alive" means "service working": a healthcheck can detect a web server stuck in a loop that accepts no connections even though its process is still running — a state <code>docker ps</code> alone reports as fine.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Reading the interaction that matters most.</strong> <code>CMD</code> alone means "run this by default"; <code>ENTRYPOINT</code> + <code>CMD</code> means "run this executable, with these default arguments." Any argument typed after the image name replaces CMD but is appended to ENTRYPOINT — that single rule explains most "why did my container ignore my argument?" surprises.</p>
+      </div>
+      <div class="example-box">
+        <p><strong>Worked example — multi-stage builds: compile in one stage, ship another.</strong> A Dockerfile may contain several <code>FROM</code> instructions, creating multiple build stages in one build. Only the <em>final</em> stage becomes the shipped image; earlier stages exist purely as named intermediates that later stages can copy from:</p>
+        <pre><code>FROM golang:1.22 AS build
+WORKDIR /src
+COPY . .
+RUN go build -o /out/server ./cmd/server
+
+FROM alpine:3.20
+RUN adduser -D app
+USER app
+COPY --from=build /out/server /usr/local/bin/server
+ENTRYPOINT ["/usr/local/bin/server"]</code></pre>
+        <ul>
+          <li><strong>Stage 1 (<code>build</code>)</strong> contains the full Go toolchain, the source tree and every intermediate layer a compile needs — none of it needs to exist at run time.</li>
+          <li><strong>Stage 2</strong> starts again from a minimal base and copies out exactly one artifact, <code>/out/server</code>, with <code>COPY --from=build</code>. The shipped image contains no compiler, no source code and no build cache — smaller to pull, and a far smaller attack surface.</li>
+          <li><strong>Naming is the mechanism.</strong> <code>FROM … AS build</code> names the stage; <code>COPY --from=build</code> (or a numeric stage index) is how a later stage reaches back into it. Metadata such as labels set only in the build stage does not leak into the final image unless it is set in the final stage.</li>
+        </ul>
+        <p><strong>Sense-check:</strong> compare with the single-stage checklist of worked example 9, where the Python runtime, dependency layers and application code all ship together. Multi-stage separation is the standard answer whenever the build needs tools the runtime must not carry.</p>
+      </div>
       <h3 id="19.6.5-docker-swarm-and-stacks">19.6.5 Docker Swarm and Stacks</h3>
       <p><strong>Docker Swarm</strong> is the orchestration component of Docker — it is the same kind of thing as Kubernetes. Kubernetes is not the only orchestration solution for containerized workloads with great configurability: Swarm is one more component that ships with Docker. Kubernetes became popular because of its open source nature and the extra features and services it supports; Swarm provides the same core functionality, with fewer of those extras.</p>
       <p>Swarm's architecture: you have <strong>managers</strong> that manage the <strong>worker nodes</strong>. A Swarm is a group of machines that are running Docker and joined into a cluster — that is the prerequisite: you create a Swarm from machines on which Docker is already running, join them into a cluster, and then you have a Swarm architecture. Docker commands get executed on the cluster by a Swarm manager. The machines in a Swarm can be physical or virtual; after joining a Swarm, machines are referred to as <strong>nodes</strong>. The Swarm can manage strategies like finding the best node and load balancing. When you want to make a change globally, you can do it with the help of the Swarm, because the Swarm has all the details about all the worker nodes.</p>
+      <div class="key-concept">
+        <p><strong>System detail — how managers agree: Raft consensus, one leader, continuous reconciliation.</strong> Section 19.6.5 says managers manage worker nodes, but not how several managers stay consistent when one fails. In Swarm mode the manager nodes maintain a strongly consistent, replicated view of the cluster — every service specification, replica count and node state — using the <strong>Raft consensus algorithm</strong>, so the cluster does not rely on a single point of failure for decisions. The managers elect a <strong>single leader</strong> to conduct orchestration, and a decision (a new service, a scale change) is only committed once a <strong>quorum</strong> of managers agrees:</p>
+        <p>
+        \[
+        q(n) = \left\lfloor \frac{n}{2} \right\rfloor + 1
+        \]
+        </p>
+        <table>
+          <thead>
+            <tr>
+              <th>Manager nodes \(n\)</th>
+              <th>Quorum \(q(n)\)</th>
+              <th>Manager failures tolerated</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>1</td>
+              <td>1</td>
+              <td>0</td>
+            </tr>
+            <tr>
+              <td>3</td>
+              <td>2</td>
+              <td>1</td>
+            </tr>
+            <tr>
+              <td>5</td>
+              <td>3</td>
+              <td>2</td>
+            </tr>
+            <tr>
+              <td>7</td>
+              <td>4</td>
+              <td>3</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Why odd numbers.</strong> An even count buys no extra tolerance — 4 managers still tolerate only 1 failure, because a 2–2 split can never reach quorum — so production Swarms run an odd number of managers. Workers, by contrast, hold no consensus state: an agent on each worker reports the state of its assigned tasks upward, and the leader-manager <em>reconciles</em> actual state against desired state continuously — if a worker hosting two replicas crashes, the manager creates two replacement tasks on surviving workers to restore the declared replica count. Externally, published service ports are served by every node (the ingress routing mesh): a request arriving at any node is routed to a running task, and internal DNS load-balances requests among a service's tasks by name. The same desired-state loop from section 19.1 therefore reappears at fleet scale — declared state, compared, repaired — now with consensus underneath it.</p>
+      </div>
       <div class="example-box">
         <p><strong>Worked example 10 — the Swarm global change: JRE7 to JRE8 in one shot.</strong></p>
         <p><strong>Step 1 — the fleet.</strong> The worker nodes are nothing but running instances of your containers, and on a certain type of container you want to change JRE7 to JRE8.</p>

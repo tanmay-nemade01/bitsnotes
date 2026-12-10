@@ -686,6 +686,42 @@
 </div>
 <p>Why care about subwords? This is the deep motivation. Words need to be split into smaller subword units so they can be stored and retrieved from memory efficiently. That is why every OpenAI-style bill is priced in <strong>tokens</strong> — tokens are the unit everything is measured in. GPT itself uses a more advanced tokenizer, <strong>byte pair encoding</strong> (BPE), rather than the simple space-based tokenizer shown here. BPE builds its cuts from data: it starts with characters and repeatedly merges the most frequent character pairs, so common pieces like "ing" or "tion" become single tokens. Later sessions will cover BPE, WordPiece, and SentencePiece properly, but the underlying concept is the same: split text into small reusable pieces.</p>
 <p>Real-world: tokenization quality even explains model efficiency stories. When DeepSeek arrived, a big part of the "it is faster and cheaper" claim came down to a better tokenization technique — the same concept, executed better.</p>
+
+<div class="important-note">
+  <p><strong>Beyond sentence and word cuts — the three subword families the lecture names but does not finish.</strong> The baseline above covers whitespace word splitting and the learned Punkt sentence splitter. Modern systems add three ways to cut <em>inside</em> words, and they differ in how the cut set is learned:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing variant</th>
+        <th>How it decides the cuts</th>
+        <th>What it fixes</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>WordPiece</strong></td>
+        <td>Bottom-up merges, but ranked by likelihood gain \(\text{freq}(ab)/(\text{freq}(a)\,\text{freq}(b))\), not raw pair frequency — pairs that co-occur far more than chance merge first</td>
+        <td>Keeps merges that carry information about which pieces belong together</td>
+        <td>Score depends on the training corpus frequencies; rare-language pieces can lose</td>
+      </tr>
+      <tr>
+        <td><strong>Unigram / SentencePiece</strong></td>
+        <td>Starts from a large candidate set, then repeatedly deletes the token whose removal raises the corpus loss least; at test time it picks the highest-probability segmentation</td>
+        <td>Probabilistic segmentation, and SentencePiece treats the space itself as a symbol (\(\text{▁}\)), so it works on raw text in scripts with no spaces, such as Chinese and Japanese</td>
+        <td>Segmentation can vary between runs (sampling during training); needs a probability model, not just a merge list</td>
+      </tr>
+      <tr>
+        <td><strong>Byte-level BPE</strong></td>
+        <td>Starts from the 256 possible UTF-8 bytes instead of the Unicode character alphabet, then applies ordinary BPE merges</td>
+        <td>No unknown token is ever needed — every string is encodable, which matters for multilingual text with many scripts</td>
+        <td>Bytes are meaningless fragments of characters; the tokenizer must first relearn common byte sequences for each script</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — BPE learns merges in training, then replays them at test time.</strong> Take the tiny corpus "new new renew reset renew" (counts: new\(\times\)2, renew\(\times\)2, reset\(\times\)1, set\(\times\)1; leading spaces ignored here). Start from single characters. The most frequent adjacent pair is <code>n–e</code> (4 occurrences), so merge it to <code>ne</code>. Next, <code>ne–w</code> (also 4) merges to <code>new</code>. Then <code>r</code> joins the front, and <code>re</code> merges — the algorithm has induced the prefix <code>re-</code> on its own. Later merges recreate whole words like <code>renew</code> and <code>set</code>. Crucially, encoding new text does <em>not</em> recount frequencies: it replays the learned merges in the order they were learned. That is why <code>re-</code> can segment an unseen word such as "revisit", and <code>new</code> can appear inside "anew" — pieces learned from old words recombine into new ones.</p>
+  <p><strong>Vocabulary size is a budget, spent two ways.</strong> Word-level tokenization gives every word form its own token ("love", "loving", "loved", "lovingly"), so the vocabulary — and the embedding table behind it — explodes, and unseen words collapse to an unknown token. Character-level tokenization keeps the vocabulary tiny but makes sequences far longer. Subword methods sit in the middle: a larger learned vocabulary means fewer, longer tokens per sentence (cheaper context), paid for with a bigger embedding table and a merge or probability model to maintain.</p>
+</div>
 <h3 id="1.5.2-punctuation-removal-and-stop-words">1.5.2 Punctuation Removal and Stop Words</h3>
 <p>After tokenization, the demo removed punctuation using the <code>string</code> library. Brackets, commas, and full stops may carry little meaning for many tasks — and every one of them still consumes a token. In RAG pipelines, where you retrieve context to reduce LLM hallucination, trimming useless punctuation shrinks token counts and costs.</p>
 <p>Next, <em>stop words</em>. NLTK ships with a stop word list in its corpus — words like "down", "themselves", "be", "each", "you" — that may not carry much significance for the content. The demo removed words like "I", "am", "is", "are". You can also build your own domain-specific stop word list — different words matter in genomics than in finance — and NLTK lets you add custom lists.</p>
@@ -696,6 +732,47 @@
   <p><strong>Scope: preprocessing is application-dependent.</strong> For a grammar checker you must keep stop words — "a" versus "an" is the entire job. For conversational AI, question answering, or text summarization, removing them is often fine. The rule is not "always remove"; it is "remove only what your downstream task does not need". A stop list that helps retrieval can silently destroy a task that depends on those very words.</p>
 </div>
 <p>Two practical bonuses make this technique valuable. First, it is cheap: for a startup or small organization, classical preprocessing on light hardware gives good, accurate results without burning GPU money. Second, it is highly <em>explainable</em> — there are no mysterious failures, and hallucination risk is basically zero in these steps. And yes, the same removal works for local languages — Hindi, Marathi, Tamil, Bengali, and also French and German.</p>
+
+<div class="important-note">
+  <p><strong>Normalization steps the demo does not show — and where blind cleaning destroys meaning.</strong> Punctuation removal and stop-word lists are only two items in the standard normalization toolkit. Four more recur in every serious pipeline, and each one is safe only for some downstream tasks:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Normalization step</th>
+        <th>What it merges into one form</th>
+        <th>When it helps</th>
+        <th>When it hurts</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Unicode NFC</strong> (canonical decomposition, then composition)</td>
+        <td>Visually identical text stored as different code-point sequences — a precomposed character versus its base letter plus combining mark become the same bytes</td>
+        <td>Almost always: string equality, deduplication, and dictionary lookup stop failing on invisible encoding differences. This is the safe default form</td>
+        <td>Rarely harmful, because canonical equivalence preserves appearance and meaning</td>
+      </tr>
+      <tr>
+        <td><strong>NFKC</strong> (compatibility decomposition, then composition)</td>
+        <td>Compatibility equivalents: the ligature "ﬁ" becomes "fi", circled "①" becomes "1", fullwidth letters become ASCII</td>
+        <td>Search matching across formats — user-typed and database forms meet in the middle</td>
+        <td>It folds away formatting distinctions that can carry semantics (superscripts, fractions, styled characters), so it must not be applied blindly to arbitrary text</td>
+      </tr>
+      <tr>
+        <td><strong>Case folding / lowercasing</strong></td>
+        <td>"Apple" and "apple", "US" and "us" become one token</td>
+        <td>Topic and sentiment matching, where capitalization is mostly noise</td>
+        <td>Named-entity recognition: case is a primary signal for proper nouns, and folding "US" to "us" invents a pronoun. The chain from §1.5.4 (tags feed entities) breaks here</td>
+      </tr>
+      <tr>
+        <td><strong>Negation, numbers, contractions</strong></td>
+        <td>Removing "not" and "no" as stop words, or stripping every punctuation mark, rewrites "not good" to "good" and can split "3.5" or "don't" into fragments</td>
+        <td>Harmless for pure topic retrieval, where polarity rarely matters</td>
+        <td>Sentiment and QA: polarity <em>is</em> the label. Keep negations (or attach them, as in "not_good") whenever the task reads attitudes</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Rule of application, extending the warning above: normalize <em>encoding</em> differences (NFC) freely, normalize <em>compatibility</em> differences (NFKC) for matching tasks, and treat case and negation as content — remove them only when your downstream task provably does not read them.</p>
+</div>
 <h3 id="1.5.3-lemmatization-and-stemming">1.5.3 Lemmatization and Stemming</h3>
 <p>Both techniques compress word forms back toward a shared base. Every word has a <em>lemma</em> — the root word — plus an affix or suffix. This is the same idea BPE uses: break the whole word into subparts. If "processing" becomes "process" + "ing", and "interested" becomes "interest" + "ed", then you store one embedding for "interest", one for "ing", one for "ed" — and you cover interested, interesting, interests, and more without storing each full word separately.</p>
 <div class="key-concept">
@@ -838,6 +915,47 @@
     </tbody>
   </table>
   <p>The same pattern appears in "somebody loves everybody": either one particular person loves everyone, or everyone is loved by someone. No amount of word-order inspection selects the reading — only context does. A system that commits to the wrong scope early will dutifully answer questions from the wrong interpretation, which is why scope must be resolved during semantic analysis rather than left to the surface string.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Three more ambiguity subtypes the taxonomy needs.</strong> Structural, lexical, and scope ambiguity are not the whole list. The textbook taxonomy adds these distinct failure shapes, each resolved by a different kind of knowledge — which is why a single "ambiguity detector" cannot exist:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Subtype</th>
+        <th>Worked example</th>
+        <th>The two readings</th>
+        <th>What resolves it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>PP-attachment ambiguity</strong> (a syntactic subtype)</td>
+        <td>"The children ate the cake with a spoon."</td>
+        <td><em>High attachment</em> (to the verb phrase): the spoon was the instrument used while eating. <em>Low attachment</em> (to the noun phrase): it identifies which cake — the one with a spoon on it, not another cake</td>
+        <td>Semantics and world knowledge: cakes do not normally carry spoons, so the instrument reading wins — but the grammar alone allows both trees</td>
+      </tr>
+      <tr>
+        <td><strong>Garden-path sentences</strong></td>
+        <td>"The horse raced past the barn fell."</td>
+        <td>The incremental parse first takes "raced" as the main verb ("the horse ran past the barn"), then "fell" arrives and cannot attach — the reader must backtrack and rebuild "raced past the barn" as a reduced relative clause: the horse <em>fell</em> after being raced past the barn</td>
+        <td>Backtracking. Garden-pathing is the processing cost of committing to one parse early — the written-language analogue of a system committing to the wrong scope</td>
+      </tr>
+      <tr>
+        <td><strong>Homonymy vs. polysemy</strong> (two lexical subtypes)</td>
+        <td>"suit" (a lawsuit vs. a set of garments) against "branch" (a subdivision of a plant vs. a subordinate part of an organization)</td>
+        <td>Both words are lexically ambiguous, but differently: the senses of "suit" are <em>unrelated</em> (homonymy — two words collapsed by one spelling), while the senses of "branch" are <em>related</em> (polysemy — one word with connected senses)</td>
+        <td>The sense inventory itself: whether a dictionary lists one entry with related senses or two separate entries decides how a disambiguation system must treat the word</td>
+      </tr>
+      <tr>
+        <td><strong>Homophony</strong> (speech–text gap)</td>
+        <td>"bass" for a species of fish vs. "bass" for a low-pitched sound</td>
+        <td>Two homonyms that are <em>not</em> homophones: identical spelling, different pronunciation. Text sees one ambiguity; speech never encounters it</td>
+        <td>The modality. A text-only pipeline must resolve what a listener's ear resolves for free — and a speech transcript, having already chosen letters, hides the cue entirely</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Fields note: the "bank" pair from §1.6.5 is the homonymy row in home-grown form — river bank and financial bank are unrelated senses sharing a spelling. What this table adds is the diagnostic question to ask of any ambiguous word: are its senses related (polysemy), unrelated (homonymy), or only ambiguous in one modality (homophony)?</p>
 </div>
 <h3 id="1.6.5-lexical-ambiguity-and-changing-meanings">1.6.5 Lexical Ambiguity and Changing Meanings</h3>
 <p>More everyday cases:</p>
@@ -1102,10 +1220,88 @@ flowchart LR
 <div class="warning-box">
   <p><strong>Pitfall: the accuracy trap.</strong> Accuracy lies when the classes are unbalanced. A spam filter that calls everything "not spam" scores 98% accuracy on a mailbox where 98% of mail is genuine — and catches zero spam. Before you report a number, ask which error costs more: a false alarm (precision) or a miss (recall). Pick the metric that punishes the expensive error, not the one that flatters the system.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Beyond the binary case — Fβ weighting and multiclass averaging.</strong> The F1 above weights precision and recall equally. The general F-measure lets the application choose the asymmetry:</p>
+  <p>\[ F_{\beta} = \frac{(1 + \beta^2)\, P \cdot R}{\beta^2 P + R} \]</p>
+  <p>It is a weighted harmonic mean of precision \(P\) and recall \(R\). When \(\beta &gt; 1\) the score favours recall — a recall shortfall drags \(F_{\beta}\) down hardest. When \(\beta &lt; 1\) it favours precision. \(\beta = 1\) is the balanced F1 already defined. The same trade-off appears when a classifier's decision threshold is lowered: recall rises, precision falls, and choosing \(\beta\) is choosing where on that trade-off your application wants to sit.</p>
+  <p><strong>Worked numbers:</strong> suppose a system scores \(P = 0.9\) and \(R = 0.5\). Then \(F_1 = 2(0.9 \times 0.5)/(0.9 + 0.5) = 0.643\). With \(\beta = 2\) (recall-weighted), \(F_2 = 5(0.45)/(4 \times 0.9 + 0.5) = 0.549\) — lower, because the weak recall is now punished more. With \(\beta = 0.5\) (precision-weighted), \(F_{0.5} = 1.25(0.45)/(0.25 \times 0.9 + 0.5) = 0.776\) — higher, because the strong precision is what counts. Same system, three scores: the metric encodes which error you said was expensive.</p>
+  <p>Real NLP classification is usually multiclass (sentiment positive/negative/neutral, emotion labels, intent classes), so precision and recall must be computed <em>per class</em> first, where each class is treated as "this class versus the rest". Two standard ways to collapse those per-class values into one number:</p>
+  <ul>
+    <li><strong>Macro-averaging:</strong> compute the metric for each class, then take the plain mean over classes — every class weighs equally, however rare.</li>
+    <li><strong>Micro-averaging:</strong> pool (sum) TP, FP, and FN over all classes first, then compute precision and recall once from the pooled counts — frequent classes dominate, because they contribute most counts.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr>
+        <th>Class</th>
+        <th>TP</th>
+        <th>FP</th>
+        <th>FN</th>
+        <th>Precision \(TP/(TP+FP)\)</th>
+        <th>Recall \(TP/(TP+FN)\)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Urgent</td>
+        <td>8</td>
+        <td>2</td>
+        <td>2</td>
+        <td>0.80</td>
+        <td>0.80</td>
+      </tr>
+      <tr>
+        <td>Normal</td>
+        <td>30</td>
+        <td>10</td>
+        <td>10</td>
+        <td>0.75</td>
+        <td>0.75</td>
+      </tr>
+      <tr>
+        <td>Spam</td>
+        <td>2</td>
+        <td>8</td>
+        <td>8</td>
+        <td>0.20</td>
+        <td>0.20</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked multiclass numbers:</strong> macro precision \(= (0.80 + 0.75 + 0.20)/3 = 0.583\), and macro recall is likewise 0.583 (the per-class F1 values are 0.80, 0.75, 0.20, so macro F1 is also 0.583). Micro-averaging pools the counts: TP \(= 40\), FP \(= 20\), FN \(= 20\), giving micro precision = micro recall = micro F1 \(= 40/60 = 0.667\). The gap between 0.583 and 0.667 is the lesson: micro-averaging lets the frequent "Normal" class carry the score and hides the failing rare "Spam" class, while macro-averaging exposes it. Report the average that matches what your application cannot afford to lose — and when classes are unequal in importance, report the per-class values alongside either average.</p>
+</div>
 <h3 id="1.9.3-task-specific-metrics-bleu-rouge-perplexity">1.9.3 Task-Specific Metrics: BLEU, ROUGE, Perplexity</h3>
 <p>Different tasks need different yardsticks. <strong>BLEU</strong> is the standard for machine translation: it compares the system's translation against human reference translations by counting matching word sequences, with a penalty for very short outputs. <strong>ROUGE</strong> is used for text summarization: it measures how much of the reference summary's wording the system's summary recovers. <strong>Perplexity</strong> is the language modeling metric — it measures how good the LLM is, in one number: the inverse probability the model assigns to a test text, read as "how surprised is the model by the next word". Lower surprise means a better model. It will be covered properly in the language modeling module. (The Perplexity product many students know is a separate thing — the name is borrowed.) The later modules cover BLEU and ROUGE in detail; for now, know which metric belongs to which task.</p>
+
+<div class="example-box">
+  <p><strong>Worked calculation: how BLEU turns the paragraph above into a number.</strong></p>
+  <p>BLEU is precision-based — it never asks what the candidate <em>missed</em>, only what fraction of what it produced matches the reference — with one guard against gaming that precision by producing almost nothing. Two ingredients:</p>
+  <p>\[ \text{BLEU} = \text{BP} \cdot \exp\left( \frac{1}{4} \sum_{n=1}^{4} \log p_n \right) \]</p>
+  <p>Here \(p_n\) is <em>modified</em> (clipped) \(n\)-gram precision: count how often each candidate \(n\)-gram appears, but cap the credit for any \(n\)-gram at the number of times it occurs in the reference, then divide by the total candidate \(n\)-grams. BLEU averages \(p_1\) through \(p_4\) by geometric mean, and multiplies by a <em>brevity penalty</em> BP: \(\text{BP} = 1\) when the candidate length \(c\) is at least the reference length \(r\), otherwise \(\text{BP} = \exp(1 - r/c)\).</p>
+  <ol>
+    <li><strong>Reference:</strong> <code>the cat sat on the mat</code> (\(r = 6\) tokens). <strong>Candidate:</strong> <code>the cat sat on mat</code> (\(c = 5\) tokens — the second "the" dropped).</li>
+    <li><strong>Precisions:</strong> unigrams all match, \(p_1 = 5/5 = 1.0\). Bigrams: <code>the cat</code>, <code>cat sat</code>, <code>sat on</code> match but <code>on mat</code> does not (the reference has <code>on the</code>), so \(p_2 = 3/4 = 0.75\). Trigrams give \(p_3 = 2/3 \approx 0.667\); 4-grams give \(p_4 = 1/2 = 0.5\).</li>
+    <li><strong>Geometric mean:</strong> \((1.0 \times 0.75 \times 0.667 \times 0.5)^{1/4} = 0.707\).</li>
+    <li><strong>Brevity penalty:</strong> since \(c = 5 &lt; r = 6\), \(\text{BP} = \exp(1 - 6/5) = \exp(-0.2) \approx 0.819\).</li>
+    <li><strong>BLEU</strong> \(= 0.819 \times 0.707 \approx 0.579\).</li>
+  </ol>
+  <p><strong>Reading the result:</strong> dropping one short word kept unigram precision perfect, yet BLEU still fell to about 0.58 — broken bigrams, trigrams, and 4-grams each cost a quarter of the geometric mean, and the brevity penalty taxed the short output on top. In real evaluation the counts are summed over the whole test corpus (and usually over several references), not a single sentence; the arithmetic is identical.</p>
+  <p><strong>Limitations to keep with the formula:</strong> matching is exact-word overlap, so a correct synonym scores the same as a wrong word; scores are only comparable under a shared tokenization, because changing the tokenizer changes every \(p_n\); and a purely precision-based score says nothing about adequacy beyond the words produced. Treat BLEU as a cheap relative signal between systems on the same test set — not as a standalone quality verdict.</p>
+</div>
 <h3 id="1.9.4-data-quality-generalization-and-fairness">1.9.4 Data Quality: Generalization and Fairness</h3>
 <p>The data decides the system. It must generalize — test performance must match training performance, with no overfitting, and it must hold on diverse, unseen datasets. <em>Overfitting</em> is the specific failure this guards against: the model memorizes the training examples instead of learning the pattern, so it scores well on the training set and collapses on anything new. It must be fair: no gender bias, no caste bias, nothing baked in. Bias is not a bug in the training code — it enters through the data, and once a biased pattern is in the training text, the model treats it as truth. Garbage in, garbage out — low-quality input data produces a system you cannot trust, and trust is fragile. One visible failure and users abandon the system, and in enterprise deployments a faulty model loses customers.</p>
+
+<div class="important-note">
+  <p><strong>The protocol that makes "it generalizes" testable — splits, leakage, and cross-validation.</strong> Naming overfitting is not the same as designing against it. The standard experimental discipline has three moving parts:</p>
+  <ol>
+    <li><strong>Split before you tune, and keep a final test set untouched.</strong> Fit parameters on the <em>training</em> set; use a separate <em>development (dev) set</em> to choose between models and tune choices; report the headline number once, at the end, on a held-out <em>test</em> set that played no part in any decision. Evaluating on data the model trained on is a methodological mistake — a system that merely repeats memorized labels scores perfectly there and fails on anything new.</li>
+    <li><strong>Watch for test-set leakage.</strong> If you tweak settings until the test score improves, information about the test set has leaked into your choices and the score no longer measures generalization — the same failure as training on it, arriving through the experimenter's loop instead of the optimizer's. The dev/test separation above is precisely the wall that stops this leak.</li>
+    <li><strong>When data is scarce, cross-validate instead of guessing one split.</strong> Partition the training data into \(k\) disjoint folds. For each fold, train on the other \(k - 1\) folds and score on the held fold, then average:</li>
+  </ol>
+  <p>\[ \text{CV score} = \frac{1}{k} \sum_{i=1}^{k} \text{score}_i \]</p>
+  <p>Five or ten folds is typical. Two refinements matter in NLP. <em>Stratified</em> folds preserve each class's frequency in every fold, so a rare class (say, "urgent" emails) cannot vanish from a validation fold by chance. <em>Grouped</em> folds keep dependent units together: sentences from one document, reviews by one author, or utterances from one speaker must sit entirely on one side of the split — otherwise near-duplicate text appears in both training and validation, the score inflates, and you have measured memorization of that document or speaker, not generalization to new ones. Cross-validation still leaves the final test set held out for the last report; it replaces the single dev split, not the test discipline.</p>
+</div>
 <h3 id="1.9.5-efficiency-roi-latency-and-cost">1.9.5 Efficiency: ROI, Latency, and Cost</h3>
 <p>Efficiency is an evaluation criterion too. Return on investment: if the infrastructure costs a crore of rupees, you expect at least two crores back. Latency matters more than people admit — measured as <em>time to first token</em>, the delay between your query and the first word of the answer appearing. If ChatGPT took ten minutes to produce its first result, you would stop using it. Users have lost their patience; results need to arrive within seconds, or at worst a minute or two. The system also has to scale — handling ten users is not the same as handling ten thousand, and an evaluation that ignores load is testing a demo, not a product.</p>
 <h3 id="1.9.6-observability-and-root-cause-analysis">1.9.6 Observability and Root-Cause Analysis</h3>

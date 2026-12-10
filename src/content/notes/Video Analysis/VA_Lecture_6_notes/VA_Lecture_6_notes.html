@@ -640,6 +640,21 @@
   <p>Differencing turns two frames into a change-flag map with one minus, one size, and one limit test per spot. It is the cheapest trip wire, but it never draws the motion arrow.</p>
 </div>
 <p>A passive watch that flips to active finding only when a change blob appears is the canonical use. That flip saves power for hours and spends compute only when something new enters.</p>
+<h3 id="6.4.5-three-frame-differencing-and-mask-cleanup">6.4.5 Three-Frame Differencing and Mask Cleanup</h3>
+<div class="key-concept">
+  <p><strong>Beyond Two Frames:</strong> the leave-blob and come-blob of 6.4 are <em>ghosts</em> of the moving cover: neither blob is the object in either frame alone. With three consecutive frames the middle-frame foreground can be isolated by demanding a change in <em>both</em> steps. With \(D_{t}(x, y) = |I(x, y, t+1) - I(x, y, t)|\) and threshold \(\tau\):</p>
+  <p>\[ F_{3}(x, y, t+1) = 1 \text{ if } D_{t}(x, y) > \tau \text{ and } D_{t+1}(x, y) > \tau, \text{ else } 0 \]</p>
+  <p>The plain words are "flag the middle frame only where the colour broke on entry <em>and</em> on exit". A pixel belonging to the incoming cover changes once; a pixel belonging only to the vacated background changes once; a pixel covered for exactly the middle frame changes twice.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace:</strong> background reads \(0\), a block of width \(10\) pixels reads \(100\), and \(\tau = 30\). The block sits at columns \(0\text{-}9\) in frame \(t\), \(10\text{-}19\) in frame \(t+1\), and \(20\text{-}29\) in frame \(t+2\) (a step of one block width per frame). At column \(5\): values \((100, 0, 0)\), so \(D_{t} = 100 > \tau\) but \(D_{t+1} = 0\), hence \(F_{3} = 0\) — the leave-ghost is removed. At column \(15\): values \((0, 100, 0)\), so both gaps are \(100 > \tau\) and \(F_{3} = 1\) — the true middle-frame cover. At column \(25\): values \((0, 0, 100)\), one gap only, hence \(F_{3} = 0\) — the come-ghost is removed. The surviving mask is exactly columns \(10\text{-}19\) with no arrow, still a zone map rather than flow.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall - Slow Uniform Objects Vanish:</strong> the AND rule needs the per-frame step to be comparable to the object width. If the same block steps only \(4\) pixels per frame (\(0\text{-}9\), \(4\text{-}13\), \(8\text{-}17\)), every interior pixel is covered in at least two of the three frames, so at most one gap exceeds \(\tau\) and \(F_{3}\) is empty for a uniform block. Textured objects survive only at their internal edges. Three-frame differencing therefore suits fast, thin movers; slow movers need a background model (6.5), not a frame pair or triple.</p>
+</div>
+<div class="important-note">
+  <p><strong>Mask Cleanup Pipeline:</strong> whatever produces the flag map — differencing or background tests — pixel flags are noisy. The standard clean-up, applied before any finder sees the mask, is: (1) threshold with a locally set \(\tau\) (fixed, noise-variance-based, or Otsu-style) rather than one global number when illumination varies across the frame; (2) morphological <em>opening</em> (erosion then dilation) to delete isolated speckle pixels while keeping blobs wider than the structuring element; (3) morphological <em>closing</em> (dilation then erosion) to fill one-to-two-pixel holes inside a blob; (4) connected-component labelling and deletion of components smaller than a minimum area \(A_{\min}\) set by the smallest real object. Order matters: opening before component sizing stops sensor grain from forming fake small objects, and closing before sizing stops a hole from splitting one object into two.</p>
+</div>
 
 <h2 id="6.5-background-subtraction">6.5 Background Subtraction</h2>
 <div class="important-note">
@@ -731,6 +746,25 @@
   <p>Lock the back per spot, test each frame against that lock, and upgrade the lock from one color to one hump to a mixture as the room gains faces and breeze. The mask that results feeds every finder downstream.</p>
 </div>
 <p>News desks and chat apps use fixed or mixture backs to cut the speaker from the room for blur or swap, while traffic watch and left-bag watch use adaptive mixtures that track slow back drift while flagging new front things.</p>
+<h3 id="6.5.7-temporal-median-sample-backs-and-shadow-failures">6.5.7 Temporal Median, Sample Backs, and Shadow Failures</h3>
+<p>The running mean of 6.5.2 and the Gaussian mixture of 6.5.3 are entries in a wider family of per-pixel background models. Two missing members matter in practice because they remove the two known weaknesses of those forms: sensitivity to a passing foreground sample, and slow or fragile multi-modal learning.</p>
+<table>
+  <thead>
+    <tr><th>Model</th><th>What is stored per pixel</th><th>Test and update</th><th>Strength and cost</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>Temporal median (filtered model)</strong></td><td>Last \(N\) frames (typically \(N \approx 10\)); model \(M(x, y) = \mathrm{median}\{I(x, y, t-N), \dots, I(x, y, t-1)\}\)</td><td>Flag foreground when \(|I(x, y, t) - M(x, y)| > \tau\)</td><td>A foreground object present in fewer than half the buffered frames does not enter the model at all; costs \(N\) frame buffers and a per-pixel median each frame</td></tr>
+    <tr><td><strong>ViBe sample model</strong></td><td>\(N\) past sample values \(M(x, y) = \{s_{1}, \dots, s_{N}\}\) drawn from earlier frames and from neighbouring pixels</td><td>Background when at least \(\#_{\min}\) samples lie within radius \(R\) of the current value (universal settings \(R = 20\) gray levels, \(\#_{\min} = 2\)); update replaces a <em>randomly chosen</em> sample with small probability, and also writes the new sample into a random neighbour's model</td><td>Initialises from a single frame by borrowing neighbour samples, needs no per-pixel adaptation rate, and fades ghosts through the random update; memory is \(N\) values per pixel</td></tr>
+    <tr><td><strong>GMM component ordering (mechanism behind 6.5.3)</strong></td><td>\(K = 3\) to \(5\) Gaussians per pixel with weights \(w_{k}\) and spreads \(\sigma_{k}\)</td><td>Sort components by \(w_{k} / \sigma_{k}\) descending; the background set is the smallest prefix whose weights sum past a proportion \(T\); a value matching no component within \(2.5\sigma_{k}\) of any mean replaces the least-supported component</td><td>Multiple background faces coexist and keep separate thresholds per pixel and per face; needs an initialisation phase and learns slowly under slow movers</td></tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked Median vs Mean:</strong> a pixel reads \([100, 102, 98, 160, 101, 99, 103]\) over seven frames, where \(160\) is a person passing once. Sorted buffered values are \([98, 99, 100, 101, 102, 103, 160]\), so the temporal median is \(101\), while the running-mean model is dragged to \((100+102+98+160+101+99+103)/7 = 763/7 = 109\). With \(\tau = 30\), the next background reading \(103\) passes the median test (\(|103-101| = 2\)) but sits closer to the polluted mean; more importantly, the mean model has shifted \(9\) steps toward a one-frame visitor for no reason. That is why filtered models prefer the median for short interruptions.</p>
+  <p><strong>Worked ViBe Vote:</strong> samples \(\{98, 100, 101, 103, 99, 100, 102, 101\}\) with \(R = 20\) and \(\#_{\min} = 2\). A new reading of \(118\) has all eight samples within \(20\), so it counts as background (slow light drift). A reading of \(160\) has at most one sample within \(20\), so \(\#_{\min} = 2\) fails and it counts as foreground.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall - Shadows and Ghosts:</strong> a cast shadow darkens the background roughly proportionally in every colour channel, so it breaks \(|I - B| > \tau\) on brightness alone and is flagged as foreground attached to every moving object. Shadow handling therefore tests chromaticity (hue ratios) alongside brightness and suppresses pixels that are a darker but colour-consistent copy of the background. The opposite failure is the <em>ghost</em>: if the first frame used for initialisation already contains a person, sample- and median-based models store that person as background and flag the empty spot when they leave. Random replacement fades such ghosts over time, but a watch that must alarm immediately on an empty scene needs a verified-empty reference frame.</p>
+</div>
 
 <h2 id="6.6-optical-flow-from-brightness-hold">6.6 Optical Flow From Brightness Hold</h2>
 <div class="important-note">
@@ -881,6 +915,28 @@
 <div class="warning-box">
   <p><strong>Pitfall - Smoothness Across Edges and Occlusions:</strong> the quadratic prior assumes neighbours share one shift, so at an object boundary it smears two motions together. The brightness term is also invalid at occlusions, where a pixel in frame \(t+1\) has no true match in frame \(t\). The textbook fixes are oriented (anisotropic) smoothness that weakens across image gradients, and an adaptive \(\alpha\) that switches the data term off in those regions.</p>
 </div>
+<h3 id="6.6.6-structure-tensor-conditioning-when-lucas-kanade-can-be-trusted">6.6.6 Structure-Tensor Conditioning: When Lucas-Kanade Can Be Trusted</h3>
+<div class="key-concept">
+  <p><strong>The Matrix Behind the Inverse:</strong> the \(2 \times 2\) matrix inverted in 6.6.1 is the <em>structure tensor</em> \(M = A^{\top}A\) accumulated over the patch. Writing the sums over the \(N\) patch pixels:</p>
+  <p>\[ M = A^{\top}A = \begin{bmatrix} \sum I_{x}^{2} & \sum I_{x}I_{y} \\ \sum I_{x}I_{y} & \sum I_{y}^{2} \end{bmatrix}, \qquad \lambda_{1,2} = \frac{(\sum I_{x}^{2} + \sum I_{y}^{2}) \pm \sqrt{(\sum I_{x}^{2} - \sum I_{y}^{2})^{2} + 4(\sum I_{x}I_{y})^{2}}}{2} \]</p>
+  <p>Here \(\lambda_{1} \ge \lambda_{2} \ge 0\) are the eigenvalues of \(M\): \(\lambda_{1}\) measures gradient energy along the strongest texture direction and \(\lambda_{2}\) along the weakest. Under additive noise of variance \(\sigma_{n}^{2}\) the flow covariance is proportional to \(M^{-1}\), namely \(\Sigma_{\mathbf{v}} \approx \sigma_{n}^{2} M^{-1}\), so the eigenvalues are inverse variances — a small \(\lambda_{2}\) means the motion estimate is high-variance along its eigenvector. This is the same matrix whose inverse form resembles the Harris corner detector, which is why corners, not edges or flat areas, are the trackable points.</p>
+</div>
+<table>
+  <thead>
+    <tr><th>Patch content</th><th>Eigenvalues</th><th>What \((u, v)\) is pinned</th><th>Action</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Flat wall: \(I_{x} = I_{y} = 0\) everywhere</td><td>\(\lambda_{1} = \lambda_{2} = 0\)</td><td>Nothing — infinitely many \((u, v)\) satisfy brightness hold</td><td>Reject the point; no inverse exists</td></tr>
+    <tr><td>Straight edge: \(I_{x} = 10, I_{y} = 0\) on all \(25\) pixels</td><td>\(\lambda_{1} = 25 \times 10^{2} = 2500,\ \lambda_{2} = 0\)</td><td>Only the normal component \(u\); motion along the edge is the aperture problem</td><td>Report edge-relative motion only, or discard for full \((u, v)\) tracking</td></tr>
+    <tr><td>Corner / rich texture: \(\sum I_{x}^{2} = \sum I_{y}^{2} = 1250,\ \sum I_{x}I_{y} = 0\)</td><td>\(\lambda_{1} = \lambda_{2} = 1250\)</td><td>Both \(u\) and \(v\), equally well in all directions</td><td>Accept; \(M^{-1}\) is a clean scalar multiple of the identity</td></tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Regularised Inverse:</strong> when \(\lambda_{2}\) is small but not zero, direct inversion amplifies noise along the weak direction into wild arrows. The standard guard adds a small fraction of the large eigenvalue to the small one before inverting — adding \(5\%\) of \(\lambda_{1}\) (for the edge case above, \(0.05 \times 2500 = 125\), giving \(\lambda_{2}' = 125\)) — equivalently solving with \(M + \varepsilon I\), \(\varepsilon \approx 0.05\lambda_{1}\). This biases the weak-direction component toward zero while barely disturbing the well-pinned direction, trading a shrunken arrow along the edge for a stable one. Practical sparse trackers gate on the same quantity: keep only points with \(\lambda_{2}\) above a minimum-eigenvalue threshold (the Shi-Tomasi criterion), then run the pyramid solve only at those points.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Diagnostic Rule:</strong> three regimes cover every patch — both eigenvalues large (corner, full flow trustworthy), one large and one near zero (edge, only normal flow trustworthy), both near zero (flat, nothing trustworthy). The condition number \(\kappa = \lambda_{1}/\lambda_{2}\) summarises the middle case: \(\kappa \to \infty\) on an edge means the along-edge component is pure noise even when a numeric inverse happens to exist. Never read a full \((u, v)\) arrow off a high-\(\kappa\) patch.</p>
+</div>
 
 <h2 id="6.7-fast-paths-pyramids-and-learned-flow">6.7 Fast Paths Pyramids and Learned Flow</h2>
 <div class="important-note">
@@ -977,6 +1033,28 @@ flowchart LR
   <p>Catch fast jumps with pyramids (shrink, solve small, double up with fixes), spend compute wisely with FlowNet on edge and RAFT offline, and always close with a short task tune plus camera pay-back where the rig moves.</p>
 </div>
 <p>Offline path mining uses the heavy net as base truth while the live car uses the light tuned net, and dash-cam study pipelines use heavy offline flow as the base gauge for camera-motion pay-back before shipping lighter tuned nets for live runs.</p>
+<h3 id="6.7.5-missing-dense-classical-flow-and-raft-internals">6.7.5 Missing Dense Classical Flow and RAFT Internals</h3>
+<p>Section 6.7 jumps from pyramid Lucas-Kanade to two learned networks. Two classical dense families sit between them in standard practice, and the heavier learned network named there is a black box whose mechanism explains its cost. The rows below cover only what the lecture has not already taught.</p>
+<table>
+  <thead>
+    <tr><th>Method</th><th>Core mechanism</th><th>Output and fit</th><th>Cost / failure</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>Farnebäck dense flow</strong></td><td>Approximate each neighbourhood in both frames by a quadratic polynomial; a pure displacement shows up as a shift of the polynomial coefficients, and averaging coefficient differences over a window estimates \((u, v)\) at every pixel</td><td>Dense field from a two-frame closed-form estimate; a fast default when a full-frame field is needed without training or iteration</td><td>Polynomials blur at motion boundaries and in highly textured areas; accuracy trails variational and learned methods on large displacements and occlusions</td></tr>
+    <tr><td><strong>TV-L1 variational flow</strong></td><td>Replace the quadratic smoothness penalty of Horn-Schunck (6.6.5) with an \(L_{1}\) total-variation penalty on flow gradients, \(\int (|\nabla u| + |\nabla v|)\), and use an \(L_{1}\) data term on brightness error</td><td>Dense field with sharp motion boundaries preserved instead of smeared, because \(L_{1}\) penalises small gradients less aggressively than a quadratic at edges</td><td>Convex \(L_{1}\) energies admit a global minimum but need iterative solvers; slower than Farnebäck and still assumes brightness constancy</td></tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Formal Definition — RAFT Correlation Volume:</strong> RAFT extracts per-pixel feature vectors \(g_{\theta}(I_{1}), g_{\theta}(I_{2}) \in \mathbb{R}^{H \times W \times D}\) once, then scores every pair of pixels by inner product:</p>
+  <p>\[ C_{ijkl} = \sum_{h=1}^{D} g_{\theta}(I_{1})_{ijh} \cdot g_{\theta}(I_{2})_{klh} \]</p>
+  <p>Here \(C \in \mathbb{R}^{H \times W \times H \times W}\) is a 4D correlation volume and \((i, j)\), \((k, l)\) index pixels in the two frames. Pooling the last two dimensions with kernels \(1, 2, 4, 8\) gives a four-level correlation pyramid \(\{C_{1}, C_{2}, C_{3}, C_{4}\}\) whose coarse levels cover large displacements while the first dimensions stay at full resolution. This replaces the pyramid <em>image</em> shrink of 6.7 with a pyramid over <em>correspondence scores</em>.</p>
+  <p><strong>Iterative Lookup Update:</strong> starting from \(\mathbf{f}_{0} = 0\), each iteration maps pixel \(\mathbf{x}\) to its current correspondence \(\mathbf{x}' = \mathbf{x} + \mathbf{f}_{k}(\mathbf{x})\), samples correlations in a radius-\(r\) neighbourhood of \(\mathbf{x}'\) on every pyramid level (bilinearly), and feeds correlation, current flow, and context features into a convolutional GRU that outputs a correction:</p>
+  <p>\[ \mathbf{f}_{k+1} = \mathbf{f}_{k} + \Delta\mathbf{f}_{k} \]</p>
+  <p>A constant \(r = 4\) on all levels means the coarsest level searches a neighbourhood spanning \(256\) pixels at the original resolution, which is how one architecture covers both \(2\)-pixel and \(32\)-pixel jumps without an image pyramid. The GRU hidden state carries the optimisation history across iterations, so RAFT behaves like a learned iterative solver rather than a single regressor — the mechanism behind its edge cost and its offline accuracy in 6.7.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Selection Pitfall:</strong> Farnebäck and TV-L1 are not obsolete curiosities between Lucas-Kanade and RAFT. Farnebäck needs no training data and returns a dense field in one pass, which suits a fixed studio rig with a tight compute budget. TV-L1 keeps boundaries sharp where Horn-Schunck's quadratic prior (6.6.5) smears them, at iterative-solver cost. Reaching for a learned net first hides a simpler failure cheque: if a tuned classical dense method already solves the scene, the learned net's training and tuning burden buys nothing.</p>
+</div>
 
 <h2 id="6.8-paths-smoothing-and-spatio-temporal-join">6.8 Paths Smoothing and Spatio-Temporal Join</h2>
 <div class="important-note">
@@ -1060,6 +1138,30 @@ flowchart LR
   <p>Link ticks into routes with the sum walk, smooth the jitter while keeping true turns, and marry space shape (HOG) with time borders (MBH). That spatio-temporal join is what higher tasks actually decide on.</p>
 </div>
 <p>Ball-track arcs, player runs, and car-speed braking calls all run on this join, and review-room zooms from full view to pixel crops close the loop from coarse context to fine ruling.</p>
+<h3 id="6.8.5-forward-backward-consistency-drift-and-kink-preserving-smoothing">6.8.5 Forward-Backward Consistency, Drift, and Kink-Preserving Smoothing</h3>
+<div class="key-concept">
+  <p><strong>Formal Diagnostic:</strong> the sum walk \(P_{T} = P_{0} + \sum_{t} (u_{t}, v_{t})\) of 6.8.1 chains one-way arrows, so a single wrong arrow (occlusion, flat texture, a repeating pattern) corrupts every later point. The standard check runs flow both ways. Let \(\mathbf{v}_{f}\) be flow from frame \(t\) to \(t+1\) and \(\mathbf{v}_{b}\) flow from \(t+1\) back to \(t\). The forward-backward error at \(\mathbf{x}\) is:</p>
+  <p>\[ e_{\mathrm{fb}}(\mathbf{x}) = \bigl\lVert \mathbf{v}_{f}(\mathbf{x}) + \mathbf{v}_{b}\bigl(\mathbf{x} + \mathbf{v}_{f}(\mathbf{x})\bigr) \bigr\rVert \]</p>
+  <p>The plain words are "go forward by the arrow, come back by the return arrow, and measure how far you land from the start". A consistent pair cancels to near zero; an occluded or mismatched pixel cannot cancel, because its true counterpart does not exist in the other frame.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Check:</strong> forward flow \((6, 1)\) at \(\mathbf{x}\), return flow \((-5, -1)\) at the landing pixel. Then \(e_{\mathrm{fb}} = \|(6 - 5,\ 1 - 1)\| = \|(1, 0)\| = 1\) pixel — consistent, keep the arrow. If the landing pixel is occluded and its return flow is \((-1, 0)\), then \(e_{\mathrm{fb}} = \|(5, 1)\| = \sqrt{26} \approx 5.1\) pixels — flag and discard. Sparse trackers apply the identical test by tracking points forward then backward and retaining only points that return to within about a pixel of their start; points failing the round trip are dropped before they can poison a path.</p>
+  <p><strong>Drift Arithmetic:</strong> if each step arrow carries independent noise of standard deviation \(\sigma\) per axis, the summed position after \(T\) steps has standard deviation \(\sigma\sqrt{T}\); at \(30\) fps a one-minute track (\(T = 1800\)) multiplies per-step noise by \(\sqrt{1800} \approx 42\). A constant per-step bias is worse: it accumulates linearly, \(1800\) times the bias. Long sum walks therefore need periodic re-anchoring to a detector or landmark, not just smoothing.</p>
+</div>
+<table>
+  <thead>
+    <tr><th>Smoother</th><th>Operation on the dot series</th><th>True kink (bounce)</th><th>Use when</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>Median (window \(5\))</td><td>Replace each dot by the median of its neighbours</td><td>Preserved: a step or sharp turn survives a median, single-dot spikes vanish</td><td>Impulsive jitter and occasional bad dots</td></tr>
+    <tr><td>Moving average</td><td>Replace each dot by the mean of its window</td><td>Rounded and lagged: the bounce spreads over the whole window</td><td>Steady-speed segments with Gaussian jitter only</td></tr>
+    <tr><td>Gaussian-weighted average</td><td>Mean with centre-heavy weights</td><td>Rounded less than a box average, still softens the kink</td><td>General light smoothing where exact kink timing is not scored</td></tr>
+    <tr><td>Savitzky-Golay</td><td>Fit a low-order polynomial (e.g. degree \(2\) or \(3\)) inside each window, evaluate it at the centre</td><td>Best preserved of the linear smoothers: polynomial fit keeps peaks and curvature that averaging flattens</td><td>Speed reads from gap spacing, where flattening the arc would bias \(\|P_{t+1} - P_{t}\|\)</td></tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfall - Smoothing Before Checking:</strong> smoothing a path that contains undetected occluded arrows spreads the error sideways and manufactures a plausible-looking wrong turn. The safe order is: forward-backward check first, drop failing arrows, re-anchor long walks, <em>then</em> smooth with a kink-preserving filter, and only then read speeds or actions off the gaps.</p>
+</div>
 
 <h2 id="key-industry-applications">Key Industry Applications</h2>
 <p>Self-driving stacks use lane-line finding for ego place plus flow and routes for nearby-car paths, then brake, hold, or pass. The space half holds the lane. The time half predicts the neighbor. The act follows the pair.</p>

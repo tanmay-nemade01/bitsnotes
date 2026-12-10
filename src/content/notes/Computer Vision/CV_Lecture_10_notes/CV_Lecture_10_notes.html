@@ -607,6 +607,43 @@ flowchart LR
   </ul>
 </div>
 <p>A visual depiction of the self-attention map displays an \(n \times n\) grid. Row 8 corresponds to the query "it". Across the horizontal axis, a bright vertical column lights up at column 2 ("animal"), while column 6 ("street") remains completely dark. If the final adjective were changed to "wide", the bright peak would immediately shift to column 6.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Escaping the Quadratic Wall: Exact vs. Approximate Efficient Attention</strong></p>
+  <p>The scope box above states the problem — \(\mathcal{O}(n^2 d)\) compute and an \(n \times n\) score matrix in memory — but production systems escape it in two fundamentally different ways. Confusing them is a common error: only the first family preserves the exact softmax output.</p>
+  <table>
+    <thead>
+      <tr><th>Family</th><th>Mechanism</th><th>Exact?</th><th>Cost / Trade-Off</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FlashAttention (exact, IO-aware)</strong></td>
+        <td>Tiles \(Q,K,V\) into blocks that fit in fast on-chip SRAM, computes softmax block-by-block with an online (streaming) rescaling, and recomputes scores in the backward pass instead of storing the \(n \times n\) matrix in slow HBM. The online softmax keeps a running row maximum \(m\) and denominator \(\ell\); when a new block raises the maximum to \(m_{\text{new}}\), previously accumulated output is rescaled by \(\exp(m_{\text{old}} - m_{\text{new}})\) so the final result is identical to materialized softmax.</td>
+        <td><strong>Yes — bit-identical math</strong></td>
+        <td>Same quadratic matmul FLOPs as standard attention, but memory falls from \(\mathcal{O}(n^2)\) to \(\mathcal{O}(nd)\) and HBM traffic drops sharply. The win is wall-clock speed and memory, not fewer FLOPs — a crucial distinction.</td>
+      </tr>
+      <tr>
+        <td><strong>Local / windowed attention</strong></td>
+        <td>Each query attends only inside a fixed-size neighbourhood (sliding window over \(w\) tokens, or a 2D window of patches). Stacked layers propagate information across windows over depth.</td>
+        <td>No — pairs outside the window get exactly zero weight</td>
+        <td>\(\mathcal{O}(n w d)\): linear in \(n\) for fixed \(w\). A needed long-range pair (e.g., a pronoun and a distant referent) can be missed in any single layer; shifted-window designs (see §10.7.1) exist precisely to repair that.</td>
+      </tr>
+      <tr>
+        <td><strong>Sparse-pattern attention (e.g., Longformer)</strong></td>
+        <td>Combines sliding-window local attention with a small set of dilated contacts and task-chosen global tokens that every position may attend to.</td>
+        <td>No — pattern is fixed a priori</td>
+        <td>Linear in \(n\). Global tokens become information hubs and bottlenecks; if the true dependency is not in the pattern and not routed through a global token, it is invisible at that layer.</td>
+      </tr>
+      <tr>
+        <td><strong>Low-rank / kernel linear attention (e.g., Performer)</strong></td>
+        <td>Rewrites \(\text{softmax}(QK^\top)V\) using a feature map \(\phi\) with \(\exp(\mathbf{q}^\top\mathbf{k}) \approx \phi(\mathbf{q})^\top\phi(\mathbf{k})\), so associativity gives \(\phi(Q)\big(\phi(K)^\top V\big)\) without ever forming \(n \times n\).</td>
+        <td>No — unbiased-style estimate of softmax weights</td>
+        <td>\(\mathcal{O}(n d^2)\)-style linear scaling in \(n\). Estimation variance grows when true attention is very sharp (near one-hot rows), so spiky retrieval-style attention is the hardest case to approximate well.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Diagnostic rule:</strong> if a method changes which pairs receive weight or replaces \(\exp(\cdot)\), it is approximate and can change model outputs even at identical weights. If it only changes how the same \(QK^\top\), softmax, and \(V\)-mixing are scheduled across memory levels — FlashAttention — outputs are preserved and the speedup is purely systems-level. For ViT specifically, patching (§10.6) attacks the same wall from the input side by shrinking \(n\) itself, which is why the two strategies compose rather than compete.</p>
+</div>
 <div class="warning-box">
   <p><strong>Common Pitfalls in Self-Attention Implementation</strong></p>
   <ol>
@@ -614,6 +651,22 @@ flowchart LR
     <li><strong>Confusing Query/Key/Value Projections with Raw Inputs:</strong> Setting \(Q = K = V = X\) without learned projection matrices limits the model to symmetric affinity matrices (\(X X^\top\)) and prevents directed asymmetric relationships (such as a verb attending to an object differently from an object attending to a verb).</li>
     <li><strong>Neglecting Causal Masking in Autoregressive Decoders:</strong> In generative language modeling, future keys must be masked with \(-\infty\) to prevent tokens from cheating by attending to subsequent tokens.</li>
   </ol>
+</div>
+
+<div class="key-concept">
+  <p><strong>Masked Softmax — Additive Masks Before the Exponentiation</strong></p>
+  <p>Both causal masking and padding masking are the same operation: an additive bias \(M_{ij}\) is added to the scaled score <em>before</em> softmax, where \(M_{ij} = 0\) means “allowed” and \(M_{ij} = -\infty\) means “blocked”:</p>
+  <p>\[ \tilde{S}_{ij} = \frac{\mathbf{q}_i^\top \mathbf{k}_j}{\sqrt{d_k}} + M_{ij}, \qquad A_{ij} = \frac{\exp(\tilde{S}_{ij})}{\sum_{k} \exp(\tilde{S}_{ik})} \]</p>
+  <p>The causal mask is lower-triangular, \(M_{ij} = -\infty\) for \(j &gt; i\) (future keys); the padding mask is column-wise, \(M_{ij} = -\infty\) for every key position \(j\) that is padding in that sequence. Because \(\exp(-\infty) = 0\), blocked keys receive exactly zero weight and contribute no gradient through their \(K\) and \(V\) rows — masking after softmax (multiplying weights by \(0/1\) without renormalizing) would instead leave each row summing to less than \(1\) and silently rescale every output.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace: One Causal Row, With and Without the Mask</strong></p>
+  <p>Take three tokens with scaled scores \(S = \begin{pmatrix} 0 &amp; 3 &amp; 2 \\ 1 &amp; 3 &amp; 1 \\ 0 &amp; 2 &amp; 1 \end{pmatrix}\). The causal mask sets every entry above the diagonal to \(-\infty\).</p>
+  <ul>
+    <li><strong>Row 1, with mask:</strong> \(\tilde{S}_{1,:} = [0,\ -\infty,\ -\infty]\), so the weights are \([1,\ 0,\ 0]\) — the first token can only represent itself, which is exactly what autoregressive prediction at step 1 requires. Row 2 likewise becomes \([1, 3]\), giving \(\exp([1,3]) = [2.718,\ 20.086]\), sum \(= 22.804\), weights \(= [0.119,\ 0.881]\).</li>
+    <li><strong>Row 1, without mask:</strong> \(\exp([0,3,2]) = [1.000,\ 20.086,\ 7.389]\), sum \(= 28.475\), weights \(= [0.035,\ 0.705,\ 0.259]\). A full 96.5% of the weight copies future tokens the model is not allowed to see. Training loss would look deceptively good while autoregressive inference, where those future tokens do not exist, collapses.</li>
+  </ul>
+  <p><strong>Edge case — the fully masked row:</strong> a padding query position whose every key is masked has \(\tilde{S}_{ij} = -\infty\) for all \(j\), so softmax becomes \(0/0 = \text{NaN}\) and poisons the loss if that output is used. Production implementations therefore either leave the diagonal unmasked for padding queries (their outputs are discarded before the loss) or clamp the denominator; never let a fully masked row reach the loss.</p>
 </div>
 <h3 id="10.3.4-student-inquiries-on-input-projections-and-query-independence">10.3.4 Student Inquiries on Input Projections and Query Independence</h3>
 <div class="important-note">
@@ -670,6 +723,23 @@ flowchart LR
   <p><strong>Residual integration and autoregressive output.</strong> The cross-attention output is merged exactly like an encoder sub-layer: \[ \mathbf{D}^{(\ell+\frac{1}{2})} = \text{LayerNorm}(\mathbf{C}^{(\ell)} + \mathbf{D}^{(\ell)}), \quad \mathbf{D}^{(\ell+1)} = \text{LayerNorm}\!\left(\text{FFN}(\mathbf{D}^{(\ell+\frac{1}{2})}) + \mathbf{D}^{(\ell+\frac{1}{2})}\right) \] In the decoder self-attention sub-layer, scores at future positions \(j &gt; i\) are masked to \(-\infty\) before softmax, so with output embeddings shifted right by one position, prediction at step \(i\) depends only on known outputs at positions \(&lt;i\). After the final decoder layer, a learned linear map and softmax give the next-token distribution \(P(y_i \mid y_{&lt;i}, X) = \text{softmax}(W_o \mathbf{d}_i^{(L)})\) — the dynamic alignment of Section 10.2 realized with learned multi-head projections inside a stacked decoder.</p>
 </div>
 
+<div class="important-note">
+  <p><strong>Variations on Multi-Head Attention — Multi-Query (MQA) and Grouped-Query (GQA) Attention</strong></p>
+  <p>Standard multi-head attention gives every query head its own key and value head. That is wasteful at autoregressive inference time: for each generated token, every layer must read its stored <em>KV cache</em> — the keys and values of all previous positions — and the cache grows linearly with context length and dominates memory-bandwidth-bound decoding. MQA and GQA attack the \(K,V\) side only; queries keep full head count:</p>
+  <table>
+    <thead>
+      <tr><th>Scheme</th><th>Query heads</th><th>Key/Value heads</th><th>Effect</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Multi-Head (MHA)</strong></td><td>\(h\)</td><td>\(h\) (one per query head)</td><td>Maximum expressivity; largest KV cache.</td></tr>
+      <tr><td><strong>Grouped-Query (GQA)</strong></td><td>\(h\)</td><td>\(h/G\) — queries are partitioned into \(G\) groups that share one \(K,V\) head</td><td>Cache shrinks by factor \(G\); reported quality stays close to MHA.</td></tr>
+      <tr><td><strong>Multi-Query (MQA)</strong></td><td>\(h\)</td><td>\(1\) — all query heads share a single \(K,V\) head</td><td>Smallest, fastest cache; measurable quality degradation is the known risk, which is why GQA interpolates.</td></tr>
+    </tbody>
+  </table>
+  <p>The cache size for one sequence is \[ \text{bytes} = 2 \cdot L \cdot B \cdot T \cdot n_{kv} \cdot d_{\text{head}} \cdot \text{bytes/elem} \] where \(2\) counts \(K\) and \(V\), \(L\) is layers, \(B\) batch, \(T\) context tokens, \(n_{kv}\) key/value heads, and \(d_{\text{head}}\) head dimension. <strong>Worked numbers:</strong> a decoder with \(L = 32\), \(d_{\text{model}} = 4096\), \(h = 32\) query heads (\(d_{\text{head}} = 128\)), context \(T = 4096\), \(B = 1\), fp16 (\(2\) bytes): MHA (\(n_{kv}=32\)) needs \(2 \times 32 \times 4096 \times 32 \times 128 \times 2 \approx 2.0\ \text{GiB}\); GQA with \(8\) KV heads needs \(\approx 0.5\ \text{GiB}\); MQA (\(n_{kv}=1\)) needs \(\approx 64\ \text{MiB}\) — a \(32\times\) reduction for identical query capacity.</p>
+  <p><strong>Scope caution:</strong> this saving matters only where a KV cache exists — autoregressive decoders and encoder–decoder cross-attention during generation. An encoder-only ViT classifying a single image in one bidirectional pass builds no cache, so MQA/GQA is not a ViT classification optimization; it is a decoder-inference optimization that shares the same multi-head module derived above.</p>
+</div>
+
 <h3 id="10.4.3-transformer-encoder-block-residuals-layer-normalization-and-feed-forward-networks">10.4.3 Transformer Encoder Block: Residuals, Layer Normalization, and Feed-Forward Networks</h3>
 <p>A complete transformer encoder block contains two primary sub-layers: a Multi-Head Self-Attention module and a Position-Wise Feed-Forward Network (MLP). Each sub-layer incorporates a residual skip connection followed by Layer Normalization.</p>
 <p>The sequential processing steps inside each encoder block proceed as follows:</p>
@@ -690,6 +760,29 @@ flowchart LR
   <li><em>Second Residual and Normalization</em>:</li>
 </ol>
 <p>\[ \mathbf{x}_{\text{out}} = \text{LayerNorm}(\mathbf{x}_{\text{norm1}} + \text{FFN}(\mathbf{x}_{\text{norm1}})) \] The output \(\mathbf{x}_{\text{out}} \in \mathbb{R}^{n \times d_{\text{model}}}\) serves as input to the next stacked transformer block.</p>
+
+<div class="important-note">
+  <p><strong>Where Exactly Does the Normalizer Go? Post-LN (Above) vs. Pre-LN (Modern ViTs) vs. RMSNorm</strong></p>
+  <p>The equations in this subsection use the original 2017 <em>Post-LN</em> placement — normalize <em>after</em> each residual addition. The ViT equations in §10.6.2 quietly use the modern <em>Pre-LN</em> placement — normalize <em>inside</em> each branch. Both are correct architectures; they differ in gradient behaviour at initialization:</p>
+  <table>
+    <thead>
+      <tr><th>Placement</th><th>Block form</th><th>Training consequence</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Post-LN</strong> (original Transformer)</td>
+        <td>\(\mathbf{x}_{\text{out}} = \text{LayerNorm}(\mathbf{x} + \text{Sublayer}(\mathbf{x}))\)</td>
+        <td>Every residual addition is followed by normalization, so the signal entering the next block is re-centred and re-scaled each time. Near initialization the expected gradients of parameters close to the output are large; a large learning rate then destabilizes the first steps, which is why Post-LN training practically requires a careful learning-rate warm-up.</td>
+      </tr>
+      <tr>
+        <td><strong>Pre-LN</strong> (modern ViT / LLM default)</td>
+        <td>\(\mathbf{x}_{\text{out}} = \mathbf{x} + \text{Sublayer}(\text{LayerNorm}(\mathbf{x}))\)</td>
+        <td>The residual stream itself is an unnormalized identity path from input to output — gradients flow through it unimpaired, initial gradients are well behaved, and warm-up can usually be removed. The price: the stream is never normalized inside the stack, so a <strong>final LayerNorm before the classification/output head is mandatory</strong> (exactly the \(\text{LayerNorm}(\mathbf{z}_L^0)\) in §10.6.2). Omitting that final norm in a Pre-LN model leaves raw, drift-prone activations feeding the head.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>RMSNorm</strong> (used in place of LayerNorm in LLaMA-family blocks) keeps the re-scaling but drops the re-centring. With \(\text{RMS}(\mathbf{x}) = \sqrt{\frac{1}{d}\sum_{i=1}^{d} x_i^2 + \epsilon}\): \[ \text{RMSNorm}(\mathbf{x}) = \frac{\mathbf{x}}{\text{RMS}(\mathbf{x})} \odot \boldsymbol{\gamma} \] There is no mean subtraction and no bias \(\boldsymbol{\beta}\) — empirically the mean-centring part of LayerNorm is dispensable, and removing it is cheaper per token while preserving scale invariance.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked Example: Parallel Multi-Head Sentence Analysis</strong></p>
   <p>Consider the sentence: \[ \text{"I am going to the bank which is by the bank of a river on a banking road"} \] Assume model dimension \(d_{\text{model}} = 6\) with \(h = 3\) attention heads (\(d_k = d_v = 6 / 3 = 2\)). We examine the representations produced for token 6 ("bank", the destination).</p>
@@ -838,6 +931,37 @@ flowchart TB
     <li><strong>Monotonic Sequence Bias:</strong> Positional encodings assume inputs are ordered in a 1D sequence. For 2D images or 3D point clouds, flattening 2D grids into 1D sequences creates artificial spatial discontinuities between adjacent rows.</li>
     <li><strong>Frequency Saturation:</strong> In RoPE, if relative distance \((m - n)\) exceeds the period \(2\pi / \theta_i\), angular representations wrap around. Selecting sufficiently large base frequencies (e.g., base \(= 500,000\)) is mandatory for ultra-long context extension.</li>
   </ul>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Completing the Positional Taxonomy: Relative Biases, ALiBi, and RoPE Rescaling</strong></p>
+  <p>Section 10.5.2 taught two families: absolute vectors <em>added to token embeddings</em>, and RoPE rotations <em>applied to queries and keys</em>. Standard practice also uses a third locus — bias terms <em>added directly to the attention scores</em> — plus rescaling schemes that extend a trained RoPE model beyond its training length:</p>
+  <table>
+    <thead>
+      <tr><th>Method</th><th>Where position enters</th><th>Score-level form / mechanism</th><th>Extrapolation behaviour</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Learned relative position bias</strong> (Shaw et al., 2018; T5-style bucketing)</td>
+        <td>Nowhere in the embeddings; a learned scalar per head is added to each score.</td>
+        <td>\[ \tilde{S}_{ij}^{(h)} = \frac{\mathbf{q}_i^\top \mathbf{k}_j}{\sqrt{d_k}} + b_{i-j}^{(h)} \] where \(b^{(h)}_{\Delta}\) is learned for each relative displacement \(\Delta = i-j\) (bucketed/clipped for large \(|\Delta|\) in efficient variants).</td>
+        <td>Distances beyond the largest trained bucket share that bucket’s bias, degrading gracefully rather than indexing an unseen embedding row. The 2D form \(b^{(h)}_{\Delta x, \Delta y}\) is the relative position bias used inside windowed vision transformers (§10.7.1).</td>
+      </tr>
+      <tr>
+        <td><strong>ALiBi — Attention with Linear Biases</strong></td>
+        <td>Nowhere at all: no positional embeddings are added to tokens.</td>
+        <td>\[ \tilde{S}_{ij}^{(h)} = \frac{\mathbf{q}_i^\top \mathbf{k}_j}{\sqrt{d_k}} - m_h\,|i-j| \] each head \(h\) has a fixed geometric slope \(m_h\) (positive powers of two below \(1\)), so distant keys are penalized linearly in distance — a built-in recency bias.</td>
+        <td>Because nothing is indexed by absolute position, a model trained at length \(1024\) can be evaluated at \(2048\) without unseen vectors; the penalty simply continues.</td>
+      </tr>
+      <tr>
+        <td><strong>Position Interpolation (PI)</strong> — RoPE context extension</td>
+        <td>Rescales the <em>indices fed to</em> an already-trained RoPE model.</td>
+        <td>When extending from trained length \(L_{\text{train}}\) to target length \(L_{\text{target}}\), each position \(m\) is replaced by \(m' = m \cdot L_{\text{train}} / L_{\text{target}} &lt; m\), so all rotated angles stay inside the trained range; a short fine-tune (hundreds of steps, not full retraining) adapts the model to the compressed spacing.</td>
+        <td>Extrapolating raw RoPE angles beyond \(L_{\text{train}}\) produces unseen rotations and catastrophically skewed attention; interpolation avoids unseen angles entirely. Related schemes instead rescale RoPE’s base frequency \(\theta\) (NTK-aware scaling, YaRN) toward the same goal.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Unifying view:</strong> absolute embeddings encode “where am I”, relative bias and ALiBi encode “how far is that key from me”, RoPE encodes distance inside the query–key geometry itself, and PI/NTK/YaRN change the <em>units</em> of that geometry after training. A model can even combine loci — e.g., RoPE on queries/keys plus ALiBi-style bias — which is why inspecting only “which embedding table?” misses most of the design space.</p>
 </div>
 <div class="diagram-container my-6 text-center">
   <svg viewBox="0 0 640 240" class="diagram-svg" role="img" aria-label="RoPE 2D slices rotating clockwise as token position m advances, with a high-frequency band rotating rapidly and a low-frequency band rotating slowly">
@@ -1035,6 +1159,50 @@ flowchart LR
   </tbody>
 </table>
 <p>On standard ImageNet classification (1,000 object categories), established ResNet baselines (such as ResNet-50 with 25M parameters and ResNet-152 with 60M parameters) achieve top-1 validation accuracy between 76% and 81%. ViT-Base matches top-tier convolutional networks, while ViT-Large and ViT-Huge surpass ResNet baselines, pushing benchmark top-1 accuracy past 88% to 90%.</p>
+
+<div class="example-box">
+  <p><strong>Worked Accounting: Where ViT-Base’s 86M Parameters Actually Sit</strong></p>
+  <p>The table above lists total parameters but not their distribution. Counting one encoder block of width \(D\) with \(d_{\text{ff}} = 4D\) (biases and LayerNorm gains omitted — they are &lt;0.1% of the total) exposes the structure:</p>
+  <ul>
+    <li><strong>Attention projections:</strong> \(W_Q, W_K, W_V, W^O\) are each \(D \times D\), totalling \(4D^2\) weights. For ViT-Base (\(D = 768\)): \(4 \times 768^2 = 2{,}359{,}296\).</li>
+    <li><strong>Feed-forward network:</strong> \(W_1 \in \mathbb{R}^{D \times 4D}\) and \(W_2 \in \mathbb{R}^{4D \times D}\) total \(8D^2 = 4{,}718{,}592\) — exactly twice the attention projections.</li>
+    <li><strong>Per block:</strong> \(12D^2 = 7{,}077{,}888\) weights. Across \(L = 12\) blocks: \(\approx 84.9\)M.</li>
+    <li><strong>Everything else:</strong> patch embedding \(P^2 C \times D = 768 \times 768 \approx 0.59\)M, positional table \((N{+}1) \times D \approx 0.15\)M at \(224 \times 224\), final norm negligible, and the \(768 \to 1000\) classification head \(\approx 0.77\)M.</li>
+  </ul>
+  <p><strong>Sum:</strong> \(84.9\text{M} + 0.59\text{M} + 0.15\text{M} + 0.77\text{M} \approx 86\text{M}\) — the tabled ViT-Base count, recovered from first principles. The lesson generalizes: in every vanilla ViT tier, roughly two-thirds of parameters live in the FFNs and one-third in attention projections, <em>none</em> in the \(n \times n\) attention matrix itself (it is computed from activations, not stored weights).</p>
+  <p><strong>MAC accounting at \(N = 197\) tokens</strong> (counting one multiply–accumulate per weight per token; multiply by 2 if your convention counts FLOPs instead): projections cost \(N \cdot 4D^2 \approx 465\)M MACs and the FFN \(N \cdot 8D^2 \approx 930\)M MACs per block, while the two attention matmuls \(QK^\top\) and \(AV\) together cost only \(2N^2D \approx 60\)M — about <strong>4% of the block</strong>. Patching is what makes this possible: because \(N = 197\) is small, the quadratic term is a minor cost and the block is dominated by terms linear in \(N\). Raise the resolution tenfold (\(N \approx 14{,}000\) for pixel tokens) and that 4% explodes past everything else — the crossover quantified in §10.7.2.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond Vanilla ViT — Three Modern Answers to the Data-Hunger Gap</strong></p>
+  <p>Section 10.7.2 concludes that vanilla ViT needs JFT-300M-scale pre-training. The post-2021 vision-transformer literature is largely organized around escaping that conclusion without convolution. Three canonical families, each intervening at a different point:</p>
+  <table>
+    <thead>
+      <tr><th>Family</th><th>Intervention</th><th>Mechanism in one pass</th><th>What it fixes</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>DeiT</strong> (data-efficient training + distillation)</td>
+        <td>Training recipe, same ViT backbone</td>
+        <td>Adds a learnable <em>distillation token</em> beside [CLS]; a teacher network (typically a convnet such as RegNet) sees the same image and the distillation token is trained to reproduce the teacher’s output through attention, alongside [CLS] predicting the label. Combined with heavy augmentation (RandAugment, Mixup, CutMix, stochastic depth), an 86M DeiT trains on ImageNet-1K alone — no external data — reaching about 83% top-1 where vanilla ViT-B needs large-scale pre-training to be competitive.</td>
+        <td>Data hunger, by importing the teacher’s inductive bias through distillation instead of hard-coding it into the student architecture.</td>
+      </tr>
+      <tr>
+        <td><strong>Swin Transformer</strong> (hierarchical shifted windows)</td>
+        <td>Architecture</td>
+        <td>Restricts self-attention to non-overlapping local windows (\(M \times M\) patches) for linear-in-image-size complexity, then <em>shifts</em> the window partition by half a window on alternate blocks so information crosses window boundaries. <em>Patch merging</em> between stages halves spatial resolution and doubles channels, CNN-style, producing a multi-scale hierarchy usable as a general backbone — with a learned 2D relative position bias \(b^{(h)}_{\Delta x,\Delta y}\) (§10.5.2) inside each window.</td>
+        <td>Quadratic cost at high resolution and the flat single-scale token grid; buys dense-prediction compatibility (detection/segmentation heads themselves belong to Lectures 12–13).</td>
+      </tr>
+      <tr>
+        <td><strong>MAE</strong> (masked autoencoders)</td>
+        <td>Self-supervised pre-training objective</td>
+        <td>Randomly masks a high proportion — typically <strong>75%</strong> — of patches. The encoder runs <em>only on the visible 25%</em> (mask tokens never enter the encoder); a lightweight decoder then receives the encoded visible patches plus mask tokens and reconstructs the missing pixels, with loss on the masked patches only. Because the expensive encoder sees a quarter of the tokens, pre-training is roughly \(3\times\) faster, and the resulting ViT-Huge features transfer strongly after fine-tuning.</td>
+        <td>Label hunger: representation learning from unlabeled images, where the reconstruction task is hard precisely because 75% masking removes the local-copy shortcut.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>How to choose:</strong> DeiT when labeled data is ImageNet-scale and a good teacher exists; Swin when the task needs multi-scale dense features or high-resolution inputs; MAE when unlabeled images are plentiful but labels are scarce. The three compose — a Swin backbone can be MAE-pretrained — because they intervene on training signal, architecture, and objective respectively, not on the same knob.</p>
+</div>
 <h3 id="10.7.2-the-inductive-bias-gap-and-extreme-data-hunger">10.7.2 The Inductive Bias Gap and Extreme Data Hunger</h3>
 <p>The empirical performance divergence between CNNs and Vision Transformers stems directly from the <em>inductive bias gap</em>.</p>
 <p>A Convolutional Neural Network possesses rigid, hardcoded architectural inductive biases:</p>

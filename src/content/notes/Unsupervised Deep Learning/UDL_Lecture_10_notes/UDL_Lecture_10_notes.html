@@ -461,6 +461,12 @@
   <li><strong>Commitment loss.</strong> The two-way partner of the previous term: while codebooks move toward encoder outputs, the encoder must also commit to codebook values. This term is the level of commitment the encoded values show toward the chosen codebook entries. It pulls \( z_e(x) \) toward \( e \) so both sides meet, and \( \beta \) emphasizes that you want the commitment to hold quite strictly.</li>
 </ul>
 <p>Notice the elegant symmetry: both auxiliary terms measure the <em>same</em> gap between \( z_e(x) \) and \( e \). They differ only in which side is frozen — and so in which parameters receive gradient updates. That is precisely what the stop-gradient notation encodes, and Section 10.3.4 unpacks it fully.</p>
+
+<div class="key-concept">
+  <p><strong>Why there is no KL term — the KL is a constant \( \log K \).</strong> In the standard VAE the KL term matters because the encoder posterior \( q_\phi(z \mid x) \) is a learned Gaussian that training can move. In VQ-VAE the posterior is instead deterministic and one-hot: \( q(z = k \mid x) = 1 \) for the single nearest codeword \( k = \arg\min_j \| z_e(x) - e_j \|_2^2 \), and \( 0 \) otherwise. During VQ-VAE training the prior is not learned — it is held fixed and uniform, \( p(z = k) = 1/K \) for every entry. The KL divergence is then computable in closed form and contains no trainable quantity:</p>
+  <p>\[ D_{\mathrm{KL}}\big(q(z \mid x) \,\|\, p(z)\big) = \sum_{k=1}^{K} q(z = k \mid x) \log \frac{q(z = k \mid x)}{p(z = k)} = 1 \cdot \log \frac{1}{1/K} = \log K \]</p>
+  <p>Only the winning entry contributes, because every other term has \( q = 0 \). Since \( K \) is a fixed hyperparameter, \( \log K \) is the same number at every training step — its gradient with respect to the encoder, decoder, and codebook parameters is exactly zero. That is why the three-piece loss in Section 10.3.3 can simply omit the KL term that occupies so much of the standard VAE loss: it would add a constant and change nothing. Two consequences are worth keeping. First, with \( N \) grid cells the total is \( N \log K \), still constant, so the argument survives the spatial grid unchanged. Second, the constant-KL story ends the moment training ends: Section 10.4 replaces the uniform prior with a <em>learned</em> autoregressive prior fitted to the code sequences, and at that point the prior is no longer uniform and no longer constant — but it is fitted in a separate stage, so it still does not enter the VQ-VAE loss itself.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked example — computing the total loss for one cell.</strong> Continue the toy numbers from Section 10.3.2: \( z_e = (0.9, -0.1) \), chosen entry \( e_1 = (1.0, 0.0) \). Let the decoder report a negative log-likelihood of \( 2.50 \) for this cell's reconstruction, and set \( \beta = 0.25 \) (a typical magnitude).</p>
   <p>\[ \begin{aligned} \text{reconstruction} &= 2.50 \\ \text{codebook loss}  &= \| \mathrm{sg}[z_e] - e_1 \|^2 = (0.9-1.0)^2 + (-0.1-0.0)^2 = 0.02 \\ \text{commitment}     &= 0.25 \times \| z_e - \mathrm{sg}[e_1] \|^2 = 0.25 \times 0.02 = 0.005 \\ \mathcal{L}_{\text{VQ-VAE}} &= 2.50 + 0.02 + 0.005 = \mathbf{2.525} \end{aligned} \]</p>
@@ -490,6 +496,41 @@
   <li>In the <strong>commitment loss</strong>, \( \mathrm{sg}[e] \) freezes the codebook — here you update \( z_e \) by changing the encoder's parameters, and you deliberately do not change \( e \).</li>
 </ul>
 <p>Both things happen together: make the codebooks similar to what the encoder produces, and make the encoder outputs stick close to the codebooks. Each stop gradient protects exactly one player from being tugged by the term aimed at the other.</p>
+
+<div class="important-note">
+  <p><strong>Beyond straight-through — the other gradient estimators for discrete choices.</strong> Straight-through estimation, used throughout this section, is only one member of a standard family for learning through a discrete pick. The alternatives differ in whether the gradient is biased, how noisy it is, and whether the forward pass still sees an exact discrete object:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Estimator</th>
+        <th>Mechanism</th>
+        <th>Bias / Variance</th>
+        <th>Forward pass</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Straight-through (STE)</strong></td>
+        <td>Forward uses the hard pick; backward copies \( \partial \mathcal{L}/\partial z_q \) onto \( z_e \) as if the quantizer were the identity</td>
+        <td>Biased (the copied gradient is not the true derivative, which is zero almost everywhere); low variance</td>
+        <td>Exact codeword — what VQ-VAE uses</td>
+      </tr>
+      <tr>
+        <td><strong>Gumbel-Softmax (Concrete) relaxation</strong></td>
+        <td>Replace the categorical draw with a differentiable sample \( y_i = \mathrm{softmax}\big((\log \pi_i + g_i)/\tau\big) \), where \( g_i = -\log(-\log u_i) \) with \( u_i \sim \mathrm{Uniform}(0,1) \) is Gumbel noise, \( \pi_i \) are the category probabilities, and \( \tau > 0 \) is a temperature</td>
+        <td>Biased at any \( \tau > 0 \), but the bias shrinks as \( \tau \to 0 \); low variance at large \( \tau \), rising as \( \tau \) anneals down toward a true categorical sample</td>
+        <td>Soft mixture of codewords, not a single codeword — the decoder sees a blend unless \( \tau \) is annealed very low</td>
+      </tr>
+      <tr>
+        <td><strong>Score-function estimator (REINFORCE)</strong></td>
+        <td>Use the identity \( \nabla_\theta \, \mathbb{E}_{q_\theta}[f(z)] = \mathbb{E}_{q_\theta}\big[f(z)\, \nabla_\theta \log q_\theta(z)\big] \): sample a discrete \( z \), evaluate the loss \( f(z) \), and weight the log-probability gradient by that loss value (usually with a baseline subtracted to reduce noise)</td>
+        <td>Unbiased; high variance, which is painful when the discrete object is a whole \( 32 \times 32 \) index grid</td>
+        <td>Exact discrete sample</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The temperature \( \tau \) is the Gumbel-Softmax knob to remember: it can be smoothly annealed during training so early iterations enjoy low-variance, biased gradients on soft assignments, while late iterations approach hard categorical behaviour at the price of noisier gradients. VQ-VAE deliberately does <em>not</em> pay that price: because the decoder input must be an actual codebook vector and the codebook is trained by its own dictionary-learning term, the biased-but-quiet straight-through copy plus the commitment loss proved more robust in practice than relaxing the quantizer. The general lesson transfers: pick the estimator by asking what the forward pass must contain — exact discrete symbols favour STE or REINFORCE, soft mixtures favour Gumbel-Softmax — and only then worry about bias and variance.</p>
+</div>
 <h3 id="10.3.5-updating-the-codebook-dictionary-learning">10.3.5 Updating the Codebook: Dictionary Learning</h3>
 <p>How, mechanically, does a codebook entry improve? Through <em>dictionary learning</em>: collect all the encoder output vectors \( z_e \) for which this particular index was the closest match, and move the codebook vector to their mean:</p>
 <p>\[ e_j \;\leftarrow\; \operatorname*{mean}_{i \,:\, j = \arg\min_k \| z_e(x_i) - e_k \|} z_e(x_i) \]</p>
@@ -498,6 +539,12 @@
   <p><strong>Worked example — one codebook update.</strong> Suppose entry \( e_2 = (0.0,\, 1.0) \) won the assignment for exactly two grid cells in this batch, whose encoder outputs were \( z_a = (0.2,\, 0.9) \) and \( z_b = (-0.1,\, 1.2) \). The dictionary-learning rule sets</p>
   <p>\[ e_2 \leftarrow \frac{z_a + z_b}{2} = \left( \frac{0.2 - 0.1}{2},\; \frac{0.9 + 1.2}{2} \right) = (0.05,\; 1.05) \]</p>
   <p>The prototype slides to sit in the middle of its cluster of fans. Sense-check: after the move, both \( z_a \) and \( z_b \) sit closer to \( e_2 \) than before, so the codebook loss for these cells drops.</p>
+</div>
+<div class="important-note">
+  <p><strong>The mini-batch version — exponential moving average (EMA) codebook updates.</strong> The dictionary-learning rule above sets a codeword to the mean of <em>all</em> encoder outputs assigned to it. That is exact for a full dataset pass, but training runs on mini-batches, so per-batch means are noisy and a codeword can lurch toward one batch and away from the next. The standard online replacement keeps two running statistics per codeword \( e_i \): an EMA count \( N_i \) of how many encoder outputs have been assigned to it, and an EMA sum \( m_i \) of those outputs. With decay \( \gamma \in (0,1) \) (values near \( 0.99 \) work well in practice) and a fresh batch assigning \( n_i^{(t)} \) outputs \( \{\, z^{(t)}_{i,j} \,\} \) to entry \( i \):</p>
+  <p>\[ N_i^{(t)} := \gamma N_i^{(t-1)} + (1 - \gamma)\, n_i^{(t)}, \qquad m_i^{(t)} := \gamma m_i^{(t-1)} + (1 - \gamma) \sum_j z^{(t)}_{i,j}, \qquad e_i^{(t)} := \frac{m_i^{(t)}}{N_i^{(t)}} \]</p>
+  <p><strong>Worked trace.</strong> Suppose entry \( e_i \) currently has \( N_i = 9 \) and \( m_i = (0,\, 9) \), so \( e_i = (0,\, 1) \). Use \( \gamma = 0.9 \) here only to make the arithmetic visible (practice uses a slower \( 0.99 \)). A new batch assigns three outputs to this entry, summing to \( (0.6,\, 3.0) \) — a batch mean of \( (0.2,\, 1.0) \). Then \( N_i \leftarrow 0.9 \times 9 + 0.1 \times 3 = 8.4 \) and \( m_i \leftarrow 0.9(0, 9) + 0.1(0.6, 3.0) = (0.06,\, 8.4) \), giving \( e_i \leftarrow (0.007,\, 1.0) \): the codeword steps toward the batch mean, but damped by history instead of jumping to \( (0.2,\, 1.0) \) outright. Note the \( (1 - \gamma) \) weighting applies to <em>both</em> the count and the sum — applying EMA directly to \( e_i \) alone is a common implementation bug, because entries assigned often should move faster than entries assigned rarely, and the count EMA is what encodes that.</p>
+  <p><strong>Diagnostic — codebook perplexity.</strong> EMA makes a second quantity easy to track for free: the usage fraction \( p_k = n_k / \sum_j n_j \) of each entry over a batch (or EMA window). Its perplexity, \( \exp\big(-\sum_k p_k \log p_k\big) \), is the <em>effective</em> number of codebook entries actually in use. It lies between \( 1 \) and \( K \): a codebook of \( K = 512 \) entries used perfectly uniformly scores \( 512 \), while one where a single entry wins everything scores \( 1 \) regardless of the nominal \( K = 512 \). Read it as a capacity meter — if training is nominally using a 512-entry codebook but perplexity sits near \( 40 \), the model is really working with about 40 codes and the remaining entries are dead capacity to be revived (for example by re-seeding them at encoder outputs observed in the current batch) or removed. Perplexity is the number to watch alongside reconstruction loss whenever a trained VQ-VAE reconstructs worse than its codebook size suggests it should.</p>
 </div>
 <p>That completes the picture of VQ-VAE training. A quick cost note rounds out the procedure: the nearest-neighbor scan costs \( O(K \cdot D) \) per grid cell per pass (with \( D = 128 \) and, say, \( K = 512 \) entries in realistic setups), multiplied by 1024 cells per image. Exact scans are fine at lecture scale; production systems reach for approximate nearest-neighbor indexes when \( K \) grows large. Alternatives worth knowing: k-means-style clustering plays the same role offline, and straight-through estimation is the standard substitute whenever a hard choice sits inside an otherwise differentiable network.</p>
 <div class="warning-box">
@@ -546,6 +593,34 @@
   <p>The output is an image that never appeared in training, yet is built entirely from learned vocabulary pieces — <strong>a brand-new sample</strong>. Sense-check: had we instead rolled a uniform die for every cell independently, neighboring cells would clash (sky next to teeth) and the decoded image would look like noise; the autoregressive prior is what buys coherence.</p>
 </div>
 <p>Real-world note on why one-dimensional signals are even friendlier here: the notion of temporal order makes their autoregressiveness natural. For images you impose an ordering by convention — given a particular block, all blocks on the same row to its left, plus every block in rows above, count as "past" data used to predict the current block. Audio needs no such convention; time provides it. This is also why WaveNet-style decoders and PixelCNN-style priors slot into the audio pipeline without rethinking.</p>
+
+<h3 id="10.4.3-beyond-pixelcnn-transformer-and-masked-priors-over-codes" class="subsection-title">10.4.3 Beyond PixelCNN: Transformer and Masked Priors over Codes</h3>
+<p>The PixelCNN prior of Section 10.4.2 is the baseline, not the whole space of learned priors over codes. Two later families changed the sampling economics of the same job — modelling plausible index grids \( p(z_1, \ldots, z_N) \) — and both slot into VQ-VAE-2's hierarchy of Section 10.5 in place of PixelSNAIL-style convolutional priors. They differ from PixelCNN in <em>conditioning direction</em> and in <em>how many sequential steps sampling takes</em>:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Prior family (missing variants)</th>
+      <th>How it models the grid</th>
+      <th>Sampling cost</th>
+      <th>Trade-off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Autoregressive Transformer</strong></td>
+      <td>Flatten the index grid in raster order and factorize exactly as PixelCNN does, \( p(z) = \prod_i p(z_i \mid z_{&lt;i}) \), but with causal self-attention instead of masked convolutions — each position attends to all previous codes, near and far</td>
+      <td>Still \( N \) sequential steps for \( N \) codes (one per grid cell), though each step is a single forward pass with cached keys/values</td>
+      <td>Long-range code dependencies (matching a distant window to a distant door) that fixed receptive-field convolutions reach only with many layers; exact likelihood retained; sequential cost retained</td>
+    </tr>
+    <tr>
+      <td><strong>Masked bidirectional Transformer (MaskGIT-style)</strong></td>
+      <td>Training randomly masks a subset of codes and learns to predict them attending to the visible codes in <em>all</em> directions; inference starts from a fully masked grid and iteratively commits the most confident predictions, re-predicting the rest conditioned on them</td>
+      <td>A small number of iterative refinement steps, committing many codes per step — reported up to \( 48\times \) faster decoding than autoregressive sampling</td>
+      <td>No exact likelihood and no fixed raster order — an advantage for editing/inpainting any region first, a cost when scoring or exact ancestral sampling is required; quality depends on the mask schedule (how many tokens to commit per iteration)</td>
+    </tr>
+  </tbody>
+</table>
+<p>Read the three families as one axis: PixelCNN conditions each code on its raster past through local convolutions, the autoregressive Transformer conditions on the same past through global attention, and the masked model abandons the past-only constraint entirely in exchange for parallel, iterative generation. In VQ-GAN-style systems the division of labour is explicit — the convolutional codebook learns the local vocabulary of image constituents and a Transformer models how those constituents compose across the whole image — which is exactly the coarse-to-fine separation that the top/bottom hierarchy of Section 10.5 achieves with two PixelSNAIL priors. Whichever prior is chosen, the obligation from Section 10.4.1 is unchanged: uniform independent guessing over codes is not a prior, and the decoder will faithfully render the incoherence.</p>
 
 <h2 id="10.5-vq-vae-2-hierarchy-for-sharper-generation">10.5 VQ-VAE-2: Hierarchy for Sharper Generation</h2>
 <div class="important-note">
@@ -691,6 +766,11 @@
   <li>Stop when the output reaches, say, \( 128 \times 128 \times 3 \) — a full RGB image.</li>
 </ol>
 <p>All the convolution parameters are learned during optimization so that these images land close to the training distribution. Nothing about step 3 knows anything about faces or digits at initialization; every meaningful pattern in those kernels is discovered by training pressure from the adversary described next.</p>
+
+<div class="example-box">
+  <p><strong>Worked trace — why transposed convolution can print a checkerboard.</strong> Count how many input positions contribute to each output position; that overlap count is a mechanism, not a metaphor. Work in one dimension with stride \( s = 2 \). With kernel size \( k = 3 \), successive inputs place length-3 footprints at outputs \( \{0,1,2\} \), \( \{2,3,4\} \), \( \{4,5,6\} \), so interior outputs receive alternating overlap counts \( 2, 1, 2, 1, \ldots \) Instead of a uniform sum, neighbouring outputs are built from different numbers of inputs: even positions accumulate two kernel contributions wherever odd positions accumulate one. Whatever weights training learns, this built-in \( 2\!-\!1\) alternation amplitude-modulates the output at period 2 — the checkerboard artifact visible as a faint grid in generated images. With \( k = 4 \) and the same stride, footprints land on \( \{0,1,2,3\} \), \( \{2,3,4,5\} \), \( \{4,5,6,7\} \): every interior output is covered exactly twice, the alternation disappears, and no period-2 pattern is forced by the geometry.</p>
+  <p><strong>Remedies.</strong> Two standard fixes follow directly from the trace. (1) Choose kernel sizes divisible by the stride (\( k \) a multiple of \( s \), as in the \( k = 4, s = 2 \) case) so overlap is even. (2) Replace transposed convolution with ordinary upsampling (nearest-neighbour or bilinear resize) followed by a regular convolution, which separates the size change from the learned filtering and has no uneven overlap at all, at the cost of the resize step's own smoothness. Sense-check when debugging a GAN whose samples show a regular grid texture: measure the artifact's period against the generator's strides before blaming the training loop — if the period matches the stride, the geometry is the cause and no amount of extra epochs removes it.</p>
+</div>
 <h3 id="10.7.2-the-discriminator-a-binary-real-versus-fake-classifier">10.7.2 The Discriminator: A Binary Real-versus-Fake Classifier</h3>
 <p>On the other side, the <em>discriminator</em> \( D \): a classifier, naturally built from ordinary CNN layers — exactly the kind of stack you have used for classification all course — whose job is to decide whether an image came from the real training set or from the generator. It learns to emit a high value — 1 — for genuine training images and 0 for anything the generator produces. Think of it as a binary classifier: real input → output near 1; generated input → output near 0. Its final score passes through a sigmoid so the number can be read as a probability of being real.</p>
 <p>Note the elegant division of labor: the discriminator trains on labeled data for free — labels are just "real" or "fake," known by construction — so from its own perspective this is plain supervised binary classification. The subtlety is entirely on the generator's side.</p>
@@ -829,6 +909,11 @@
   <p>Step 3 — trace term:</p>
   <p>\[ C + C_w - 2(CC_w)^{1/2} = \begin{pmatrix} 2 & 0 \\ 0 & 8 \end{pmatrix} - \begin{pmatrix} 2 & 0 \\ 0 & 8 \end{pmatrix} = \begin{pmatrix} 0 & 0 \\ 0 & 0 \end{pmatrix}, \qquad \mathrm{Tr} = \mathbf{0},\quad \mathrm{FID} = \mathbf{0} \]</p>
   <p>Step 4 — break the match. Keep the same covariances but shift the generated mean to \( m_w = (0.3,\, 0) \): now \( \lVert m - m_w \rVert_2^2 = 0.09 \) and FID rises to <strong>0.09</strong>. Or keep means equal but double every variance, \( C_w = \begin{pmatrix} 2 & 0 \\ 0 & 8 \end{pmatrix} \): the square root becomes \( (\sqrt{2}, \sqrt{32}) = (1.414, 5.657) \) per axis, giving trace \( (3 - 2.83) + (12 - 11.31) \approx \mathbf{0.86} \). Sense-check: any drift in center or shape inflates the score from zero, exactly as intended.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — FID is a plug-in estimate, and its sample size is part of the number.</strong> The formula in Section 10.10.2 fits two Gaussians to Inception v3 features, whose default dimensionality is \( 2048 \). A covariance matrix in \( 2048 \) dimensions has roughly two million independent entries, each estimated from the sample set — so the matrices \( C \) and \( C_w \) are themselves noisy estimates, and the noise does not cancel, it biases FID upward: two disjoint finite samples drawn from <em>the same</em> distribution still produce FID \( &gt; 0 \), and that spurious distance shrinks as \( n \) grows. Three practical consequences follow. First, never compare FID values computed with different sample sizes \( n \) — a model evaluated at \( n = 5{,}000 \) is handicapped against one evaluated at \( n = 50{,}000 \) even if their generators are identical; fix one large, equal \( n \) for real and generated sets (and report it). Second, with small \( n \) relative to \( 2048 \) features the covariance estimate becomes ill-conditioned and the matrix square root numerically unstable — computing in float64 rather than float32 is the standard mitigation. Third, the Gaussian assumption itself is a modelling choice: a multimodal feature cloud is summarized by one mean and covariance, so structure FID cannot see is structure it cannot reward.</p>
+  <p>\[ \mathrm{KID} = \mathrm{MMD}^2\big(\Phi_r, \Phi_g\big), \qquad k(x, y) = \big(\gamma\, x^{\top} y + c\big)^{3} \]</p>
+  <p><strong>The complement — Kernel Inception Distance (KID).</strong> KID keeps the same Inception features but replaces the Gaussian fit with a maximum mean discrepancy (MMD) computed under a cubic polynomial kernel \( k(x, y) = (\gamma\, x^{\top} y + c)^3 \) (degree \( 3 \) is the standard default): \( \mathrm{MMD}^2 \) contrasts the average kernel value within each set against the average across sets, with the within-set diagonal terms excluded so the estimator is unbiased at finite \( n \). KID is therefore reported as a mean with a standard deviation over multiple random subsets, rather than a single point value. Use it when sample sets are small or when a confidence interval matters more than a leaderboard decimal: it drops FID's Gaussian assumption and its sample-size bias, at the cost of still inheriting every limitation of the Inception features themselves — information the network discards remains invisible to KID exactly as it is to FID.</p>
 </div>
 <h3 id="10.10.3-putting-both-scores-together">10.10.3 Putting Both Scores Together</h3>
 <p>The working evaluation protocol: generate a batch of images while varying the random vector \( z \); collect them; pass them through Inception v3; compute FID — which should be low — and also compute the Inception Score — which should be high. A good generative model shows both signatures simultaneously.</p>

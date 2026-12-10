@@ -766,6 +766,68 @@
         the two sides. The textbook (Ch. 10) calls this "separating models from business logic" and notes that this
         separation "can help with planning for mistakes and testing the robustness of the system."</p>
 
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — CQRS Is a Spectrum, and Separate Stores Must Be Synchronized:</strong>
+          The lecture's warning that API-level GET/POST separation alone is not CQRS marks the bottom of a spectrum.
+          Each step further separates the models — and each step buys independent scaling at the price of
+          synchronization work:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Level</th>
+              <th>Structure</th>
+              <th>What It Buys</th>
+              <th>Cost / Hazard</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>0 — API separation only</strong></td>
+              <td>Separate GET and POST handlers over one shared model and one shared database</td>
+              <td>Cleaner endpoints; the starting point, <em>not yet CQRS</em> in the lecture's sense</td>
+              <td>Reads and writes still contend for one store and one scaling policy</td>
+            </tr>
+            <tr>
+              <td><strong>1 — Separate models, single store</strong></td>
+              <td>Distinct write model (validation, domain rules) and read model (DTOs/projections optimized for
+                queries), both over one underlying database — the foundational CQRS level</td>
+              <td>Each side can evolve and be optimized independently at the code/schema level; consistency remains
+                comparatively easy to reason about</td>
+              <td>ORM/scaffolding automation no longer generates both models from one schema; custom mapping code is
+                required</td>
+            </tr>
+            <tr>
+              <td><strong>2 — Separate read stores</strong></td>
+              <td>Write model publishes events; read-side consumers refresh a separate read database (possibly a
+                different technology, tuned schema, or materialized view with no joins)</td>
+              <td>Read and write stores scale and are provisioned independently; reads never contend with writes</td>
+              <td><strong>Eventual consistency by construction:</strong> the read store can lag or diverge unless
+                synchronization is engineered (below)</td>
+            </tr>
+            <tr>
+              <td><strong>3 — Event-sourced CQRS</strong></td>
+              <td>The chronological event stream <em>is</em> the write store (single source of truth); read models are
+                projections built by replaying events</td>
+              <td>Read models become rebuildable/replayable — a buggy projection can be regenerated from history;
+                full audit trail of intent</td>
+              <td>Highest complexity: event schemas, replay cost (snapshots needed), and projection code are a
+                permanent liability</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>The synchronization mechanism (Level 2+).</strong> Because a database and a message broker cannot
+          join one distributed transaction, the naive "update the DB, then publish an event" sequence can diverge:
+          commit succeeds but publish fails (read model permanently stale), or publish succeeds but commit fails
+          (read model shows a change that never happened). The standard remedies are: (i) write the state change
+          <em>and</em> an outbox record in the same local transaction, then publish from the outbox (transactional
+          outbox pattern); and (ii) make read-model consumers <em>idempotent</em> — deduplicate on event ID so
+          at-least-once redelivery cannot double-apply. A direct consequence for ML systems: after deploying a model
+          (command), a query may still be served by the old read model until projections catch up — this is the
+          lecture's eventual-consistency timeline, now with an explicit mechanism and an explicit guarantee boundary:
+          <strong>read-your-writes is not promised at Levels 2–3</strong> unless the system waits for projection
+          lag to reach the writer's event position.</p>
+      </div>
+
       <div class="warning-box">
         <p><strong>Scope — when CQRS does NOT help:</strong></p>
         <ul>
@@ -929,6 +991,70 @@
           document-structure-aware chunking (respect headings, sections, tables).</p>
       </div>
 
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — Additional Chunking Strategies:</strong> Fixed-size splitting is the baseline
+          above, but production RAJ systems routinely use strategies that change <em>what unit is indexed</em>,
+          <em>what text is embedded</em>, or <em>what context accompanies the chunk</em>. The four variants below are
+          the standard complements to the baseline; notably, several attack the same boundary-context problem as
+          overlap, but without duplicating text in every chunk the LLM must read.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Strategy (missing from the lecture)</th>
+              <th>How It Works</th>
+              <th>Strength</th>
+              <th>Trade-Off / Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Sentence-Window / Small-to-Big (Parent-Document)</strong></td>
+              <td>Index small units (single sentences or ~128-token leaf nodes), but store a pointer to a larger
+                parent (a \(\pm k\)-sentence window or a ~2,048-token parent section). Retrieval matches the small
+                unit; generation receives the expanded parent.</td>
+              <td>Sharp indexing precision with intact local context for the LLM — retrieval unit and context unit
+                are decoupled</td>
+              <td>Requires parent/child bookkeeping in the store; parents must be fetched (or auto-merged) at query
+                time, and oversized parents can reintroduce the diffuse-context problem</td>
+            </tr>
+            <tr>
+              <td><strong>Proposition-Based (Dense X Retrieval)</strong></td>
+              <td>Rewrite the document as atomic, self-contained propositions — one fact per unit, e.g. splitting
+                "Dhoni, who became captain in 2007, led India to the 2011 title" into separate propositions for the
+                captaincy year and the 2011 title. Index and embed the propositions.</td>
+              <td>Fine-grained units match specific questions far better than passage-level chunks; retrieved units
+                map cleanly onto answers</td>
+              <td>Needs an LLM/rewrite pass over the corpus (cost, latency at ingestion); propositions can lose
+                discourse context and must be resolvable for citation back to the source passage</td>
+            </tr>
+            <tr>
+              <td><strong>Contextual Retrieval</strong></td>
+              <td>Before indexing, prepend a short (typically 50–100 token) chunk-specific explanatory context —
+                generated from the whole document — to the chunk, <em>both</em> when embedding it and when building
+                the BM25 index. The original chunk text is still what is passed to the LLM.</td>
+              <td>Fixes chunks that are uninterpretable in isolation ("The company's revenue grew 3%") by situating
+                them ("…from ACME Corp's Q2 2023 SEC filing…"), improving both dense and keyword retrieval</td>
+              <td>One-time LLM cost per chunk at ingestion, plus ~10–20% more indexed text; quality depends on the
+                contextualizer prompt and document access</td>
+            </tr>
+            <tr>
+              <td><strong>Late Chunking</strong></td>
+              <td>Run a long-context embedding model over the <em>whole document first</em>, then split the token
+                embeddings at chunk boundaries and mean-pool each span into a chunk vector. Chunking happens after
+                the transformer, just before pooling — hence "late".</td>
+              <td>Each chunk embedding retains full surrounding context (anaphora, section topic) without extra
+                indexed text; no additional training required for suitable long-context models</td>
+              <td>Requires a long-context embedding model and token-level outputs; chunk boundaries must be defined
+                on tokens, and very long documents still bound the context each token can see</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Selection rule:</strong> diagnose <em>why</em> retrieval fails before changing strategy — small-to-big
+          fixes "right passage, wrong granularity", propositions fix "many facts packed in one chunk", contextual
+          retrieval and late chunking fix "chunk uninterpretable alone". Changing chunk size only tunes the baseline;
+          it does not supply missing context.</p>
+      </div>
+
       <div class="key-concept">
         <p><strong>Step 3 — Embedding</strong></p>
         <p>Each text chunk is passed through an <em>embedding API</em>, which converts the text into a numerical vector
@@ -993,6 +1119,60 @@
           algorithms like approximate nearest neighbor (ANN) search.</p>
       </div>
 
+      <div class="key-concept">
+        <p><strong>Inside ANN Search — What the Vector Database Actually Does:</strong> Exact (flat) search compares
+          the query vector against every stored vector: cost \( O(Nd) \) distance computations for \( N \) chunks of
+          dimension \( d \), with recall of the true top-\( K \) guaranteed. That is unusable at corpus scale, so
+          production indexes trade a controlled amount of recall for speed. Quality is measured as
+          \( \text{recall@}K = |\text{returned} \cap \text{true top-}K| / K \); raising recall always costs latency,
+          memory, or both.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Index Family</th>
+              <th>Mechanism</th>
+              <th>Knobs That Trade Recall ↔ Latency/Memory</th>
+              <th>Failure Mode to Know</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Flat (exact)</strong></td>
+              <td>Store raw vectors; scan all of them per query (Faiss <code>IndexFlat</code>: \(4d\) bytes/vector
+                for float32)</td>
+              <td>None — this is the recall \( = 1 \) baseline other indexes are benchmarked against</td>
+              <td>Latency grows linearly with corpus size; only viable for small corpora or as a correctness
+                reference</td>
+            </tr>
+            <tr>
+              <td><strong>HNSW (graph)</strong></td>
+              <td>Layered navigable-small-world graph: sparse long-range links on upper layers, dense local links
+                below. Search starts at the top layer and greedily descends toward the query's neighbourhood, giving
+                roughly logarithmic scaling in \( N \)</td>
+              <td>\( M \) (neighbours per node; more = more accurate, more memory), <code>efConstruction</code>
+                (build-time exploration), <code>efSearch</code> (query-time exploration)</td>
+              <td>Memory-heavy (\(4d + \) graph edges per vector); some implementations do not support vector
+                deletion without destroying graph structure — plan rebuilds, don't assume in-place deletes</td>
+            </tr>
+            <tr>
+              <td><strong>IVF-PQ (partition + compress)</strong></td>
+              <td>Cluster vectors into \( \text{nlist} \) cells (k-means centroids); a query probes only the
+                \( \text{nprobe} \) nearest cells. Within cells, vectors are product-quantized: split into sub-vectors,
+                each replaced by a short code, and (in IVFADC) encode only the residual from the cell centroid</td>
+              <td>\( \text{nprobe}/\text{nlist} \) (fraction of corpus scanned, \(\approx\) that ratio as a first
+                approximation), PQ code size (bytes/vector can drop from \(4d\) to a few dozen)</td>
+              <td>Two compounding recall losses: the true neighbour's cell may not be probed, and PQ distance
+                estimates are approximate — failure appears as <em>plausible but wrong</em> chunks, not errors</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Metadata filtering interacts with ANN:</strong> if a query also restricts metadata (e.g.
+          <code>source = "lecture_5.pdf"</code>), applying the filter <em>after</em> ANN search can return fewer than
+          \( K \) chunks even when matches exist, because the \( K \) returned neighbours may all fail the filter.
+          Production systems therefore over-fetch (\( K' \gg K \)), partition the index by the filtered attribute, or
+          use filtered-ANN search — and must re-measure recall@\( K \) under the filter, not just unfiltered.</p>
+      </div>
+
       <h3 id="5.4.3" class="subsection-title">5.4.3 The RAJ Pipeline: Query Side (Inference / Read Path)</h3>
 
       <p>When a user asks a question, the following steps execute — again, a pipe-and-filter pipeline:</p>
@@ -1042,6 +1222,123 @@
           dot product). The demo used K=5 (retrieve the top 5 chunks), though K=3 would often suffice for smaller
           document sets. K is a tunable parameter — too low and you miss relevant information; too high and you send
           irrelevant noise to the LLM, wasting tokens.</p>
+
+        <p><strong>Similarity itself, made precise — cosine vs dot product vs Euclidean.</strong> "Ranked by vector
+          similarity" hides a choice the embedding model may have already made for you. For query vector \( q \) and
+          chunk vector \( c \):</p>
+        <p>\[
+          \text{cosine}(q,c)=\frac{q\cdot c}{\|q\|\,\|c\|},\qquad
+          \text{dot}(q,c)=q\cdot c,\qquad
+          d_{\text{Euc}}(q,c)=\|q-c\|
+          \]</p>
+        <p><strong>Worked calculation.</strong> Let \( q=(3,4) \) (\( \|q\|=5 \)), chunk \( c_1=(6,8) \)
+          (\( \|c_1\|=10 \)), and chunk \( c_2=(4,3) \) (\( \|c_2\|=5 \)).
+          Dot product: \( q\cdot c_1 = 18+32=50 \), \( q\cdot c_2 = 12+12=24 \) — \( c_1 \) wins.
+          Cosine: \( 50/(5\cdot10)=1.00 \) vs \( 24/(5\cdot5)=0.96 \) — \( c_1 \) still wins, but barely, and
+          purely on direction. Euclidean distance: \( \|q-c_1\|=\sqrt{9+16}=5 \) vs
+          \( \|q-c_2\|=\sqrt{1+1}\approx1.41 \) — now \( c_2 \) wins. The three metrics <em>disagree</em> because dot
+          rewards magnitude (a long, emphatic chunk beats a precise short one), cosine ignores magnitude entirely,
+          and Euclidean penalizes any length difference. The practical resolution: if all vectors are
+          unit-normalized (\( \|q\|=\|c\|=1 \)), then
+          \( \|q-c\|^2 = 2-2(q\cdot c) = 2-2\cos(q,c) \) — dot product, cosine, and Euclidean all induce the
+          <em>same ranking</em>, which is why most embedding APIs/indexes silently switch an inner-product index to
+          cosine by normalizing vectors first. <strong>Rule:</strong> match the index metric to the metric the
+          embedding model was trained with; mixing them (e.g. Euclidean search over dot-product-trained embeddings)
+          injects a length bias that looks like retrieval noise but is pure geometry.</p>
+
+        <p><strong>How "hybrid" actually combines its two ranked lists — BM25 + Reciprocal Rank Fusion.</strong>
+          The table above names hybrid search but not its arithmetic. The keyword side is almost always
+          <strong>BM25</strong>, scored over an inverted index as a sum over query terms \( t \):</p>
+        <p>\[
+          \text{BM25}(q,d)=\sum_{t\in q}\text{IDF}(t)\cdot
+          \frac{f_{t,d}\,(k_1+1)}{f_{t,d}+k_1\left(1-b+b\cdot\frac{|d|}{\text{avgdl}}\right)},\qquad
+          \text{IDF}(t)=\log\left(1+\frac{N-n_t+0.5}{n_t+0.5}\right)
+          \]</p>
+        <p>where \( f_{t,d} \) is the term's frequency in chunk \( d \), \( |d| \) is the chunk length,
+          avgdl is the corpus average, \( N \) the chunk count, and \( n_t \) the number of chunks containing
+          \( t \). Two parameters carry all the intuition (Lucene defaults \( k_1=1.2 \), \( b=0.75 \)):
+          \( k_1 \) controls <em>term-frequency saturation</em> — the factor
+          \( f(k_1+1)/(f+k_1) \) rises steeply then flattens, so repeating a term nine times cannot dominate
+          (at chunk length = avgdl: \( f{=}1 \Rightarrow 1.0 \), but \( f{=}9 \Rightarrow 19.8/10.2 \approx 1.94 \),
+          under \( 2\times \) for \( 9\times \) the occurrences); \( b\in[0,1] \) controls <em>length
+          normalization</em> — \( b=0 \) ignores chunk length, \( b=1 \) fully penalizes long chunks, which is
+          precisely the protection against a 10,000-character chunk winning on raw term counts. Rare terms
+          dominate via IDF: for \( N=1000 \), a term in only \( n_t=10 \) chunks gets
+          \( \text{IDF}=\log(1+990.5/10.5)=\log(95.3)\approx 4.56 \), versus \(\approx 0\) for a term in every
+          chunk — the mechanism behind exact ID/name matching that pure semantic search misses.</p>
+        <p>BM25 scores are unbounded while cosine similarities lie in \([-1,1]\), so raw scores from the two
+          retrievers cannot simply be added. <strong>Reciprocal Rank Fusion (RRF)</strong> sidesteps scale entirely
+          by fusing <em>ranks</em>:</p>
+        <p>\[
+          \text{RRF}(d)=\sum_{\text{retrievers } r}\frac{1}{k+\text{rank}_r(d)}
+          \]</p>
+        <p>with ranks starting at 1, absent chunks contributing 0, and \( k=60 \) the standard constant (larger
+          \( k \) lets lower ranks exert more influence). <strong>Worked trace:</strong> BM25 ranks
+          \([A,B,C]\), semantic ranks \([B,C,A]\). Then \( \text{RRF}(A)=1/61+1/63\approx0.03227 \),
+          \( \text{RRF}(B)=1/62+1/61\approx0.03252 \), \( \text{RRF}(C)=1/63+1/62\approx0.03200 \), giving
+          \( B \succ A \succ C \) — a consensus chunk outranks each list's individual winner, with no score
+          normalization and no per-retriever weight tuning. (The alternative, linear fusion, requires first
+          normalizing both score distributions; RRF's rank-only input is why it needs no tuning.)</p>
+      </div>
+
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — Advanced Retrieval Stage: Reranking, Late Interaction, Learned Sparse,
+          and Query Transformation.</strong> Everything above retrieves with a single bi-encoder comparison
+          (embed query, embed chunk, compare) — fast enough to scan a corpus, but the comparison is shallow
+          because query and chunk never interact. Production pipelines add a second, expensive stage, or replace
+          the shallow comparison with a richer one:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Mechanism (missing from the lecture)</th>
+              <th>How It Works</th>
+              <th>Strength</th>
+              <th>Trade-Off / Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Two-stage retrieve-and-rerank (cross-encoder)</strong></td>
+              <td>Stage 1: bi-encoder/BM25 over-fetches a candidate set (top-100 to top-150). Stage 2: a
+                cross-encoder jointly encodes each <em>pair</em> (query, chunk) so every token attends to every
+                other token, scoring relevance directly; only the reranked top-\( K \) reaches the LLM</td>
+              <td>Highest judgement quality per candidate — negation, entity binding, and word order are visible to
+                the scorer; this is the standard precision stage</td>
+              <td>Pairwise encoding cannot be precomputed or ANN-indexed: reranking 150 chunks costs 150 joint
+                forward passes per query. Only viable <em>after</em> cheap first-stage retrieval shrinks the set</td>
+            </tr>
+            <tr>
+              <td><strong>ColBERT — late interaction / MaxSim</strong></td>
+              <td>Encode query and chunk <em>separately</em> into token-level vectors, then score by summing, over
+                each query token, its best-matching chunk token:
+                \[ \text{Score}(q,d)=\sum_{i}\max_{j}\,(E_{q_i}\cdot E_{d_j}) \]</td>
+              <td>Keeps fine-grained token interaction (near cross-encoder quality) while document token vectors are
+                still precomputable offline and searchable with vector indexes</td>
+              <td>Storage explodes: one vector <em>per token</em> per chunk instead of one per chunk; needs
+                pruning/compression at scale</td>
+            </tr>
+            <tr>
+              <td><strong>SPLADE — learned sparse retrieval</strong></td>
+              <td>A BERT-style encoder predicts a sparse weight vector over the whole vocabulary for query and
+                chunk — including expansion terms <em>not present</em> in the text — regularized toward sparsity,
+                then searched with ordinary inverted indexes</td>
+              <td>Inherits bag-of-words virtues (exact term match, inverted-index efficiency, interpretability)
+                with learned expansion that closes vocabulary mismatch</td>
+              <td>Expansion quality depends on training; sparse-dot-product scoring still needs careful index
+                tuning, and it complements rather than replaces dense vectors in most stacks</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Query transformation — HyDE.</strong> A short user query ("refund policy?") is a poor retrieval
+          probe: it differs in voice and vocabulary from policy prose. HyDE instead first asks an LLM to write a
+          <em>hypothetical document</em> that would answer the query — wrong details and all — embeds that
+          hypothetical document, and retrieves real chunks near it. The encoder's bottleneck acts as a filter: the
+          hypothetical's factual errors are averaged away while its relevance pattern (topic, terminology, style)
+          survives, so genuine documents are retrieved. The same slot in the pipeline also hosts multi-query
+          expansion (several rewrites, union of results, fused by RRF above) and step-back prompting (retrieve for a
+          more general principle, then for the specifics). <strong>Design rule:</strong> spend cheap retrieval wide
+          (high-recall first stage: hybrid + over-fetch), then spend expensive judgement narrow (cross-encoder or
+          LLM reranking on \(\sim\)10\(^2\) candidates) — never the reverse.</p>
       </div>
 
       <div class="key-concept">
@@ -1336,6 +1633,37 @@
         <li><strong>Independent scaling.</strong> The command side may need GPU compute for embedding generation; the
           query side needs low-latency serving infrastructure.</li>
       </ol>
+
+      <div class="warning-box">
+        <p><strong>Edge Case — Safely Rebuilding the Index When the Embedding Model (or Chunking) Changes:</strong>
+          §5.4 states the constraint — switching embedding models forces a full vector-database rebuild because
+          vectors from two models inhabit incompatible spaces. Done naively (drop the index, re-embed everything in
+          place), the query side is down or, worse, silently matching query vectors against a half-rebuilt index.
+          The CQRS separation above prescribes the safe procedure:</p>
+        <ol>
+          <li><strong>Build a shadow index offline (command side).</strong> Re-chunk and re-embed into a
+            <em>new, versioned</em> index (e.g. <code>docs-emb-v2-chunk1000</code>) while the query side keeps serving
+            from the old index. Never mix vectors from two embedding models — or two chunking/version schemes — in a
+            single index, because a query vector is only meaningful against its own model's space.</li>
+          <li><strong>Validate before cutover.</strong> Check chunk counts against the source corpus, spot-check
+            known questions for correct top-\( K \) retrieval and citations, and only then promote. Metadata should
+            stamp every chunk with <code>embedding_model</code>, chunking strategy/version, and source document/page
+            so lineage survives the swap.</li>
+          <li><strong>Swap atomically via an alias.</strong> Point a stable alias/ logical name
+            (<code>docs-prod</code>) at the active physical index, and cut over by removing the old target and adding
+            the new one in a <em>single atomic operation</em> — Elasticsearch's alias API, for example, executes
+            multiple alias actions in one atomic operation so the alias has no downtime and never points at both
+            indexes (or neither) mid-swap. The same alias pattern is what makes "reindex without downtime" a standard
+            operation.</li>
+          <li><strong>Keep the old index until rollback is no longer needed.</strong> If validation was wrong, the
+            alias flips back in one operation. Delete the retired index only after the rollback window closes — this
+            converts an irreversible rebuild into a reversible deployment, exactly the command/query isolation CQRS
+            is meant to provide.</li>
+        </ol>
+        <p>The same procedure applies to <em>any</em> ingestion-pipeline change that invalidates stored vectors
+          (chunk size, contextualization, embedding model): the command side rebuilds a new versioned artifact; the
+          query side never observes a partially built one.</p>
+      </div>
 
       <div class="key-takeaway">
         <p><strong>Recap:</strong> RAJ + CQRS = the complete architecture. The ingestion pipeline (command side) builds

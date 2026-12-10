@@ -501,6 +501,35 @@
       <p><em>TF32</em> (spoken as "TensorFlow 32") was listed as a 19-bit training format used on some GPU and TPU paths. A common industry layout for TF32 is 1 sign bit, 8 exponent bits, and 10 mantissa bits, which sums to 19. NVIDIA's name for that layout is TensorFloat-32. The class label "TensorFlow 32" is the same 19-bit idea: keep FP32's exponent width and FP16's fraction width.</p>
       <p>\[ x_{\mathrm{TF32}} = (-1)^{s} \cdot 2^{E_{8} - 127} \cdot \left(1 + \frac{M_{10}}{2^{10}}\right) \]</p>
       <p>Different vendors pick different default formats for GPU versus TPU training. Conversion among those formats is why quantization is not a side trick. It is the daily number-format layer of large-model training.</p>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — FP8 Formats (E4M3 and E5M2):</strong> The 16-bit ladder above has an 8-bit floating-point successor that the format list so far omits. Modern accelerators expose two FP8 encodings, and they split the same 8 bits in opposite directions:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Format</th>
+              <th>Layout (sign / exponent / mantissa)</th>
+              <th>Bias</th>
+              <th>Character</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>E4M3</strong></td>
+              <td>1 / 4 / 3</td>
+              <td>7</td>
+              <td>Finer fraction (3 bits), narrower range. Used mainly for weights and activations, whose values cluster near zero after scaling. Its encoding space carries no infinity, reserving the top pattern for NaN.</td>
+            </tr>
+            <tr>
+              <td><strong>E5M2</strong></td>
+              <td>1 / 5 / 2</td>
+              <td>15</td>
+              <td>Wider range, coarser fraction (2 bits). Follows IEEE-style special values, so it is the usual choice for gradients, whose magnitudes swing over many orders.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>For a normal value the decode follows the same pattern as FP16 and BF16 above, with the field widths and bias substituted: \(x = (-1)^{s} \cdot 2^{E - \mathrm{bias}} \cdot \left(1 + M / 2^{m}\right)\), where \(m\) is 3 for E4M3 (divisor \(2^{3} = 8\)) and 2 for E5M2 (divisor \(2^{2} = 4\)). The lesson is the same one as BF16 versus FP16, pushed further: E4M3 spends bits on precision where the values actually live, E5M2 spends them on range where overflow would otherwise destroy the update.</p>
+        <p>The memory arithmetic is the familiar ladder: a 7-billion-parameter weight tensor that costs 28 GB in FP32 and 7 GB in INT8 also costs 7 GB in FP8. FP8 is not an integer grid, though — its representable values are spaced proportionally to their magnitude, so large values keep relative precision that a fixed INT8 step cannot give them. In FP8 training the master-weight and scaling discipline of the next section's mixed-precision mechanism still applies; the narrower format is carried by per-tensor scaling factors stored alongside the tensors.</p>
+      </div>
       <h3 id="6.2.5-integer-eight-bit-range-and-four-bit-collapse">6.2.5 Integer Eight-Bit Range and Four-Bit Collapse</h3>
       <p>Signed <em>INT8</em> does not store a hidden-1 fraction. It stores an integer in about 8 bits. One teaching picture uses 1 sign bit and 7 magnitude bits. The positive magnitudes \(1, 2, 4, 8, 16, 32, 64\) sum to \(127\). The stated integer range to map into is \([-128, +127]\).</p>
       <div class="key-concept">
@@ -545,6 +574,10 @@
         <li>quicker training in wall-clock time</li>
       </ul>
       <p>The cost is information loss. Moving from 32 bits toward 1 bit, or toward 4 bits, throws away fraction bits. Weight updates that needed a mantissa like the fractional part of \(32.6\) will not see that extra precision. The result is a <em>trade-off</em>: smaller storage and smaller messages, versus weaker updates and possible harm to convergence. You must measure whether the lost bits still let the model learn.</p>
+      <div class="key-concept">
+        <p><strong>Mechanism — How Mixed-Precision Training Survives FP16:</strong> Naming FP16 as a training format leaves a gap: FP16's 5-bit exponent overflows near \(65504\) and its smallest normal is about \(2^{-14} \approx 6.1 \times 10^{-5}\), so many real gradients — often \(10^{-5}\) or smaller late in training — land in the subnormal range with almost no precision, or flush away entirely. Automatic mixed precision (AMP) closes that gap with three pieces working together. First, the master copy of every weight stays in FP32; autocast creates temporary FP16 (or BF16) copies only for the operations that run fast in low precision, such as matmuls and convolutions, while reductions and loss computation stay in FP32. Second, <em>loss scaling</em> multiplies the loss by a scale factor \(S\) (a common initial value is \(S = 65536 = 2^{16}\)) before backward, so every gradient is multiplied by the same \(S\) through the chain rule and lands in the comfortable middle of the FP16 range. Third, gradients are <em>unscaled</em> — divided by \(S\) — before the optimizer step, so the scale factor never contaminates the effective learning rate.</p>
+        <p><strong>Worked trace.</strong> Take a gradient component \(g = 10^{-5}\). In FP16 it is subnormal (\(10^{-5} < 6.1 \times 10^{-5}\)) and keeps almost no significant bits. Scaled: \(S \cdot g = 65536 \times 10^{-5} = 0.65536\), a normal FP16 value with full fraction precision. After backward, unscaling returns \(0.65536 / 65536 = 10^{-5}\) exactly, and the FP32 master weight receives the intended update. If scaling ever pushes a gradient past the FP16 overflow limit, the result is an inf, which the scaler detects: it skips that optimizer step and halves \(S\). After a long run of finite steps it gradually doubles \(S\) again (a typical growth interval is 2000 steps). BF16, with FP32's 8-bit exponent, rarely underflows this way, which is why BF16 training usually needs no loss scaler at all.</p>
+      </div>
       <h3 id="6.3.2-memory-and-bandwidth-for-a-7-billion-parameter-model">6.3.2 Memory and Bandwidth for a 7 Billion Parameter Model</h3>
       <p>A concrete memory picture used a 7 billion parameter model during a training step that holds FP32 weights. The spoken phrase was that you need 28 GB if you want the weight update in that representation.</p>
       <p>Each FP32 value uses 4 bytes. Then</p>
@@ -612,6 +645,64 @@
       <h3 id="6.3.7-industry-applications-and-practical-checks">6.3.7 Industry Applications and Practical Checks</h3>
       <p>GPU and TPU vendors expose FP32, TF32, BF16, FP16, and integer paths. Conversion among those encodings is daily work in large-model training, not a homework toy. NVIDIA Automatic Mixed Precision is one library form of the same ladder: wrap an optimizer and let the runtime pick FP16 where it dares.</p>
       <p>Interactive converters let you type any number and watch FP32, FP16, BF16, and integer reconstructions. Integer inputs are the easy case. The hard case is a float whose mantissa does not survive the smaller grid.</p>
+      <h3 id="6.3.8-affine-per-channel-and-group-wise-quantization">6.3.8 Affine, Per-Channel, and Group-Wise Quantization</h3>
+      <p>The \(0.65 \rightarrow 83\) walkthrough used a symmetric map because that value already lived near \([-1, 1]\). Real weight tensors do not cooperate: activations after a ReLU are never negative, one output channel may hold values near \(0.1\) while its neighbour holds values near \(3\), and a single global scale then wastes most of its codes on the small channel. Production quantization therefore chooses the scale (and usually a shift) from the data being quantized, at a chosen granularity.</p>
+      <div class="key-concept">
+        <p><strong>Affine (asymmetric) quantization.</strong> For a \(b\)-bit unsigned grid \(q \in [q_{\min}, q_{\max}] = [0, 2^{b} - 1]\), an observer first fixes a representable range \([x_{\min}, x_{\max}]\) from the tensor — stretched to include 0 so exact zero stays exact — and then sets</p>
+        <p>\[ s = \frac{x_{\max} - x_{\min}}{q_{\max} - q_{\min}}, \qquad z = \mathrm{round}\!\left(q_{\min} - \frac{x_{\min}}{s}\right) \]</p>
+        <p>where \(s\) is the <em>scale</em> (real-world size of one code step) and \(z\) is the <em>zero-point</em> (the code that represents real 0). Quantizing and dequantizing are</p>
+        <p>\[ q = \mathrm{clamp}\!\left(\mathrm{round}(x / s) + z,\ q_{\min},\ q_{\max}\right), \qquad \hat{x} = s\,(q - z) \]</p>
+        <p>The symmetric map of §6.3.4 is the special case \(z = 0\) on a signed grid. Because \(\hat{x}\) can only land on grid points spaced \(s\) apart, round-to-nearest guarantees \(|x - \hat{x}| \le s / 2\) for every value inside the range; values outside are clamped and can do worse. The whole game is therefore choosing the range and the granularity so that \(s\) is small where the values are.</p>
+      </div>
+      <div class="example-box">
+        <p><strong>Worked trace — one scale versus per-channel scales.</strong> Take two output rows of unsigned INT8 weights, \(r_1 = [0.11,\ 0.20]\) and \(r_2 = [2.00,\ 3.00]\), with the range stretched to include 0.</p>
+        <p><strong>Per-tensor (one scale for both rows):</strong> \(x_{\max} = 3.00\), so \(s = 3.00 / 255 \approx 0.011765\) and \(z = 0\). The small value \(0.11\) quantizes as \(q = \mathrm{round}(0.11 / 0.011765) = \mathrm{round}(9.35) = 9\), dequantizing to \(\hat{x} = 9 \times 0.011765 \approx 0.10588\) — an error of about \(0.00412\), close to the bound \(s / 2 \approx 0.00588\). The small row is described by only about 17 of the 256 codes.</p>
+        <p><strong>Per-channel (one scale per row):</strong> row 1 gets \(s_1 = 0.20 / 255 \approx 0.000784\). Now \(q = \mathrm{round}(0.11 / 0.000784) = \mathrm{round}(140.25) = 140\) and \(\hat{x} \approx 0.10980\) — an error of about \(0.00020\), twenty times smaller, because row 1 now spreads over all 256 codes. Row 2 keeps \(s_2 = 3.00 / 255\). The cost is storing one extra scale (and zero-point) per row instead of one per tensor.</p>
+      </div>
+      <p><strong>Group-wise quantization</strong> sits between the two: each row is cut into consecutive groups of \(G\) weights (values such as 32, 64, or 128 are common), and every group carries its own scale and zero-point. The number of stored scales is (total weights)\(/G\), so smaller groups shrink \(s\) — and with it the \(s / 2\) error bound — inside tight clusters of values, at the price of more scale metadata and more scale lookups during dequantization. Per-tensor is the extreme \(G = \) whole tensor; per-channel is \(G = \) one output row. This granularity ladder, not the bit width alone, is what makes 4-bit weight storage survivable: INT4 with per-group scales can track local weight ranges that a single INT4 scale would flatten.</p>
+      <div class="warning-box">
+        <p><strong>Pitfall — Scales Are Data, Not Magic:</strong> The scale and zero-point must be shipped or stored with the codes and chosen from the actual tensor (or a calibration sample) before quantization. Reusing \(s = 127\) from the classroom map on a tensor whose values reach \(3\) clamps everything above \(1\) to the maximum code. Equally, a range fixed from one batch can be wrong for the next; that mismatch is a calibration problem, treated next.</p>
+      </div>
+      <h3 id="6.3.9-post-training-quantization-versus-quantization-aware-training">6.3.9 Post-Training Quantization Versus Quantization-Aware Training</h3>
+      <p>§6.3.4 quantizes after the fact: the network is already trained, and rounding is applied to its finished numbers. That is one point in a wider design space, and choosing the wrong point is a common reason a quantized model loses far more accuracy than the error bound \(s / 2\) suggests.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Route</th>
+            <th>When rounding happens</th>
+            <th>How scales are chosen</th>
+            <th>Cost and risk</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Static PTQ</strong> (post-training)</td>
+            <td>After training; weights and activations are frozen onto the integer grid</td>
+            <td><em>Calibration:</em> run representative unlabeled data through the frozen model while observers record min/max (or histograms) per tensor/channel</td>
+            <td>Cheapest — no retraining. Fails when the calibration data does not match deployment data, or when a few outlier activations stretch the range and coarsen \(s\) for everything else</td>
+          </tr>
+          <tr>
+            <td><strong>Dynamic PTQ</strong></td>
+            <td>Weights are pre-quantized; activation scales are computed per inference batch at runtime</td>
+            <td>Activation range measured on the fly; no calibration set needed for activations</td>
+            <td>Robust to shifting activation ranges, but pays a per-batch scale computation and usually serves weights only</td>
+          </tr>
+          <tr>
+            <td><strong>QAT</strong> (quantization-aware training)</td>
+            <td>During training, via <em>fake quantization</em>: forward pass rounds-then-dequantizes so the loss sees the grid error, backward passes gradients through as if rounding were transparent</td>
+            <td>Scales come from observers during training and the weights adapt to the grid; the deployed model is the quantized one</td>
+            <td>Best accuracy at low bit widths (INT4, especially), but costs a fine-tuning run and a training pipeline that supports fake-quantized ops</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="key-concept">
+        <p><strong>The Straight-Through Estimator (STE).</strong> Rounding has derivative zero almost everywhere, so ordinary back propagation through a fake-quantized weight would learn nothing. QAT therefore splits the derivative by pass: in the forward pass \(\hat{w} = Q(w)\) is the true rounded-dequantized value, while in the backward pass the rounding is treated as the identity inside the representable range,</p>
+        <p>\[ \frac{\partial L}{\partial w} \;\approx\; \frac{\partial L}{\partial \hat{w}} \cdot \mathbb{1}\big[x_{\min} \le w \le x_{\max}\big] \]</p>
+        <p>Gradients flow unchanged while \(w\) sits inside the range (and are blocked outside it, where further movement only deepens clipping). The latent full-precision weights keep updating underneath; only the values the loss actually sees are snapped to the grid, so training and deployment finally agree about the error.</p>
+      </div>
+      <div class="warning-box">
+        <p><strong>Pitfall — Calibration Range and Outliers:</strong> Choosing the range as the exact min/max lets one rare outlier activation dictate \(s\); every ordinary value then gets few codes. Percentile or MSE-optimal clipping deliberately sacrifices the extreme tail (clipping those values to the range edge) in exchange for a smaller \(s\) and a tighter \(s / 2\) bound for the bulk. The trade is only safe if the calibration sample actually resembles deployment traffic — calibrate a tire-inspection model on clean studio photos and its scales will be wrong on factory-floor glare. When accuracy at INT4 collapses despite fine-grained scales, the standard escalations are, in order: better calibration, finer granularity (per-channel to group-wise), and finally QAT fine-tuning.</p>
+      </div>
 
       <h2 id="6.4-fine-tuning-and-transfer-learning">6.4 Fine-Tuning and Transfer Learning</h2>
       <p>Quantization left trained weights in place and only shortened their encoding. This section asks a different question: how do you teach a giant pretrained model a company task when you cannot retrain billions of entries?</p>
@@ -749,11 +840,62 @@
         <li>scale \(\alpha / r\)</li>
       </ul>
       <p>A named saving was <strong>95.3% of optimizer states</strong> relative to the dense baseline. Optimizer states (moment buffers in Adam-style methods) track each trainable tensor. If you train 400 numbers instead of 10,000, those extra buffers shrink with the trainable set.</p>
+      <div class="example-box">
+        <p><strong>Worked accounting — where the bytes actually go.</strong> Count FP32 Adam training state per parameter: the master weight (4 bytes) + its gradient (4 bytes) + Adam's first moment \(m\) (4 bytes) + second moment \(v\) (4 bytes) = 16 bytes per trainable parameter, before activations. For the 7-billion-parameter model of §6.3.2, full fine-tuning therefore needs</p>
+        <p>\[ 7 \times 10^{9} \times 16\ \mathrm{bytes} = 112\ \mathrm{GB} \]</p>
+        <p>of which the two moment buffers alone are \(2 \times 4 \times 7 \times 10^{9} = 56\) GB — twice the 28 GB weight footprint that §6.3.2 computed. This is why full fine-tuning of a chat-scale model fails on memory long before the weights themselves stop fitting.</p>
+        <p>The same count on the §6.5.3 toy matrix (\(100 \times 100\), rank 2): full fine-tuning keeps \(10{,}000 \times 8 = 80{,}000\) bytes of Adam moments for that matrix; LoRA keeps \(400 \times 8 = 3{,}200\) bytes, because moments exist only for trainable parameters. The optimizer-state saving for any setup is \(1 - P_{\mathrm{trainable}} / N\), which is exactly the mechanism behind the named whole-model figure of 95.3% above: it is a trainable-parameter ratio, not a compression trick applied to the buffers themselves. The frozen base still occupies its storage (§6.3.2), but it carries no gradient and no moments.</p>
+      </div>
       <p>A training simulator compared <em>feature extraction</em> against LoRA. Feature extraction showed a wide gap between training loss and validation loss, read as "it will not learn much" and as overfit. LoRA reduced that gap and moved more useful information into the updated adapter weights. The simulator is a way to <em>see</em> that a small trainable set can still fit the new task.</p>
       <p>Transfer learning with a frozen backbone is "very simple" next to LoRA. The piece to learn deeply is PEFT/LoRA: choose two low-rank matrices, train them, freeze \(W\), add the product.</p>
       <p>Catastrophic forgetting, the risk that new training erases old skills, is flagged as a later topic, not derived here.</p>
       <div class="warning-box">
         <p><strong>When to use LoRA.</strong> Use it when \(W\) is too large to update and you have a small specialized set. Alternatives: a new task head (cheaper, weaker), full fine-tuning (stronger, often impossible), or external retrieval (next section). <strong>Pitfall:</strong> Treating \(\alpha / r\) as the Adam learning rate. <strong>Pitfall:</strong> Updating \(W\) "a little" and calling it LoRA. LoRA freezes \(W\). <strong>Pitfall:</strong> Picking \(r\) so large that \(2dr \approx d^{2}\). Then you paid LoRA complexity without the saving.</p>
+      </div>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — The Wider PEFT Family:</strong> LoRA is one member of the parameter-efficient fine-tuning family, not the family itself. The methods the lecture has not covered train different objects, and the differences matter for latency and expressiveness:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Method</th>
+              <th>What actually trains</th>
+              <th>Serving consequence</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Bottleneck adapters</strong> (Houlsby-style)</td>
+              <td>Small down-then-up networks with a nonlinearity, inserted in series inside each transformer block; the base network stays frozen</td>
+              <td>Cannot be merged away (the extra nonlinearity is part of the forward path), so inference pays added latency on every block</td>
+            </tr>
+            <tr>
+              <td><strong>Prefix-tuning</strong></td>
+              <td>Learnable prefix vectors prepended to the keys and values of every attention layer</td>
+              <td>Steers attention without touching any weight matrix; the prefix is carried as extra context at inference</td>
+            </tr>
+            <tr>
+              <td><strong>Prompt-tuning</strong></td>
+              <td>Learnable soft-prompt embeddings at the input only (the frozen model sees virtual tokens before the real ones)</td>
+              <td>Cheapest to store, but acts only through the input — weakest of the three prompt-side methods on hard tasks</td>
+            </tr>
+            <tr>
+              <td><strong>IA3</strong></td>
+              <td>Learned rescaling vectors multiplied onto keys, values, and feed-forward activations</td>
+              <td>Extremely few parameters (vectors, not matrices); can be folded into adjacent weights at serving time</td>
+            </tr>
+            <tr>
+              <td><strong>BitFit (bias-only)</strong></td>
+              <td>Only the bias terms of the transformer (plus the task head)</td>
+              <td>Competitive on small-to-medium datasets; too little capacity when the task needs new features, not just reweighting</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>LoRA deployment mechanics the lecture left implicit.</strong> (1) <em>Where adapters attach:</em> in transformers, LoRA is usually applied first to the attention query/value projections, and extending it to all linear layers (including feed-forward matrices) buys capacity at proportionally higher trainable count — the choice is a budget dial, not a detail. (2) <em>Initialization asymmetry:</em> standard implementations initialize \(A\) randomly and \(B\) to zero, so \(\Delta W = BA = 0\) at step 0 and the model starts exactly as the pretrained one. Read through §6.5.4's gradients, this means \(\partial L / \partial A\) is initially zero (it is proportional to \(B^{\top}\)) while \(\partial L / \partial B\) is not; \(B\) moves first, and only then does \(A\) begin to receive signal. (3) <em>Merging:</em> because the adapter path is purely linear, a trained adapter folds into \(W' = W + (\alpha / r) BA\) with no inference latency added — the key serving advantage over serial bottleneck adapters. Unmerged, many small adapters can share one frozen base and be swapped per request; merged, each becomes its own copy of the weights.</p>
+        <p><strong>Two LoRA variants worth knowing.</strong> <em>rsLoRA</em> replaces the scale \(\alpha / r\) with \(\alpha / \sqrt{r}\): the analysis behind it shows \(\alpha / r\) shrinks adapter updates as rank grows, which silently caps how much a larger \(r\) can learn. For \(\alpha = 128\) and \(r = 64\), the scales are \(128 / 64 = 2\) versus \(128 / 8 = 16\) — an eightfold difference in adapter step size from the same hyperparameters. <em>DoRA</em> (weight-decomposed LoRA) splits each adapted weight into a learnable magnitude vector and a direction matrix, applying LoRA to the direction; this mimics how full fine-tuning moves weight norms and directions together, closing part of the remaining accuracy gap to full fine-tuning at the cost of one extra vector per adapted matrix.</p>
+      </div>
+      <div class="key-concept">
+        <p><strong>Bridge — QLoRA: Quantized Base, Trainable Adapters.</strong> Sections 6.3 and 6.5 look like rivals (shrink the numbers versus shrink the trainable set), but QLoRA stacks them. The pretrained base is frozen in 4-bit storage — using NF4, a NormalFloat codebook whose levels are spaced for normally distributed weights rather than uniformly — while LoRA adapters on top are trained in higher precision. Gradients backpropagate through the frozen quantized base into the adapters: each block of base weights is dequantized on the fly for the matmul, used once, and discarded, so the 4-bit copy is never expanded into a persistent FP32 copy. Two supporting mechanisms keep the memory story honest: <em>double quantization</em> quantizes the quantization constants themselves (the per-block scales are stored in 8-bit with their own block scales, nested), trimming the scale overhead that §6.3.8's finer granularity would otherwise add; and <em>paged optimizers</em> let Adam states spill to CPU memory during transient spikes instead of crashing the run. The reported result is fine-tuning a 65-billion-parameter model on a single 48 GB GPU.</p>
+        <p><strong>Worked trace on this lecture's model.</strong> For the 7-billion-parameter model, the frozen base costs \(7 \times 10^{9} \times 4\ \mathrm{bits} = 3.5\ \mathrm{GB}\) in 4-bit storage versus 28 GB in FP32 (§6.3.2) or 14 GB in BF16. On top of that sit only the adapter weights, their gradients, and their Adam moments — the \(1 - P_{\mathrm{trainable}} / N\) saving from the accounting above — instead of 112 GB of full-fine-tuning state. Note the boundary with §6.3.9: unlike QAT, the base weights never adapt to their own quantization error during training, so any damage the 4-bit rounding did to the base is only compensated, approximately, by the adapters. Merging a QLoRA adapter back into the base likewise forces a dequantize-add-requantize step, or the adapter is served unmerged alongside the quantized base.</p>
       </div>
       <h3 id="6.5.6-student-questions-and-answers">6.5.6 Student Questions and Answers</h3>
       <p>Fine-tuning is not a distributed-only trick.</p>

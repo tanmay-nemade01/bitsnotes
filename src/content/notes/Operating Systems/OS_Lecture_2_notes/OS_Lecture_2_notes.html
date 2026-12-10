@@ -894,6 +894,18 @@ flowchart TD
   <p><strong>Case 3 — error:</strong> the file descriptor is invalid or the device fails; <code>read</code> returns <code>-1</code>, and a global error code (<code>errno</code>) tells the program what went wrong.</p>
   <p><strong>Sense-check:</strong> the return value carries three distinct meanings — positive (bytes read), zero (end of file), negative (error) — which is exactly why the read-and-write loop in the copy example checks the return value after every call.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked trace — short transfers are success, not failure:</strong> A successful <code>read(fd, buf, 30)</code> may return fewer than 30 bytes — near end of file, on a pipe or terminal, or because the call was interrupted after some data arrived — and the file position advances by the number <em>actually</em> read. A successful <code>write(fd, buf, 30)</code> may likewise write fewer than 30 bytes (insufficient space, or interruption after a partial transfer). The copy loop must therefore advance by the returned count, not by the requested count:</p>
+  <p>\[ done_{k+1} = done_k + n_k, \qquad \text{remaining} = \text{requested} - done \]</p>
+  <ol>
+    <li><strong>Read 30, get 30:</strong> \(done = 30\). Write all 30; if <code>write</code> returns 17, \(done\) advances by only 17.</li>
+    <li><strong>Retry the remainder:</strong> write the remaining \(30 - 17 = 13\) bytes starting at <code>buf + 17</code> — never re-send the first 17, or the output file gets duplicated bytes.</li>
+    <li><strong>Read returns 12 of 30:</strong> advance by 12 and loop again; only a return of \(0\) means end of file.</li>
+    <li><strong>Read returns \(-1\) with <code>errno == EINTR</code>:</strong> a signal interrupted the call before any data was read — retry the same read/write unchanged.</li>
+    <li><strong>Read or write returns \(-1\) with any other error</strong> (bad descriptor, disk full, I/O error): abort; no bytes were transferred by that call.</li>
+  </ol>
+  <p><strong>Sense-check:</strong> the loop invariant is “bytes at the destination always equal bytes consumed from the source.” Advancing by the <em>returned</em> \(n_k\) preserves it under short transfers; advancing by the <em>requested</em> count silently corrupts the copy whenever a short transfer occurs mid-loop.</p>
+</div>
 <h3 id="2.6.5-how-a-system-call-executes">2.6.5 How a System Call Executes</h3>
 <p>The visual for this shows the relationship between the system call and the operating system. A user application, in user mode, tries to use a system call such as open(). As soon as this system call is given, the system call interface changes the environment from user mode to kernel mode. The system goes and finds where the implementation is, does its work, and returns. As soon as it returns, the environment goes back to user mode, and you get the output. That is the interface between the system call and the operating system.</p>
 <div class="diagram-container my-6 text-center">
@@ -918,6 +930,16 @@ flowchart TD
     <text x="352" y="115" text-anchor="end" font-size="11" fill="currentColor">return</text>
   </svg>
   <p class="text-xs text-slate-500 mt-2"><strong>Figure:</strong> Every system call is a round trip across the user/kernel boundary, and the system-call interface is the gatekeeper on that boundary.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Mechanism — what the wrapper and the trap actually do:</strong> The diagram above hides four concrete steps. On Linux/x86-64 (the shape is the same in outline on other architectures, with different registers and instruction names):</p>
+  <ol>
+    <li><strong>Library wrapper loads the call.</strong> The C library function you called (for example <code>read()</code>) copies the arguments into the registers the architecture ABI specifies (x86-64: <code>rdi</code>, <code>rsi</code>, <code>rdx</code>, …) and places the system-call <em>number</em> in its designated register (<code>eax</code> on x86-64). This is why the same source program needs different machine code on different architectures even though the API is identical.</li>
+    <li><strong>A dedicated instruction crosses the boundary.</strong> Executing the <code>syscall</code> instruction (x86-64; historically <code>int 0x80</code> on i386, <code>svc #0</code> on ARM64) raises privilege to kernel mode and saves the interrupted context needed to resume the user program. Ordinary code cannot jump into the kernel this way — only this architecturally defined gate can.</li>
+    <li><strong>The kernel dispatches by number.</strong> Entry code uses the number as an index into the system-call table — an array of handler entry points — and jumps to the handler for that call. An unimplemented number is rejected rather than dispatched. Numbers are part of the stable ABI: a compiled program depends on number \(N\) meaning the same handler on every kernel it runs on.</li>
+    <li><strong>The handler validates, works, and returns a value.</strong> The kernel must validate descriptors and user pointers itself — it can never trust registers supplied by user mode. The result is placed in the return register (<code>rax</code> on x86-64); back in the wrapper, a negative kernel error is converted to the C convention of returning \(-1\) with the error code stored in <code>errno</code>, and the remaining registers are restored.</li>
+  </ol>
+  <p>So the “mode switch” in the figure is not free or magical: it is a wrapper convention (which registers, which number), one hardware gate instruction, one table lookup, and a checked return path. Anything that must observe system calls — debuggers and tracers such as <code>strace</code> — hooks exactly this boundary, which is why the wrapper/trap/dispatch structure, not the API name, is the real interface.</p>
 </div>
 <h3 id="2.6.6-parameter-passing">2.6.6 Parameter Passing</h3>
 <p>Some system calls need parameters passed to them, as we saw with read() and with creating a directory. Sometimes the parameters are simple enough to be placed in <em>registers</em> — the small, fast storage areas inside the CPU. If there are more parameters, or the parameter size is larger — in terms of a block, or a table, or an address to the block — then the parameters have to be pushed onto the stack, and later popped from the stack by the system. There is no limit on the length of the parameter list in terms of blocks or stack. Only in some cases will the registers be used, because the registers are limited: if the parameters are very simple in terms of size, we can use the registers. Parameter passing may also be done via a table. Whichever way it is passed, the operating system goes and gets the parameter — from the register, or from the table — and loads and executes it. The user does not execute it; the operating system does. The user only needs to give the right system call with the right parameters.</p>
@@ -1318,6 +1340,34 @@ flowchart TD
     <li><strong>Drawback:</strong> performance overhead. Every operation that crosses the user-kernel boundary — a program accessing the file system, a device driver passing a message to the file system, or any user/kernel mode switch — pays a message-passing overhead. This is why Windows NT's first layered-microkernel release was slower than Windows 95, and why NT 4.0 moved layers back toward the kernel.</li>
   </ul>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the microkernel — exokernels push the separation to its limit:</strong> A microkernel still implements conventional abstractions (a file system interface, a scheduling policy) in user space. The <em>exokernel</em> design (Kaashoek et al., 1997) separates <em>protection</em> from <em>management</em>: the tiny kernel securely multiplexes the physical resources — CPU time, memory pages, disk blocks, network packets — and exposes them at a low level, while each application links in its own <em>library operating system</em> (libOS), untrusted user-level code that implements whatever file system, scheduling, or naming policy that application wants. Two applications on the same exokernel can therefore run different policies over the same hardware, something no single kernel policy can offer both at once.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>What sits below the application</th>
+        <th>Who chooses policy</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Exokernel + libOS</strong></td>
+        <td>Protection-only kernel exposing low-level physical resources</td>
+        <td>Each application's own library OS, in user space</td>
+        <td>Maximum per-application customisation; policy bugs are contained in one application, but every libOS must re-implement (and re-secure) abstractions the kernel no longer provides</td>
+      </tr>
+      <tr>
+        <td><strong>Unikernel</strong></td>
+        <td>A hypervisor; the application image itself contains only the libOS pieces it needs</td>
+        <td>The application build — the image is specialised at compile time</td>
+        <td>A single-purpose, self-contained image with a tiny footprint and millisecond-scale start, at the cost of generality: there is no general-purpose OS inside to debug, patch, or reuse across services</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The modern descendant is the <em>unikernel</em>: projects such as MirageOS compile an application together with only the library-OS components it uses into one standalone image that runs directly on a hypervisor (Xen, KVM) with no guest operating system at all. Exokernels remain a research architecture rather than a production mainstream, but the idea — kernel enforces protection, libraries provide policy — is the limiting case toward which the microkernel moves in 2.9.4.</p>
+</div>
 <h3 id="2.9.5-loadable-kernel-modules">2.9.5 Loadable Kernel Modules</h3>
 <p>Some operating systems use <em>loadable kernel modules</em>. Loadable means: if you have to perform a task, then that particular module is going to be loaded as a part of the kernel, in terms of a table. It is going to load a new table; whenever a command is executed, a new table is loaded, and from there the information is retrieved. Solaris is a good example — Solaris is a modular-based approach. The kernel is the core; if it has to run any one of the modules, it loads that particular table, and with the help of the table that particular module is executed. Each module is responsible for a certain function. Some systems use a combination of approaches: it may use an object-oriented approach or a component-based approach, or it can talk through a known interface, or the module is loaded whenever it is needed. That is the approach taken by Linux and Solaris.</p>
 <div class="key-concept">
@@ -1417,6 +1467,41 @@ flowchart TD
   </tbody>
 </table>
 <div class="important-note">
+  <p><strong>Missing row — OS-level virtualization (containers and zones):</strong> The table above virtualizes <em>hardware</em>. A fourth mechanism virtualizes only the <em>operating system view</em>: containers (Solaris zones are the classic textbook example) run many isolated environments on <strong>one shared host kernel</strong> — the hardware is not virtualized and there is no guest kernel at all. Isolation is approximated by kernel facilities that give each container its own apparent namespace for processes, mounts, network devices, hostname and user IDs, paired with resource controls that divide CPU and memory among containers.</p>
+  <table>
+    <thead>
+      <tr>
+        <th></th>
+        <th>Hypervisor virtual machine (rows above)</th>
+        <th>Container / zone</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Kernels</strong></td>
+        <td>One guest kernel per VM, on virtual hardware</td>
+        <td>One host kernel shared by all containers</td>
+      </tr>
+      <tr>
+        <td><strong>What can run</strong></td>
+        <td>An unmodified OS for the emulated hardware, including a different kernel version</td>
+        <td>Only user programs compatible with the host kernel's ABI — a container cannot run a different operating system</td>
+      </tr>
+      <tr>
+        <td><strong>Start-up and overhead</strong></td>
+        <td>Boot a whole guest kernel; near-native after hardware support</td>
+        <td>Start a process in a new namespace; no kernel to boot</td>
+      </tr>
+      <tr>
+        <td><strong>Isolation boundary</strong></td>
+        <td>The hypervisor — a kernel bug inside one guest does not directly expose the others</td>
+        <td>The shared kernel itself — weaker: every container exercises the same kernel code paths, so kernel vulnerabilities are shared attack surface</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>That last row is the engineering decision: containers trade a thinner isolation boundary for speed and density, which is why strongly mutually distrustful workloads still use hypervisor VMs while single-tenant cloud services pack work into containers. Mislabeling zones as “para-virtualization” hides exactly this mechanism — para-virtualization modifies a guest <em>kernel</em> for a hypervisor; a container has no guest kernel to modify.</p>
+</div>
+<div class="important-note">
   <p><strong>System Detail:</strong> The chief benefit is isolation: a virus inside one guest damages that guest but not the host or the other guests, and several lightly used physical machines can be consolidated onto one host. Isolation is not absolute — guests share by exporting a file-system volume or by joining a virtual network implemented in software. Operating-system research also benefits: developers get their own VM instead of taking a production machine down for "system-development time", and testers run several OS environments on one workstation. Standardized formats such as the Open Virtualization Format let a configured VM be moved between virtualization platforms.</p>
 </div>
 <div class="key-takeaway">
@@ -1460,6 +1545,40 @@ flowchart TD
 <p>Sometimes we need to keep track of the activities and record them for performance optimization — that is <em>profiling</em>. Profiling means periodically sampling the instructions and the statistical trends that are going through the system, and maintaining them accordingly. For performance tuning, we have to remove the bottlenecks present in the system.</p>
 <div class="key-concept">
   <p><strong>Formalize:</strong> <em>Profiling</em> periodically samples the instruction pointer — the code location being executed — to determine which code is running, and records the statistical trends of the system's activities. Unlike a full trace, profiling does not capture every event; it samples, so it shows statistical trends rather than individual activities. Its purpose is <em>performance tuning</em>: finding and removing <em>bottlenecks</em> — the points in the processing that slow everything else down. The operating system can also produce <em>trace listings</em>: all interesting events are logged with their time and important parameters and written to a file; an analysis program later processes the log to find bottlenecks and inefficiencies. Traces can even be fed to a simulation of an improved system to test proposed changes.</p>
+</div>
+<div class="important-note">
+  <p><strong>Taxonomy — three different ways to observe a running system:</strong> “Collect performance data” is not one technique. The three families differ in what is recorded, what they cost, and what questions they can answer:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Family</th>
+        <th>How it observes</th>
+        <th>Overhead / detail</th>
+        <th>Best question</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Counting</strong></td>
+        <td>Hardware or software counters increment per event (cycles, instructions, cache misses) and are read back in aggregate</td>
+        <td>Near-zero; totals only, no individual events or locations</td>
+        <td>“How much?” — how many misses, how busy is each core</td>
+      </tr>
+      <tr>
+        <td><strong>Sampling profiling</strong></td>
+        <td>Periodically (or every \(N\) events) record where execution is: instruction pointer, stack, registers</td>
+        <td>Low and tunable via the sampling period/frequency; statistical — a rare 1 ms path can be missed entirely</td>
+        <td>“Where is time spent?” — which functions dominate, the classic bottleneck hunt</td>
+      </tr>
+      <tr>
+        <td><strong>Event tracing / instrumentation</strong></td>
+        <td>Probes fire on chosen events (a system call, a lock acquisition, function entry) and record each occurrence with time and parameters — the trace listings and DTrace probes of 2.10.4</td>
+        <td>Highest; every event costs, so tracing is filtered and buffer-limited, and buffer overflow silently drops records</td>
+        <td>“In what order, and why?” — sequences, latencies, and cause-and-effect across user and kernel</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why dynamic tracing is safe enough for production:</strong> instrumenting a live kernel is dangerous if arbitrary code can run there, so modern systems admit only <em>verified</em> programs. Linux <code>perf</code> exposes counting and sampled events through <code>perf_event_open()</code>, and its eBPF tracing programs must pass a kernel <em>verifier</em> before loading: the verifier rejects loops (a DAG check over the control-flow graph), simulates every register and stack slot to prove accesses stay in bounds and correctly typed, and only then permits execution. DTrace makes the same bargain in the Solaris design of 2.10.4 — compiler-generated bytecode with no loops and only approved kernel modifications. The rule for choosing: start with counters and sampling to find <em>where</em> time goes, then switch on targeted event tracing to learn <em>why</em> — sampling first keeps production overhead proportional to the question actually being asked.</p>
 </div>
 <h3 id="2.10.4-monitoring-tools-in-practice">2.10.4 Monitoring Tools in Practice</h3>
 <p>In Windows, there is the <em>Task Manager</em>. It has a performance tab where you can see the CPU usage, the page file usage history, the total number of threads, how many threads are in use, how many processors there are, the total memory, and the kernel memory. By seeing this you can understand whether the CPU is utilized properly — CPU utilization is very important.</p>
@@ -1527,6 +1646,36 @@ flowchart TD
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Booting has a built-in chicken-and-egg problem: the kernel cannot start without being loaded, and nothing is running to load it. The answer is the fixed sequence above — firmware that needs no setup, a tiny boot block the firmware can always find, and a bootstrap loader that grows progressively smarter. The same reason explains why small systems (phones, PDAs, game consoles) can store the entire operating system in ROM: it is simple, rugged, and always available — at the cost of firmware that is hard to change.</p>
+</div>
+<div class="important-note">
+  <p><strong>Modern firmware — the legacy chain above is only half the story:</strong> The ROM → boot-block sequence describes legacy BIOS firmware. Current PCs and servers overwhelmingly boot through <em>UEFI</em> firmware, which replaces “execute the code in a fixed disk block” with a richer contract: the firmware itself contains file-system support and a boot manager, and loads a named EFI executable — a PE/COFF image such as <code>bootx64.efi</code> or GRUB's EFI build — from a dedicated <em>EFI System Partition</em> (ESP), passing it boot services and a system table it can program against. A Linux kernel can even masquerade as such an executable (the EFI boot stub), so the firmware loader can jump straight into the kernel with no conventional bootloader at all.</p>
+  <table>
+    <thead>
+      <tr>
+        <th></th>
+        <th>Legacy (BIOS) chain in 2.11.2</th>
+        <th>UEFI chain</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>How firmware finds the loader</strong></td>
+        <td>Executes whatever code sits in the fixed boot block</td>
+        <td>Boot manager reads configured boot entries and loads a named <code>.efi</code> file from the ESP</td>
+      </tr>
+      <tr>
+        <td><strong>Trust in the loader</strong></td>
+        <td>None — any code placed in the boot block runs</td>
+        <td><strong>Secure Boot:</strong> firmware verifies the signature chain (typically firmware → <code>shim</code> → bootloader → kernel) against enrolled keys and revocation lists before executing; unsigned or revoked images fail to load</td>
+      </tr>
+      <tr>
+        <td><strong>Measurement</strong></td>
+        <td>Nothing records what ran</td>
+        <td>Trusted-platform measurements can extend digests of each loaded image into TPM PCRs, so a later attestation can prove <em>which</em> kernel actually booted</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two consequences matter for this lecture. First, GRUB has not disappeared — in the UEFI world it is a <em>second-stage</em> EFI application, typically loaded through a signed first-stage <code>shim</code> that performs the same <code>LoadImage</code>/<code>StartImage</code> validation for the next image. Second, Secure Boot turns “the boot block runs whatever is there” into an authenticated chain of custody from firmware to kernel — which is why an unsigned or self-built kernel on a Secure-Boot machine refuses to start until its key is enrolled, a behaviour the legacy chain cannot even express.</p>
 </div>
 <h3 id="2.11.3-platform-specific-software">2.11.3 Platform-Specific Software</h3>
 <p>There is a specific reason why most newly built software is Windows-first. Mac OS offers stronger protection when compared to Windows. Those using the Windows operating system know: Windows can run almost any system. We are not bothered about threads or whatever — we install whatever software we can run and start running it. It even asks whether you want to run the application, and we go on. Mac, and whatever carefully guarded software in the system, will not allow you to run all software. The authenticity, the protection, and the security provided for the system are more in those cases, because the new software should not affect the operating system. Windows does not take care of all those things, so any new build works on Windows.</p>

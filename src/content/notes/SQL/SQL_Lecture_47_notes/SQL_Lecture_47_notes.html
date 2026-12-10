@@ -428,6 +428,11 @@ LANGUAGE sql IMMUTABLE;</code></pre>
 <div class="warning-box">
   <p><strong>Pitfalls.</strong> Returning quoted <code>'-1'</code> instead of bare <code>-1</code> is the headline trap: same printed digits, wrong type, rejected by the B-tree contract. Re-creating the function without dropping first can leave the old signature behind when argument types differ; always check signatures. Marking the comparator volatile or stable instead of immutable also breaks index use.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Comparator contract beyond the integer return — total order, non-null inputs, pinned collation.</strong> Satisfying the return type is only the first line of the B-tree support contract. For non-null values \(A\), \(B\), and \(C\), an operator family must also obey: \(A = A\) (reflexive), \(A = B \Rightarrow B = A\) (symmetric), and \(A = B \land B = C \Rightarrow A = C\) (transitive equality); \(A < A\) is false and \(A < B \land B < C \Rightarrow A < C\) (strong ordering); and exactly one of \(A < B\), \(A = B\), \(B < A\) holds (trichotomy, i.e. a total order). The remaining operators \(<=\) and \(>=\) must act consistently with \(=\) and \(<\). <code>CREATE OPERATOR CLASS</code> does not check that a class is complete or self-consistent — defining a valid class is the author's responsibility, so a comparator that violates transitivity or trichotomy builds an index whose tree order the planner's deductions no longer match.</p>
+  <p>The comparison support function must take two <em>non-null</em> values and return an <code>int32</code> that is negative, zero, or positive for \(A < B\), \(A = B\), \(A > B\) respectively; a null result is disallowed because every value of the type must be comparable. Nulls are placed by the index machinery itself — \(NULLS LAST\) by default for ascending order, \(NULLS FIRST\) for descending, overridable in <code>CREATE INDEX</code> — never by <code>ssn_compare</code>. As an ordinary SQL function, <code>ssn_compare(NULL, '111-11-0100')</code> makes both <code>WHEN</code> arms unknown and falls through to <code>ELSE 0</code>, so the comparator must not be reused as a general equality test outside the index.</p>
+  <p>Pin the comparison collation inside the comparator: compare canonical keys with <code>COLLATE "C"</code> so digit order is byte order, stable for a given database encoding, instead of drifting with a column collation. A nondeterministic collation (for example a case- or accent-insensitive ICU collation) can declare different byte sequences equal, which would make \(cmp(a, b) = 0\) for distinct canonical keys and break the trichotomy reading above. The B-tree passes the index column's collation to the support function, so the collation used inside <code>ssn_compare</code> should be a deliberate choice, not an accident of the column definition.</p>
+</div>
 <h3 id="47.1.4-operator-class-and-b-tree-index-build">47.1.4 Operator class and B-tree index build</h3>
 <p>An <em>operator class</em> (the bundle named here <code>opclass_ssn_ops1</code>) tells a named access method which operators and which support function belong together for a given data type. Here the access method is <code>btree</code>, the data type is text, and the new class is named <code>opclass_ssn_ops1</code>. Inside the class body, strategy numbers 1 through 5 bind the five ordering operators and support number 1 names the comparison function:</p>
 <pre><code>CREATE OPERATOR CLASS opclass_ssn_ops1
@@ -501,6 +506,93 @@ JOIN pg_amop amop ON amop.amopfamily = c.opcfamily
 WHERE c.opcintype = 'text'::regtype AND am.amname = 'btree';</code></pre>
   <p>The join walks <code>pg_opclass</code> → <code>pg_am</code> (access method) → <code>pg_amop</code> (family members), returning the text comparison operators that a class such as <code>opclass_ssn_ops1</code> mirrors at strategies 1–5. MySQL, Snowflake, and Databricks expose no user-defined operator classes or families, so this catalog path is PostgreSQL-only; their substitute remains a derived column with a plain index, as noted above.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond <code>FUNCTION 1</code> — the other B-tree support slots.</strong> The class above registers only slot 1. A B-tree operator family defines one required and five optional support functions, so a custom class can register more than the comparator:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Slot</th>
+        <th>Name / status</th>
+        <th>What it adds</th>
+        <th>If absent</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>1</td>
+        <td><code>order</code> — required</td>
+        <td>Three-way comparison returning negative, zero, or positive, as in <code>ssn_compare</code>.</td>
+        <td>Class cannot be used for B-tree ordering at all.</td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td><code>sortsupport</code> — optional</td>
+        <td>Faster sorting comparisons than naively calling the slot-1 comparator for every pair.</td>
+        <td>Sorting falls back to repeated slot-1 calls, recomputing <code>fn_fix_ssn</code> per comparison.</td>
+      </tr>
+      <tr>
+        <td>3</td>
+        <td><code>in_range</code> — optional</td>
+        <td>Defines adding or subtracting an offset compatibly with the family order, for <code>RANGE offset PRECEDING / FOLLOWING</code> window frames; typically strict and need not handle nulls.</td>
+        <td>Offset <code>RANGE</code> frames on this ordering are unsupported.</td>
+      </tr>
+      <tr>
+        <td>4</td>
+        <td><code>equalimage</code> — optional</td>
+        <td>Declares that comparator equality (\(cmp = 0\)) implies the stored datums are interchangeable; gates B-tree deduplication.</td>
+        <td>Deduplication is not assumed safe (see trace below).</td>
+      </tr>
+      <tr>
+        <td>5</td>
+        <td><code>options</code> — optional</td>
+        <td>Defines operator-class-specific parameters settable at index creation.</td>
+        <td>No class-specific parameters; currently no built-in B-tree class registers one.</td>
+      </tr>
+      <tr>
+        <td>6</td>
+        <td><code>skipsupport</code> — optional</td>
+        <td>Iterates every representable value in key order, used by the skip-scan optimization.</td>
+        <td>Skip scan still works via a fallback strategy, possibly suboptimal for some discrete types.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Trace — why slot 4 matters for this class:</strong> the distinct stored values <code>111-11-0100</code> and <code>1111-1-0100</code> (dashes moved, digits identical) both canonicalize to <code>010011111</code>, so \(cmp = 0\) although the stored images differ. If an <code>equalimage</code> function wrongly returned true, deduplication could keep a single stored datum for both rows in one posting list, and an index-only scan could then return the wrong dash placement for one row. Registering no <code>equalimage</code> function — as <code>opclass_ssn_ops1</code> does — is the safe default: the core deems deduplication safe only when every indexed column's class registers an <code>equalimage</code> function that returns true.</p>
+</div>
+<div class="important-note">
+  <p><strong>The shipped counterparts — pattern operator classes and per-index collations.</strong> The custom class above is one member of a family of ways to choose an ordering. PostgreSQL ships <code>text_pattern_ops</code>, <code>varchar_pattern_ops</code>, and <code>bpchar_pattern_ops</code> for <code>text</code>, <code>varchar</code>, and <code>char</code> respectively: values are compared strictly character by character (C-style byte order) instead of by locale collation rules. That makes anchored pattern searches — <code>col LIKE 'foo%'</code> or a beginning-anchored regular expression — usable through a B-tree even in a non-C-locale database, where the default class cannot accelerate them:</p>
+  <pre><code>CREATE INDEX test_index ON test_table (col varchar_pattern_ops);</code></pre>
+  <table>
+    <thead>
+      <tr>
+        <th>Class choice</th>
+        <th>Comparison used</th>
+        <th>Serves</th>
+        <th>Cannot serve</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Default class (for example <code>text_ops</code>)</td>
+        <td>Column collation order</td>
+        <td>Ordinary \(<, <=, >, >=\) comparisons and <code>ORDER BY</code>; pattern matching too when the database uses the C locale</td>
+        <td>Anchored <code>LIKE</code> / regex-prefix searches in a non-C locale</td>
+      </tr>
+      <tr>
+        <td><code>text_pattern_ops</code> family</td>
+        <td>Character-by-character (C-style) order</td>
+        <td>Anchored <code>LIKE</code> and POSIX regex prefix searches; ordinary equality (\(=\)) comparisons</td>
+        <td>Ordinary range comparisons \(<, <=, >, >=\)</td>
+      </tr>
+      <tr>
+        <td><code>opclass_ssn_ops1</code> (this lecture)</td>
+        <td>Canonical-key order via <code>ssn_compare</code></td>
+        <td>Tail-first \(<, <=, =, >=, >\) comparisons on <code>ssn</code></td>
+        <td>Pattern matching; any ordering other than tail-first</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two consequences follow. First, a column needing both locale range comparisons and non-C pattern searches needs two indexes — multiple indexes on the same column with different operator classes are allowed. Second, an index supports only one collation per index column, so serving two collations likewise takes two indexes, for example <code>CREATE INDEX title_idx_german ON films (title COLLATE "de_DE")</code> beside the column-collation index. In a C-locale database the pattern classes are unnecessary because the default class already compares byte by byte.</p>
+</div>
 <p>Cross-database supporting note: MySQL, Snowflake, and Databricks have no <code>CREATE OPERATOR CLASS</code> statement. In MySQL the portable substitute is an expression or generated-column index such as <code>INDEX ((SUBSTRING(...)))</code> on recent versions, or a stored generated column plus a plain index. In Snowflake and Databricks the substitute is a derived column in a view or materialized result with clustering or sorting on that column. The PostgreSQL class is worth learning as the PostgreSQL spelling of "teach the index a new sort order", with generated-column indexes as its sibling elsewhere.</p>
 <h3 id="47.1.5-planner-control-and-reading-explain-output">47.1.5 Planner control and reading EXPLAIN output</h3>
 <p>PostgreSQL normally prefers a sequential scan for tiny tables, so the session first shows the default plan with a plain <code>ORDER BY ssn</code> producing a sequential scan with sort key <code>ssn</code>, then changes the planner switch to force the new path during testing:</p>
@@ -559,6 +651,55 @@ SHOW enable_seqscan;</code></pre>
 <div class="key-concept">
   <p><strong>Loop plus finish.</strong> Start each group at \(state_0 = 5\), update once per row with \(state_{k} = sfunc(state_{k-1}, km_k, rate)\), then report \(result = finalfunc(state_n)\) where \(state_0\) is the opening state in dollars, \(km_k\) is the kilometers of row \(k\) in the group, \(rate\) is the 2.5-dollar per-kilometer price, and \(n\) is the row count of the group. The spoken wording calls SFUNC the "function for each row" and FINALFUNC the "function for each group", which maps directly onto that loop. Groups here come from <code>GROUP BY trip</code>, so with two trip ids the final function runs twice and returns two rows.</p>
 </div>
+<div class="important-note">
+  <p><strong>Full <code>CREATE AGGREGATE</code> taxonomy — the four teaching pieces are the ordinary-aggregate core.</strong> Beyond <code>SFUNC</code>, <code>STYPE</code>, <code>INITCOND</code>, and <code>FINALFUNC</code>, PostgreSQL defines three aggregate kinds and several optional mechanisms. The mechanisms matter exactly when the simple loop stops being enough:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Kind / mechanism</th>
+        <th>Defining parameters</th>
+        <th>When it matters</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Ordinary aggregate</strong> (this lecture)</td>
+        <td><code>SFUNC</code>, <code>STYPE</code>, optional <code>INITCOND</code> (state starts null if omitted), optional <code>FINALFUNC</code> (ending state is the result if omitted)</td>
+        <td>Order-independent folds such as the fare total, where each row updates the state once.</td>
+      </tr>
+      <tr>
+        <td><strong>Ordered-set aggregate</strong></td>
+        <td>Syntax puts <code>ORDER BY</code> in the argument list, for example <code>percentile_cont(0.5) WITHIN GROUP (ORDER BY kilometer)</code> or <code>mode() WITHIN GROUP (ORDER BY kilometer)</code>; direct arguments are evaluated once per group, <code>SFUNC</code> sees only aggregated arguments, and <code>FINALFUNC</code> also receives the direct arguments</td>
+        <td>Order-dependent results (percentiles, mode) where the sort is part of the aggregate definition. These aggregates cannot be used as window functions and do not support partial aggregation.</td>
+      </tr>
+      <tr>
+        <td><strong>Hypothetical-set aggregate</strong></td>
+        <td>Ordered-set syntax plus the <code>HYPOTHETICAL</code> flag; the last direct arguments must match the aggregated arguments in number and type, for example <code>rank(2.0) WITHIN GROUP (ORDER BY kilometer)</code></td>
+        <td>Asks where a hypothetical row would land: the direct values are added as one extra row, e.g. \(percent\_rank = (rank - 1) / (total - 1)\) over the group plus that row.</td>
+      </tr>
+      <tr>
+        <td><strong>Partial aggregation</strong></td>
+        <td><code>COMBINEFUNC</code> required; <code>SERIALFUNC</code> / <code>DESERIALFUNC</code> additionally required only when <code>STYPE</code> is <code>internal</code> (state must travel between processes as <code>bytea</code>)</td>
+        <td>Workers aggregate subsets independently and partial states are combined — see the worked combine trace in 47.2.5 below. Never used for calls with <code>DISTINCT</code> or an in-call <code>ORDER BY</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Moving-aggregate mode</strong></td>
+        <td><code>MSFUNC</code>, <code>MINVFUNC</code>, <code>MSTYPE</code>, optional <code>MFINALFUNC</code> and <code>MINITCOND</code> — a second implementation with an inverse transition function</td>
+        <td>Window frames whose start moves: rows leaving the frame are removed from the state instead of recomputing the frame — see the trace in 47.2.5 below.</td>
+      </tr>
+      <tr>
+        <td><strong><code>SORTOP</code></strong></td>
+        <td>A sort operator name, for single-argument ordinary aggregates only</td>
+        <td>Marks a MIN/MAX-like aggregate the planner may answer from an index as the first element of <code>ORDER BY col USING sortop LIMIT 1</code>; requires null inputs to be ignored, a null result exactly when there are no non-null inputs, and the operator to be the \(<\) or \(>\) strategy member of a B-tree class.</td>
+      </tr>
+      <tr>
+        <td><strong><code>PARALLEL</code></strong></td>
+        <td><code>SAFE</code>, <code>RESTRICTED</code>, or <code>UNSAFE</code> (the default)</td>
+        <td>Only an aggregate marked <code>PARALLEL SAFE</code> is considered for parallel aggregation; the planner consults only the aggregate's own marking, not those of its support functions.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <p>The closed form and the stepwise form always agree for this fare shape:</p>
 <p>\[ fare(g) = 5 + 2.5 \times \sum_{i \in g} km_i \]</p>
 <p>where \(g\) is one trip group and \(km_i\) ranges over that group's rows, while the aggregate reaches the same value stepwise through \(state_0 = 5\) and \(state_k = state_{k-1} + km_k \times 2.5\). The left side is what a hand-written query computes in one shot; the right side is what the aggregate computes row by row.</p>
@@ -594,6 +735,14 @@ LANGUAGE sql IMMUTABLE;</code></pre>
 <p>A common wrong reading is that the function adds a fresh 5 per row; the walk shows 5 enters only once through INITCOND, and each call adds just \(km \times rate\). The counter-example in the worked examples quantifies that overshoot so the distinction sticks.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> this transition assumes non-negative distances and a fixed non-negative rate passed per call. <strong>Assumption:</strong> rows within a group can fold in any order because addition commutes, so \(a + b = b + a\) keeps the total order-independent. If the fold involved a non-commutative step such as string concatenation in arrival order, row order would need an <code>ORDER BY</code> inside the aggregate.</p>
+</div>
+<div class="example-box">
+  <p><strong>Null inputs and empty groups — the drawer can be poisoned.</strong> As written, <code>taxi_all_rows</code> is a non-strict function: it is called on every row, nulls included, and must handle null inputs itself. SQL null arithmetic then propagates: <code>state + NULL * rate</code> is null. <strong>Trace:</strong> insert a trip-2 leg with a missing odometer reading, <code>kilometer = NULL</code>. The fold goes \(5 \to NULL\) on that row, then \(NULL + 3.2 \times 2.5 = NULL\) on the next, and the identity final function reports a null fare — one missing reading erases the whole trip. Built-in aggregates avoid this by ignoring null inputs (except <code>count(*)</code>); a user-defined aggregate gets that behaviour only by declaring its transition function strict:</p>
+  <pre><code>-- re-create taxi_all_rows with STRICT added (all other clauses unchanged)
+LANGUAGE sql IMMUTABLE STRICT;</code></pre>
+  <p>With a strict <code>SFUNC</code>, rows with any null input are ignored — the function is not called and the previous state is retained — so the null leg above leaves the trip-2 state on its previous value instead of nulling it. The special case belongs to omitted initial conditions: if <code>INITCOND</code> is null and <code>STYPE</code> equals the first aggregate argument type, the first all-non-null input replaces the state (the pattern behind <code>max</code>); the taxi aggregate is unaffected because its <code>INITCOND</code> is the non-null <code>'5'</code>.</p>
+  <p><strong>Empty input is the other edge.</strong> With no <code>GROUP BY</code>, an aggregate over zero rows still returns one row: the final function applied to the <code>INITCOND</code> state, so <code>fare_taxi</code> over an empty <code>taxi</code> table returns <strong>5.00</strong> — whereas built-in <code>sum</code> over no rows returns null, not zero. With <code>GROUP BY</code>, zero-row groups simply never appear. If <code>FINALFUNC</code> is omitted the ending state is returned as-is; if <code>FINALFUNC</code> is strict and the ending state is null, a null result is returned without calling it.</p>
+  <p><strong>Choosing the fix is choosing semantics:</strong> a strict <code>SFUNC</code> skips null-leg rows; a non-strict body using <code>state + coalesce(km, 0) * rate</code> counts the leg as 0 km (same fare here, different accounting for states that also count rows); a <code>CHECK (kilometer IS NOT NULL)</code> constraint rejects bad legs at insert time. Any of the three is defensible — silently inheriting null propagation is not.</p>
 </div>
 
 <div class="example-box">
@@ -689,6 +838,49 @@ flowchart LR
 </div>
 <div class="warning-box">
   <p><strong>Pitfalls.</strong> Omitting <code>GROUP BY</code> collapses all trips into one fare, hiding the per-group behavior the test is built to verify. Passing only one argument to a two-argument aggregate raises an arity error, since the rate has no default. Quoting <code>INITCOND</code> wrong (bare <code>5</code> instead of <code>'5'</code>) fails registration on strict servers. Forgetting <code>ORDER BY id_trip</code> returns correct fares in an unpredictable row order.</p>
+</div>
+<div class="example-box">
+  <p><strong>Partial aggregation — split the group, combine the states.</strong> In partial mode each worker runs <code>SFUNC</code> over a subset of the group's rows starting from <code>INITCOND</code>, the partial states are merged pairwise with <code>COMBINEFUNC</code> (two state values in, one state value out), and <code>FINALFUNC</code> runs once on the combined state. Enabling it takes a <code>COMBINEFUNC</code> plus <code>PARALLEL SAFE</code> on the aggregate itself — the default is <code>UNSAFE</code>, and the planner consults only the aggregate's marking, so marking the helper functions <code>IMMUTABLE</code> does not enable it. With <code>STYPE = numeric</code> no <code>SERIALFUNC</code> is needed; those are required only for <code>internal</code> state, which must be serialized to <code>bytea</code> to cross between processes.</p>
+  <p><strong>Trace the flagfall trap.</strong> Split trip 1 across two workers: worker A folds \(3.5, 4.2\) from \(5\) to a partial state of \(24.25\); worker B folds \(1.2, 3.5\) from \(5\) to \(16.75\). Each partial already contains one flagfall. A naive addition combine gives \(24.25 + 16.75 = 41.00\) — the flagfall charged twice. It gets worse: a non-null <code>INITCOND</code> also seeds the combine accumulator, so <code>combine(s, p) = s + p</code> starts from \(5\) and yields \(5 + 24.25 + 16.75 = 46.00\). The combine \(s + p - 5\) repairs trip 1 (\(5 + 24.25 - 5 = 24.25\), then \(24.25 + 16.75 - 5 = 36.00\)) but hard-codes the duplicate it removes. The cleaner redesign moves the one-time constant out of the replicated state and into <code>FINALFUNC</code>, which runs once per group after combining:</p>
+  <pre><code>CREATE FUNCTION taxi_combine(state numeric, part numeric)
+RETURNS numeric AS 'SELECT state + part'
+LANGUAGE sql IMMUTABLE;
+CREATE FUNCTION taxi_finish(state numeric)
+RETURNS numeric AS 'SELECT state + 5'
+LANGUAGE sql IMMUTABLE;
+CREATE AGGREGATE fare_taxi_par(numeric, numeric) (
+    INITCOND = '0',
+    STYPE = numeric,
+    SFUNC = taxi_all_rows,
+    COMBINEFUNC = taxi_combine,
+    FINALFUNC = taxi_finish,
+    PARALLEL SAFE
+);</code></pre>
+  <p><strong>Redesigned trace:</strong> partials from \(0\) are \(19.25\) (worker A) and \(11.75\) (worker B); combining seeded at \(0\) gives \(0 + 19.25 + 11.75 = 31.00\); <code>taxi_finish</code> adds the single flagfall once, reporting <strong>36.00</strong>. Trip 2 checks the same way: \(0 + 4.50 + 8.00 = 12.50\), plus \(5\) gives <strong>17.50</strong>. Two limits from the taxonomy table apply here: the relative order of rows from different subsets is unspecified, so order-sensitive aggregates usually have no useful combine function; and partial aggregation is never used for calls with <code>DISTINCT</code> or an in-call <code>ORDER BY</code>, so the <code>string_agg</code> trace in 47.2.3 stays single-stream.</p>
+</div>
+<div class="important-note">
+  <p><strong>Moving-aggregate mode — an inverse transition for window frames.</strong> Used as a window function with a moving frame start (any frame start other than <code>UNBOUNDED PRECEDING</code>), an aggregate without moving support is recomputed from scratch every time the frame start advances: runtime proportional to rows \(\times\) average frame length. Moving mode registers a second implementation — <code>MSFUNC</code> (forward transition on <code>MSTYPE</code> state), <code>MINVFUNC</code> (inverse: removes a value from the state), optional <code>MFINALFUNC</code>, <code>MINITCOND</code> — so rows leaving the frame are subtracted and only the entering row is added: runtime proportional to rows alone. The forward function must not return null as the new state; the inverse receives the earliest still-included row, assumes at least one row remains after its removal (otherwise the mechanism restarts the aggregation fresh), and may return null to signal "cannot reverse this row", forcing a from-scratch recompute for that frame.</p>
+  <pre><code>CREATE FUNCTION taxi_add_km(state numeric, km numeric)
+RETURNS numeric AS 'SELECT state + km'
+LANGUAGE sql IMMUTABLE;
+CREATE FUNCTION taxi_sub_km(state numeric, km numeric)
+RETURNS numeric AS 'SELECT state - km'
+LANGUAGE sql IMMUTABLE;
+CREATE AGGREGATE leg_km_sum(numeric) (
+    SFUNC = taxi_add_km,
+    STYPE = numeric,
+    INITCOND = '0',
+    MSFUNC = taxi_add_km,
+    MINVFUNC = taxi_sub_km,
+    MSTYPE = numeric,
+    MINITCOND = '0'
+);
+SELECT leg_no, km,
+       leg_km_sum(km) OVER (
+           ORDER BY leg_no
+           ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS last_two_km
+FROM (VALUES (1, 3.5), (2, 4.2), (3, 1.2), (4, 3.5)) AS legs(leg_no, km);</code></pre>
+  <p><strong>Trace on trip 1 legs</strong> \(3.5, 4.2, 1.2, 3.5\) in leg order: frame \(\{3.5\}\) sums to \(3.5\); adding \(4.2\) gives \(\{3.5, 4.2\} = 7.7\); advancing subtracts the leaving \(3.5\) (\(7.7 - 3.5 = 4.2\)) and adds \(1.2\), giving \(\{4.2, 1.2\} = 5.4\); advancing again subtracts \(4.2\) and adds \(3.5\), giving \(\{1.2, 3.5\} = 4.7\). Each step costs one subtraction and one addition instead of rebuilding the frame. With no <code>FINALFUNC</code> or <code>MFINALFUNC</code>, the ending state is the result in both modes, and the two result types match as required. Ordered-set aggregates cannot use this mode, since they cannot be window functions at all.</p>
 </div>
 <p>Cross-database supporting note: the manual cross-check query <code>5 + 2.5 * SUM(kilometer) ... GROUP BY</code> runs unchanged in MySQL, Snowflake, and Databricks/Spark SQL, which is why the lecture uses it as the acceptance test. Only the <code>CREATE AGGREGATE</code> wrapper is PostgreSQL-only. A learner moving to MySQL would keep the closed-form query and optionally wrap it in a view; moving to Snowflake or Databricks would keep the same query and reach for their native UDAF frameworks only when the fold logic outgrows plain SQL.</p>
 <h3 id="47.2.6-worked-examples">47.2.6 Worked Examples</h3>

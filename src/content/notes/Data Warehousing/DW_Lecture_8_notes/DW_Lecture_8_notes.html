@@ -428,6 +428,43 @@ CLUSTER sales_fact USING idx_sales_order;
 </div>
 
 <p>These strategies operate synergistically. For example, a database administrator (DBA) may horizontally partition a materialized view by fiscal year and build bitmap indexes on the underlying low-cardinality dimension keys.</p>
+
+<div class="important-note">
+<h4 class="subsubsection-title">Partition Pruning Mechanics, Composite Partitioning, and Pruning Failure Modes</h4>
+<p><strong>Mechanism:</strong> Partitioning alone saves nothing — the saving comes from <em>partition pruning</em>: at planning time the optimizer compares each partition's bounds against the query predicate and <em>proves</em> a partition cannot contain any qualifying row, then excludes it from the plan entirely. A query filtering on the partition key therefore scans only the proven-overlapping partitions, which is exactly the 98%-pruned arithmetic in §8.1.3. Pruning is driven by the partition bounds, not by indexes, and it works on whatever key the table was actually partitioned by.</p>
+<table>
+<thead>
+<tr>
+<th>Missing Variant</th>
+<th>How It Works</th>
+<th>When It Wins</th>
+<th>Trade-Off / Cost</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Composite Partitioning (Range + Hash)</strong></td>
+<td>First level range-partitions by month, then hash-partitions each month by store (sub-partitioning)</td>
+<td>Time predicates prune whole months while hashing balances load and parallelism across stores within a month</td>
+<td>Partition count multiplies (months × hash buckets); a query with no month predicate must visit every sub-partition</td>
+</tr>
+<tr>
+<td><strong>Multi-Column Range Key</strong></td>
+<td>Range bounds defined jointly on two keys, e.g. month then day</td>
+<td>Queries filtering on both keys prune in two dimensions</td>
+<td>Bounds become harder to maintain; later partitions need the same joint discipline</td>
+</tr>
+</tbody>
+</table>
+<p><strong>When pruning fails (silent full scans):</strong></p>
+<ul>
+<li><strong>Function-wrapped key:</strong> <code>WHERE TRUNC(sale_date) = '2026-05-01'</code> hides the raw key from the bound check. Rewrite as a sargable range: <code>sale_date &gt;= '2026-05-01' AND sale_date &lt; '2026-06-01'</code>.</li>
+<li><strong>Predicate on a non-key column:</strong> Filtering only on <code>product_category</code> gives the planner no bound to prove disjointness, so every partition is visited.</li>
+<li><strong>Hash key with a range predicate:</strong> Hash partitions are chosen by <code>hash(key) mod m</code>, so only equality on the key can prune; a range such as <code>store_id BETWEEN 100 AND 200</code> must scan all hash partitions.</li>
+<li><strong>Unknown-at-plan-time values:</strong> Parameters or subquery values may postpone pruning to execution time; until then the plan must assume partitions are reachable.</li>
+</ul>
+<p><strong>Lifecycle benefit:</strong> Because each partition is a manageable object, bulk load can append a new partition, and purge/archive becomes detach-or-drop of whole partitions instead of row-by-row DELETE — the same mechanism that makes partition-exchange loading cheap. The counterweight is metadata overhead: thousands of partitions inflate planning time and per-session memory, especially when queries fail to prune down to a few partitions, so partition count must follow the actual query predicates.</p>
+</div>
 <h3 class="subsection-title">8.1.3 Hardware and Architectural Trade-offs</h3>
 
 
@@ -602,6 +639,22 @@ CREATE INDEX idx_sales_region ON sales_fact (store_region);
 <li><strong>Execution Output:</strong> The query engine scans 50,000 rows instead of scanning 2.19 billion atomic rows in <code>sales_fact</code>, delivering a <strong>100x to 1000x response time improvement</strong> while remaining completely transparent to the user.</li>
 </ol>
 
+<div class="important-note">
+<h4 class="subsubsection-title">The Covering Rule: Exactly Which Aggregate May Answer a Query</h4>
+<p>The flow above shows <em>that</em> the navigator rewrites; the missing piece is the matching rule it applies. Let an aggregate \(A\) be stored at grouping grain \(G_A\) (the hierarchy level stored for each dimension) and let a query \(Q\) ask for grain \(G_Q\) with measures \(M_Q\). Aggregate \(A\) <strong>covers</strong> \(Q\) — written \(A \succeq Q\) — only when all three conditions hold:</p>
+\[
+A \succeq Q \iff \text{(i) } G_Q \preceq G_A \text{ in every dimension hierarchy} \;\land\; \text{(ii) } M_Q \text{ is derivable from stored columns} \;\land\; \text{(iii) shrunken dimensions exist for } G_Q
+\]
+<p>Condition (i) says the query grain is <em>coarser than or equal to</em> the stored grain in each dimension: an aggregate stored at Day × Store × Category can be rolled up to Month × Region, but an aggregate stored at Month × Category can <strong>never</strong> answer a Month × Region query, because Region was summed away at build time and cannot be recovered. Condition (ii) requires the stored summary columns to recompute the requested measures by re-aggregation; condition (iii) requires a joinable shrunken dimension at the query grain.</p>
+<p><strong>Search and fallback order:</strong> the navigator catalogues candidates by row count ascending and applies the covering test in order:</p>
+<ol>
+<li><strong>Exact-grain aggregate</strong> — smallest covering candidate wins (the §8.2.2 example).</li>
+<li><strong>Finer-grain aggregate</strong> — if no exact match exists, roll up the smallest aggregate that still covers \(Q\); rolling up a fine aggregate is far cheaper than scanning the base fact.</li>
+<li><strong>Base atomic fact table</strong> — if nothing covers \(Q\), the navigator must not rewrite at all; answering from a non-covering aggregate would silently return wrong-grain results.</li>
+</ol>
+<p><strong>Example:</strong> Query = Month × Region. Available: <code>agg_month_category</code> (fails (i): no Region), <code>agg_day_store_category</code> (covers, but large), <code>agg_month_region_department</code> (covers by rolling Department up to Region). The navigator picks the smaller covering candidate — <code>agg_month_region_department</code> — not the first aggregate whose name merely looks similar.</p>
+</div>
+
 <h3 class="subsection-title">8.2.3 Sparsity, Sparsity Failure, and Dimensional Explosion</h3>
 
 <p>In dimensional modeling, fact tables exhibit inherent <strong>Sparsity</strong>. Sparsity means that only a small fraction of all possible combinations of dimension keys actually contain transaction data.</p>
@@ -649,6 +702,26 @@ CREATE INDEX idx_sales_region ON sales_fact (store_region);
 <li><strong>The Golden Rule of Aggregate Storage:</strong> Total disk storage allocated to all pre-calculated aggregate tables combined must <strong>NEVER</strong> exceed the storage footprint of the base atomic fact table (Total Aggregate Storage \(\le 100\%\) of Base Storage, keeping total warehouse disk usage \(\le 2\times\) base size).</li>
 <li><strong>The 10x–20x Reduction Rule:</strong> A candidate aggregate fact table is viable for physical creation <strong>ONLY IF</strong> it summarizes data by at least <strong>10x to 20x smaller</strong> (a 90% to 95% reduction in row count) compared to the base fact table. Creating an aggregate table that achieves only a 2x or 3x reduction consumes ETL maintenance capacity without delivering noticeable query acceleration.</li>
 </ol>
+</div>
+
+<div class="important-note">
+<h4 class="subsubsection-title">Choosing Which Aggregates to Build: Workload-Driven Greedy Selection Under the Storage Budget</h4>
+<p>The two rules above <em>test</em> a candidate after it is proposed; they do not <em>choose</em> among candidates. The choice space explodes combinatorially: a star with just three multi-level dimensions already admits more than 50 distinct aggregate tables, and a real schema with many dimensions escalates into the hundreds — while sparsity failure (§8.2.3) means most of them would fail the 10x test anyway. Selection must therefore be workload-driven and budgeted. For candidate aggregate \(A\), define its workload benefit over the query workload \(\mathcal{Q}\) as:</p>
+\[
+\text{Benefit}(A) = \sum_{q \in \mathcal{Q}} f_q \times \max\bigl(0,\; C_{\text{current}}(q) - C_A(q)\bigr)
+\]
+<p>where \(f_q\) is how often query \(q\) runs and \(C\) is its scan cost (rows or blocks read) before and after \(A\) exists. The greedy procedure is:</p>
+<ol>
+<li><strong>Profile the workload:</strong> record the grouping-attribute combinations users actually request, with frequencies — not every hierarchy combination anyone might imagine.</li>
+<li><strong>Generate candidates</strong> from those combinations and <strong>estimate each size before building it</strong> (estimator below); discard candidates failing the 10x–20x rule.</li>
+<li><strong>Pick by marginal benefit per unit storage:</strong> iteratively build the candidate with the highest \(\Delta\text{Benefit}(A) / \text{Storage}(A)\) — recomputing marginal benefit each round, because two aggregates covering the same queries overlap and the second adds little. Stop when the golden-rule budget (\(\sum \text{Storage}(A) \le 100\%\) of base) is exhausted or the best marginal benefit drops to zero.</li>
+<li><strong>Monitor and revise:</strong> as user behaviour changes, re-profile: drop aggregates the navigator rarely chooses and promote newly frequent combinations. The initial set is a starting point, not a permanent schema.</li>
+</ol>
+<p><strong>Pre-build size estimator (occupancy model):</strong> Let \(M = \prod_d |L_d|\) be the maximum possible cells — the product of the number of members at the chosen level of each dimension — and let \(N_{\text{hit}}\) be the number of atomic rows mapping into those cells. Under uniform independent hits, the expected number of occupied (non-empty) cells is:</p>
+\[
+\widehat{N}_{\text{agg}} = M\left(1 - \left(1 - \frac{1}{M}\right)^{N_{\text{hit}}}\right) \approx M\left(1 - e^{-N_{\text{hit}}/M}\right), \qquad \text{Density} = \frac{\widehat{N}_{\text{agg}}}{M}
+\]
+<p><strong>Worked check:</strong> \(M = 10{,}000\) store-category-month cells, \(N_{\text{hit}} = 90{,}000\) atomic rows. Then \(N_{\text{hit}}/M = 9\), so \(\widehat{N}_{\text{agg}} \approx 10{,}000\,(1 - e^{-9}) \approx 9{,}999\) rows — a reduction of only \(90{,}000 / 9{,}999 \approx 9.0\times\), which <em>fails</em> the 10x rule and the candidate is rejected before any ETL is written. The estimator's uniformity assumption is its weakness: real hits are skewed and correlated (the brand-level aggregate in the companion treatment reaches only ~50% density where a uniform model predicts near-saturation), so treat \(\widehat{N}_{\text{agg}}\) as a pre-filter and validate against one month's actual <code>GROUP BY</code> count before committing storage.</p>
 </div>
 
 <h4 class="subsubsection-title">Shrunken Dimensions</h4>
@@ -877,6 +950,41 @@ CREATE INDEX idx_sales_region ON sales_fact (store_region);
 <p><strong>Scope:</strong> Deferred refresh introduces a freshness lag window where the materialized view contains stale data relative to base tables. In analytical reporting (such as monthly trend analysis), stale data is acceptable. In financial ledger auditing, stale data is unacceptable, requiring <code>ENFORCED</code> integrity modes or <code>IMMEDIATE</code> refresh.</p>
 </div>
 
+<div class="important-note">
+<h4 class="subsubsection-title">Two Independent Refresh Axes: When × How — and How FAST Refresh Applies a Delete</h4>
+<p>Section 8.3.3 described <em>when</em> an MV refreshes; §8.3.4 named <em>how</em> (<code>COMPLETE</code>/<code>FAST</code>/<code>FORCE</code>) only inside DDL clause definitions. The two choices are independent axes and must be selected separately:</p>
+<table>
+<thead>
+<tr>
+<th>WHEN \ HOW</th>
+<th>COMPLETE (recompute everything)</th>
+<th>FAST (apply log deltas only)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>ON COMMIT</strong> (synchronous, per transaction)</td>
+<td>Rebuilds the whole MV on every commit — viable only for tiny MVs</td>
+<td>Applies each transaction's deltas immediately; freshest possible, highest write penalty</td>
+</tr>
+<tr>
+<td><strong>ON DEMAND</strong> (deferred: event / scheduled / manual)</td>
+<td>Batch rebuild at refresh time; simple and always correct, cost grows with base size</td>
+<td>Batch incremental apply of accumulated deltas; the standard warehouse choice</td>
+</tr>
+</tbody>
+</table>
+<p><code>FORCE</code> is not a third method but a policy over the HOW axis: attempt <code>FAST</code>, and fall back to <code>COMPLETE</code> automatically when logs or capabilities are missing (cf. §8.3.4). <code>BUILD IMMEDIATE/DEFERRED</code> is a further independent choice governing only the initial population.</p>
+<p><strong>Incremental delete handling — the counting mechanism:</strong> <code>FAST</code> refresh does not re-run the defining query; it applies each logged delta to the affected MV group. For <code>SUM</code>/<code>COUNT</code> aggregates the engine maintains (explicitly or in its log structures) a per-group count alongside the sum:</p>
+<ul>
+<li><strong>Insert</strong> into group \(g\): \(\text{SUM}_g \mathrel{+}= v\), \(\text{COUNT}_g \mathrel{+}= 1\); create the group row if absent.</li>
+<li><strong>Delete</strong> from group \(g\): \(\text{SUM}_g \mathrel{-}= v\), \(\text{COUNT}_g \mathrel{-}= 1\); when \(\text{COUNT}_g\) reaches \(0\), delete the group row itself.</li>
+<li><strong>Update:</strong> processed as delete-old + insert-new, which may move the contribution between groups.</li>
+<li><strong><code>MIN</code>/<code>MAX</code> trap:</strong> inserting can update an extremum by comparison, but deleting the row that <em>is</em> the current minimum cannot be adjusted arithmetically — the next minimum is unknown from the delta alone. The engine must <strong>re-derive</strong> that one group by scanning its remaining base rows.</li>
+</ul>
+<p><strong>Worked trace:</strong> MV stores Region = East with \(\text{SUM} = 1000\), \(\text{COUNT} = 4\), \(\text{MIN} = 100\). ETL deletes the East fact with value \(100\) (the row supplying the minimum). FAST refresh decrements to \(\text{SUM} = 900\), \(\text{COUNT} = 3\) — but \(\text{MIN}\) must be re-derived from the three remaining East base rows, yielding e.g. \(140\). Without the auxiliary count, the engine could not even know whether the East group should survive the delete.</p>
+</div>
+
 <h3 class="subsection-title">8.3.4 DBMS Implementation, Syntax, and Query Rewrite Optimization</h3>
 
 <p>Enterprise DBMS platforms (such as Oracle Database) feature native query engines capable of transparently intercepting SQL queries targeting base tables and rewriting them to execute against materialized views.</p>
@@ -920,6 +1028,45 @@ WITH ROWID, SEQUENCE (store_id, product_id, sales_amount)
 INCLUDING NEW VALUES;
 </code></pre>
 <p>The materialized view log acts as a change capture table, recording only row deltas (inserted/updated rows) during ETL. During a <code>FAST</code> refresh, the DBMS reads only the delta rows from the log and updates the materialized view incrementally, avoiding expensive full table re-computations.</p>
+
+<div class="important-note">
+<h4 class="subsubsection-title">When the Optimizer May Rewrite: Subsumption Conditions and Integrity Modes</h4>
+<p><code>ENABLE QUERY REWRITE</code> only <em>permits</em> rewriting; the optimizer still rewrites a query \(Q\) to an MV only when the MV <strong>subsumes</strong> \(Q\) — when every row and attribute \(Q\) needs is provably contained in the MV:</p>
+<ul>
+<li><strong>Grouping subsumption (rollup):</strong> \(Q\)'s <code>GROUP BY</code> grain must be coarser than or equal to the MV's grain in every dimension. An MV grouped by <code>(column_1, column_2)</code> can answer a query grouped by <code>column_1</code> by re-aggregating (summing) the stored rows and discarding the extra detail — the extra MV grouping does not block the rewrite.</li>
+<li><strong>Filter subsumption:</strong> the MV's own filter must cover \(Q\)'s filter. An MV defined <code>WHERE column_1 BETWEEN 100 AND 400</code> can answer <code>WHERE column_1 BETWEEN 200 AND 300</code> (with the residual predicate applied); an MV filtered to one region can never answer an all-region query.</li>
+<li><strong>Join availability:</strong> every attribute \(Q\) needs must be stored in the MV or reachable through a joinable (shrunken) dimension whose join integrity the optimizer may rely on — this is where referential-integrity declarations matter.</li>
+<li><strong>Measure derivability:</strong> requested measures must be computable by re-aggregating stored columns, e.g. stored per-group <code>SUM(sales)</code> re-sums correctly to any coarser grain.</li>
+</ul>
+<p><strong>Integrity modes</strong> (the <code>QUERY_REWRITE_INTEGRITY</code> settings named above) govern how much proof the optimizer demands before trusting an MV:</p>
+<table>
+<thead>
+<tr>
+<th>Mode</th>
+<th>Optimizer May Use the MV Only When…</th>
+<th>Risk Profile</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong><code>ENFORCED</code></strong></td>
+<td>Freshness and constraints are provable from system metadata (logs/constraints present and current)</td>
+<td>Safest; correct choice for financial auditing, may simply decline some rewrites</td>
+</tr>
+<tr>
+<td><strong><code>TRUSTED</code></strong></td>
+<td>DBA-declared constraints and freshness assertions can be trusted even without enforced proof</td>
+<td>More rewrites fire; correctness becomes the DBA's responsibility</td>
+</tr>
+<tr>
+<td><strong><code>STALE_TOLERATED</code></strong></td>
+<td>The application explicitly accepts reading an MV that lags behind base tables</td>
+<td>Fastest availability during long refreshes; only for lag-tolerant reporting (§8.3.3 scope)</td>
+</tr>
+</tbody>
+</table>
+<p>If any subsumption condition fails — wrong grain, uncovered filter, missing join path, non-derivable measure — the optimizer silently falls back to the base tables. A “rewrite that never fires” is almost always a failed subsumption test, not a missing <code>ENABLE QUERY REWRITE</code>.</p>
+</div>
 <div class="example-box">
 <h4 class="subsubsection-title">Worked Example: Query Cost Reduction via Materialized View Rewrite</h4>
 
@@ -1068,6 +1215,28 @@ ON sales_fact (store_region) INCLUDE (product_category, sales_amount);
 <p><strong>Precondition:</strong> the benefit only materializes when the underlying rows are rarely modified — if the table's pages are not marked "all visible" to the query snapshot, the engine must still visit the heap to check row visibility and the index-only advantage disappears. This is why the technique suits read-mostly analytical fact tables maintained in batch ETL windows rather than volatile OLTP tables.</p>
 </div>
 
+<div class="important-note">
+<h4 class="subsubsection-title">Segment-Level Pruning: Zone Maps and Block-Range Summaries</h4>
+<p>The B+ tree vs bitmap comparison above is a per-value taxonomy. Modern analytical engines add a <em>per-segment</em> structure: each row group / micro-partition stores summary metadata per column — minimum, maximum, and null-presence (a <strong>zone map</strong>; PostgreSQL's BRIN index is the same idea as an explicit block-range index storing min/max summaries per block range). A segment is skipped without reading any of its rows whenever the predicate interval is disjoint from \([\min, \max]\): for equality \(v \notin [\min,\max]\), for a range \([a,b]\) iff \(b &lt; \min\) or \(a &gt; \max\).</p>
+<table>
+<thead>
+<tr>
+<th>Row Group</th>
+<th><code>sale_date</code> min</th>
+<th><code>sale_date</code> max</th>
+<th>Query <code>sale_date &gt;= '2026-01-01'</code></th>
+</tr>
+</thead>
+<tbody>
+<tr><td>RG1</td><td>2024-01-01</td><td>2024-12-31</td><td><strong>Skip</strong> — interval entirely below predicate</td></tr>
+<tr><td>RG2</td><td>2025-01-01</td><td>2025-12-31</td><td><strong>Skip</strong></td></tr>
+<tr><td>RG3</td><td>2025-06-01</td><td>2026-03-31</td><td><strong>Scan</strong> — overlaps predicate (overlap kills the skip)</td></tr>
+<tr><td>RG4</td><td>2026-04-01</td><td>2026-12-31</td><td><strong>Scan</strong></td></tr>
+</tbody>
+</table>
+<p><strong>Complementarity and correlation precondition:</strong> a bitmap answers “exactly which rows?” for low-cardinality values at any physical order, whereas a zone map only answers “which segments might contain?” — surviving segments are still scanned row by row. Zone maps work for <em>any</em> cardinality (dates, measures, high-cardinality keys) but only when the column is <strong>correlated with physical order</strong> (e.g. loaded roughly chronologically, or clustered as in §8.1.2): a shuffled column gives every segment a near-full \([\min,\max]\) span, zero segments skip, and the metadata is pure overhead. BRIN-style summaries therefore pair with append-ordered fact loads — the same physical-layout discipline that makes RLE bitmaps (§8.4.2) effective.</p>
+</div>
+
 <h3 class="subsection-title">8.4.2 Structure and Representation of Bitmap Index Vectors</h3>
 
 <p>In a bitmap index, every distinct value in a low-cardinality column is assigned a dedicated <strong>Bit Vector</strong> (an array of binary bits). The length of each bit vector equals the total number of physical records \(N\) in the table.</p>
@@ -1084,6 +1253,43 @@ ON sales_fact (store_region) INCLUDE (product_category, sales_amount);
 \sum_{k=1}^{K} b_{k,i} = 1 \quad \forall i \in \{1, 2, \dots, N\}
 \]
 <p>Taking the bitwise <code>OR</code> across all \(K\) vectors of a column yields a vector of all <code>1</code>s: \(\mathbf{B}_1 \lor \mathbf{B}_2 \lor \dots \lor \mathbf{B}_K = [1, 1, \dots, 1]\).</p>
+</div>
+
+<div class="important-note">
+<h4 class="subsubsection-title">Compressing the Bit Vectors: Run-Length Encoding, WAH, and Roaring Containers</h4>
+<p>Uncompressed, a bitmap index on a column of cardinality \(K\) over \(N\) rows occupies \(K \times N\) bits — the vector-inflation explosion of §8.4.6. Real engines never store raw vectors; the table in §8.4.1 credits <em>Run-Length Encoding (RLE)</em> for compactness without showing the encoding. RLE replaces each maximal run of equal bits by a (value, count) pair:</p>
+<p><strong>Worked encoding:</strong> \(\mathbf{B} = [0,0,0,0,\; 1,\; 0,0,0,0,0,0,0,\; 1,1,1,\; 0,0,0,0,0,0,0,0,0]\) (24 bits) encodes as \((0,4)(1,1)(0,7)(1,3)(0,9)\) — 5 runs. The saving scales with run length: if the indexed value's hits are clustered (e.g. one month's rows physically contiguous), a \(1{,}200{,}000\)-bit vector (150 KB raw) collapses to a handful of runs — \((0,400000)(1,50000)(0,300000)(1,50000)(0,400000)\) — encodable in tens of bytes, because each count needs only ~20 bits.</p>
+<table>
+<thead>
+<tr>
+<th>Scheme</th>
+<th>Mechanism</th>
+<th>Strength</th>
+<th>Weakness</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>RLE</strong> (classic Oracle-style)</td>
+<td>Variable-length (value, count) runs over the whole vector</td>
+<td>Extreme compression on long-run sparse vectors</td>
+<td>Bit-level runs make AND/OR intersections awkward — operands may need decompression or run-by-run merging</td>
+</tr>
+<tr>
+<td><strong>WAH</strong> (Word-Aligned Hybrid)</td>
+<td>Encodes per 32/64-bit word: <em>fill words</em> (all-0/all-1 with a-run-length in words) interleaved with <em>literal words</em></td>
+<td>Word alignment keeps intersections fast in hardware registers without full unpacking</td>
+<td>Literals cost a full word per 32/64 bits on dense/alternating data</td>
+</tr>
+<tr>
+<td><strong>Roaring</strong></td>
+<td>Splits positions by high bits into 65,536-sized containers; each container independently chooses sorted-array (≤4,096 entries), full bitmap (8 KB), or run encoding</td>
+<td>Adapts per region — sparse areas stay tiny, dense areas fall back gracefully; reported up to ~900× faster intersections than WAH/Concise on tested data</td>
+<td>Container metadata overhead on tiny vectors</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Failure mode:</strong> RLE assumes runs. On uncorrelated data where bits alternate (\(010101\dots\)), every run has length 1 and RLE <em>expands</em> the vector beyond raw size. WAH and Roaring survive this by falling back to literal words / bitmap containers — this is why modern engines rarely ship pure RLE — but no scheme compresses genuinely random dense vectors, and compression never rescues a high-cardinality column choice (§8.4.6).</p>
 </div>
 
 <h3 class="subsection-title">8.4.3 Symbol Registry</h3>
@@ -1124,6 +1330,19 @@ ON sales_fact (store_region) INCLUDE (product_category, sales_amount);
 <p>For a <code>SELECT COUNT(*)</code> query, the DBMS does not need to access physical table rows at all. It executes a hardware <strong>population count (popcount)</strong> instruction that sums the <code>1</code> bits in vector \(\mathbf{B}_k\): \[
 \text{Count}(v_k) = \sum_{i=1}^{N} b_{k,i}
 \]</p>
+<h4 class="subsubsection-title">4. Bitwise `NOT` Operation (Complement)</h4>
+<p>The symbol registry defined \(\neg\), but no operation used it. <code>NOT</code> flips every bit <em>within the table's \(N\) bits</em> — there is no “outside the table” bit to set. With the all-ones mask \(\mathbf{U} = [1, 1, \dots, 1]\), \(\neg\mathbf{B} = \mathbf{U} - \mathbf{B}\) componentwise, i.e. \((\neg\mathbf{B})_i = 1 - b_i\). In compound predicates <code>NOT</code> binds tightest, then <code>AND</code>, then <code>OR</code>, so <code>A AND NOT B</code> means \(\mathbf{B}_A \land \neg\mathbf{B}_B\) with \(r_i = b_{A,i} \cdot (1 - b_{B,i})\).</p>
+<div class="example-box">
+<p><strong>Worked trace:</strong> 8 orders (\(N = 8\)) with \(\mathbf{B}_{\text{Fragile}} = [1, 0, 1, 1, 0, 0, 1, 0]\) and \(\mathbf{B}_{\text{Rush}} = [0, 1, 1, 0, 1, 0, 0, 1]\). Query: fragile orders that are <em>not</em> rush orders.</p>
+\[
+\neg\mathbf{B}_{\text{Rush}} = [1, 0, 0, 1, 0, 1, 1, 0]
+\]
+\[
+\mathbf{R} = \mathbf{B}_{\text{Fragile}} \land \neg\mathbf{B}_{\text{Rush}} = [1, 0, 0, 1, 0, 0, 1, 0]
+\]
+<p><strong>Result:</strong> records 1, 4, and 7. <strong>Sense check:</strong> Fragile set \(\{1,3,4,7\}\) minus Rush set \(\{2,3,5,8\}\) = \(\{1,4,7\}\) ✓.</p>
+<p><strong>Pitfall:</strong> a bare <code>NOT</code> selects the complement — usually almost the whole table — and is only useful combined with a positive predicate via <code>AND</code> as above. It also inverts within the current \(N\)-bit snapshot only; rows appended later extend the vectors and must be complemented against the new length.</p>
+</div>
 <h3 class="subsection-title">8.4.5 Worked Examples: Multi-Attribute Query Resolution via Bitmap Operations</h3>
 
 <div class="example-box">

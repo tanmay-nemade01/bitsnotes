@@ -648,6 +648,48 @@
 <p>Probabilistically, the decoder defines a conditional distribution:</p>
 <p>\[ p_{\theta^*}(x \mid z_i) \]</p>
 <p>Here \(z_i\) is the sampled latent value and \(\theta\) — written with a star when we mean the true underlying parameters — collects the parameters of the decoder. The decoder learns the probability distribution of the reconstructed variable given the sampled latent. Concretely, for image data this conditional says: given this code, how likely is each possible output image? A common choice treats the output pixels as real values centered on the decoder's prediction, so high likelihood means the decoder confidently predicts what it renders.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Choosing the Decoder Likelihood \(p_\theta(x \mid z)\):</strong> Section 9.3.2 wrote reconstruction as squared error and Section 9.1.1 warned that squared distance fits only real-valued targets. The missing link is that the reconstruction term in the ELBO is not intrinsically a distance at all: it is the decoder log-likelihood \(\mathbb{E}_{q_\phi(z \mid x)}[\log p_\theta(x \mid z)]\), and each standard choice of \(p_\theta(x \mid z)\) turns that term into a different familiar loss. The decoder head must match the data type — linear output for a Gaussian mean, sigmoid for Bernoulli probabilities, softmax for categorical probabilities:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Decoder likelihood \(p_\theta(x \mid z)\)</th>
+        <th>Reconstruction term \(\log p_\theta(x \mid z)\)</th>
+        <th>Equivalent training loss</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Fixed-variance Gaussian</strong> \(\mathcal{N}(f_\theta(z), \sigma^2 I)\), \(\sigma\) constant</td>
+        <td>\(-\frac{D}{2}\log(2\pi\sigma^2) - \frac{\lVert x - f_\theta(z) \rVert^2}{2\sigma^2}\)</td>
+        <td>Mean squared error, scaled by \(1/(2\sigma^2)\) plus a constant</td>
+        <td>Closed form and smooth gradients; \(\sigma\) is usually tuned by hand, and the spherical (equal-variance, independent-pixel) noise model is naïve</td>
+      </tr>
+      <tr>
+        <td><strong>Diagonal Gaussian</strong> \(\mathcal{N}(f_\theta(z), \operatorname{diag}(\sigma_\theta(z)^2))\)</td>
+        <td>\(-\frac{1}{2}\sum_j \bigl[\log(2\pi\sigma_{\theta,j}(z)^2) + (x_j - f_{\theta,j}(z))^2 / \sigma_{\theta,j}(z)^2 \bigr]\)</td>
+        <td>Per-coordinate weighted MSE plus a \(\log \sigma^2\) penalty</td>
+        <td>Decoder can widen \(\sigma_j\) where detail is unpredictable instead of blurring toward the mean; extra output head and a variance-collapse risk</td>
+      </tr>
+      <tr>
+        <td><strong>Bernoulli</strong> over binary or \([0,1]\) pixels, sigmoid head \(\mu_\theta(z)\)</td>
+        <td>\(\sum_j \bigl[x_j \log \mu_{\theta,j}(z) + (1 - x_j)\log(1 - \mu_{\theta,j}(z))\bigr]\)</td>
+        <td>Negative binary cross-entropy</td>
+        <td>Correct geometry for binarised data; treats grey values as probabilities rather than measurements</td>
+      </tr>
+      <tr>
+        <td><strong>Categorical</strong> softmax per discrete output</td>
+        <td>\(\log \mu_{\theta, x_j}(z)\) summed over positions</td>
+        <td>Negative cross-entropy \(-\log p_\theta(\text{true token} \mid z)\)</td>
+        <td>Right family for tokens and colour palettes; sampling a discrete output still leaves the latent continuous</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked check — why the Gaussian row is the MSE row.</strong> With \(\sigma\) fixed, the first term \(-\frac{D}{2}\log(2\pi\sigma^2)\) does not depend on \(\theta\) or \(z\), so maximizing \(\mathbb{E}_q[\log p_\theta(x \mid z)]\) is exactly minimizing \(\mathbb{E}_q\lVert x - f_\theta(z) \rVert^2\): the teaching loss of Section 9.3.2 is a fixed-variance Gaussian likelihood in disguise, with \(\sigma\) silently setting the exchange rate between reconstruction and KL pressure. The Bernoulli row has no such disguise: for a single pixel with \(x = 1\), a confident prediction \(\mu = 0.9\) earns \(\log 0.9 \approx -0.11\) nats, while an undecided \(\mu = 0.5\) earns \(\log 0.5 \approx -0.69\) nats — a penalty gradient that squared error on probabilities does not reproduce.</p>
+  <p><strong>Why this explains the blur reported in Section 9.7.3.</strong> Under a factorised Gaussian or Bernoulli decoder the pixels are independent given \(z\), so \(f_\theta(z)\) acts as a conditional mean: whenever several sharp completions are compatible with what \(z\) encodes, likelihood training rewards their average, and an average of edges is a smooth edge. The noise added afterwards at sampling time is, by construction, the part of the image the latent never modelled. A learned diagonal variance or a decoder that models pixel dependencies can return some of that detail — at the cost of a stronger decoder that may learn to ignore \(z\) altogether.</p>
+</div>
 <p>Training then seeks the decoder parameters \(\theta\) that maximize the likelihood of the training data under this model, \(p_\theta(X)\). That sentence hides the entire difficulty of VAE training, and unpacking it fills the rest of this section.</p>
 <h3 id="9.5.2-why-exact-likelihood-maximization-is-intractable">9.5.2 Why Exact Likelihood Maximization Is Intractable</h3>
 <p>Write the marginal likelihood using the chain rule of probability — every data point can be produced from some latent value, so total likelihood sums (or integrates) over all ways production could have happened:</p>
@@ -706,6 +748,14 @@
 <div class="example-box">
   <p><strong>Why dropping a non-negative term lowers a bound — with numbers.</strong> Suppose for some \(x_i\): reconstruction term \(= -5.2\), prior-matching KL \(= 0.8\), and the intractable posterior KL happens to be \(= 1.1\). Then the exact identity reads \(\log p_\theta(x_i) = -5.2 - 0.8 + 1.1 = -4.9\). Dropping the last term claims only \(\log p_\theta(x_i) \ge -6.0\) — true (\(-4.9 \ge -6.0\)), but loose by exactly 1.1, the size of what was thrown away. Sense-check: a claim of "\(\ge -6.0\)" survives contact with the truth \(-4.9\) precisely because the discarded quantity was positive; had it been negative, the "bound" could have been false.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Tightening the Bound — Monte-Carlo Estimation, the Importance-Weighted Bound, and Scoring New Data:</strong> The ELBO derivation above is exact, but its reconstruction term is an expectation over \(q_\phi(z \mid x_i)\) that no implementation evaluates exactly: training draws \(L\) samples \(z_1, \dots, z_L \sim q_\phi(z \mid x_i)\) by reparameterization and averages \(\log p_\theta(x_i \mid z_\ell) - \log \frac{q_\phi(z_\ell \mid x_i)}{p_\theta(z_\ell)}\), typically with the single-sample choice \(L = 1\). Burda, Grosse and Salakhutdinov's importance-weighted autoencoder observes that the averaging can be moved inside the logarithm. Define the importance weight of each draw,</p>
+  <p>\[ w_\ell \;=\; \frac{p_\theta(x_i \mid z_\ell)\,p_\theta(z_\ell)}{q_\phi(z_\ell \mid x_i)}, \qquad \mathcal{L}_k(x_i) \;=\; \mathbb{E}\left[\log \frac{1}{k}\sum_{\ell=1}^{k} w_\ell\right] \]</p>
+  <p>For \(k = 1\) this collapses to the ELBO, because \(\mathbb{E}_q[\log w_1] = \mathbb{E}_q[\log p_\theta(x_i \mid z)] - D_{\mathrm{KL}}(q_\phi(z \mid x_i) \Vert p_\theta(z))\). For larger \(k\) the bound is <em>tighter in expectation</em>: \(\mathcal{L}_1 \le \mathcal{L}_2 \le \cdots \le \log p_\theta(x_i)\), converging to the true log-likelihood as \(k \to \infty\), since the inner average \(\frac{1}{k}\sum_\ell w_\ell\) is a Monte-Carlo estimate of \(\int p_\theta(x_i \mid z) p_\theta(z) dz = p_\theta(x_i)\) (importance sampling with the encoder as the proposal distribution). The price is \(k\) decoder evaluations per training example, and the tightening holds for the expected bound — any single finite-\(k\) estimate still fluctuates around it.</p>
+  <p><strong>Worked trace with three draws.</strong> Suppose reparameterized samples from \(q_\phi(z \mid x_i)\) give log-weights \(\log w_1 = -2.0\), \(\log w_2 = -3.0\), \(\log w_3 = -6.0\) nats, i.e. \(w \approx 0.135,\ 0.050,\ 0.0025\). The ordinary Monte-Carlo ELBO estimate averages the log-weights: \(\frac{1}{3}(-2.0 - 3.0 - 6.0) = -3.67\). The importance-weighted estimate averages first and then takes the log: \(\log\frac{0.135 + 0.050 + 0.0025}{3} = \log(0.0625) \approx -2.77\). The tighter number is not luck — it is Jensen's inequality applied to the concave logarithm, \(\log \mathbb{E}[w] \ge \mathbb{E}[\log w]\), and the gap between the two estimates is exactly the slack that extra samples remove.</p>
+  <p><strong>Scoring unseen data.</strong> The same \(\log\frac{1}{k}\sum_\ell w_\ell\) quantity, evaluated with many samples (\(k\) in the hundreds or thousands) on held-out inputs, is how a trained VAE reports an approximate \(\log p_\theta(x)\): sampling from the prior instead would waste almost every draw in high dimensions, whereas \(q_\phi(z \mid x)\) concentrates draws where \(p_\theta(x \mid z)\) is large. A low score under this estimator is the operational anomaly signal flagged in Section 9.5.7 — the model cannot find latent codes that explain the input — but it remains an estimate of a bound, not the likelihood itself.</p>
+</div>
 <h3 id="9.5.6-why-sampling-is-needed-for-backpropagation">9.5.6 Why Sampling Is Needed for Backpropagation</h3>
 <p>Why insist on working with sampled latent values instead of the raw distribution parameters? Because optimization runs on gradients. Eventually you must differentiate the loss with respect to every parameter in \(\theta\) and every parameter in \(\phi\), then adjust:</p>
 <p>\[ \theta \;\leftarrow\; \theta - \eta\,\frac{\partial L}{\partial \theta}, \qquad \phi \;\leftarrow\; \phi - \eta\,\frac{\partial L}{\partial \phi} \]</p>
@@ -740,6 +790,13 @@
 <div class="important-note">
   <p><strong>What the smoothness certifies:</strong> if even one latent direction crossed from meaningful content to noise, the grid would show a torn seam somewhere. Its absence across 400 samples is empirical evidence that the KL pressure really did remove the unmanaged gaps that plagued standard autoencoders.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Traversing a High-Dimensional Latent Space: Spherical Paths and the Typical Set:</strong> The grid demo above varies two coordinates of a (visualised) low-dimensional latent, where straight-line moves are harmless. In the trained model actually used at generation time — where \(d\) may be in the hundreds — two geometric facts change how latents should be traversed. First, prior samples do not fill the ball around the origin: for \(z \sim \mathcal{N}(0, I_d)\) the squared radius satisfies \(\lVert z \rVert^2 = \sum_{j=1}^{d} z_j^2 \sim \chi^2_d\) with mean \(d\) and variance \(2d\), so the radius concentrates near \(\sqrt{d}\) (for \(d = 200\), \(\lVert z \rVert \approx 14.1 \pm 0.7\)) even though the Gaussian <em>density</em> is highest at the origin. Density and probability mass part company in high dimensions: the centre has the tallest spike, but essentially all of the mass lies in a thin shell at radius \(\sqrt{d}\). Sweeping every coordinate inside \([-1, 1]\) in a 200-dimensional latent therefore explores atypical territory that prior sampling would almost never visit — which is why generation draws \(z \sim \mathcal{N}(0, I)\) directly instead of sweeping a box.</p>
+  <p>Interpolation inherits the same problem. The straight chord \((1 - t)z_0 + t z_1\) between two shell points dives toward the interior — for two roughly orthogonal high-dimensional vectors its midpoint has radius only about \(\lVert z_0 \rVert / \sqrt{2}\) — leaving the typical shell the decoder was trained on. The standard fix is spherical linear interpolation (<em>slerp</em>): rescale \(z_0, z_1\) to a common radius \(r\), let \(\Omega\) be the angle between them, and move along the arc between them at constant radius,</p>
+  <p>\[ \operatorname{slerp}(z_0, z_1; t) \;=\; \frac{\sin\bigl((1 - t)\,\Omega\bigr)}{\sin\Omega}\, z_0 \;+\; \frac{\sin\bigl(t\,\Omega\bigr)}{\sin\Omega}\, z_1, \qquad t \in [0, 1] \]</p>
+  <p>Every interpolated point then keeps radius \(r\) and stays in the shell where real prior samples live, so morphs between two generated items traverse plausible latents all the way across instead of cutting through the atypical interior. In the two-dimensional grid of this demo the shell effect is negligible and the chord and the arc nearly coincide — slerp earns its keep exactly when \(d\) grows, which is when the pictures stop being drawable.</p>
+</div>
 <h3 id="9.6.2-student-question-using-generated-data-for-machine-learning">9.6.2 Student Question: Using Generated Data for Machine Learning</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Can you think of one application where this generated data is going to be useful from a machine learning standpoint itself? Can this generated data be useful for machine learning work? <strong>A:</strong> Synthetic data generation — when we have less input data than we want and need more for training. Exactly right. In the deep neural networks course, data augmentation appeared as a mechanism against overfitting: scale images down or up, translate them, rotate them. On top of those geometric tricks, VAE-style generation augments the training set with genuinely new samples, and a supervised algorithm trained on the enlarged set performs better. The point reaches beyond marketing content, brochure images, or question answering. From a core machine learning standpoint, generated data strengthens supervised model development. And the entire pipeline is unsupervised. Starting from the original training data alone, the model learns the data distribution through the latent space. It samples from that latent space and decodes the samples into new data. No labels intervene anywhere.</p>
@@ -750,6 +807,37 @@
 </div>
 <h3 id="9.6.3-choosing-the-prior-distribution">9.6.3 Choosing the Prior Distribution</h3>
 <p>The prior deserves one honest caveat. The normal Gaussian was assumed partly for convenience. With a Gaussian prior, computing the KL divergence stays simple, and so does updating the parameters of both encoder and decoder to reduce it — Gaussians come with closed-form distances between them. More complicated priors are legal — a mixture of Gaussians, for instance, several blobs instead of one. Practice has shown, though, that switching priors barely moves the quality of reconstruction or of new data. That observation is why the normal Gaussian remains the standard prior choice today: simplicity bought at zero measured cost is a good deal.</p>
+
+<div class="warning-box">
+  <p><strong>Pitfall — Prior Holes and the Aggregate Posterior:</strong> The paragraph above is true only for a prior that is never fitted to the trained model. What the per-example KL terms actually control is each \(q_\phi(z \mid x_i)\) separately; the distribution the decoder is ever trained on is their average, the <em>aggregate posterior</em> \(q_\phi(z) = \frac{1}{N}\sum_{i=1}^{N} q_\phi(z \mid x_i)\), a mixture of \(N\) Gaussians. Wherever the prior \(p(z)\) places mass that the aggregate posterior does not — a <em>hole</em> — generation samples land in latent territory the decoder never saw during training, and decode to junk exactly as in Section 9.2's unmanaged gaps. The reverse mismatch (aggregate mass where the prior is thin) is paid for through the KL terms instead. A standard Gaussian prior cannot represent a multi-modal aggregate posterior, so mismatches of both kinds are generic, not pathological.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Remedy</th>
+        <th>How It Works</th>
+        <th>Cost / Limitation</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Sample from the aggregate posterior</strong></td>
+        <td>At generation time, pick a training input, sample from its \(q_\phi(z \mid x_i)\), and decode — guaranteed to stay on trained territory</td>
+        <td>Needs the training set (or stored posterior parameters) at deployment; the sampled distribution is no longer the model's prior, so reported likelihoods and the generative story diverge</td>
+      </tr>
+      <tr>
+        <td><strong>Learned mixture prior</strong></td>
+        <td>\(p_\lambda(z) = \sum_{k=1}^{K} \pi_k\,\mathcal{N}(\mu_k, \Sigma_k)\) with weights, means and covariances fitted jointly so the prior tracks the aggregate posterior's modes</td>
+        <td>KL between a mixture and a Gaussian has no closed form and must be estimated by sampling; \(K\) and the component shapes become new hyperparameters</td>
+      </tr>
+      <tr>
+        <td><strong>Pseudo-input mixture prior</strong></td>
+        <td>\(p_\lambda(z) = \frac{1}{K}\sum_{k=1}^{K} q_\phi(z \mid u_k)\) for \(K\) learned pseudo-inputs \(u_k\) passed through the encoder itself (the VampPrior construction)</td>
+        <td>Prior and encoder share machinery, so the prior can only express densities the encoder family can produce; still needs sampled KL estimates</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Diagnostic before believing a prior:</strong> encode the full training set, draw one grid of samples from \(p(z)\) and an equal grid from random training posteriors, and decode both. Junk cells concentrated in the prior grid but absent from the aggregate grid are the visible signature of holes; their absence is evidence the prior really covers the trained latent region. A fixed mixture whose components were chosen without fitting to the trained aggregate posterior removes none of this — which is why blind prior switching showed little effect, while a prior fitted to the aggregate posterior targets the holes directly.</p>
+</div>
 <p>Real-world: attribute-controlled sampling turns face models into production tooling for recognition systems, and the same generated-data logic strengthens supervised training wherever usable data is scarce — medical imaging stands out, where collecting patient scans is slow and expensive but every extra plausible training case improves diagnostic models.</p>
 <div class="key-takeaway">
   <p>Generation after training is a two-ingredient recipe — random draws plus the decoder — and sweeping latent coordinates systematically turns those draws into a controllable map of the data distribution. The grid demo's smooth morphs are the visible proof of the structured space this lecture spent six sections building.</p>
@@ -842,6 +930,14 @@
   </ul>
 </div>
 <p>Real-world: photo-editing suites expose "aging" and "smile" sliders powered by latent-direction arithmetic; voice-cloning products interpolate speaker latents between reference voices to hit target pitch and timbre.</p>
+
+<h3 id="9.7.5-conditional-variational-autoencoders">9.7.5 Conditional Variational Autoencoders</h3>
+<div class="key-concept">
+  <p><strong>Controlled Generation — Conditioning the VAE on an Observed Variable:</strong> Every control mechanism in Sections 9.7.1–9.7.4 (sweeping a smile axis, adding an age delta) had to be <em>discovered</em> in an unsupervised latent space after training. A conditional VAE (CVAE) instead supplies the control during training: an observed conditioning variable \(c\) — a digit label, a set of face attributes, a text embedding — is given to the encoder, the decoder, and optionally the prior,</p>
+  <p>\[ q_\phi(z \mid x, c), \qquad p_\theta(x \mid z, c), \qquad \mathcal{L}_{\text{CVAE}}(x, c) \;=\; \mathbb{E}_{q_\phi(z \mid x, c)}\bigl[\log p_\theta(x \mid z, c)\bigr] - D_{\mathrm{KL}}\bigl(q_\phi(z \mid x, c) \,\Vert\, p_\theta(z \mid c)\bigr) \]</p>
+  <p>The ELBO is the Section 9.5.5 bound with \(c\) carried through every factor; the prior \(p_\theta(z \mid c)\) is often kept as the same \(\mathcal{N}(0, I)\) for all \(c\), in which case conditioning relabels the encoder and decoder only. Because the decoder already receives \(c\), the latent is relieved of encoding whatever \(c\) states: an MNIST model conditioned on the digit label spends its latent dimensions on orientation, width and stroke weight <em>within</em> a digit, rather than on digit identity. Generation then becomes a two-choice process — fix the desired \(c^{*}\), draw \(z \sim p_\theta(z \mid c^{*})\), and decode \(p_\theta(x \mid z, c^{*})\) — so each sample is guaranteed the requested class or attribute setting while \(z\) varies everything the condition leaves unspecified.</p>
+  <p><strong>Trade-offs.</strong> Control is only as available as the condition: generation must supply a plausible \(c^{*}\) (a label combination rarely or never seen in training asks the decoder to extrapolate), and a decoder that leans entirely on a rich \(c\) — for instance a full text embedding — can leave \(z\) encoding little beyond residual noise. Used with a partial condition such as a class label or a few attribute scores, conditioning and latent arithmetic compose cleanly: \(c\) fixes <em>what</em> is generated, and the Gaussian latent still parametrises <em>which</em> instance of it.</p>
+</div>
 <div class="key-takeaway">
   <p>A trained VAE hands you editable concept dials for free: sweep them to synthesize attribute variants that harden recognition systems against real-world drift, combine them arithmetically to land between concepts, and weigh the whole framework as stable-but-blurry next to the GAN's sharp-but-touchy trade.</p>
 </div>
@@ -857,6 +953,39 @@
 <p>Take \(\beta = 100\), for example. Minimizing the weighted objective then forces the divergence between the learned distribution and the normal Gaussian to become much smaller. The latent distribution gets pressed hard against the isotropic prior, in which \(Z_1, Z_2, Z_3\) are completely uncorrelated. The learned covariance flattens toward diagonal — and a purely diagonal covariance means every dimension is disentangled from every other. Nothing in this argument needs the exact value 100; it only needs \(\beta\) large enough that structuring the latent space becomes worth more to the optimizer than pixel-perfect reconstruction.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> the trade-off is real, not free. Heavy KL pressure squeezes the latent codes toward the prior so hard that reconstructions lose fine detail — raise \(\beta\) and sharpness drops even as independence improves. Choosing \(\beta\) means choosing where on that seesaw your application sits.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>What \(\beta\) Actually Penalises — Decomposing the KL Term:</strong> Averaging the per-example KL divergence over the data distribution exposes three separate quantities hiding inside the single term that \(\beta\) multiplies:</p>
+  <p>\[ \mathbb{E}_{x}\bigl[D_{\mathrm{KL}}\bigl(q_\phi(z \mid x) \,\Vert\, p(z)\bigr)\bigr] \;=\; \underbrace{I_q(z; x)}_{\text{mutual information}} \;+\; \underbrace{D_{\mathrm{KL}}\bigl(q_\phi(z) \,\Vert\, \textstyle\prod_{j} q_\phi(z_j)\bigr)}_{\text{total correlation}} \;+\; \underbrace{\sum_{j=1}^{d} D_{\mathrm{KL}}\bigl(q_\phi(z_j) \,\Vert\, p(z_j)\bigr)}_{\text{dimension-wise prior match}} \]</p>
+  <p>Here \(q_\phi(z) = \mathbb{E}_x[q_\phi(z \mid x)]\) is the aggregate posterior of the previous pitfall box, \(q_\phi(z_j)\) are its one-dimensional marginals, and \(I_q(z; x)\) is the mutual information between data and code under the joint \(q(x, z) = p_{\text{data}}(x)\, q_\phi(z \mid x)\). Read term by term: the first measures how much the code actually says about the input; the second — total correlation, the KL distance from the aggregate posterior to the product of its own marginals — is zero exactly when the latent coordinates are independent in aggregate, which is the algebraic form of disentanglement; the third checks that each coordinate's marginal individually matches the prior. Raising \(\beta\) therefore does three things at once, only one of which is wanted: it penalises total correlation (good), but it also penalises mutual information, pushing the encoder to say less about \(x\) (the pressure behind the collapse diagnosed in Section 9.8.3), and it over-penalises harmless marginal mismatch.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>What Gets Extra Weight</th>
+        <th>Consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>\(\beta\)-VAE</strong> (this section)</td>
+        <td>The whole averaged KL — information, total correlation and marginal mismatch together</td>
+        <td>Simple and effective, but disentanglement is bought partly by discarding information, so reconstruction and code informativeness degrade together</td>
+      </tr>
+      <tr>
+        <td><strong>Total-correlation VAE (TC-VAE)</strong></td>
+        <td>Only the total-correlation term, with the remaining ELBO terms left at weight \(1\)</td>
+        <td>Targets the entanglement term directly while leaving the code free to retain information about \(x\)</td>
+      </tr>
+      <tr>
+        <td><strong>FactorVAE</strong></td>
+        <td>Only total correlation, estimated with a discriminator that distinguishes aggregate-posterior samples from coordinate-shuffled samples (whose coordinates are independent by construction)</td>
+        <td>Same surgical target as TC-VAE, with the density ratio estimated adversarially instead of by sampling decompositions</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Independence is the algebraic target these variants share; whether an independent coordinate also lines up with a human-nameable factor such as pose or age remains an empirical outcome of the data and architecture, not something the decomposition alone guarantees.</p>
 </div>
 <h3 id="9.8.3-capacity-constraint-interpretation-and-results">9.8.3 Capacity Constraint Interpretation and Results</h3>
 <p>The \(\beta\) weighting is also known as the <em>capacity constraint</em>: larger beta spends more of the model's capacity on structuring the latent space and less on pixel-perfect reconstruction. The name reads directly off the formula — the KL term caps how much information each code may carry about its input, and \(\beta\) sets how tightly the cap clamps.</p>

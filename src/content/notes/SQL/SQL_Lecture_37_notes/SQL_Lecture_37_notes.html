@@ -852,6 +852,37 @@ DETAIL: SQL row ID data type does not match the return row ID data type.</code><
   </tbody>
 </table>
 <p>Notice that Snowflake and Databricks integrate the pivoting specification into the query syntax directly without wrapping SQL queries in single-quoted strings. In PostgreSQL, because <code>crosstab</code> takes a text parameter, any single quotes inside the inner query must be escaped using doubled single quotes (<code>''</code>).</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Rest of the <code>crosstab</code> Function Family:</strong> The general forms taught in this lecture are not the whole family. The <code>tablefunc</code> documentation lists one further variant, <code>crosstabN(text)</code>, plus one obsolete signature that still appears in older scripts:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>Contract</th>
+        <th>When It Helps</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>crosstab2</code>, <code>crosstab3</code>, <code>crosstab4</code> (predefined)</td>
+        <td>Single-parameter form with the output row type wired in: <code>(row_name TEXT, category_1 TEXT, …, category_N TEXT)</code>. No <code>AS ct(...)</code> clause is written.</td>
+        <td>Quick text-only pivots with exactly 2, 3, or 4 value columns; eliminates the alias descriptor entirely.</td>
+      </tr>
+      <tr>
+        <td>Custom <code>crosstabN</code> wrapper</td>
+        <td>Create a composite type with your column names/types, then define a function returning <code>SETOF your_type</code> linked to the same C function (<code>AS '$libdir/tablefunc','crosstab' LANGUAGE C STABLE STRICT</code>), or declare the same shape with <code>OUT</code> parameters.</td>
+        <td>Repeated production reports: the column contract lives in one catalog object instead of being retyped (and possibly mistyped) in every query.</td>
+      </tr>
+      <tr>
+        <td><code>crosstab(text, integer)</code> — obsolete</td>
+        <td>Formerly <code>N</code> had to match the output value-column count. <code>N</code> is now <strong>ignored</strong>; the calling query's <code>AS ct(...)</code> descriptor always determines the count.</td>
+        <td>Recognise it in legacy code; do not rely on it to validate or size the output.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The predefined wrappers only cover <code>TEXT</code> row names and values in 2–4 columns, so they do not replace the general form for typed metrics such as the rainfall <code>INT</code>/<code>NUMERIC</code> reports above. A custom wrapper is the production-scaled version of the same idea: define the type once, then call <code>SELECT * FROM my_crosstab_6_years('… ORDER BY 1, 2')</code> with no alias list at the call site.</p>
+</div>
 <h3 id="37.3.5-assumptions-limitations-and-operational-scope">37.3.5 Assumptions, Limitations, and Operational Scope</h3>
 <div class="warning-box">
   <p><strong>Assumptions & Scope:</strong></p>
@@ -989,6 +1020,32 @@ DETAIL: SQL row ID data type does not match the return row ID data type.</code><
   </tbody>
 </table>
 <p>In modern cloud platforms like Snowflake, Databricks, and BigQuery, matrix generation is immune to positional streaming errors because columns are mapped declaratively by key. In PostgreSQL single-parameter <code>crosstab</code>, ordering discipline is essential.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Custom (Non-Alphabetical) Category Ordering:</strong> <code>ORDER BY 1, 2</code> only works when the desired column order <em>is</em> the alphabetical (or numeric) order of the category values. Two common category types violate that assumption: ordinal labels such as <code>Small &lt; Medium &lt; Large</code> (alphabetical order is <code>Large, Medium, Small</code>) and month names (alphabetical order begins <code>Apr, Aug, Dec, Feb, …</code>). The remedy is to sort by an explicit rank expression instead of by the category text itself. Let \(\rho(x_j)\) denote the desired display position of category \(x_j\); single-parameter <code>crosstab</code> is correct exactly when the inner stream is ordered by \(\rho(x_j)\):</p>
+  <pre><code>-- Single-parameter form: stream in display order, not alphabetical order
+SELECT * FROM crosstab(
+    'SELECT store, size, SUM(qty)::int
+     FROM store_sales
+     GROUP BY store, size
+     ORDER BY 1,
+              CASE size
+                  WHEN ''Small''  THEN 1
+                  WHEN ''Medium'' THEN 2
+                  WHEN ''Large''  THEN 3
+              END'
+) AS ct (store VARCHAR, small INT, medium INT, large INT);</code></pre>
+  <p>For the two-parameter form, the same rank belongs inside <code>category_sql</code>, which must still return <strong>exactly one column</strong>. An ordered one-column <code>VALUES</code> subquery does this while letting the source query keep a plain <code>ORDER BY 1</code>:</p>
+  <pre><code>SELECT * FROM crosstab(
+    'SELECT store, size, SUM(qty)::int
+     FROM store_sales
+     GROUP BY store, size
+     ORDER BY 1',
+    'SELECT label FROM (VALUES (1, ''Small''), (2, ''Medium''), (3, ''Large''))
+              AS v(ord, label) ORDER BY ord'
+) AS ct (store VARCHAR, small INT, medium INT, large INT);</code></pre>
+  <p>The PostgreSQL documentation's own month example uses the numeric version of this pattern — <code>category_sql</code> of <code>SELECT m FROM generate_series(1, 12) m</code> with aliases <code>"Jan" … "Dec"</code> — so calendar order is defined by the generated sequence, never by month-name spelling. Conditional aggregation needs neither device: the <code>SELECT</code> list order <em>is</em> the display order, which is why the <code>CASE WHEN</code> columns in §37.7 can be listed January-first without any ranking expression.</p>
+</div>
 <h3 id="37.4.5-assumptions-limitations-and-operational-scope">37.4.5 Assumptions, Limitations, and Operational Scope</h3>
 <div class="warning-box">
   <p><strong>Assumptions & Scope:</strong></p>
@@ -1401,6 +1458,63 @@ ORDER BY maths DESC;</code></pre>
   <p>In this sorted output, Adam moves to top row because his Math score of 10.00 exceeds Linda's mark of 8.00.</p>
   <p><em>Sense-check:</em> Notice that unlike the single-parameter <code>crosstab</code>, this conditional query produces accurate column assignments regardless of table storage order. Category alignment is guaranteed by explicit predicate evaluation (<code>WHEN subject = 'English'</code>).</p>
 </div>
+
+<div class="example-box">
+  <p><strong>Beyond the Lecture — Multiple Measures per Category and a Row-Total Column:</strong> Every matrix so far stores exactly one scalar in each cell, because <code>crosstab</code>'s third column carries a single value. Conditional aggregation has no such limit: each category can contribute a <em>pair</em> of columns (for example a total and an observation count), and the same <code>GROUP BY</code> can append a row total that no fixed alias descriptor could express. Paired per-year measures on <code>rainfalls</code> (pattern shown for 2012–2013, repeated per year):</p>
+  <pre><code>SELECT
+    location,
+    SUM(CASE WHEN year = 2012 THEN rain_days END) AS sum_2012,
+    COUNT(CASE WHEN year = 2012 THEN 1 END)     AS cnt_2012,
+    SUM(CASE WHEN year = 2013 THEN rain_days END) AS sum_2013,
+    COUNT(CASE WHEN year = 2013 THEN 1 END)     AS cnt_2013,
+    SUM(rain_days)                               AS row_total
+FROM rainfalls
+GROUP BY location
+ORDER BY location;</code></pre>
+  <pre><code> location | sum_2012 | cnt_2012 | sum_2013 | cnt_2013 | row_total
+----------+----------+----------+----------+----------+-----------
+ Dubai    |      112 |       12 |       16 |       12 |       498
+ London   |      110 |       12 |      108 |       12 |       652</code></pre>
+  <p><strong>Step-by-step reading:</strong> <code>cnt_2012</code> counts rows where the <code>CASE</code> yields non-<code>NULL</code> (12 monthly rows), so the pair <code>(sum_2012, cnt_2012)</code> reconstructs the 2012 monthly average as \(112 / 12 = 9.33\) for Dubai — the same value §37.8 computes with <code>AVG … FILTER</code>. <code>row_total</code> is an ordinary unconditional aggregate in the same grouping pass; wrapping this result in an outer <code>SELECT</code> then yields each year's share of the row, \(100 \cdot \text{sum}_{2012} / \text{row\_total}\), with <code>NULLIF(row_total, 0)</code> guarding the division.</p>
+  <p>How native <code>PIVOT</code> operators compare on multiple measures per category:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Engine / Mechanism</th>
+        <th>Multiple Aggregates per Category?</th>
+        <th>Resulting Column Shape</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>PostgreSQL <code>crosstab()</code></strong></td>
+        <td>No — third column is one scalar</td>
+        <td>One value column per category; extra measures need separate queries or conditional aggregation</td>
+      </tr>
+      <tr>
+        <td><strong>PostgreSQL conditional aggregation</strong></td>
+        <td>Yes — one aggregate expression per measure</td>
+        <td><code>sum_2012, cnt_2012, …</code> plus free-form totals such as <code>row_total</code></td>
+      </tr>
+      <tr>
+        <td><strong>BigQuery <code>PIVOT</code></strong></td>
+        <td>Yes — several aggregate calls allowed</td>
+        <td>Each aggregate <strong>must</strong> carry a prefix alias; columns become <code>prefix_category</code> (e.g. <code>total_sales_Q1, num_records_Q1</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>DuckDB <code>PIVOT … USING</code></strong></td>
+        <td>Yes — multiple <code>USING</code> expressions</td>
+        <td>Optional alias appended after an underscore: <code>2000_total, 2000_max</code></td>
+      </tr>
+      <tr>
+        <td><strong>Snowflake <code>PIVOT</code></strong></td>
+        <td>No — currently a single aggregation per <code>PIVOT</code></td>
+        <td>Workaround: <code>UNION</code> of separate pivots, one per aggregate, tagged with an aggregate-name label column</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><em>Sense-check:</em> Dubai's <code>row_total</code> of 498 equals \(112 + 16 + 111 + 80 + 104 + 75\), the six annual cells from §37.5 — the paired-measure matrix preserves every original cell while adding counts and the row sum.</p>
+</div>
 <h3 id="37.7.4-portability-comparison-across-sql-dialects">37.7.4 Portability Comparison Across SQL Dialects</h3>
 <p>Conditional aggregation is the single most portable pivoting technique in relational database engineering:</p>
 <table>
@@ -1720,6 +1834,37 @@ ORDER BY 7 DESC;</code></pre>
   </tbody>
 </table>
 <p>In PySpark (Databricks), calling <code>df.groupBy("y").pivot("x").sum("v")</code> without specifying category values looks dynamic to the programmer, but under the hood, Spark Catalyst runs two consecutive distributed jobs: one to evaluate distinct values of <code>x</code>, and a second to execute the wide aggregation.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Engine-Managed Dynamic Column Discovery:</strong> The table above treats Snowflake <code>PIVOT</code> as permanently static. Current Snowflake and DuckDB also ship <em>dynamic</em> forms that discover the column list inside a single statement — internally still the two-step pattern of §37.9.2 (distinct-value discovery must precede schema construction), but with the engine, not your stored procedure, performing step 1:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Engine / Dynamic Form</th>
+        <th>Syntax Shape</th>
+        <th>Discovery Rule and Limits</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Snowflake — <code>ANY</code></strong></td>
+        <td><code>PIVOT(SUM(amount) FOR quarter IN (ANY ORDER BY quarter))</code></td>
+        <td>Pivots on <strong>all distinct values</strong> of the pivot column; <code>ORDER BY</code> after <code>ANY</code> fixes output column order. Dynamically discovered columns are deduplicated.</td>
+      </tr>
+      <tr>
+        <td><strong>Snowflake — subquery</strong></td>
+        <td><code>FOR quarter IN (SELECT DISTINCT quarter FROM … ORDER BY quarter)</code></td>
+        <td>Pivots on the subquery's values. The subquery must be uncorrelated and return one column; <code>DISTINCT</code> is required when it carries <code>ORDER BY</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>DuckDB — simplified <code>PIVOT</code></strong></td>
+        <td><code>PIVOT cities ON year USING sum(population) GROUP BY country;</code></td>
+        <td>Automatically detects one output column per distinct <code>ON</code> value; optional <code>IN (…)</code> restricts the set, and omitted <code>GROUP BY</code> retains all non-<code>ON</code>/<code>USING</code> columns as row keys.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Operational limits of the Snowflake dynamic forms:</strong> dynamic pivot is not supported inside a stored-procedure or user-defined-function body, and a view defined over a dynamic pivot can fail when underlying data changes the discovered column set — the discovered schema becomes part of the view's contract. DuckDB's simplified syntax has the mirror-image convenience: no column list is written at all, so nothing in the query text records which columns will exist until execution discovers them. In PostgreSQL neither shortcut exists in a single <code>SELECT</code>; §37.10 (JSON), §37.11 (generated SQL), and §37.12 (<code>\crosstabview</code>) remain the three escape routes.</p>
+</div>
 <h3 id="37.9.5-assumptions-security-boundaries-and-operational-scope">37.9.5 Assumptions, Security Boundaries, and Operational Scope</h3>
 <div class="warning-box">
   <p><strong>Assumptions & Scope:</strong></p>
@@ -2016,6 +2161,26 @@ END;
   </tbody>
 </table>
 <p>In MySQL, because there is no <code>crosstab()</code> extension, stored procedures assemble dynamic conditional aggregation queries using <code>GROUP_CONCAT()</code> to generate a string of <code>MAX(CASE WHEN ...)</code> clauses. In Snowflake, stored procedures build native <code>PIVOT</code> queries and run them directly via <code>EXECUTE IMMEDIATE</code>.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Hardening the Generated Query with <code>format()</code>, Deterministic Aggregation, and a Preflight Guard:</strong> The <code>pivot_code</code> construction in §37.11.3 concatenates raw parameters with <code>||</code>. Two upgrades remove its sharpest edges without changing its architecture. First, PostgreSQL's <code>format()</code> reserves type-specific placeholders for dynamic SQL: <code>%I</code> quotes an argument as an <strong>identifier</strong> (double-quoting only when necessary), <code>%L</code> quotes it as a <strong>string literal</strong> (doubling embedded single quotes), and <code>%s</code> inserts a fragment verbatim:</p>
+  <pre><code>-- Identifiers via %I, the two crosstab query strings via %L,
+-- the already-built column list via %s (trusted fragment only)
+dyn_sql2 := format(
+    'SELECT * FROM crosstab(%L, %L) AS ct(%I VARCHAR, %s)',
+    'SELECT ' || my_row || ', ' || my_col || ', ' || my_cell
+        || ' FROM ' || table_name || ' GROUP BY 1, 2 ORDER BY 1',
+    'SELECT DISTINCT ' || my_col || ' FROM ' || table_name || ' ORDER BY 1',
+    my_row, column_list);</code></pre>
+  <p>Second, <code>string_agg</code> returns its values in unspecified order unless the aggregate call carries its own <code>ORDER BY</code> — and the generated column list must match <code>category_sql</code>'s order exactly, or two-parameter key matching (§37.13) pairs values with the wrong alias columns. Ordering <em>inside</em> the aggregate makes the list deterministic by construction:</p>
+  <pre><code>SELECT string_agg(quote_ident('_' || lower(category::text)), ', '
+                      ORDER BY category)
+FROM (SELECT DISTINCT year AS category FROM rainfalls) d;</code></pre>
+  <p><code>quote_ident</code> also repairs the §37.11.3 naming rule for awkward categories: <code>'_' || lower('New York')</code> is <code>_new york</code>, invalid unquoted, but <code>quote_ident</code> emits <code>"_new york"</code>, a valid quoted alias. Finally, run a preflight count before assembling anything — <code>string_agg</code> over an empty category set yields <code>NULL</code> (an empty alias list is a syntax error downstream), and an unbounded distinct count walks into the 1,600-column ceiling of §37.9.5:</p>
+  <pre><code>SELECT COUNT(DISTINCT year) AS n_categories FROM rainfalls;
+-- Require 1 &lt;= n_categories, with headroom below 1600,
+-- and RAISE EXCEPTION in PL/pgSQL otherwise, naming the count.</code></pre>
+</div>
 <h3 id="37.11.5-assumptions-limitations-and-security-scope">37.11.5 Assumptions, Limitations, and Security Scope</h3>
 <div class="warning-box">
   <p><strong>Assumptions & Scope:</strong></p>
@@ -2292,6 +2457,34 @@ ORDER BY year;
   <p>In this corrected output, Martin 159 million appears accurately under column <code>"2017"</code>. The missing years (2010 through 2016) are properly populated with empty <code>NULL</code> values.</p>
   <p><em>Sense-check:</em> The raw movie release date is in November 2017. Placing 159 under 2017 and nulls under 2010–2016 faithfully mirrors physical reality.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Extra Columns Carry Composite Row Identity:</strong> The two-parameter form allows <code>source_sql</code> to return <strong>more than three columns</strong>: the row name first, the category and value <em>last</em>, and any number of "extra" columns in between. Extra values are copied from the first row of each row-name group and emitted as leading output columns, so a matrix can carry <code>(store, region)</code> as a two-part row identity instead of forcing one column to encode both. The output alias must mirror this shape — first \(N-2\) columns for row name plus extras, then one value column per category:</p>
+  <pre><code>CREATE TABLE store_sales (region VARCHAR, store VARCHAR, month INT, amount INT);
+INSERT INTO store_sales VALUES
+    ('North', 'Alpha', 1, 100), ('North', 'Alpha', 2, 150),
+    ('South', 'Beta',  1,  80), ('South', 'Beta',  3, 120);
+
+SELECT * FROM crosstab(
+    'SELECT store, region, month, SUM(amount)::int
+     FROM store_sales
+     GROUP BY store, region, month
+     ORDER BY 1',
+    'SELECT m FROM generate_series(1, 3) m'
+) AS ct (store VARCHAR, region VARCHAR, jan INT, feb INT, mar INT);</code></pre>
+  <pre><code> store | region | jan | feb | mar
+-------+--------+-----+-----+-----
+ Alpha | North  | 100 | 150 |
+ Beta  | South  |  80 |     | 120</code></pre>
+  <p>Beta's missing month 2 stays <code>NULL</code> in its correct slot (§37.13.3 key matching), and <code>region</code> rides along as a genuine relational column — no string concatenation of <code>store || ' (' || region || ')'</code> is needed. Native <code>PIVOT</code> engines behave analogously by grouping on every non-pivoted column (BigQuery, for instance, groups by both <code>product</code> and <code>year</code> around a single <code>FOR quarter</code> pivot).</p>
+  <div class="warning-box">
+    <p><strong>First-Row Rule — Diagnostic Required:</strong> Extra columns are <em>expected to be the same for all rows with the same row name</em>, and are copied from the group's first streamed row. If a store ever appears under two regions, <code>ORDER BY 1</code> alone leaves within-group order unspecified, so the emitted region can differ between runs with no error. Before trusting extra columns, prove the functional dependency \(\text{store} \rightarrow \text{region}\) on the actual data — this query must return zero rows:</p>
+    <pre><code>SELECT store
+FROM store_sales
+GROUP BY store
+HAVING COUNT(DISTINCT region) &gt; 1;</code></pre>
+  </div>
+</div>
 <h3 id="37.13.5-sparse-data-handling-across-database-ecosystems">37.13.5 Sparse Data Handling Across Database Ecosystems</h3>
 <p>How different database engines handle missing observations during matrix transformations:</p>
 <table>
@@ -2337,6 +2530,53 @@ ORDER BY year;
   </tbody>
 </table>
 <p>Notice that modern cloud warehouses (Snowflake and Databricks) and standard ANSI SQL conditional aggregation enforce key matching by default. In PostgreSQL, developers using <code>tablefunc</code> must consciously choose the two-parameter overload to ensure enterprise data integrity.</p>
+
+<div class="warning-box">
+  <p><strong>Beyond the Lecture — The Silent-Drop Contract at the Other Edge of Key Matching:</strong> Key matching (§37.13.3) has a second, quieter failure direction. The <code>tablefunc</code> contract states that if a source row's category matches <strong>no</strong> category produced by <code>category_sql</code>, its value is <em>ignored</em> — no error, no warning, the cell simply never receives it. The mirror-image contract on <code>category_sql</code> itself is strict: it must return at least one row, and duplicate categories are an error. So exactly one of the three mismatches fails fast, while the dropped-value case — a mistyped year (<code>2017</code> vs <code>'2017'</code>), a new category added to the source but not to a static <code>VALUES</code> list, an integer/text type drift — passes silently:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mismatch</th>
+        <th>Engine Behaviour</th>
+        <th>How to Detect It</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Source category absent from <code>category_sql</code></td>
+        <td>Value silently ignored</td>
+        <td>Anti-join diagnostic below; any returned row is being dropped</td>
+      </tr>
+      <tr>
+        <td><code>category_sql</code> returns zero rows</td>
+        <td>Error at execution</td>
+        <td>Fail-fast; check the category query independently</td>
+      </tr>
+      <tr>
+        <td><code>category_sql</code> returns duplicate categories</td>
+        <td>Error at execution</td>
+        <td>Fail-fast; add <code>DISTINCT</code> or deduplicate the list</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Drop-count diagnostic</strong> (adapt the source aggregation and category list to the report in question; here the §37.13.4 director pattern with a static year list):</p>
+  <pre><code>WITH src AS (
+    SELECT yr, COUNT(*) AS dropped_cells
+    FROM (
+        SELECT EXTRACT(YEAR FROM m.release_date)::int AS yr
+        FROM directors d
+        JOIN movies m ON d.director_id = m.director_id
+    ) s
+    GROUP BY yr
+),
+cats AS (SELECT * FROM (VALUES (2010), (2011), (2012), (2013),
+                              (2014), (2015), (2016), (2017)) AS v(yr))
+SELECT s.yr, s.dropped_cells
+FROM src s
+WHERE NOT EXISTS (SELECT 1 FROM cats c WHERE c.yr = s.yr)
+ORDER BY s.yr;</code></pre>
+  <p>Zero rows returned means every source category reaches a matrix column. Any row returned names a category whose values the report is discarding — the two-parameter analogue of §37.13.1's silent corruption, except the numbers vanish instead of shifting. Run this check whenever <code>category_sql</code> is a hand-maintained <code>VALUES</code> list while the source table keeps acquiring new categories.</p>
+</div>
 <h3 id="37.13.6-assumptions-constraints-and-operational-scope">37.13.6 Assumptions, Constraints, and Operational Scope</h3>
 <div class="warning-box">
   <p><strong>Assumptions & Scope:</strong></p>

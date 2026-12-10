@@ -685,6 +685,51 @@
   <p><strong>Default copy and the need to deviate:</strong> After <code>fork</code> the child's memory image is a copy of the parent's: same code segment, same data/heap/stack snapshot (implemented via copy-on-write so only modified pages are truly copied, per <code>R5_Chapter 8_Process Control.txt</code>). Both resume at the instruction right after the <code>fork</code> call (<code>Section 8.3 fork Function</code> â€” "Both the child and the parent continue executing with the instruction that follows the call to fork").</p>
   <p>That is powerful â€” the child already knows how to handle a request because it already <em>is</em> the server â€” but it is also wasteful if every child kept listening for new connections alongside the parent. Two listening loops would fight over the same port and duplicate work. The fix is immediate branching on the <code>fork</code> return value: the child takes a different path. When the needed child work lives in a different program entirely (for example a dedicated results-formatting binary that takes a register number as an argument), the child replaces its copied image with that new program via <code>exec</code>. The sequence is therefore <code>fork</code> â†’ test return â†’ child calls <code>exec(program, args, env)</code> â†’ new image runs; parent stays as the dispatcher and later calls <code>wait</code>/<code>waitpid</code> to collect the child's exit status.</p>
 </div>
+<div class="key-concept">
+  <p><strong>How copy-on-write actually avoids the copy:</strong> &ldquo;Copying the parent&rdquo; after <code>fork</code> usually does <em>not</em> mean copying every byte at once. Modern kernels map the child&rsquo;s data, heap, and stack onto the parent&rsquo;s physical pages and mark those page-table entries read-only in both processes; the text segment was shareable already. No private copy exists yet, so a fork that is immediately followed by <code>exec</code> &mdash; the common shell and server case &mdash; wastes almost nothing. The copy is deferred to the first write:</p>
+  <ol>
+    <li><strong>Fork:</strong> new PCB and page tables are built, entries point at the parent&rsquo;s pages, protection is read-only. Cost is roughly proportional to the page <em>tables</em>, not to the address-space size.</li>
+    <li><strong>First write by either process</strong> to a shared page raises a fault. The kernel allocates one new page, copies that single page (&ldquo;typically a page in a virtual memory system&rdquo;), points the writer&rsquo;s entry at the private copy writable, and restarts the faulting instruction.</li>
+    <li><strong>Reads never fault</strong> and need no copy at all. A child that only reads inherited state, or that <code>exec</code>s and discards the image, may never pay for most pages.</li>
+  </ol>
+  <p>Worked cost sketch: if a 200&nbsp;MB server forks and the child writes to only three 4&nbsp;KB pages before <code>exec</code>, the copy-on-write cost is about three pages copied, not 200&nbsp;MB &mdash; but the page-table and PCB setup is still paid in full, which is why <code>fork</code> remains far heavier than creating a thread. Write-heavy children (both parent and child updating the same heap pages) fault repeatedly and converge back toward a full copy, and on systems with strict overcommit accounting the kernel may still refuse the fork up front rather than promise pages it cannot supply.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Creation call</th>
+        <th>What happens to the address space</th>
+        <th>Parent during the call</th>
+        <th>When it is the right tool</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>fork</code> (with copy-on-write)</strong></td>
+        <td>Child gets a logically private copy, physically shared read-only until a write fault copies one page</td>
+        <td>Keeps running concurrently; either may be scheduled first</td>
+        <td>General case: child branches, or forks then <code>exec</code>s; the default taught in this lecture</td>
+      </tr>
+      <tr>
+        <td><strong><code>vfork</code></strong></td>
+        <td>No copy at all: the child runs <em>in the parent&rsquo;s address space</em> until it calls <code>exec</code> or <code>_exit</code></td>
+        <td>Guaranteed suspended until the child <code>exec</code>s or exits; child runs first</td>
+        <td>Historical optimisation for fork-then-immediate-exec on machines without copy-on-write; now obsolescent &mdash; modifying parent data, calling functions, or returning from <code>vfork</code> without <code>exec</code>/<code>_exit</code> is undefined behaviour and can corrupt the suspended parent</td>
+      </tr>
+      <tr>
+        <td><strong><code>clone</code></strong></td>
+        <td>Caller explicitly chooses what is shared (address space, file table, signal dispositions, and so on) via flags &mdash; the generalisation of which <code>fork</code> and thread creation are special cases</td>
+        <td>Depends on flags</td>
+        <td>System/library implementation of threads and namespaces; application code normally reaches it indirectly</td>
+      </tr>
+      <tr>
+        <td><strong><code>posix_spawn</code> / <code>posix_spawnp</code></strong></td>
+        <td>Combined fork-plus-exec in one call, with a small declared set of pre-exec housekeeping (file actions such as close/dup2, and attributes such as signal mask or process group); only a subset of what manual fork-then-exec code can do</td>
+        <td>Returns at once with the child PID written through a pointer; a failed pre-exec or exec makes the child exit with status 127</td>
+        <td>Portable &ldquo;run this program with these descriptors&rdquo; without writing branch-and-exec code in a multithreaded parent; cannot express arbitrary child code between fork and exec</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -1035,6 +1080,42 @@ int main(void) {
   <li>return from main</li>
 </ul>
 <p>The key teaching note is that code after the fork is executed by <em>both</em> the parent and the child. The parent existed before the call, the child is created at the call, and from that point onward both continue through the remaining statements.</p>
+<div class="important-note">
+  <p><strong>Beyond the lecture &mdash; <code>exit</code>, <code>_exit</code>, <code>_Exit</code>, and why a child must usually call <code>_exit</code>:</strong> The process-control family listed in section 14.2.1 ends every program, but the three ending calls are not interchangeable. They differ in exactly the machinery <code>fork</code> copies &mdash; stdio buffers and registered cleanup handlers.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Ending call</th>
+        <th>Runs <code>atexit</code> handlers?</th>
+        <th>Flushes/closes stdio streams?</th>
+        <th>Typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>exit(status)</code>, and equivalently <code>return status;</code> from <code>main</code></td>
+        <td>Yes, in reverse registration order</td>
+        <td>Yes &mdash; flushes and closes open streams, then terminates</td>
+        <td>Normal program end in a single process that owns its buffers</td>
+      </tr>
+      <tr>
+        <td><code>_exit(status)</code> (POSIX) / <code>_Exit(status)</code> (ISO C)</td>
+        <td>No</td>
+        <td>No &mdash; unflushed buffered output is simply lost; the kernel still closes descriptors at termination</td>
+        <td>A forked child that is about to <code>_exit</code> (especially after a failed <code>exec</code>), and any context where library cleanup must not run twice</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>On Unix, <code>exit</code> is a library function that performs the flushing and handler calls and <em>then</em> invokes <code>_exit</code>, which is the actual system call handing the status to the kernel. That is why the kernel can preserve the small termination record for <code>wait</code> even when the process used the no-flush path.</p>
+  <p><strong>Worked trace &mdash; duplicated output:</strong></p>
+  <ol>
+    <li>Stdout is redirected to a file, so it is fully buffered rather than line-buffered. <code>printf("before fork\n");</code> leaves the text sitting in the parent&rsquo;s stdio buffer; nothing has reached the file.</li>
+    <li><code>fork()</code> copies that buffer into the child. Now <em>both</em> processes hold the same unflushed &ldquo;before fork&rdquo; bytes.</li>
+    <li>If the child ends with <code>exit(0)</code> (or falls off <code>main</code>), it flushes its copy; the parent later flushes its own copy. The file shows &ldquo;before fork&rdquo; <strong>twice</strong>, although the source printed it once.</li>
+    <li>If the child instead calls <code>_exit(0)</code>, its buffer is discarded without flushing, and only the parent&rsquo;s later flush writes the line once. The equivalent safe alternative is <code>fflush(stdout)</code> immediately <em>before</em> <code>fork()</code>, so the buffer is empty when it is copied.</li>
+  </ol>
+  <p>The same reasoning covers <code>atexit</code> handlers: a child that calls <code>exit</code> re-runs every handler the parent registered before the fork, duplicating file writes, log lines, and cleanup that assumed a single owner. Code between <code>fork</code> and <code>exec</code> in the child must therefore restrict itself to async-signal-safe calls and end with <code>_exit</code> on failure &mdash; never <code>exit</code>.</p>
+</div>
 <div class="key-concept">
   <p><strong>What the minimal program really says:</strong></p>
   <pre><code>#include &lt;stdio.h&gt;
@@ -1718,6 +1799,21 @@ if (pid &gt; 0) {
   <p>Portability note: the companion text observes that <code>WCOREDUMP</code> was historically outside the Single UNIX Specification and could be hidden under <code>_POSIX_C_SOURCE</code>; current POSIX.1-2024 lists it, so guarding it with <code>#ifdef</code> remains the safe cross-version pattern.</p>
 </div>
 <div class="example-box">
+  <p><strong>Reaping without blocking &mdash; the <code>WNOHANG</code> loop a server actually needs:</strong> A dispatcher that forks per request cannot call blocking <code>wait</code> for each child or it stops accepting work. The standard pattern is: a <code>SIGCHLD</code> handler that only records &ldquo;a child changed state&rdquo; (see the async-signal-safety rules in section 14.12.6), and a reap loop in normal code that collects <em>every</em> already-terminated child:</p>
+  <pre><code>while ((pid = waitpid(-1, &amp;status, WNOHANG)) &gt; 0) {
+    /* one finished child per iteration; log/reap pid, decode status */
+}
+/* pid == 0: children exist but none has terminated yet -- keep serving */
+/* pid == -1: errno == ECHILD (no children left) or EINTR (see below) */</code></pre>
+  <p><strong>Trace:</strong> three request children exit while the parent is accepting; one <code>SIGCHLD</code> may be coalesced from all three terminations, because standard signals are not queued. A single <code>waitpid</code> would reap only one child and leave two zombies. The loop&rsquo;s first three iterations return the three PIDs in termination order, the fourth returns \(0\) &mdash; &ldquo;none ready right now&rdquo;, which is a <em>success</em> return, not an error &mdash; and the parent resumes <code>accept</code>. Once the last child is reaped, further calls return \(-1\) with <code>errno = ECHILD</code>, &ldquo;no child processes&rdquo;, which terminates the loop cleanly rather than spinning.</p>
+  <ul>
+    <li><strong>Loop, do not call once:</strong> standard signals coalesce, so one notification can stand for many exits. Reaping exactly once per signal is how long-running servers accumulate zombies.</li>
+    <li><strong>Handle <code>EINTR</code>:</strong> if a caught signal interrupts <code>waitpid</code> (without <code>SA_RESTART</code>, section 14.12.6), it returns \(-1\) with <code>errno = EINTR</code>. Retry the call; treating <code>EINTR</code> as &ldquo;no children&rdquo; loses terminations.</li>
+    <li><strong>Auto-reap alternative:</strong> setting the <code>SIGCHLD</code> disposition to <code>SIG_IGN</code>, or installing it with <code>sigaction</code> and the <code>SA_NOCLDWAIT</code> flag, makes the kernel discard terminated children automatically so no zombie forms &mdash; but then <code>wait</code> can never retrieve their exit statuses (a later call blocks until all children end, then fails with <code>ECHILD</code>). Choose it only when statuses are genuinely unneeded, never as a default.</li>
+    <li><strong><code>waitpid(-1, &hellip;, WNOHANG)</code> vs <code>wait(NULL)</code>:</strong> the former names &ldquo;any child, without blocking, telling me which one&rdquo;; the latter blocks for any child and discards how it ended. They solve opposite problems.</li>
+  </ul>
+</div>
+<div class="example-box">
   <p><strong>Worked decoding trace (the companion's <code>pr_exit</code>):</strong> A parent that <code>fork</code>s three children and reaps each with <code>waitpid(pid, &amp;status, 0)</code> observes:</p>
   <ul>
     <li>Child A calls <code>exit(7)</code> â†’ <code>WIFEXITED</code> true, <code>WEXITSTATUS = 7</code>; the other three predicates are false.</li>
@@ -1771,6 +1867,82 @@ if (pid &gt; 0) {
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> The lecture did not ask students to memorize all six spellings. The examinable point is the <em>idea</em> that <code>exec</code> replaces the child's copied parent image with a named program, and that the example name in the demo <code>"child"</code> must match a real executable on disk (see the compilation trace next). Some implementations list seven variants including <code>fexecve</code>; knowing that a family exists and that the demo used one triple-argument form with <code>NULL</code> args/env suffices.</p>
+</div>
+<div class="important-note">
+  <p><strong>The seven exec functions decoded:</strong> Every variant keeps the same contract &mdash; on success it never returns (the new image starts at its <code>main</code>), and on failure it returns \(-1\) with <code>errno</code> set. They differ only in three independent choices, which is what the letters in the name encode:</p>
+  <ul>
+    <li><code>p</code> &mdash; <strong>PATH search:</strong> the first argument is a <em>filename</em>; if it contains a slash it is used as a pathname, otherwise each directory in <code>PATH</code> is tried in order.</li>
+    <li><code>l</code> vs <code>v</code> &mdash; <strong>list vs vector:</strong> <code>l</code> functions take each argument as a separate parameter, terminated by a null pointer <code>(char *)NULL</code>; <code>v</code> functions take one <code>argv[]</code> array, itself null-terminated at <code>argv[argc]</code>.</li>
+    <li><code>e</code> &mdash; <strong>explicit environment:</strong> the function takes an <code>envp[]</code> array instead of inheriting the caller&rsquo;s <code>environ</code>.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr>
+        <th>Function</th>
+        <th>Locates program by</th>
+        <th>Arguments supplied as</th>
+        <th>Environment</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>execl(pathname, arg0, &hellip;, (char *)NULL)</code></td>
+        <td>pathname</td>
+        <td>list</td>
+        <td>inherited <code>environ</code></td>
+      </tr>
+      <tr>
+        <td><code>execv(pathname, argv)</code></td>
+        <td>pathname</td>
+        <td>vector</td>
+        <td>inherited <code>environ</code></td>
+      </tr>
+      <tr>
+        <td><code>execle(pathname, arg0, &hellip;, (char *)NULL, envp)</code></td>
+        <td>pathname</td>
+        <td>list</td>
+        <td>explicit <code>envp</code></td>
+      </tr>
+      <tr>
+        <td><code>execve(pathname, argv, envp)</code></td>
+        <td>pathname</td>
+        <td>vector</td>
+        <td>explicit <code>envp</code></td>
+      </tr>
+      <tr>
+        <td><code>execlp(filename, arg0, &hellip;, (char *)NULL)</code></td>
+        <td>filename via <code>PATH</code></td>
+        <td>list</td>
+        <td>inherited <code>environ</code></td>
+      </tr>
+      <tr>
+        <td><code>execvp(filename, argv)</code></td>
+        <td>filename via <code>PATH</code></td>
+        <td>vector</td>
+        <td>inherited <code>environ</code></td>
+      </tr>
+      <tr>
+        <td><code>fexecve(fd, argv, envp)</code></td>
+        <td>open file descriptor (the caller already found and verified the file)</td>
+        <td>vector</td>
+        <td>explicit <code>envp</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Three details the letter code hides: (1) <code>arg0</code>/<code>argv[0]</code> is a <em>convention</em> &mdash; usually the program name &mdash; and need not equal the pathname, which is how shells and logins present a chosen name; (2) the list forms must end with a genuine null <em>pointer</em>, so the terminator is written <code>(char *)NULL</code>, not bare <code>0</code> or <code>NULL</code> without a cast on platforms where an integer and a pointer differ in size; (3) only <code>execve</code> is a kernel system call &mdash; the other six are library wrappers that build arguments, search <code>PATH</code>, or resolve the descriptor, then call <code>execve</code>. All are bounded by the system <code>ARG_MAX</code> limit on the combined size of argument and environment lists.</p>
+  <table>
+    <thead>
+      <tr><th>State after a successful exec</th><th>Outcome</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>PID, parent PID, real user/group IDs, process group, session, working and root directories, umask, signal <em>mask</em>, resource limits</td><td>Preserved unchanged</td></tr>
+      <tr><td>Open descriptors without the close-on-exec flag; supplementary groups; alarm countdown</td><td>Preserved (descriptors with <code>FD_CLOEXEC</code> set are closed by the kernel)</td></tr>
+      <tr><td>Caught signal dispositions (<code>SIGINT</code> handler and similar)</td><td>Reset to the default action &mdash; a handler address is meaningless in the new image</td></tr>
+      <tr><td>Ignored dispositions (<code>SIG_IGN</code>); effective IDs unless the new file is set-user-ID/set-group-ID</td><td>Preserved &mdash; &ldquo;ignore&rdquo; carries across</td></tr>
+      <tr><td>Pending signal set; text/data/heap/stack</td><td>Cleared and rebuilt for the new program; <code>argv</code>/<code>envp</code> strings are placed on the new stack</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked choice for the results-handler story:</strong> with the register number already in a variable, the vector form avoids a long literal list &mdash; <code>execl("./results_handler", "results_handler", reg_str, (char *)NULL)</code> passes it as <code>argv[1]</code>, while <code>execve</code> with an explicit <code>envp</code> is the choice when the handler must <em>not</em> inherit the server&rsquo;s whole environment (for example, when database credentials should be the only variables passed). Passing <code>NULL</code> for the whole environment is <em>not</em> one of the standard forms &mdash; use an empty, null-terminated <code>envp</code> array instead.</p>
 </div>
 <h3 id="14.10.3-parent-and-child-programs-walkthrough">14.10.3 Parent and Child Programs Walkthrough</h3>
 <p>Two separate source files were presented:</p>
@@ -2173,6 +2345,45 @@ sigprocmask(SIG_SETMASK, &amp;oldmask, NULL);    /* exit: restore  */</code></pr
     <li><code>sigprocmask</code> is specified for single-threaded processes; in a multithreaded process each thread has its own mask and <code>pthread_sigmask</code> should be used. The mask is inherited across <code>fork</code> and preserved across <code>exec</code>.</li>
   </ul>
 </div>
+<h3 id="14.12.6-sigaction-reliable-dispositions-and-handler-safety" class="subsection-title">14.12.6 sigaction, Reliable Dispositions, and Handler Safety</h3>
+<div class="key-concept">
+  <p><strong>From <code>signal()</code> to <code>sigaction()</code>:</strong> The lecture&rsquo;s <code>signal(signo, handler)</code> is a one-line convenience whose restart and re-installation semantics historically differed between System V and BSD-derived systems. POSIX <code>sigaction</code> makes those choices explicit and guarantees that an installed handler remains installed until it is explicitly changed:</p>
+  <p>\[ \text{int sigaction(int signo, const struct sigaction *act, struct sigaction *oact);} \]</p>
+  <pre><code>struct sigaction {
+    void (*sa_handler)(int);          /* handler, SIG_DFL, or SIG_IGN */
+    sigset_t sa_mask;                 /* signals blocked while handler runs */
+    int sa_flags;                     /* SA_RESTART, SA_NOCLDWAIT, ... */
+    void (*sa_sigaction)(int, siginfo_t *, void *); /* if SA_SIGINFO */
+};</code></pre>
+  <ul>
+    <li>Pass <code>act = NULL</code> to query the current disposition into <code>oact</code> without changing it; pass <code>oact = NULL</code> when the previous action is not needed. Zeroing the struct first and setting only the wanted fields is the safe idiom &mdash; a garbage <code>sa_flags</code> bit silently changes behaviour.</li>
+    <li><code>sa_mask</code> is <em>added</em> to the process mask for the duration of the handler (the delivered signal itself is included automatically), then the previous mask is restored on return. This prevents the same signal from re-entering its own handler mid-execution.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr><th><code>sa_flags</code> bit</th><th>Effect</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>SA_RESTART</code></td><td>System calls interrupted by this signal are automatically restarted after the handler returns, instead of failing with <code>EINTR</code></td></tr>
+      <tr><td><code>SA_NODEFER</code></td><td>Do <em>not</em> automatically block this signal during its handler (the old unreliable behaviour &mdash; the handler can be re-entered)</td></tr>
+      <tr><td><code>SA_RESETHAND</code></td><td>Reset the disposition to <code>SIG_DFL</code> on first delivery &mdash; reproduces the one-shot pattern the lecture made explicit with <code>signal(SIGINT, SIG_DFL)</code> inside the handler, but atomically</td></tr>
+      <tr><td><code>SA_NOCLDSTOP</code></td><td>For <code>SIGCHLD</code>: do not notify when a child merely <em>stops</em> (job control); termination still notifies</td></tr>
+      <tr><td><code>SA_NOCLDWAIT</code></td><td>For <code>SIGCHLD</code>: children are auto-reaped by the kernel and never become zombies, but their statuses can no longer be retrieved with <code>wait</code></td></tr>
+      <tr><td><code>SA_SIGINFO</code></td><td>Call <code>sa_sigaction</code> instead of <code>sa_handler</code>; extra arguments identify the sender and cause (for example, which PID sent a <code>SIGUSR1</code>)</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked rewrite of the lecture&rsquo;s registration:</strong> <code>signal(SIGINT, sig_handler)</code> becomes a <code>sigaction</code> call with a zeroed struct, <code>sa_handler = sig_handler</code>, an empty <code>sa_mask</code>, and <code>SA_RESTART</code> &mdash; after which <code>sleep</code>/<code>read</code> either resume transparently, or, without the flag, return \(-1/\mathrm{EINTR}\) and the caller loops:</p>
+  <pre><code>if (errno == EINTR) { /* handler already ran; decide and retry */ }</code></pre>
+  <p>Code that assumes an interrupted call succeeded &mdash; a short <code>read</code>, a <code>waitpid</code> treated as finished, a <code>sleep</code> counted as elapsed &mdash; is wrong under either setting; <code>SA_RESTART</code> only chooses <em>which</em> code path must retry.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall &mdash; handlers run on interrupted code, so most library calls are unsafe inside them:</strong> A handler can execute between any two instructions of the interrupted program, including in the middle of that program&rsquo;s own <code>malloc</code>, stdio buffer update, or linked-list edit. POSIX therefore permits only <em>async-signal-safe</em> functions in a handler, plus setting plain flags. Concretely:</p>
+  <ul>
+    <li><strong>Do:</strong> assign to a <code>volatile sig_atomic_t</code> flag (the one type C guarantees can be written atomically), save <code>errno</code> and restore it before returning, and call only async-signal-safe functions such as <code>write</code>, <code>_exit</code>, <code>kill</code>, <code>sigaction</code>, or <code>pause</code>.</li>
+    <li><strong>Do not:</strong> call <code>printf</code>/<code>fprintf</code>, <code>malloc</code>/<code>free</code>, or other stdio and allocation routines. They use global, non-reentrant state &mdash; a handler that calls <code>printf</code> while interrupted code was itself inside <code>printf</code> can deadlock or corrupt output, and the result is <em>not guaranteed</em> even when it appears to work in a classroom demo. The lecture&rsquo;s handler prints are the visible teaching trace; production handlers set the flag and let normal code do the printing.</li>
+    <li><strong>The flag pattern:</strong> handler sets <code>volatile sig_atomic_t stop = 1;</code>; the main loop (often parked in <code>sigsuspend</code>, section 14.14.1) wakes, observes the flag, and performs cleanup, logging, and reaping in ordinary sequential code where every library call is safe.</li>
+  </ul>
+</div>
 
 <h2 id="14.13-raising-and-sending-signals-raise-and-kill">14.13 Raising and Sending Signals â€” raise and kill</h2>
 <h3 id="14.13.1-signatures-and-semantics">14.13.1 Signatures and Semantics</h3>
@@ -2194,6 +2405,33 @@ sigprocmask(SIG_SETMASK, &amp;oldmask, NULL);    /* exit: restore  */</code></pr
   </ul>
   <p>Both return 0 versus non-zero as a sanity oracle: 0 means the kernel accepted the delivery request, non-zero means the signal number was invalid or the named PID does not exist / permission denied.</p>
   <p><code>SIGUSR1</code> and <code>SIGUSR2</code> are two intentionally unassigned signals that applications can use as private channels â€” the lecture chose <code>SIGUSR1</code> ("signal user one") as the tracing signal for raise/kill demos so its handler would be unmistakably the student-registered one rather than a shell default like <code>SIGINT</code>.</p>
+</div>
+<div class="important-note">
+  <p><strong><code>kill(pid, sig)</code> in full &mdash; the <code>pid</code> argument is a selector, not always a PID:</strong> The lecture uses only the first row, but programs that signal process groups, probe for existence, or broadcast must know all four forms. The return value is \(0\) if at least one target was signalled, and \(-1\) with <code>errno</code> set otherwise.</p>
+  <table>
+    <thead>
+      <tr><th><code>pid</code> value</th><th>Targets</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>pid &gt; 0</code></td><td>The single process with that PID (the lecture&rsquo;s <code>kill(childPID, SIGUSR1)</code> and <code>kill(getppid(), SIGUSR1)</code>)</td></tr>
+      <tr><td><code>pid == 0</code></td><td>Every process in the sender&rsquo;s process group that the sender is permitted to signal</td></tr>
+      <tr><td><code>pid &lt; -1</code></td><td>Every process in process group \(\lvert pid \rvert\) (the absolute value names the group)</td></tr>
+      <tr><td><code>pid == -1</code></td><td>Every process the sender may signal &mdash; an implementation-defined system set is excluded; check the saved <code>fork</code> result before using it, because an unchecked \(-1\) error value silently becomes a broadcast</td></tr>
+    </tbody>
+  </table>
+  <p><strong>The null-signal probe (<code>sig == 0</code>):</strong> with signal \(0\), <code>kill</code> performs all existence and permission checks but sends nothing &mdash; the standard &ldquo;is this PID still there, and may I signal it?&rdquo; query:</p>
+  <pre><code>if (kill(pid, 0) == 0) {
+    /* process exists and we may signal it */
+} else if (errno == ESRCH) {
+    /* no such process (a zombie still counts as existing) */
+} else if (errno == EPERM) {
+    /* process exists, but we may not signal it */
+}</code></pre>
+  <ul>
+    <li><strong>Permission rule:</strong> an unprivileged sender may signal a target only when its real or effective user ID matches the target&rsquo;s real, effective, or saved set-user-ID (root, or <code>CAP_KILL</code> holders, are exempt; <code>SIGCONT</code> within one session is a further exception). <code>EPERM</code> therefore proves existence &mdash; the probe distinguishes &ldquo;gone&rdquo; from &ldquo;not mine&rdquo;, which success alone cannot.</li>
+    <li><strong>The probe is a race, not a guarantee:</strong> the target can exit &mdash; and its PID be recycled for an unrelated process &mdash; between the check and the real signal. Never use &ldquo;<code>kill(pid, 0)</code> succeeded&rdquo; as proof that a later <code>kill(pid, SIGTERM)</code> reaches the same process.</li>
+    <li><strong>Invalid signals</strong> fail with <code>EINVAL</code>. Note kill to a group reports success if <em>any</em> member was signalled, even when others were skipped for permission &mdash; a broadcast silently becoming partial is normal, not an error.</li>
+  </ul>
 </div>
 <div class="diagram-container my-6 text-center">
   <svg viewBox="0 0 630 260" class="diagram-svg" role="img" aria-label="raise signals the calling process itself with a U-turn arrow inside one box, while kill sends a straight arrow from a sender box to a target box named by PID">
@@ -2367,6 +2605,26 @@ int main(void) {
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> <code>pause</code> waits for any signal, not a specific <code>SIGUSR1</code>; a spurious unrelated signal would also wake it. Production code in <code>R5_Chapter 10_Signals.txt</code> style would use <code>sigsuspend</code> with masks for specificity, but for this teaching demo <code>pause</code>/<code>sleep</code> with distinct tags suffices to show the reply order.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall &mdash; the lost-wakeup race inside <code>sleep(1)</code> + <code>pause()</code>:</strong> The demo&rsquo;s parent sleeps one second so the child reaches <code>pause()</code> before the first <code>kill</code> arrives. Timing hacks like this fail under load: if the child is descheduled after arming its handler but before <code>pause()</code>, the parent&rsquo;s <code>sleep(1)</code> can expire, send <code>SIGUSR1</code>, and the signal &mdash; handled and discarded before the child ever parks &mdash; is <em>lost</em>. The child then enters <code>pause()</code> and blocks forever, because standard signals are not queued for a process that was not yet waiting. The parent&rsquo;s <code>pause()</code> likewise waits forever for a reply that was already consumed. Increasing the sleep only widens the margin; it never closes the window.</p>
+</div>
+<div class="example-box">
+  <p><strong>The atomic fix &mdash; block first, then <code>sigsuspend</code>:</strong> <code>sigsuspend(mask)</code> installs a temporary mask and sleeps as one atomic kernel operation, so there is no window between &ldquo;unblock&rdquo; and &ldquo;wait&rdquo; in which a signal can slip through. A pending signal generated while it is blocked is delivered inside <code>sigsuspend</code> instead of being lost:</p>
+  <pre><code>static volatile sig_atomic_t got_usr1 = 0;
+void child_handler(int sig) { got_usr1 = 1; } /* flag only -- see 14.12.6 */
+sigset_t block, waitmask, oldmask;
+sigemptyset(&amp;block);  sigaddset(&amp;block, SIGUSR1);
+sigprocmask(SIG_BLOCK, &amp;block, &amp;oldmask);     /* SIGUSR1 now blocked */
+signal(SIGUSR1, child_handler);               /* arm handler (or sigaction) */
+printf("Child waiting for signal\n");
+sigemptyset(&amp;waitmask);                       /* mask used while suspended */
+/* ... parent code may run and kill(child) here; SIGUSR1 stays pending ... */
+while (!got_usr1)
+    sigsuspend(&amp;waitmask);                    /* unblocks + sleeps atomically */
+sigprocmask(SIG_SETMASK, &amp;oldmask, NULL);     /* restore previous mask */
+/* now act on the reply in ordinary, non-handler code */</code></pre>
+  <p><strong>Trace of the race it removes:</strong> (1)&nbsp;Child blocks <code>SIGUSR1</code> and arms the handler &mdash; from here the signal <em>cannot</em> be delivered early. (2)&nbsp;Parent sends <code>SIGUSR1</code>; it becomes pending, not lost, even if the child has not reached the wait yet. (3)&nbsp;Child checks <code>got_usr1</code> (still \(0\)), calls <code>sigsuspend</code>, which swaps in the empty wait-mask and sleeps atomically; the pending signal is delivered at once, the handler sets the flag, and <code>sigsuspend</code> returns &mdash; always as \(-1\) with <code>errno = EINTR</code>, its only possible return. (4)&nbsp;The loop re-checks the flag and exits; the original mask is restored. No <code>sleep(1)</code> guess is needed, ordering no longer depends on scheduler speed, and a signal arriving at any point after step&nbsp;(1) is handled exactly once. This block-then-<code>sigsuspend</code> shape, with a <code>volatile sig_atomic_t</code> flag, is the reliable form of every &ldquo;wait until my peer signals me&rdquo; protocol built from <code>pause()</code> in section 14.14.</p>
 </div>
 <h3 id="14.14.2-step-by-step-message-exchange">14.14.2 Step-by-Step Message Exchange</h3>
 <p>The order of operations traced was:</p>

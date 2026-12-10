@@ -497,6 +497,36 @@
 </tbody>
 </table>
 <p><em>When to pick which:</em> Use OLTP when building user-facing application backends that process real-time events, payments, or order placement requiring strict ACID compliance. Use OLAP when building enterprise reporting engines, trend analysis platforms, or data warehouses where users require multi-dimensional aggregation across historical timeframes.</p>
+<div class="important-note">
+  <p><strong>Beyond the Binary Split — HTAP: Running Transactions and Analytics in One System</strong> The OLTP/OLAP table above is a useful first approximation, but it omits a third paradigm that production engines now implement: <em>Hybrid Transactional and Analytical Processing (HTAP)</em>. An HTAP database processes mixed short transactions and analytical queries in a <strong>unified system</strong>, typically by keeping a row store optimized for point writes together with a column store (often an in-memory or replicated copy) optimized for scans, so fresh operational data can be aggregated without first synchronizing a separate warehouse copy.</p>
+  <table>
+  <thead>
+  <tr>
+    <th>HTAP Aspect</th>
+    <th>How It Differs from the Separate OLTP → ETL → OLAP Pipeline</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td><strong>Storage organization</strong></td>
+    <td>Surveyed architectures combine a primary row store with a column store, a distributed row store with a column replica, a primary row store with a distributed in-memory column store, or a primary column store with a delta row store for recent writes</td>
+  </tr>
+  <tr>
+    <td><strong>Data freshness</strong></td>
+    <td>Analytical queries can see very recent committed transactions, avoiding the batch-window lag of scheduled ETL loads</td>
+  </tr>
+  <tr>
+    <td><strong>Synchronization cost</strong></td>
+    <td>Writes must propagate from the transactional side to the analytical side, and both sides must present one consistent view; this update-propagation and consistency work is the price of removing the separate pipeline</td>
+  </tr>
+  <tr>
+    <td><strong>Workload interference</strong></td>
+    <td>Heavy scans and high-rate updates compete for CPU, memory bandwidth, and replication capacity, so mixed-workload throughput can fall below either workload running alone — resource scheduling between transaction and analytical work is a first-class design problem</td>
+  </tr>
+  </tbody>
+  </table>
+  <p><strong>Boundary with Section 7.1's pipeline:</strong> HTAP is a property of a single database engine running both workload types; it does not replace the warehouse architectures of Section 7.6, which still govern historical, integrated, petabyte-scale analysis. Choose the separate OLTP/OLAP split when historical depth, governance, and isolation matter most; consider HTAP only when analytics must run on near-current operational data inside the operational system itself.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked Example: Query Execution & Storage Workload Comparison</strong></p>
   <p>Consider a commercial retail chain processing daily sales across its store network.</p>
@@ -979,6 +1009,34 @@ flowchart TD
   <p><em>Bridge to Next Section</em>: Regardless of whether an engine is MDDB or RDBMS, analysts navigate multidimensional data using five primary operators. Section 7.4 details <em>Core OLAP Cube Operations</em>.</p>
 </div>
 <p><strong>Real-World & Domain Connection</strong> Financial institutions often deploy HOLAP (Hybrid OLAP) or specialized MOLAP engines (such as Microsoft SSAS / MS Cube) for C-suite executive dashboards to enable real-time financial what-if modeling. Simultaneously, they maintain underlying petabyte-scale ROLAP databases (on Snowflake, Teradata, or PostgreSQL) to store atomic credit card and banking transaction logs.</p>
+<h3 class="subsection-title" id="7.3.2">7.3.2 Sparse MDDB Storage: Density, Chunked Allocation, and Sizing</h3>
+<div class="key-concept">
+  <p><strong>From "Requires Sparse Compression" to a Computable Mechanism</strong> Sections 7.2–7.3 repeatedly warn that a dense \(n\)-dimensional array wastes storage on empty cells, but the cost can be quantified before any engine is chosen. Let a cube have dimension cardinalities \(N_1, \dots, N_d\) and exactly \(P\) populated (non-empty) cells. The dense cell capacity is the same product used in the offset formula of Section 7.3.1:</p>
+  \[
+  N_{\text{cells}} = \prod_{k=1}^{d} N_k, \qquad \rho = \frac{P}{N_{\text{cells}}}, \qquad B_{\text{dense}} = N_{\text{cells}} \times S_{\text{elem}}
+  \]
+  <p>Here \(\rho \in (0, 1]\) is the <em>density</em> (equivalently, \(1 - \rho\) is the sparsity): a cube is <strong>dense</strong> when most coordinates hold a value and <strong>sparse</strong> when most are empty, with no sharp boundary between the two. The dense byte size \(B_{\text{dense}}\) grows multiplicatively in every dimension, which is exactly why the \(10^{30}\)-cell hypercube of Section 7.2.2 is unallocatable even though its logical model is well-defined.</p>
+  <p><strong>Chunked (tiled) allocation</strong> is the standard middle path between a fully dense array and a fully sparse coordinate list. The array space is partitioned into fixed-size \(d\)-dimensional <em>chunks</em> (tiles). Each chunk is described by a chunk coordinate obtained by dividing each cell index by its chunk extent, and the Section 7.3.1 offset formula is applied twice: once over chunk coordinates to locate the chunk in a lightweight chunk directory, and once over the in-chunk position to locate the cell. Empty chunks are simply omitted from the directory; partially filled chunks may be stored densely inside their allocated block, while very sparse regions can be stored as explicit coordinate/value pairs. Research on multidimensional arrays confirms this design point: storage engines for large arrays store dense and sparse chunks differently precisely to improve storage efficiency, and array DBMSs based on flexible tiling plus compression use the same principle. The Inmon OLAP requirements anticipate it as well: a system facing a sparse matrix must "dynamically deduce the distribution of the data and adjust the storage and access" rather than committing to one fixed layout.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace: Dense vs. Sparse Sizing for One Cube</strong></p>
+  <p>Consider a sales cube with \(N_1 = 1{,}000\) products, \(N_2 = 500\) stores, and \(N_3 = 120\) months, an 8-byte measure (\(S_{\text{elem}} = 8\) bytes), and \(P = 1{,}200{,}000\) populated cells.</p>
+  <ol>
+    <li>
+  <p><strong>Dense capacity</strong>: \(N_{\text{cells}} = 1{,}000 \times 500 \times 120 = 60{,}000{,}000\) cells.</p>
+    </li>
+    <li>
+  <p><strong>Density</strong>: \(\rho = 1{,}200{,}000 / 60{,}000{,}000 = 0.02\), i.e. only \(2\%\) of coordinates are populated — a sparse cube by the definition above.</p>
+    </li>
+    <li>
+  <p><strong>Dense bytes</strong>: \(B_{\text{dense}} = 60{,}000{,}000 \times 8 = 480{,}000{,}000\) bytes (480 MB), of which \(98\%\) stores empty cells.</p>
+    </li>
+    <li>
+  <p><strong>Sparse coordinate-list bytes</strong>: storing each populated cell as its measure plus one 4-byte integer index per dimension costs \(8 + 3 \times 4 = 20\) bytes per cell, so \(B_{\text{sparse}} \approx 1{,}200{,}000 \times 20 = 24{,}000{,}000\) bytes (24 MB) before directory overhead — roughly \(20\times\) smaller here.</p>
+    </li>
+  </ol>
+  <p><strong>Sense-check and decision rule:</strong> dense allocation inverts the trade-off as \(\rho \to 1\), because the sparse list then pays index overhead on almost every cell while dense storage pays only \(S_{\text{elem}}\) per cell and preserves the \(O(1)\) offset access of Section 7.3.1. Chunked allocation exists precisely for the large intermediate region: allocate dense blocks only where data actually landed, and let the chunk directory — not empty cells — absorb the sparsity.</p>
+</div>
 
 <h2 class="section-title" id="7.4">7.4 Core OLAP Cube Operations</h2>
 <h3 class="subsection-title" id="7.4.1">7.4.1 Mechanics of Slice, Dice, Roll-Up, Drill-Down, and Pivot</h3>
@@ -1160,6 +1218,50 @@ flowchart TD
 </div>
 <p><em>Bridge to Next Section</em>: Now that we have covered the conceptual OLAP operations, Section 7.5 explains how relational SQL engines support multi-dimensional aggregation via <code>GROUP BY CUBE</code> and <code>GROUP BY ROLLUP</code>.</p>
 <p><strong>Real-World & Domain Connection</strong> Commercial Business Intelligence platforms (such as Tableau, PowerBI, and QlikView) implement these seven operations as standard user interaction controls. Clicking a dashboard bar chart triggers a <strong>Drill-Down</strong> SQL query; selecting a date filter executes a <strong>Slice</strong>; and clicking "View Raw Records" issues a <strong>Drill-Through</strong> query to the underlying enterprise warehouse database.</p>
+<h3 class="subsection-title" id="7.4.3">7.4.3 Which Aggregates Can Roll Up? Distributive, Algebraic, and Holistic Classes</h3>
+<div class="key-concept">
+  <p><strong>Computability of Roll-Up from Partial Aggregates</strong> Sections 7.4.1–7.4.2 present roll-up as if any measure can always be recomputed from sub-cube summaries. Whether that is mathematically possible depends on the aggregate function \(F\) applied to a set of base values. This classification — introduced in the founding data-cube literature (Gray et al., "Data Cube: A Relational Aggregation Operator Generalizing Group-By, Cross-Tab, and Sub-Totals," whose Section 3 explains how users can define new aggregate functions for cubes) — partitions aggregates into three classes by the <em>state</em> needed to combine partial results over disjoint partitions \(S_1, S_2, \dots\) worked below:</p>
+  <table>
+  <thead>
+  <tr>
+    <th>Aggregate Class</th>
+    <th>Combining Rule</th>
+    <th>Canonical Examples</th>
+    <th>Roll-Up Consequence</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td><strong>Distributive</strong></td>
+    <td>\(F(S_1 \cup S_2) = F(F(S_1), F(S_2))\): the <em>same</em> function combines sub-results, with one scalar of state per cell</td>
+    <td>SUM, COUNT, MIN, MAX</td>
+    <td>Roll-up works directly from pre-aggregated sub-cubes; this is the class implicitly assumed by every worked roll-up above</td>
+  </tr>
+  <tr>
+    <td><strong>Algebraic</strong></td>
+    <td>\(F(S_1 \cup S_2) = G(\text{state}(S_1), \text{state}(S_2))\): a <em>fixed-size</em> state vector (more than one scalar) combines under a possibly different function \(G\)</td>
+    <td>AVG via state (SUM, COUNT); variance via (SUM, SUM of squares, COUNT)</td>
+    <td>Roll-up works only if the cube stores the full state vector per cell, not just the final answer</td>
+  </tr>
+  <tr>
+    <td><strong>Holistic</strong></td>
+    <td>No fixed-size state suffices: the result over \(S_1 \cup S_2\) is <em>not</em> a function of any bounded summaries of \(S_1\) and \(S_2\)</td>
+    <td>MEDIAN, MODE, RANK; COUNT(DISTINCT …) when sets may overlap</td>
+    <td>Roll-up from sub-cube summaries is impossible in general; the engine must rescan base detail (or Drill-Through) for the combined set</td>
+  </tr>
+  </tbody>
+  </table>
+  <p><strong>Scope boundary:</strong> these classes classify <em>computation from partial aggregates</em>. They are distinct from the additivity of a measure across dimensions (whether summing a fact itself is meaningful along an axis); a measure can be fully additive across dimensions while its MEDIAN remains holistic.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace: Why Averaging Averages Fails, and a Median Counterexample</strong></p>
+  <p><strong>Algebraic case — AVG.</strong> Region A recorded sales \(10, 20, 30\) (SUM \(= 60\), COUNT \(= 3\), AVG \(= 20\)) and Region B recorded \(100\) (SUM \(= 100\), COUNT \(= 1\), AVG \(= 100\)). The naive roll-up "average of the two sub-cube averages" gives \((20 + 100) / 2 = 60\), which is wrong because the regions contribute unequal numbers of base rows. AVG is algebraic, not distributive: combining the state vectors \((60, 3)\) and \((100, 1)\) under \(G\) gives the correct combined average:</p>
+  \[
+  \text{AVG}(A \cup B) = \frac{60 + 100}{3 + 1} = \frac{160}{4} = 40
+  \]
+  <p><strong>Holistic case — MEDIAN.</strong> Dataset pair 1 has sub-medians \(2\) and \(4\): \(A = \{1, 2, 100\}\), \(B = \{4\}\), whose union \(\{1, 2, 4, 100\}\) has median \(3\). Dataset pair 2 has the <em>same</em> sub-medians \(2\) and \(4\): \(A' = \{0, 2, 3\}\), \(B' = \{4\}\), whose union \(\{0, 2, 3, 4\}\) has median \(2.5\). Identical partial aggregates produce different combined medians, proving no combining function over sub-medians alone can compute the roll-up — MEDIAN is holistic. The same overlap problem defeats COUNT(DISTINCT …): distinct-customer counts of \(3\) for \(\{1,2,3\}\) and \(2\) for \(\{3,4\}\) sum to \(5\), but the union has only \(4\) distinct customers because customer \(3\) appears in both partitions.</p>
+  <p><strong>Sense-check:</strong> before trusting any roll-up or Drill-Across result, ask which class the aggregate belongs to. Distributive → combine freely; algebraic → verify the stored state vector is complete; holistic → the cube must go back to base rows, however fast its sub-cubes are.</p>
+</div>
 
 <h2 class="section-title" id="7.5">7.5 SQL Support for OLAP and Aggregation Operators</h2>
 <h3 class="subsection-title" id="7.5.1">7.5.1 CUBE, ROLLUP, and Grouping Extensions</h3>
@@ -1399,6 +1501,71 @@ HAVING SUM(SalesAmount) >= 50000;         -- Step 3: Post-aggregation group filt
 </div>
 <p><em>Bridge to Next Section</em>: Having covered SQL-level OLAP extensions, Section 7.6 examines overall system architectures: <em>OLAP Architectures: ROLAP, MOLAP, and HOLAP</em>.</p>
 <p><strong>Real-World & Domain Connection</strong> Data warehouse engineers write <code>GROUP BY ROLLUP</code> queries to build hierarchical financial ledgers and tax compliance reports. Business Intelligence tools automatically generate <code>CUBE</code> queries under the hood to populate interactive matrix drill-down tables in corporate analytics tools like Tableau and Microsoft SSAS.</p>
+<h3 class="subsection-title" id="7.5.3">7.5.3 GROUPING SETS, GROUPING_ID, and Distinguishing Super-Aggregates</h3>
+<div class="key-concept">
+  <p><strong>The General Form Behind CUBE and ROLLUP</strong> Section 7.5.1 introduces <code>CUBE</code> (\(2^n\) grouping sets) and <code>ROLLUP</code> (\(n + 1\) grouping sets) as two named operators. Standard SQL reveals both as shorthand for one general construct, <code>GROUPING SETS</code>, which lists exactly the grouping sets wanted:</p>
+  <pre><code class="language-sql">
+  SELECT CarModel, SalesYear, SUM(SalesAmount) AS TotalSales
+  FROM FactSales
+  GROUP BY GROUPING SETS ((CarModel, SalesYear), (CarModel), ());
+  </code></pre>
+  <p>Semantically, any mixture of <code>GROUPING SETS</code>, <code>ROLLUP</code>, and <code>CUBE</code> in one <code>GROUP BY</code> clause is equivalent to a <code>UNION ALL</code> of one subquery per grouping set (PostgreSQL SELECT documentation). The two lecture operators are special cases: <code>CUBE (a, b, c)</code> expands to all \(2^3 = 8\) subsets, while <code>ROLLUP (a, b, c)</code> expands only to the four prefixes \((a, b, c), (a, b), (a), ()\). When several grouping elements appear together, their grouping sets combine as a cross product, so the total count is the <em>product</em> of the per-element counts — for example <code>GROUP BY ROLLUP (Year, Quarter), CUBE (Product, Channel)</code> yields \((2 + 1) \times 2^2 = 12\) grouping sets, a mixture neither pure operator alone can express.</p>
+  <p><strong>Reading the Output: GROUPING() and GROUPING_ID().</strong> Columns removed by aggregation are returned as NULL (some engines label this marker ALL, as in Section 7.5.1's example), which creates an ambiguity: a genuine NULL stored in the data (for example, a sale whose Color is unknown) looks identical to a super-aggregate row where Color was aggregated away. <code>GROUPING(column)</code> resolves this — it returns \(1\) exactly when that column is <em>not</em> a grouping column for the output row (aggregated away) and \(0\) when it is. <code>GROUPING_ID(a, b, c)</code> packs the per-column bits, in argument order, into one integer read as a binary number, so for <code>CUBE (CarModel, SalesYear, Color)</code> the levels are:</p>
+  <table>
+  <thead>
+  <tr>
+    <th>Grouping Level (remaining columns)</th>
+    <th>GROUPING bits (CarModel, SalesYear, Color)</th>
+    <th>GROUPING_ID</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td>CarModel, SalesYear, Color (base)</td>
+    <td>000</td>
+    <td>0</td>
+  </tr>
+  <tr>
+    <td>CarModel, SalesYear</td>
+    <td>001</td>
+    <td>1</td>
+  </tr>
+  <tr>
+    <td>CarModel, Color</td>
+    <td>010</td>
+    <td>2</td>
+  </tr>
+  <tr>
+    <td>CarModel only</td>
+    <td>011</td>
+    <td>3</td>
+  </tr>
+  <tr>
+    <td>SalesYear, Color</td>
+    <td>100</td>
+    <td>4</td>
+  </tr>
+  <tr>
+    <td>SalesYear only</td>
+    <td>101</td>
+    <td>5</td>
+  </tr>
+  <tr>
+    <td>Color only</td>
+    <td>110</td>
+    <td>6</td>
+  </tr>
+  <tr>
+    <td>Grand total ()</td>
+    <td>111</td>
+    <td>7</td>
+  </tr>
+  </tbody>
+  </table>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — NULL Is Both Data and Structure.</strong> A base row with a genuinely unknown Color and a sub-total row aggregated over Color both display NULL in the Color column, but their GROUPING_ID values differ (\(0\) vs. \(1\) in the table above). Reports that filter, label, or join on the displayed NULL instead of testing <code>GROUPING_ID(...)</code> silently merge detail rows with super-aggregates — the standard fix is to carry <code>GROUPING_ID</code> (or per-column <code>GROUPING</code>) as an explicit level column and filter on it, e.g. <code>HAVING GROUPING_ID(CarModel, SalesYear, Color) = 0</code> for base-granularity rows only.</p>
+</div>
 
 <h2 class="section-title" id="7.6">7.6 OLAP Architectures: ROLAP, MOLAP, and HOLAP</h2>
 <h3 class="subsection-title" id="7.6.1">7.6.1 ROLAP, MOLAP, and HOLAP Comparison</h3>
@@ -1449,6 +1616,31 @@ HAVING SUM(SalesAmount) >= 50000;         -- Step 3: Post-aggregation group filt
   <p><strong>Hybrid OLAP (HOLAP)</strong>:</p><p>- Combines ROLAP and MOLAP. Large-volume atomic transaction records remain in relational databases (ROLAP), while high-level summary cuboids are pre-calculated and stored in multidimensional arrays (MOLAP).</p><p>- <em>Strengths</em>: Delivers sub-second response times for executive summary queries while retaining full drill-through access to underlying atomic transaction logs.</p>
     </li>
   </ol>
+</div>
+<div class="important-note">
+  <p><strong>Textbook Variants Beyond the Three Architectures — DOLAP and Local Hypercubing</strong> The ROLAP/MOLAP/HOLAP triad is not the complete textbook taxonomy. Inmon's OLAP chapter adds two ROLAP-family variants that differ in <em>where</em> the multidimensional structure lives:</p>
+  <table>
+  <thead>
+  <tr>
+    <th>Variant</th>
+    <th>Mechanism</th>
+    <th>Strength and Limit</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td><strong>DOLAP (Desktop OLAP)</strong></td>
+    <td>Multidimensional datasets are created centrally and transferred to the desktop machine, where only the DOLAP client software must exist; analysis then runs locally against the transferred cube extract. Inmon classifies DOLAP as a variation of ROLAP</td>
+    <td>Portable, offline multidimensional analysis on the user's machine; the extract is a snapshot, so currency and shared governance lag the server-side warehouse</td>
+  </tr>
+  <tr>
+    <td><strong>Local hypercubing</strong></td>
+    <td>A vendor ROLAP variation run as a loop: (1) the user issues a query, (2) the result set is stored in a small local multidimensional database, (3) analysis proceeds against that local database, and (4) further queries fetch only the additional data needed to continue</td>
+    <td>Keeps large scans on the server while giving fast local slice-and-dice over the working set; repeated exploration re-queries the server, so it complements rather than replaces pre-built MOLAP summaries</td>
+  </tr>
+  </tbody>
+  </table>
+  <p>Both variants confirm Section 7.6's underlying rule: the OLAP models differ from one another by storage placement and timing — relational tables, proprietary arrays, a hybrid split, a desktop extract, or an on-demand local hypercube — while the user-facing cube operations of Section 7.4 remain the same.</p>
 </div>
 <hr>
 <h3 class="subsection-title" id="7.6.2">7.6.2 The Lattice of Cuboids and Array-Based Cubing</h3>
@@ -1720,6 +1912,34 @@ HAVING SUM(SalesAmount) >= 50000;         -- Step 3: Post-aggregation group filt
 </tr>
 </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Where Does the Repository Live? Centralized vs. Fragmented Metadata Stores</strong> The three-domain taxonomy above classifies what metadata <em>means</em>; it says nothing about where metadata is physically kept. Inmon frames this as an explicit architectural choice with "conflicting claims on the advantages of a centralized metadata repository as opposed to a collection of fragmented metadata stores" (Ch. 9):</p>
+  <table>
+  <thead>
+  <tr>
+    <th>Repository Architecture</th>
+    <th>Organization</th>
+    <th>Advantage</th>
+    <th>Cost</th>
+  </tr>
+  </thead>
+  <tbody>
+  <tr>
+    <td><strong>Centralized repository</strong></td>
+    <td>One repository accessible from all parts of the warehouse — end-users, developers, and administrators share a single directory (business and technical metadata may still be separate logical directories inside it)</td>
+    <td>Metadata sharing, synchronization, versioning, and naming standardization are enforceable in one place</td>
+    <td>In a large warehouse a single repository "cannot be easily administered" and can restrict the autonomy of individual tools and teams whose metadata it absorbs</td>
+  </tr>
+  <tr>
+    <td><strong>Decentralized / fragmented stores</strong></td>
+    <td>Metadata spread across the architecture as several private, tool-specific stores owned by individual processes</td>
+    <td>Preserves each process's autonomy and lets metadata change at local speed</td>
+    <td>Metadata interchange becomes the central problem: the same concept stored privately by different tools cannot be viewed through another tool without convoluted transformation</td>
+  </tr>
+  </tbody>
+  </table>
+  <p><strong>Textbook integration patterns for the fragmented case:</strong> (1) adopt a repository product and let compatible tools interface with it directly, integrating the rest by other means; (2) build a dedicated metadata database and publish it (Inmon's example is the company intranet) as a shared table of contents; or (3) export metadata from a central source into the tools that need it, including side-by-side displays of one tool's metadata beside another tool's data. The centralized option remains the stated ideal — provided the repository meets requirements such as flexible organization, historical versioning, integration across user groups, synchronization, and openness to standardized exchange — which is precisely the gap the interchange standards discussed next are meant to close.</p>
+</div>
 <div class="important-note">
   <p><strong>Architectural Extension — Metadata Interchange and Standardized Metamodels</strong></p>
   <p>A centralized repository alone does not guarantee that metadata authored by one vendor's ETL, modeling, or BI tool can be consumed by another's. In a heterogeneous warehouse this <em>metadata interchange</em> problem is addressed by formal metamodels: the <strong>Meta Data Coalition</strong> published the <strong>Open Information Model (OIM)</strong>, while the <strong>Object Management Group (OMG)</strong> published the <strong>Common Warehouse Metamodel (CWM)</strong> — the two bodies later declared their intent to fuse the standards into a single industry-wide one.</p>

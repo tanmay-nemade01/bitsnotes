@@ -1401,6 +1401,70 @@ CREATE TABLE child_table (
     CONSTRAINT fk_child_parent FOREIGN KEY (parent_id) 
         REFERENCES parent_table (parent_id)
 );</code></pre>
+<div class="important-note">
+  <p><strong>Beyond Single-Column Keys — Composite and Self-Referencing Foreign Keys:</strong> Sections 11.3 and 11.6 taught composite <code>UNIQUE</code> and composite <code>PRIMARY KEY</code>, but a foreign key can equally span a <em>group</em> of columns. The referencing column list must match the referenced <code>PRIMARY KEY</code> or <code>UNIQUE</code> column list in count, order, and type — the same table-level syntax shape as a composite key:</p>
+  <pre><code>CREATE TABLE t_suppliers (
+    tenant_id   INT NOT NULL,
+    supplier_id INT NOT NULL,
+    supplier_name TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, supplier_id)
+);
+
+CREATE TABLE t_products (
+    product_id  INT PRIMARY KEY,
+    tenant_id   INT NOT NULL,
+    supplier_id INT,
+    CONSTRAINT fk_products_supplier
+        FOREIGN KEY (tenant_id, supplier_id)
+        REFERENCES t_suppliers (tenant_id, supplier_id)
+        MATCH FULL
+);</code></pre>
+  <p>A foreign key may also point back at its <em>own</em> table (a <strong>self-referencing foreign key</strong>), which is how hierarchies such as employees and managers, or tree nodes and parents, are modelled:</p>
+  <pre><code>CREATE TABLE employees (
+    employee_id INT PRIMARY KEY,
+    manager_id  INT REFERENCES employees (employee_id),
+    emp_name    TEXT NOT NULL
+);</code></pre>
+  <p>The top-level row has <code>manager_id IS NULL</code>; every non-null manager must be an existing employee. The referenced columns must always be covered by a <code>PRIMARY KEY</code>, a <code>UNIQUE</code> constraint, or a non-partial unique index — a partial unique index cannot be the target of a foreign key.</p>
+  <p><strong>MATCH SIMPLE vs MATCH FULL — the NULL rule for composite keys:</strong> With the default <code>MATCH SIMPLE</code>, a referencing row escapes the check entirely if <em>any</em> foreign-key column is <code>NULL</code>. <code>MATCH FULL</code> tightens this to all-or-none: the row escapes only if <em>every</em> foreign-key column is <code>NULL</code>, so a mix of <code>NULL</code> and non-null values is guaranteed to fail. Assuming parent <code>(tenant_id, supplier_id) = (1, 10)</code> exists:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Candidate <code>(tenant_id, supplier_id)</code></th>
+        <th><code>MATCH SIMPLE</code> (default)</th>
+        <th><code>MATCH FULL</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>(1, 10)</code> — parent exists</td>
+        <td>Passes (matched pair)</td>
+        <td>Passes (matched pair)</td>
+      </tr>
+      <tr>
+        <td><code>(NULL, NULL)</code> — unassigned</td>
+        <td>Passes (check skipped)</td>
+        <td>Passes (all-null escapes)</td>
+      </tr>
+      <tr>
+        <td><code>(NULL, 10)</code> — mixed</td>
+        <td>Passes (check skipped — any NULL escapes)</td>
+        <td><strong>Fails</strong> (partial NULL is invalid)</td>
+      </tr>
+      <tr>
+        <td><code>(1, NULL)</code> — mixed</td>
+        <td>Passes (check skipped — any NULL escapes)</td>
+        <td><strong>Fails</strong> (partial NULL is invalid)</td>
+      </tr>
+      <tr>
+        <td><code>(2, 10)</code> — no such parent</td>
+        <td>Fails (no matching pair)</td>
+        <td>Fails (no matching pair)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Formally, for composite foreign key \(FK = (F_1, \dots, F_k)\) referencing \(PK\) in \(R_p\): \[ \text{Valid}_{\text{SIMPLE}}(t) \iff \big(\exists i : t[F_i] \text{ IS NULL}\big) \lor \big(\exists t_p \in R_p : t[FK] = t_p[PK]\big) \] \[ \text{Valid}_{\text{FULL}}(t) \iff \big(\forall i : t[F_i] \text{ IS NULL}\big) \lor \big(\exists t_p \in R_p : t[FK] = t_p[PK]\big) \] Note that <code>MATCH FULL</code> still permits the all-<code>NULL</code> row; making the relationship mandatory requires <code>NOT NULL</code> on the foreign-key columns themselves, exactly as with single-column keys.</p>
+</div>
 <h3 id="11.7.2-products-and-suppliers-diagram">11.7.2 Products and Suppliers Diagram</h3>
 <p>Consider a manufacturing and retail schema comprising two core tables:</p>
 <ol>
@@ -1855,6 +1919,60 @@ INSERT INTO t_products (product_id, product_name, supplier_id) VALUES
   <p><strong>Pitfall — RESTRICT vs. NO ACTION on Updates:</strong> <code>NO ACTION</code> permits the update and validates the constraint afterward, so a genuinely equivalent new key can pass; <code>RESTRICT</code> refuses the update outright whenever a child matches the old key, even when the post-update state would be consistent — for example, updating a referenced text key to a different case variant under a case-insensitive collation.</p>
 </div>
 
+<h3 id="11.10.4-constraint-check-timing-deferrable" class="subsection-title">11.10.4 Constraint Check Timing: DEFERRABLE and SET CONSTRAINTS</h3>
+<div class="key-concept">
+  <p>Every constraint also has a <strong>check timing</strong> — the moment within a transaction at which the engine verifies it. By default (<code>NOT DEFERRABLE</code>) a constraint is checked <strong>immediately</strong>, as each row is written. A constraint may instead be declared <code>DEFERRABLE</code>, which allows checking to be postponed until the end of the transaction (<code>COMMIT</code>); the intermediate state inside the transaction may temporarily violate the constraint, provided the state at commit satisfies it:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Declaration</th>
+        <th>Checked when</th>
+        <th>Changeable mid-transaction?</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>NOT DEFERRABLE</code> (default)</td>
+        <td>Immediately, per row/statement</td>
+        <td>No — always immediate</td>
+      </tr>
+      <tr>
+        <td><code>DEFERRABLE INITIALLY IMMEDIATE</code></td>
+        <td>At end of each statement, by default</td>
+        <td>Yes — <code>SET CONSTRAINTS … DEFERRED</code></td>
+      </tr>
+      <tr>
+        <td><code>DEFERRABLE INITIALLY DEFERRED</code></td>
+        <td>At <code>COMMIT</code>, by default</td>
+        <td>Yes — <code>SET CONSTRAINTS … IMMEDIATE</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Only <code>UNIQUE</code>, <code>PRIMARY KEY</code>, <code>FOREIGN KEY</code> (<code>REFERENCES</code>), and <code>EXCLUDE</code> constraints can be deferrable. <code>CHECK</code> and <code>NOT NULL</code> are <strong>always checked immediately</strong> when a row is inserted or modified, and <code>SET CONSTRAINTS</code> has no effect on them. <code>SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }</code> changes the mode of deferrable constraints for the current transaction only. Switching a constraint from <code>DEFERRED</code> back to <code>IMMEDIATE</code> is retroactive: all outstanding modifications are checked during the <code>SET CONSTRAINTS</code> command itself, so it can be used to force verification at a chosen point. Note also that an <code>ON DELETE/UPDATE RESTRICT</code> action refuses the operation outright and its check cannot be deferred — deferring requires the default <code>NO ACTION</code> semantics.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Traces: What Deferred Checking Makes Possible</strong></p>
+  <p><strong>Trace 1 — Child inserted before parent (self-referencing / circular keys):</strong></p>
+  <pre><code>CREATE TABLE employees (
+    employee_id INT PRIMARY KEY,
+    manager_id  INT REFERENCES employees (employee_id)
+        DEFERRABLE INITIALLY DEFERRED,
+    emp_name TEXT NOT NULL
+);
+
+BEGIN;
+INSERT INTO employees VALUES (2, 1, 'Report');   -- manager 1 does not exist yet: OK, deferred
+INSERT INTO employees VALUES (1, NULL, 'Boss');   -- parent inserted second
+COMMIT;                                            -- final state satisfies the FK: passes</code></pre>
+  <p>With the default immediate checking, the first <code>INSERT</code> would fail with a foreign-key violation because employee 1 is not yet present. Deferred checking validates only the state at <code>COMMIT</code>.</p>
+  <p><strong>Trace 2 — Swapping two primary keys in one transaction:</strong></p>
+  <pre><code>BEGIN;
+SET CONSTRAINTS ALL DEFERRED;
+UPDATE table_items SET item_id = CASE item_id WHEN 1 THEN 2 WHEN 2 THEN 1 END;
+COMMIT;</code></pre>
+  <p>Under immediate checking the swap fails mid-statement: row 1 becomes <code>2</code> while row 2 still holds <code>2</code>, a duplicate-key violation. Under deferred checking the intermediate duplicate is tolerated and only the final state — keys {1, 2}, still unique — is verified at commit. If the final state <em>does</em> violate a deferred constraint, the <code>COMMIT</code> fails and the whole transaction rolls back.</p>
+</div>
+
 <h2 id="11.11-dropping-a-constraint">11.11 Dropping a Constraint</h2>
 <div class="important-note">
   <p>What happens when an urgent schema migration or bulk ETL data loading job requires removing a constraint on a production table processing thousands of transactions per second? How do database administrators safely drop constraints without exposing the database to data corruption?</p>
@@ -1902,6 +2020,61 @@ INSERT INTO t_products (product_id, product_name, supplier_id) VALUES
   <ul>
     <li><strong>Sense Check</strong>: The removal DROP CONSTRAINT lock transaction ensures that either the entire maintenance window succeeds under isolation or rolls back completely.</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Reading Constraint State from <code>pg_constraint</code>:</strong> The catalog table <code>pg_constraint</code> stores every <code>CHECK</code>, <code>PRIMARY KEY</code>, <code>UNIQUE</code>, <code>FOREIGN KEY</code>, and exclusion constraint on a table (plus user-defined constraint triggers). One query reconstructs the full constraint inventory of a table, including properties that pgAdmin dialogs do not surface together:</p>
+  <pre><code>SELECT conname,
+       contype,
+       convalidated,
+       condeferrable,
+       condeferred,
+       pg_get_constraintdef(oid) AS definition
+FROM pg_constraint
+WHERE conrelid = 't_products'::regclass
+ORDER BY contype, conname;</code></pre>
+  <p><code>pg_get_constraintdef(oid)</code> renders the human-readable definition of the constraint — for a <code>CHECK</code> constraint this is the recommended way to recover its expression, rather than reading the internal <code>conbin</code> node tree.</p>
+  <table>
+    <thead>
+      <tr>
+        <th><code>contype</code></th>
+        <th>Constraint kind</th>
+        <th>Companion columns worth reading</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>c</code></td>
+        <td><code>CHECK</code></td>
+        <td><code>convalidated</code> — <code>false</code> means added <code>NOT VALID</code> and not yet validated</td>
+      </tr>
+      <tr>
+        <td><code>f</code></td>
+        <td><code>FOREIGN KEY</code></td>
+        <td><code>confrelid</code> (referenced table), <code>confupdtype</code> / <code>confdeltype</code> action codes: <code>a</code> = NO ACTION, <code>r</code> = RESTRICT, <code>c</code> = CASCADE, <code>n</code> = SET NULL, <code>d</code> = SET DEFAULT; <code>confmatchtype</code>: <code>s</code> = SIMPLE, <code>f</code> = FULL</td>
+      </tr>
+      <tr>
+        <td><code>p</code></td>
+        <td><code>PRIMARY KEY</code></td>
+        <td><code>conindid</code> — the supporting unique B-tree index</td>
+      </tr>
+      <tr>
+        <td><code>u</code></td>
+        <td><code>UNIQUE</code></td>
+        <td><code>conindid</code> — the supporting unique B-tree index</td>
+      </tr>
+      <tr>
+        <td><code>x</code></td>
+        <td><code>EXCLUDE</code></td>
+        <td><code>conindid</code> — the GiST/SP-GiST index named in <code>USING</code></td>
+      </tr>
+      <tr>
+        <td><code>n</code></td>
+        <td><code>NOT NULL</code> (PostgreSQL 17+)</td>
+        <td>On earlier versions the same fact is exposed as <code>pg_attribute.attnotnull = true</code> instead</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two diagnostic uses are worth internalising. First, <code>convalidated = false</code> flags any constraint — foreign key or <code>CHECK</code> — that was added <code>NOT VALID</code> and is enforced for new writes but has never been verified against pre-existing rows; a production readiness check should assert that no such row exists. Second, <code>condeferrable</code> / <code>condeferred</code> report the declaration from §11.10.4 directly: a <code>UNIQUE</code> or foreign-key constraint with <code>condeferred = true</code> is checked at <code>COMMIT</code> by default. Finally, note that <code>conname</code> is not unique across a schema — only per table — so always filter by <code>conrelid</code> (or <code>connamespace</code>) as well as name.</p>
 </div>
 <p>#### Multi-Database Differences: Dropping Constraints</p>
 <table>
@@ -2126,6 +2299,15 @@ WHERE s.supplier_id IS NULL;</code></pre>
   <p><strong>The NULL Loophole in CHECK Constraints:</strong> Because <code>CHECK</code> constraints pass when an expression evaluates to <code>UNKNOWN</code>, inserting <code>NULL</code> into a column with <code>CHECK (salary &gt; 0)</code> succeeds! The database tests <code>NULL &gt; 0</code>, which yields <code>UNKNOWN</code>, and because it is not <code>FALSE</code>, the write commits. To guarantee that a column is both present and satisfies the condition, always combine <code>NOT NULL</code> with <code>CHECK</code>:</p>
   <pre><code>salary NUMERIC(10, 2) NOT NULL CHECK (salary &gt; 0)</code></pre>
 </div>
+<div class="warning-box">
+  <p><strong>Scope of CHECK Expressions — Same-Row Only, and the Immutability Assumption:</strong> Section 11.13.1 stated that a <code>CHECK</code> cannot reference other rows or tables. The reason is a strict scope rule with two consequences:</p>
+  <ul>
+    <li><strong>Same-row scope only.</strong> A <code>CHECK</code> expression sees only the new or updated row being written. It cannot contain a subquery over other rows or other tables to maintain a continuously guaranteed invariant: such a rule may appear to work in simple tests, but subsequent changes to the <em>other</em> rows can silently move the database into a violating state, and a dump/restore can then fail because rows are reloaded in an order that temporarily breaks the expression. Cross-row restrictions belong to <code>UNIQUE</code> / <code>EXCLUDE</code> constraints, and cross-table existence belongs to <code>FOREIGN KEY</code> constraints — those constraint types are maintained by the catalog and indexes, not by re-evaluating an expression.</li>
+    <li><strong>Immutability assumption.</strong> PostgreSQL assumes a <code>CHECK</code> expression always returns the same result for the same input row, which is exactly what justifies evaluating it only on <code>INSERT</code> and <code>UPDATE</code>. Expressions that break this assumption — volatile calls such as <code>random()</code> or <code>clock_timestamp()</code>, or a user-defined function whose definition is later changed — are not re-checked against existing rows: the old rows stay committed even if they now violate the new behaviour, and dump/restore can fail. The supported remedy when a function used inside a <code>CHECK</code> must change is to drop the constraint, redefine the function, and re-add the constraint so that every existing row is revalidated.</li>
+    <li><strong>Always immediate.</strong> Per §11.10.4, <code>CHECK</code> constraints cannot be deferred: they are evaluated for the row being written, never postponed to <code>COMMIT</code>.</li>
+    <li><strong><code>NO INHERIT</code> (inheritance hierarchies).</strong> A <code>CHECK</code> (or <code>NOT NULL</code>) constraint may be declared <code>CHECK (...) NO INHERIT</code> to keep the rule on the parent table only in a table-inheritance hierarchy; <code>UNIQUE</code>, <code>PRIMARY KEY</code>, and <code>FOREIGN KEY</code> constraints have no such option.</li>
+  </ul>
+</div>
 <div class="key-takeaway">
   <p><code>CHECK</code> constraints guarantee domain-level validity by enforcing deterministic Boolean rules on writes. To see how <code>CHECK</code> constraints handle multiple columns and complex business logic during table creation, we explore multi-column checks on a new table in the next section.</p>
 </div>
@@ -2314,6 +2496,28 @@ CHECK (price &gt; 0 AND discount &gt;= 0 AND price &gt; discount);</code></pre>
   <ul>
     <li><strong>Analysis</strong>: While <code>100 &gt; 0</code> and <code>120 &gt;= 0</code> are true, \(100 > 120\) evaluates to <strong><code>FALSE</code></strong>. The compound <code>AND</code> fails immediately.</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Adding a CHECK to a Populated Table Without a Long Scan — the <code>NOT VALID</code> Pattern:</strong> Section 11.12 introduced <code>NOT VALID</code> / <code>VALIDATE CONSTRAINT</code> for foreign keys added to existing tables. The same two-phase pattern applies to <code>CHECK</code> constraints, which matters for §11.15.2: a plain <code>ALTER TABLE prices ADD CONSTRAINT price_check CHECK (...)</code> scans every existing row while holding an <code>ACCESS EXCLUSIVE</code> lock, blocking concurrent reads and writes for the duration. With <code>NOT VALID</code> the constraint is installed instantly and enforced for all <em>new and updated</em> rows, while pre-existing rows are verified afterwards:</p>
+  <pre><code>-- Phase 1: install instantly; new/updated rows are enforced immediately,
+-- existing rows are NOT scanned (pg_constraint.convalidated = false)
+ALTER TABLE prices
+ADD CONSTRAINT price_check
+CHECK (price &gt; 0 AND discount &gt;= 0 AND price &gt; discount)
+NOT VALID;
+
+-- Phase 2: verify pre-existing rows without blocking concurrent DML
+ALTER TABLE prices VALIDATE CONSTRAINT price_check;</code></pre>
+  <ul>
+    <li><strong>Scope:</strong> <code>NOT VALID</code> is currently accepted only for foreign-key, <code>CHECK</code>, and not-null constraints. <code>UNIQUE</code> and <code>PRIMARY KEY</code> cannot use it, because they require building a unique index over the existing data.</li>
+    <li><strong>Locking:</strong> <code>VALIDATE CONSTRAINT</code> scans under a <code>SHARE UPDATE EXCLUSIVE</code> lock, which still permits concurrent <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code> — unlike the <code>ACCESS EXCLUSIVE</code> lock held throughout an immediate <code>ADD CONSTRAINT</code> scan.</li>
+    <li><strong>If validation fails,</strong> the constraint is <em>not</em> dropped: it stays enforced for new writes and stays <code>convalidated = false</code> until the offending rows are fixed and validation is retried. The finder query must select rows where the predicate is <code>FALSE</code> — writing it as <code>WHERE NOT (price &gt; 0 AND discount &gt;= 0 AND price &gt; discount)</code> does exactly this, because rows where the predicate is <code>UNKNOWN</code> (a <code>NULL</code> operand) evaluate to <code>UNKNOWN</code> under <code>NOT</code> and are filtered out, matching the <code>CHECK</code> pass-on-<code>UNKNOWN</code> rule.</li>
+  </ul>
+  <p><strong>Corollary — scan-free <code>SET NOT NULL</code> via a proven <code>CHECK</code>:</strong> Section 11.2.5 backfilled <code>NULL</code>s before <code>ALTER COLUMN … SET NOT NULL</code>, but on a large table that statement still scans the whole table to prove no <code>NULL</code>s remain. If a <em>valid</em> <code>CHECK (column IS NOT NULL)</code> constraint already exists, PostgreSQL skips that scan because the constraint itself proves the column contains no <code>NULL</code>s. The production sequence combines both ideas:</p>
+  <pre><code>ALTER TABLE t ADD CONSTRAINT t_c_not_null CHECK (c IS NOT NULL) NOT VALID;
+ALTER TABLE t VALIDATE CONSTRAINT t_c_not_null;   -- guarantees no NULLs exist
+ALTER TABLE t ALTER COLUMN c SET NOT NULL;        -- scan skipped: CHECK proves it
+ALTER TABLE t DROP CONSTRAINT t_c_not_null;       -- temporary proof constraint removed</code></pre>
 </div>
 <h3 id="11.15.4-rename-and-drop">11.15.4 Rename and Drop</h3>
 <p>Over time, database administrators may need to standardize naming conventions or retire outdated checks.</p>

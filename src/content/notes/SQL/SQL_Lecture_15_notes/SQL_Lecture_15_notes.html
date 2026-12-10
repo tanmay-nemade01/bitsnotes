@@ -818,6 +818,41 @@
 <div class="key-takeaway">
   <p>SHOW DATESTYLE reveals the (type, order) glasses — and the next section changes them.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — What the Four DATESTYLE Types Actually Print:</strong> Section 15.2.1 named the four type halves (\(ISO\), \(Postgres\), \(SQL\), \(German\)) but only showed the \(ISO\) shape. The same stored instant — 17 December 1997, 07:37:16 at UTC−08 — prints four different ways:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>DATESTYLE type</th>
+        <th>Printed shape for the same instant</th>
+        <th>Reading rule</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>ISO</strong></td>
+        <td><code>1997-12-17 07:37:16-08</code></td>
+        <td>Year-month-day with dashes; zone as signed numeric offset — the SQL-standard, unambiguous shape</td>
+      </tr>
+      <tr>
+        <td><strong>SQL</strong></td>
+        <td><code>12/17/1997 07:37:16.00 PST</code></td>
+        <td>Month/day/year with slashes (or day/month/year under \(DMY\)); zone as alphabetic abbreviation</td>
+      </tr>
+      <tr>
+        <td><strong>Postgres</strong></td>
+        <td><code>Wed Dec 17 07:37:16 1997 PST</code></td>
+        <td>Weekday name first, then month name — the traditional Unix-date look</td>
+      </tr>
+      <tr>
+        <td><strong>German</strong></td>
+        <td><code>17.12.1997 07:37:16.00 PST</code></td>
+        <td>Day.month.year with dots, always day-first regardless of the order half</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Only the order half (\(MDY\)/\(DMY\)/\(YMD\)) reorders the \(SQL\) and \(Postgres\) shapes; \(ISO\) always prints year-first and \(German\) always prints day-first. Because \(ISO\) output reads identically under every order setting, it is the safe style for exports exchanged between systems whose DATESTYLE you do not control.</p>
+</div>
 <h3 id="15.2.2-set-datestyle">15.2.2 SET DATESTYLE</h3>
 <div class="important-note">
   <p>You found the glasses are wrong — how do you swap them without touching a single stored row? One SET command.</p>
@@ -1202,6 +1237,83 @@
   <p>Beginners read "15 days" as "two weeks plus one" and hard-code \(2 \times 7 + 1\) downstream — calendar normalization can shift such totals. Treat mixed intervals as durations for math, not as exact day counts.</p>
 </div>
 <p>Snowflake builds intervals with INTERVAL literals and DATEADD instead of MAKE_INTERVAL; Databricks leans on INTERVAL strings plus make_interval with named arguments. The named-argument habit transfers everywhere.</p>
+<div class="key-concept">
+  <p><strong>Inside the Interval — Three Stored Fields, Not One Second Count:</strong> Every interval built by MAKE_INTERVAL or an INTERVAL literal is stored internally as exactly three integral fields:</p>
+  <p>\[ \text{interval} = (\text{months},\ \text{days},\ \text{microseconds}), \quad \text{each field signed independently} \]</p>
+  <p>The fields stay separate on purpose: months have variable length (28–31 days), and a calendar day can have 23 or 25 hours across a daylight-saving shift, so neither can be folded into a fixed second count without loss. Input in any larger unit set is normalized into these three fields, then reconstructed for display — the months field splits by 12 into years and months, while days and hours display as stored and may exceed natural bounds:</p>
+  <p><code>'2 years 15 months 100 weeks 99 hours 123456789 milliseconds'::interval</code> displays as <strong>3 years 3 mons 700 days 133:17:36.789</strong>. Note the hours did <em>not</em> roll into days: 133 hours sit in the microseconds field beside a separate 700 in the days field. That un-rolled shape is legal output, and three <em>justify</em> functions exist to roll it up on demand:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Function</th>
+        <th>Roll-up it performs</th>
+        <th>Worked result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>justify_hours(i)</code></td>
+        <td>Every 24 hours in the time field become 1 day</td>
+        <td><code>justify_hours('50 hours 10 minutes')</code> → <strong>2 days 02:10:00</strong></td>
+      </tr>
+      <tr>
+        <td><code>justify_days(i)</code></td>
+        <td>Every 30 days become 1 month</td>
+        <td><code>justify_days('1 year 65 days')</code> → <strong>1 year 2 mons 5 days</strong></td>
+      </tr>
+      <tr>
+        <td><code>justify_interval(i)</code></td>
+        <td>Both roll-ups, plus sign adjustment so mixed-sign fields are rewritten consistently</td>
+        <td><code>justify_interval('1 mon -1 hour')</code> → <strong>29 days 23:00:00</strong></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The roll-ups use fixed exchange rates (24 hours = 1 day, 30 days = 1 month) purely for <em>display</em>; they never run during addition, which is why the same stored interval can print as "2 days 85:47:00" after a SUM yet justify to "5 days 13:47:00" for a report. Wrap accumulated interval sums in <code>justify_interval(...)</code> before presenting them.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked example — why the two fields stay separate until justified.</strong> Sum three legs of 30 hours each:</p>
+  <ul>
+    <li>Raw sum: \(30 + 30 + 30 = 90\) hours, all in the time field → prints <strong>90:00:00</strong> with days field still 0.</li>
+    <li>Apply <code>justify_hours</code>: \(90 \div 24 = 3\) remainder \(18\) → <strong>3 days 18:00:00</strong>.</li>
+    <li>Apply <code>justify_interval</code> further and those 3 days stay days (under the 30-day month threshold) — no month appears.</li>
+  </ul>
+  <p><strong>Answer: summation never rolls fields up by itself; justification is an explicit display step.</strong> Sense-check: epoch-style total seconds are unchanged by either roll-up — only the (years, months, days, time) presentation moved.</p>
+</div>
+<div class="important-note">
+  <p><strong>IntervalStyle — The Interval Twin of DATESTYLE:</strong> How intervals <em>print</em> is governed by a parallel session setting with four styles. The same two stored intervals — a year-month (1 year 2 months) and a day-time (3 days 4:05:06) — print as:</p>
+  <table>
+    <thead>
+      <tr>
+        <th><code>IntervalStyle</code></th>
+        <th>Year-month interval</th>
+        <th>Day-time interval</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>postgres</code> (default)</td>
+        <td><code>1 year 2 mons</code></td>
+        <td><code>3 days 04:05:06</code></td>
+      </tr>
+      <tr>
+        <td><code>postgres_verbose</code></td>
+        <td><code>@ 1 year 2 mons</code></td>
+        <td><code>@ 3 days 4 hours 5 mins 6 secs</code></td>
+      </tr>
+      <tr>
+        <td><code>sql_standard</code></td>
+        <td><code>1-2</code></td>
+        <td><code>3 4:05:06</code></td>
+      </tr>
+      <tr>
+        <td><code>iso_8601</code></td>
+        <td><code>P1Y2M</code></td>
+        <td><code>P3DT4H5M6S</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Like DATESTYLE, IntervalStyle changes printing and literal parsing, never storage. One parsing consequence matters: under <code>sql_standard</code> a leading sign applies to <em>every</em> field (the SQL-standard rule), while the default <code>postgres</code> style signs each field independently — so <code>'-1 2:03:04'</code> means −1 day and −2:03:04 under <code>sql_standard</code> but −1 day and <em>+</em>2:03:04 under <code>postgres</code>. When a negative interval might be parsed under an unknown session style, sign every field explicitly.</p>
+</div>
 <div class="key-takeaway">
   <p>Weeks climb a seven-day ladder, mixed calls normalize through the calendar, and the named form states intent — and the stamp builders next apply the same parts-to-value idea to timestamps.</p>
 </div>
@@ -1297,6 +1409,34 @@
 <div class="key-takeaway">
   <p>Zoned builder pins instants, plain builder keeps wall readings — and the extractors next slice either kind back into parts.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Two Small MAKE_* Twins:</strong> Sections 15.7–15.8 built intervals and full timestamps from parts, but the family has two smaller members for the day-only and clock-only kinds. Each removes the parts its kind does not keep:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Function</th>
+        <th>Parts taken</th>
+        <th>Returns</th>
+        <th>Worked result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>make_date(year, month, day)</code></td>
+        <td>Year, month, day of month</td>
+        <td><code>date</code></td>
+        <td><code>make_date(2013, 7, 15)</code> → <strong>2013-07-15</strong></td>
+      </tr>
+      <tr>
+        <td><code>make_time(hour, minute, second)</code></td>
+        <td>Hour, minute, seconds (fraction allowed)</td>
+        <td><code>time</code> without zone</td>
+        <td><code>make_time(8, 15, 23.5)</code> → <strong>08:15:23.5</strong></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Like the stamp builders, both take numbers only — a text month name must be converted first — and out-of-range parts fail loudly instead of wrapping. One shared convention completes the family picture: in <code>make_date</code> and <code>make_timestamp</code> a <em>negative</em> year signifies a BC year, so <code>make_date(-99, 1, 8)</code> builds 99 BC January 8 — there is no year 0 in this calendar, and the sign carries the era.</p>
+</div>
 
 <h2 id="15.9-extract-value-retrieval">15.9 EXTRACT Value Retrieval</h2>
 <h3 id="15.9.1-syntax-of-the-two-twins">15.9.1 Syntax of the two twins</h3>
@@ -1332,6 +1472,54 @@
   <p>Two traps: quoting the EXTRACT field (<code>EXTRACT('day' ...)</code>) and unquoting the DATE_PART field (<code>DATE_PART(day, ...)</code>) — each twin rejects the other's spelling. A second trap is pulling <code>day</code> when you need day-of-week or day-of-year; three different drawers share the word "day".</p>
 </div>
 <p>MySQL offers EXTRACT plus YEAR()/MONTH()/DAY() shortcuts; Snowflake adds DATE_PART synonyms and DATETRUNC; Databricks uses year()/month()/day() functions heavily. The drawer map transfers; the grip spelling varies.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Drawer Labels the Lecture List Did Not Name:</strong> Section 15.9.1 listed the field vocabulary from century to microsecond, but six drawers were missing from that list, and three of them (the ISO week pair and the weekday indexes) are the ones analysts actually trip over:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Field</th>
+        <th>What it returns</th>
+        <th>Worked value</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>millennium</code></td>
+        <td>Year divided by 1000 (the wide archive drawer beside century)</td>
+        <td><code>EXTRACT(MILLENNIUM FROM TIMESTAMP '2001-02-16')</code> → <strong>3</strong> — years in the 1900s are millennium 2; the third began 2001-01-01</td>
+      </tr>
+      <tr>
+        <td><code>dow</code></td>
+        <td>Day of week, <strong>Sunday = 0</strong> through Saturday = 6</td>
+        <td>2001-02-16 (a Friday) → <strong>5</strong>; a Sunday returns <strong>0</strong></td>
+      </tr>
+      <tr>
+        <td><code>isodow</code></td>
+        <td>ISO 8601 day of week, <strong>Monday = 1</strong> through Sunday = 7</td>
+        <td>2001-02-18 (a Sunday) → <strong>7</strong>; identical to <code>dow</code> except Sunday</td>
+      </tr>
+      <tr>
+        <td><code>doy</code></td>
+        <td>Day of year, 1–365 (1–366 in leap years)</td>
+        <td>2001-02-16 → 31 + 16 = <strong>47</strong></td>
+      </tr>
+      <tr>
+        <td><code>isoyear</code></td>
+        <td>The ISO 8601 week-numbering year the date belongs to — may differ from the Gregorian year at year boundaries</td>
+        <td><code>EXTRACT(ISOYEAR FROM DATE '2006-01-01')</code> → <strong>2005</strong>, while <code>DATE '2006-01-02'</code> → <strong>2006</strong></td>
+      </tr>
+      <tr>
+        <td><code>timezone</code>, <code>timezone_hour</code>, <code>timezone_minute</code></td>
+        <td>The value's UTC offset in seconds, or its hour/minute components — the diagnostic drawers for "which offset did this instant actually carry?"</td>
+        <td>A −05:30-carrying stamp pulls <code>timezone</code> <strong>−19800</strong> (= −(5×3600 + 30×60)), <code>timezone_hour</code> <strong>−5</strong>, <code>timezone_minute</code> <strong>−30</strong></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two pairing rules follow. First, always pair <code>week</code> with <code>isoyear</code>, never with the Gregorian <code>year</code>: 2017-01-01 is ISO week 52 of ISO-year <em>2016</em>, so grouping by (year, week) = (2017, 52) invents a bucket that no ISO calendar contains. Second, keep the three weekday numberings apart — <code>dow</code> counts Sunday as 0, <code>isodow</code> counts Monday as 1, and the <code>TO_CHAR</code> code \(D\) counts Sunday as 1 (Section 15.4.1) — so a "weekend" filter written for one numbering silently shifts under another.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Surprise semantics — millisecond and microsecond pulls include the full seconds:</strong> <code>EXTRACT(MILLISECONDS FROM TIME '17:12:28.5')</code> returns <strong>28500.000</strong>, not 500 — the pull is <em>seconds-including-fraction × 1000</em>, so \(28.5 \times 1000 = 28500\). Likewise <code>EXTRACT(MICROSECONDS FROM TIME '17:12:28.5')</code> returns <strong>28500000</strong> (\(28.5 \times 10^6\)). To isolate just the fractional tail, subtract the <code>second</code> pull first. A second surprise: the same label means different things on intervals — <code>EXTRACT(DAY FROM INTERVAL '40 days 1 minute')</code> returns <strong>40</strong> (the days field), while <code>EXTRACT(MONTH FROM INTERVAL '2 years 13 months')</code> returns <strong>1</strong> (months modulo 12), because interval pulls mirror the interval display fields rather than calendar fields.</p>
+</div>
 <div class="key-takeaway">
   <p>Two grips, one drawer map — EXTRACT names FROM, DATE_PART pairs with a comma — and the examples next put both grips to work.</p>
 </div>
@@ -1575,6 +1763,15 @@
 <p>Databricks and Snowflake lack a direct OVERLAPS keyword; the equivalent is an explicit <code>start1 <= end2 AND start2 <= end1</code> predicate. MySQL likewise uses comparison predicates. Same later-start/earlier-end logic, spelled longhand.</p>
 <div class="key-takeaway">
   <p>Endpoints or start-plus-span, the rule never changes: shared stretch means TRUE — and the native clock readings next stamp the values such ranges are built from.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Edge Case — Touching Endpoints Do Not Overlap:</strong> Each side of OVERLAPS denotes a <em>half-open</em> period. Formally, a pair \((a, b)\) covers the instants \(a \le t &lt; b\) — everything from the start up to but <em>excluding</em> the end — with one exception: when start equals end, the pair denotes that single instant alone. Two consequences the later-start/earlier-end test must be read with:</p>
+  <ul>
+    <li><strong>Adjacent ranges share no instant → FALSE.</strong> <code>(DATE '2001-10-29', DATE '2001-10-30') OVERLAPS (DATE '2001-10-30', DATE '2001-10-31')</code> returns <strong>false</strong>: the first period ends where the second begins, and the end instant belongs to neither period's interior.</li>
+    <li><strong>Equal endpoints are a real, single-instant period → can be TRUE.</strong> <code>(DATE '2001-10-30', DATE '2001-10-30') OVERLAPS (DATE '2001-10-30', DATE '2001-10-31')</code> returns <strong>true</strong>, because the lone instant 2001-10-30 lies inside the second period.</li>
+  </ul>
+  <p>\[ [a, b) \cap [c, d) \neq \emptyset \iff \max(a, c) &lt; \min(b, d), \quad \text{or a coincident single-instant pair} \]</p>
+  <p><strong>Practical reading:</strong> back-to-back bookings (one checkout at 11:00, the next check-in at 11:00) correctly report <em>no</em> overlap under this rule — the equality case of the shared-stretch test is exactly where "touching" separates from "overlapping", so check <code>later_start &lt; earlier_end</code>, not <code>≤</code>, whenever periods are written as start-end pairs.</p>
 </div>
 
 <h2 id="15.12-native-date-time-functions-and-precision">15.12 Native Date-Time Functions and Precision</h2>
@@ -2058,6 +2255,46 @@ ALTER TABLE times ADD COLUMN end_time TIME WITH TIME ZONE;</code></pre>
 <div class="key-takeaway">
   <p>Store zoned, name zones, let the viewer setting render — and one setting flip next redraws every row at once.</p>
 </div>
+<div class="key-concept">
+  <p><strong>The Missing Conversion Operator — AT TIME ZONE:</strong> Section 15.18 so far changed only the <em>session viewer</em> (SET TIME ZONE). The per-value converter is the AT TIME ZONE operator, and its defining trick is that it <em>flips the type</em>:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Input kind</th>
+        <th>With <code>AT TIME ZONE 'zone'</code></th>
+        <th>Output kind</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>timestamp</code> (no zone)</td>
+        <td>Interpret the wall reading <em>as if</em> it were in the named zone, producing a true instant</td>
+        <td><code>timestamp with time zone</code></td>
+      </tr>
+      <tr>
+        <td><code>timestamp with time zone</code></td>
+        <td>Render the instant as wall time in the named zone, discarding the zone tag</td>
+        <td><code>timestamp</code> (no zone)</td>
+      </tr>
+      <tr>
+        <td><code>time with time zone</code></td>
+        <td>Re-express the same clock reading in the named zone (uses the offset in effect on the current date, since no date is supplied)</td>
+        <td><code>time with time zone</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>\[ (T\ \text{AT TIME ZONE}\ Z) \text{ flips zoned}\leftrightarrow\text{unzoned}; \quad \text{AT LOCAL} \equiv \text{AT TIME ZONE (session zone)} \]</p>
+  <p>The function spelling <code>timezone(zone, source)</code> is equivalent to <code>source AT TIME ZONE zone</code>. Worked trace (session zone America/Los_Angeles): <code>TIMESTAMP '2001-02-16 20:38:40' AT TIME ZONE 'America/Denver'</code> produces the instant 20:38:40 in Denver, which the session renders as <strong>19:38:40-08</strong>; chaining a second conversion, <code>… AT TIME ZONE 'Asia/Tokyo' AT TIME ZONE 'America/Chicago'</code> converts a Tokyo wall reading into a Chicago wall reading (19 hours apart) in one expression. MySQL expresses the same per-value conversion as <code>CONVERT_TZ(dt, from_tz, to_tz)</code>.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Edge Case — The Spring Gap and the Fall Fold:</strong> Twice a year a DST-observing zone breaks the one-wall-reading-one-instant assumption that the rest of this section relies on. In America/New_York, clocks <strong>spring forward</strong> 02:00 → 03:00, so wall readings 02:00:00–02:59:59 on that day name <em>no instant at all</em> (the gap). In autumn, clocks <strong>fall back</strong> 02:00 → 01:00, so wall readings 01:00:00–01:59:59 occur <em>twice</em> — first at UTC−04 (EDT), then an hour of epoch-seconds later at UTC−05 (EST) (the fold). Consequences for stored data:</p>
+  <ul>
+    <li>A wall <code>timestamp</code> of <code>01:30</code> on the fall-back day cannot distinguish the two passes; only the <code>timestamptz</code> values <code>01:30-04</code> and <code>01:30-05</code> — epochs exactly 3600 seconds apart — name the two different instants.</li>
+    <li>A wall <code>timestamp</code> inside the spring gap has no pre-image instant; treat any conversion of such a reading as suspect and validate the intended instant explicitly rather than trusting the result.</li>
+    <li>Diagnose which side of a transition a stored instant fell on with <code>EXTRACT(timezone FROM ts)</code> (−14400 before the fall-back, −18000 after) or by comparing epoch seconds — never by the wall digits alone.</li>
+  </ul>
+  <p><strong>Rule:</strong> recurring local schedules (wall times) belong in plain <code>timestamp</code>; anything that must order, bill, or deduplicate instants belongs in <code>timestamptz</code>, where gap and fold instants stay distinct.</p>
+</div>
 <h3 id="15.18.3-one-setting-moves-every-row">15.18.3 One setting moves every row</h3>
 <div class="important-note">
   <p>Can one command re-render an entire table for a Pacific viewer without touching stored bytes? Yes — flip the viewer and watch every row move.</p>
@@ -2214,6 +2451,20 @@ ALTER TABLE times ADD COLUMN end_time TIME WITH TIME ZONE;</code></pre>
 <p>Snowflake's DATETRUNC/DATE_TRUNC and Databricks' date_trunc behave the same; MySQL approximates with DATE_FORMAT grouping. Same clamp-and-zero idea, per-engine level names.</p>
 <div class="key-takeaway">
   <p>Clamp the level, zero below, keep the stamp — and side-by-side levels next show the contrast.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Two Bucketing Powers DATE_TRUNC Alone Lacks:</strong> DATE_TRUNC only aligns to fixed calendar boundaries in the value's own zone. Two extensions cover the cases it cannot:</p>
+  <p><strong>(1) Truncate in a named zone</strong> — <code>date_trunc(field, source, time_zone)</code> takes an optional third argument naming the zone whose midnights define the buckets. It applies only to <code>timestamp with time zone</code> inputs (a plain timestamp or interval rejects the argument). Worked trace: <code>date_trunc('day', timestamptz '2001-02-16 20:38:40+00', 'Australia/Sydney')</code>. The source instant is already 2001-02-17 07:38 in Sydney (UTC+11), so the Sydney day-bucket starts at Sydney midnight 2001-02-17 00:00+11, which renders in a New York session as <strong>2001-02-16 08:00:00-05</strong>. Without the third argument the same call would have bucketed by New York midnights instead — a one-bucket shift for any event near midnight Sydney time.</p>
+</div>
+<div class="key-concept">
+  <p><strong>(2) DATE_BIN — Arbitrary Strides from an Arbitrary Origin:</strong> <code>date_bin(stride, source, origin)</code> returns the start of the bin containing <em>source</em>, where bins are laid out every <em>stride</em> starting at <em>origin</em>:</p>
+  <p>\[ \text{date\_bin}(w, s, o) = o + \left\lfloor \frac{s - o}{w} \right\rfloor \times w \]</p>
+  <p>The stride must be positive and may not contain month-or-larger units (a stride must be a fixed length, and months are not). With whole-unit strides from a midnight origin, <code>date_bin</code> agrees with the analogous <code>date_trunc</code>; its power is strides and origins no calendar level offers:</p>
+  <ul>
+    <li><code>date_bin('15 minutes', TIMESTAMP '2020-02-11 15:44:17', TIMESTAMP '2001-01-01')</code> → <strong>15:30:00</strong> — the same result as truncating to a quarter-hour grid, which no DATE_TRUNC level provides, since levels stop at hour/minute/second.</li>
+    <li>Move the origin to <code>'2001-01-01 00:02:30'</code> and the identical source bins to <strong>15:32:30</strong> — the whole grid shifts by the origin's offset, which is how offset reporting windows (e.g. fiscal days starting 00:02:30-style boundaries, or 5-minute bins aligned to a sensor's first reading) are expressed.</li>
+  </ul>
+  <p><strong>Choice rule:</strong> calendar-aligned buckets (days, months, quarters) → <code>date_trunc</code>; fixed-length buckets at non-calendar widths or shifted origins (15-minute telemetry, 6-hour shift windows starting at 06:00) → <code>date_bin</code> with a 06:00 origin.</p>
 </div>
 <h3 id="15.20.2-worked-examples">15.20.2 Worked examples</h3>
 <div class="important-note">

@@ -865,6 +865,41 @@
 <p><strong>Scope:</strong> Teacher forcing assumes you have access to the ground truth target sequence during training. This holds for supervised tasks like translation. You have the parallel corpus. It breaks when you want to train on unsupervised generation where no target exists. It also creates a train-test mismatch. The model never encounters its own errors during training. So at inference time it can be brittle. Techniques like <em>scheduled sampling</em> (occasionally feeding the model its own predictions during training) attempt to bridge this gap.
 </p>
 </div>
+<div class="important-note">
+<p><strong>Beyond the Lecture — Scheduled Sampling, Formalised:</strong> Scheduled sampling turns the remedy into a curriculum. At training iteration \(i\), each decoder input is the ground-truth token \(Y_t\) with probability \(\varepsilon_i\) and the model's own sampled prediction \(\hat{Y}_t\) with probability \(1-\varepsilon_i\), where \(\varepsilon_i\) decays from \(1\) (pure teacher forcing) toward \(0\) (pure free-running) over training:
+</p>
+<div class="math-block">\[\tilde{Y}_t=\begin{cases}Y_t &amp; \text{with probability } \varepsilon_i\\ \hat{Y}_t &amp; \text{with probability } 1-\varepsilon_i\end{cases}\]</div>
+<table>
+<thead>
+<tr>
+<th>Decay Schedule for \(\varepsilon_i\)</th>
+<th>Formula</th>
+<th>Shape</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Inverse sigmoid</td>
+<td>\(\varepsilon_i=\dfrac{k}{k+\exp(i/k)}\)</td>
+<td>Slow start, fast middle, long tail near the guided regime</td>
+</tr>
+<tr>
+<td>Linear decay</td>
+<td>\(\varepsilon_i=\max(0,\,1-i/k)\)</td>
+<td>Reaches free-running exactly at iteration \(k\), then stays there</td>
+</tr>
+<tr>
+<td>Exponential decay</td>
+<td>\(\varepsilon_i=k^{i}\), \(0&lt;k&lt;1\)</td>
+<td>Fast initial drop, long unguided tail</td>
+</tr>
+</tbody>
+</table>
+<p>For the inverse-sigmoid schedule with \(k=5\), \(\varepsilon_i\) falls through \(0.83\) at \(i=0\), \(0.65\) at \(i=5\), \(0.40\) at \(i=10\), and \(0.08\) at \(i=20\) — guidance is withdrawn gradually enough that the model first learns clean alignments, then learns to continue from its own imperfect outputs. Two implementation choices matter: flipping the coin <em>per token</em> mixes regimes inside one sequence (noisier gradients, but every position sees both), while flipping <em>per sequence</em> trains whole rollouts in one regime or the other, matching the all-or-nothing conditions of inference more closely.
+</p>
+<p><strong>Failure modes:</strong> decay too fast and early errors poison the inputs before alignment is learned — the error cascade returns; decay too slowly and the train-test mismatch teacher forcing created is barely reduced. Because the input distribution now depends on the model's own predictions, the objective is no longer pure likelihood of the data, and a poorly scheduled model can learn to discount the previous token altogether.
+</p>
+</div>
 <div class="diagram-container my-6 text-center">
 <pre class="mermaid">
 flowchart LR
@@ -1443,6 +1478,44 @@ flowchart LR
 <p><strong>Scope:</strong> Self-attention is quadratic in sequence length — for <span class="math-inline">\(n\)</span> tokens, it computes <span class="math-inline">\(n \times n\)</span> attention scores. This costs <span class="math-inline">\(O(n^2 \cdot d_k)\)</span> time and <span class="math-inline">\(O(n^2)\)</span> memory. For <span class="math-inline">\(n = 1000\)</span>, this is fine. For <span class="math-inline">\(n = 100,000\)</span>, it is infeasible without approximations (sparse attention, Linformer, FlashAttention). Self-attention also has no built-in notion of position order. It treats the sequence as a set. That is why Transformers add positional encodings.
 </p>
 </div>
+<div class="important-note">
+<p><strong>Beyond the Lecture — How the Quadratic Cost Is Actually Attacked:</strong> Two families of method are routinely named alongside \(O(n^2)\) self-attention, and they buy speed in opposite ways.
+</p>
+<p><strong>(i) IO-aware exact attention (FlashAttention).</strong> Standard attention materialises the full \(n\times n\) score and probability matrices in GPU high-bandwidth memory (HBM), so for large \(n\) the bottleneck is memory traffic, not arithmetic. FlashAttention never forms those matrices: it loads blocks (tiles) of \(Q,K,V\) into fast on-chip SRAM, computes a tile of scores, and updates a running softmax with online rescaling — tracking a per-row running maximum \(m\) and running sum \(\ell\), and rescaling the accumulated output by \(\exp(m_{\text{old}}-m_{\text{new}})\) whenever a later tile raises the maximum. The result is <em>exact</em> softmax attention (same mathematics, same FLOPs \(O(n^2 d_k)\)); only the memory footprint drops from \(O(n^2)\) to \(O(nd)\) plus \(O(n)\) softmax statistics, which is where the wall-clock speedup comes from.
+</p>
+<p><strong>(ii) Kernelised linear attention.</strong> Replace \(\exp(q^{\top}k)\) by a factorisable kernel \(\text{sim}(q,k)=\phi(q)^{\top}\phi(k)\) with \(\phi(x)=\text{ELU}(x)+1\ge0\). Associativity then allows a different parenthesation:
+</p>
+<div class="math-block">\[\text{Attention}_i=\frac{\phi(q_i)^{\top}\sum_{j=1}^{n}\phi(k_j)v_j^{\top}}{\phi(q_i)^{\top}\sum_{j=1}^{n}\phi(k_j)}\]</div>
+<p>The inner sum is a single \(d'\times d_v\) state matrix computed once and shared by all queries, so cost falls from \(O(n^2 d)\) to \(O(nd'd_v)\) — linear in sequence length. In causal (autoregressive) use the state is updated token by token, which is exactly a recurrent-network formulation. The price is inexactness: the kernel \(\phi(q)^{\top}\phi(k)\) only approximates \(\exp(q^{\top}k)\), giving softer, less sharply peaked weights than softmax attention.
+</p>
+<table>
+<thead>
+<tr>
+<th>Method</th>
+<th>What Changes</th>
+<th>Exact Softmax?</th>
+<th>Memory in \(n\)</th>
+<th>Main Trade-Off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>FlashAttention</strong></td>
+<td>Tiling + online softmax; no \(n\times n\) materialisation</td>
+<td>Yes — identical output</td>
+<td>\(O(nd)\)</td>
+<td>Same FLOPs; speedup is IO-bound and hardware-dependent</td>
+</tr>
+<tr>
+<td><strong>Linear attention</strong></td>
+<td>Kernel feature map + associativity reorder</td>
+<td>No — kernel approximation</td>
+<td>\(O(nd'd_v)\) state</td>
+<td>Linear time, but a compressed state can blur sharp retrieval</td>
+</tr>
+</tbody>
+</table>
+</div>
 <div class="diagram-container my-6 text-center">
 <table class="mx-auto text-sm">
   <thead>
@@ -1855,6 +1928,28 @@ flowchart LR
 </p>
 <p>Real-world: Almost all current transformer architectures (BERT, GPT, T5) use scaled dot-product attention. The additive form is mainly of historical interest.
 </p>
+<div class="important-note">
+<p><strong>Beyond the Lecture — Bilinear (General) and Cosine Scoring:</strong> Two further scoring forms complete the standard taxonomy. The <strong>bilinear / general</strong> score inserts a learned matrix \(M\) between query and key instead of requiring a plain dot product:
+</p>
+<div class="math-block">\[\text{score}(q,k)=q^{\top}Mk,\qquad M\in\mathbb{R}^{d_q\times d_k}\]</div>
+<ul>
+<li>Unlike dot-product scoring, \(q\) and \(k\) may live in different dimensions \(d_q\ne d_k\); \(M\) learns the translation between the two spaces.</li>
+<li>Scaled dot-product is the special case \(M=I/\sqrt{d_k}\) (equal dimensions), so nothing is lost — extra capacity is bought with \(d_q d_k\) parameters, reducible to \(r(d_q+d_k)\) by factorising \(M=AB\) with inner rank \(r\).</li>
+<li>The gradient has a closed form: \(\partial\,\text{score}/\partial M=qk^{\top}\), an outer product, so each training step updates \(M\) along the rank-one direction defined by the current query-key pair.</li>
+</ul>
+<p>The <strong>cosine</strong> score instead normalises the dot product to unit vectors, discarding magnitude:
+</p>
+<div class="math-block">\[\text{score}_{\cos}(q,k)=\frac{q^{\top}k}{\|q\|\,\|k\|}\in[-1,1]\]</div>
+<p>Cosine scoring is invariant to rescaling either vector, which removes any influence of projection norms on the weights; the price is that magnitude — which dot-product scoring can use as a confidence signal — is thrown away.
+</p>
+</div>
+<div class="example-box">
+<p><strong>Worked Trace — Mismatched Dimensions:</strong> Let \(q=[1,\,2]\) (\(d_q=2\)), \(k=[3,\,-1,\,0.5]\) (\(d_k=3\)), and \(M=\begin{bmatrix}1&amp;0&amp;2\\0&amp;1&amp;-1\end{bmatrix}\), so a plain dot product is not even defined.
+</p>
+<div class="math-block">\[Mk=[3+0+1,\;0-1-0.5]=[4,\;-1.5],\qquad q^{\top}Mk=1(4)+2(-1.5)=1\]</div>
+<p>The gradient direction is \(qk^{\top}=\begin{bmatrix}3&amp;-1&amp;0.5\\6&amp;-2&amp;1\end{bmatrix}\). Cosine scoring, by contrast, is only defined once \(q\) and \(k\) already share a dimension; for equal-dimension vectors with \(q\cdot k=1\), \(\|q\|=\sqrt{5}\) and \(\|k\|=\sqrt{10.25}\) it would give \(1/(\sqrt{5}\sqrt{10.25})\approx0.140\), a bounded similarity rather than the bilinear score of \(1\) above.
+</p>
+</div>
 <div class="example-box">
 <p><strong>Worked Example — Comparing Scoring Functions</strong>
 </p>
@@ -2197,6 +2292,56 @@ flowchart LR
 </p>
 <p>This adapts the candidate pool size to each time step's distribution.
 </p>
+<div class="important-note">
+<p><strong>Beyond the Lecture — Temperature and Truncated Sampling:</strong> The sampling strategies above leave two mechanisms implicit: how a distribution is <em>reshaped</em> before sampling, and how the tail is <em>cut</em>. <strong>Temperature</strong> \(\tau\) reshapes without truncating:
+</p>
+<div class="math-block">\[p_i(\tau)=\frac{\exp(z_i/\tau)}{\sum_j\exp(z_j/\tau)}=\frac{p_i^{1/\tau}}{\sum_j p_j^{1/\tau}}\]</div>
+<p>\(\tau\to0\) collapses to argmax (greedy), \(\tau=1\) is the model's own distribution, and \(\tau\to\infty\) approaches uniform. <strong>Truncation</strong> instead zeroes part of the distribution and renormalises the survivors to sum to 1, then samples a single token. The variants differ only in where the cut falls:
+</p>
+<table>
+<thead>
+<tr>
+<th>Strategy</th>
+<th>Cut Rule (keep token \(w\) iff …)</th>
+<th>Adaptivity</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Top-\(K\) sampling</strong></td>
+<td>\(w\) is among the \(K\) highest-probability tokens</td>
+<td>Fixed <em>count</em>: over-truncates flat distributions, under-truncates peaked ones</td>
+</tr>
+<tr>
+<td><strong>\(\varepsilon\)-sampling</strong></td>
+<td>\(p(w)\ge\varepsilon\) for a fixed floor \(\varepsilon\)</td>
+<td>Fixed probability floor; keeps many tokens when the model is uncertain</td>
+</tr>
+<tr>
+<td><strong>Min-\(p\) sampling</strong></td>
+<td>\(p(w)\ge p_{\min}\cdot p_{\max}\), where \(p_{\max}\) is the top token's probability</td>
+<td><em>Relative</em> floor: confident steps keep few candidates, uncertain steps keep many</td>
+</tr>
+<tr>
+<td><strong>\(\eta\)-sampling</strong></td>
+<td>\(p(w)\) exceeds an entropy-dependent threshold</td>
+<td>Threshold scales with the distribution's entropy, targeting the unreliable tail directly</td>
+</tr>
+</tbody>
+</table>
+<p>Do not confuse top-\(K\) <em>sampling</em> with beam search: beam search deterministically keeps \(K\) partial <em>sequences</em> ranked by cumulative score, whereas top-\(K\) sampling keeps \(K\) <em>tokens</em> from a single step, renormalises, and draws one at random. When temperature and truncation are combined, temperature is applied first (reshaping the distribution) and truncation then cuts the reshaped tail.
+</p>
+</div>
+<div class="example-box">
+<p><strong>Worked Trace — Temperature and Renormalisation:</strong> One step gives \(p=[0.50,\,0.30,\,0.15,\,0.05]\) over four tokens.
+</p>
+<ul>
+<li>\(\tau=0.5\) (sharpen, \(p^{1/\tau}=p^2\)): \([0.25,\,0.09,\,0.0225,\,0.0025]/0.365=[0.685,\,0.247,\,0.062,\,0.007]\).</li>
+<li>\(\tau=2\) (flatten, \(p^{1/\tau}=\sqrt{p}\)): \([0.707,\,0.548,\,0.387,\,0.224]/1.866=[0.379,\,0.294,\,0.208,\,0.120]\).</li>
+<li>Top-\(2\) sampling at \(\tau=1\): keep \([0.50,\,0.30]\), renormalise by their sum \(0.80\) to get \([0.625,\,0.375]\), zero the rest, then sample.</li>
+<li>Min-\(p\) with \(p_{\min}=0.2\): threshold \(=0.2\times0.50=0.10\), keeping the first three tokens and truncating the \(0.05\)-probability tail token.</li>
+</ul>
+</div>
 <p><strong>Comparison — Decoding Strategies:</strong>
 </p>
 <div class="example-box">
@@ -2249,6 +2394,29 @@ flowchart LR
 <p>Even though "the" was locally better, "a dog" scores slightly higher overall. Beam search found it. Greedy would have missed it completely.
 </p>
 <p><strong>Sense-check:</strong> Beam search corrects for local greediness by keeping alternatives alive. The cost is <span class="math-inline">\(K\)</span> times the compute. For translation (BLEU score objective), beam search with <span class="math-inline">\(K = 4\)</span> to <span class="math-inline">\(10\)</span> is standard. For creative generation, nucleus sampling is preferred for diversity.
+</p>
+</div>
+<div class="key-concept">
+<p><strong>Beyond the Lecture — Beam Length Penalty:</strong> Beam search ranks <em>finished</em> hypotheses by cumulative log-probability, but a hypothesis of length \(L\) sums \(L\) negative terms, so raw cumulative scores are biased toward short outputs that stop early. The standard fix normalises by a power of the length:
+</p>
+<div class="math-block">\[\text{score}_{\alpha}(Y)=\frac{1}{L^{\alpha}}\sum_{t=1}^{L}\log P(y_t\mid y_{&lt;t},C)\]</div>
+<ul>
+<li>\(\alpha=0\): raw cumulative score — maximal short-output bias.</li>
+<li>\(\alpha=1\): average log-probability per token — length bias removed, but total evidence ignored, so long, repetitive, low-risk continuations can win on average.</li>
+<li>Intermediate values (a textbook default is \(\alpha\approx0.75\)) trade the two effects off; \(\alpha\) is tuned on validation data, not derived.</li>
+</ul>
+<p>Production NMT systems use a smoothed variant instead of a pure power: the GNMT length penalty \(\text{lp}(Y)=\left(\frac{5+L}{6}\right)^{\alpha}\) divides the cumulative log-probability, growing more gently than \(L^{\alpha}\) for short sentences, and is paired with a coverage penalty that rewards hypotheses whose attention covered all source positions.
+</p>
+</div>
+<div class="example-box">
+<p><strong>Worked Trace — When Length Normalisation Flips the Ranking:</strong> Two finished hypotheses score \(\log P(A)=-1.0\) at length \(L_A=2\) and \(\log P(B)=-2.0\) at length \(L_B=5\).
+</p>
+<ul>
+<li>Raw (\(\alpha=0\)): \(A\) wins, \(-1.0&gt;-2.0\).</li>
+<li>\(\alpha=0.75\): \(A:\ -1.0/2^{0.75}=-1.0/1.682=-0.595\); \(B:\ -2.0/5^{0.75}=-2.0/3.344=-0.598\). \(A\) still wins, barely.</li>
+<li>\(\alpha=1\): \(A:\ -0.500\); \(B:\ -0.400\). \(B\) now wins.</li>
+</ul>
+<p>The flip point is exact: \((5/2)^{\alpha}=2\) gives \(\alpha^{*}=\log 2/\log 2.5\approx0.756\) — just above the 0.75 default, which is why small changes in \(\alpha\) can change outputs on borderline hypotheses.
 </p>
 </div>
 <div class="warning-box">
@@ -2450,6 +2618,29 @@ flowchart TD
 <p>The gradient flows back through <span class="math-inline">\(W_O\)</span>, through the decoder RNN. It flows through the attention mechanism, updating <span class="math-inline">\(W_Q, W_K, W_V\)</span>. It also flows through the encoder. All of this happens via backpropagation through time.
 </p>
 <p><strong>Symbol Registry — Section 14.12</strong>
+</p>
+</div>
+<div class="key-concept">
+<p><strong>Beyond the Lecture — Label Smoothing:</strong> The hard-label loss above assumes exactly one correct token at each step. <strong>Label smoothing</strong> replaces the one-hot target \(q\) with a soft target that leaves a small probability mass \(\varepsilon\) spread over the vocabulary:
+</p>
+<div class="math-block">\[q'(w) = (1-\varepsilon)\,q(w) + \frac{\varepsilon}{V}, \qquad q'(y_t) = 1-\varepsilon+\frac{\varepsilon}{V}, \qquad q'(w\ne y_t)=\frac{\varepsilon}{V}\]</div>
+<p>The smoothed loss at step \(t\) is then the ordinary cross-entropy against \(q'\):
+</p>
+<div class="math-block">\[\mathcal{L}_t^{\text{sm}} = -\sum_{w} q'(w)\log p_t(w) = (1-\varepsilon)\,\mathcal{L}_t^{\text{hard}} + \varepsilon\left(-\frac{1}{V}\sum_{v}\log p_t(v)\right)\]</div>
+<p>So smoothing mixes the hard loss with a uniform-target term that penalises driving any wrong token's probability to zero. Differentiating with respect to the logits \(z_{t,w}\) gives the soft-target analogue of the gradient derived above:
+</p>
+<div class="math-block">\[\frac{\partial \mathcal{L}_t^{\text{sm}}}{\partial z_{t,w}} = p_t(w) - q'(w)\]</div>
+<p>The optimum is now at the finite distribution \(p_t = q'\) instead of a one-hot corner, so the loss keeps pushing logits toward finite values rather than rewarding ever-larger logit gaps. A common textbook variant puts the correct token at \(1-\varepsilon\) and distributes the remaining \(\varepsilon\) only over the \(V-1\) wrong classes (each \(\varepsilon/(V-1)\)); the two conventions differ only in whether the correct class also receives an \(\varepsilon/V\) share.
+</p>
+</div>
+<div class="example-box">
+<p><strong>Worked Trace — Smoothed Loss and Gradient:</strong> Let \(V=5\), \(\varepsilon=0.1\), the correct token be the first vocabulary entry, and \(p_t=[0.60,\,0.20,\,0.10,\,0.05,\,0.05]\). Then \(q'=[0.92,\,0.02,\,0.02,\,0.02,\,0.02]\).
+</p>
+<ul>
+<li>Hard loss: \(-\log(0.60)=0.511\). Uniform term: \(-\frac{1}{5}(\log 0.60+\log 0.20+\log 0.10+\log 0.05+\log 0.05)=\frac{10.42}{5}=2.083\). Smoothed loss: \(0.9(0.511)+0.1(2.083)=0.668\).</li>
+<li>Gradient on the correct logit: hard targets give \(0.60-1=-0.40\); smoothed targets give \(0.60-0.92=-0.32\). The pull toward an extreme logit is weaker, while wrong tokens with \(p_t(w)&gt;q'(w)\) still receive a positive (push-down) gradient.</li>
+</ul>
+<p><strong>Sense-check:</strong> Smoothing does not change <em>which</em> token should win — the correct class still has the largest target mass (0.92) — it only caps how much confidence the loss rewards. Too large an \(\varepsilon\) wastes capacity matching the uniform floor instead of separating classes.
 </p>
 </div>
 <table>

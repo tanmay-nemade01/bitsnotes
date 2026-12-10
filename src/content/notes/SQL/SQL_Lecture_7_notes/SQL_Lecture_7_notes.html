@@ -444,6 +444,26 @@ ADD COLUMN email VARCHAR(100) UNIQUE;</code></pre>
 </div>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> adding <code>NOT NULL</code> to a filled table with no default is the most common failure here. On an empty practice table it passes, but on a live table with rows it can be rejected. The fix is to add the column with a default first, or to allow empty slots and fill them with an update before adding the rule.</p>
+
+<div class="example-box">
+  <p><strong>Worked pattern — backfilling a computed column in batches:</strong> A constant default (the same value on every row) needs no backfill at all: PostgreSQL stores it as metadata and hands it to old rows on read. The hard case is a <em>per-row</em> value derived from data already in the table. Suppose <code>persons</code> gains a <code>nationality_code</code> column that must be derived from the existing <code>nationality</code> text. Adding it as <code>NOT NULL</code> fails, because old rows have no code yet. The safe sequence fills the column first, in small batches, while reads and writes keep flowing:</p>
+  <pre><code>ALTER TABLE persons ADD COLUMN nationality_code VARCHAR(2);
+
+UPDATE persons
+SET nationality_code = CASE nationality
+        WHEN 'US' THEN 'US'
+        WHEN 'India' THEN 'IN'
+        ELSE '??'
+      END
+WHERE personid IN (
+  SELECT personid FROM persons
+  WHERE nationality_code IS NULL
+  ORDER BY personid
+  LIMIT 1000
+);</code></pre>
+  <p>Each run of that <code>UPDATE</code> fills at most 1000 still-empty rows and commits as its own statement, so no single transaction locks or rewrites the whole table. Re-run it until it reports <code>UPDATE 0</code>, then prove completeness with <code>SELECT count(*) FROM persons WHERE nationality_code IS NULL;</code> returning 0. Only after that proof is a later rule-tightening step (covered with constraints in Lecture 11) safe.</p>
+  <p><strong>Why batches matter:</strong> one giant <code>UPDATE</code> over every row creates a dead old version of every row at once and holds its locks for the full duration, bloating the table until cleanup catches up. Batching bounds both the lock time and the pile of dead rows per commit, at the cost of more statements. <strong>Final result:</strong> every old row carries its derived code, new rows were never blocked, and the empty-slots window between the <code>ADD COLUMN</code> and the last batch is the price paid for doing it live.</p>
+</div>
 </div>
 <h3 id="7.2.3-worked-examples">7.2.3 Worked Examples</h3>
 <div class="example-box">
@@ -511,6 +531,42 @@ COMMIT;</code></pre>
 <p>The result lists personid, firstname, lastname, nationality, email, and age, with age currently stored as variable character text of length 10. That text-typed age sets up the cast lesson in the next section.</p>
 
 <div class="important-note">
+  <p><strong>Beyond the Lecture — making add and drop re-runnable:</strong> A migration script may run twice, or run against a table where an earlier partial attempt already added the column. Two guard clauses keep the script safe. <code>ADD COLUMN IF NOT EXISTS</code> turns a repeat add into a silent no-op (a notice, not an error), and <code>DROP COLUMN IF EXISTS</code> does the same for a repeat drop. A second, separate choice decides what happens when <em>other</em> objects depend on the column: the default, <code>RESTRICT</code>, refuses the drop while a view or foreign key outside the table still uses the column, whereas <code>CASCADE</code> drops those dependents in the same statement. Indexes and table constraints that live inside the table are dropped automatically either way.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Guard</th>
+        <th>PostgreSQL behaviour</th>
+        <th>Dialect note</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>ADD COLUMN IF NOT EXISTS</code></td>
+        <td>Existing column of that name: notice only, no error, existing values untouched</td>
+        <td>Snowflake accepts the same clause, but forbids combining it with <code>DEFAULT</code>, <code>UNIQUE</code>, or key constraints on that column</td>
+      </tr>
+      <tr>
+        <td><code>DROP COLUMN IF EXISTS</code></td>
+        <td>Missing column: notice only, no error</td>
+        <td>SQL Server also offers <code>DROP COLUMN [IF EXISTS]</code>; its <code>ADD</code> has no <code>IF NOT EXISTS</code>, so teams guard the add with a catalog check first</td>
+      </tr>
+      <tr>
+        <td><code>DROP COLUMN … RESTRICT</code> (default)</td>
+        <td>Refuses while anything outside the table depends on the column</td>
+        <td>The safe default on a shared database: it fails loudly instead of silently breaking a view</td>
+      </tr>
+      <tr>
+        <td><code>DROP COLUMN … CASCADE</code></td>
+        <td>Drops the column together with dependent views and constraints, recursively</td>
+        <td>Powerful but destructive — reserve it for objects you own end to end</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked re-run:</strong> the script <code>ALTER TABLE persons ADD COLUMN IF NOT EXISTS nickname VARCHAR(30);</code> succeeds whether nickname already exists or not, and <code>ALTER TABLE persons DROP COLUMN IF EXISTS nickname;</code> succeeds whether or not a previous run already dropped it. Contrast the unguarded forms from the main lecture, which error on the second run. <strong>Takeaway:</strong> guards make schema scripts idempotent — safe to re-run after a partial failure — while <code>RESTRICT</code> versus <code>CASCADE</code> is the separate decision about dependents.</p>
+</div>
+
+<div class="important-note">
   <p><strong>System Detail — metadata edits versus full table rewrites:</strong> Dropping a column does not physically remove its bytes. PostgreSQL only marks the column as deleted in its internal catalog, hides it from every later query, and stores a null there on subsequent inserts and updates. The <code>DROP</code> therefore returns quickly, but the on-disk file does not shrink at once: the space is reclaimed gradually as rows are rewritten, or immediately if a later command forces a full table rewrite. This is why the lecture pairs each reshape with a fresh <code>SELECT *</code> — the visible shape changes immediately even when the physical storage has not.</p>
   <table>
     <thead>
@@ -565,6 +621,25 @@ COMMIT;</code></pre>
 </div>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> dropping is the only verb here that destroys data. A rename can be undone by renaming back, but a dropped column needs a restore from backup. Always back up or test on a copy before dropping on a live table.</p>
+
+<div class="warning-box">
+  <p><strong>Missing mechanism — the lock behind every reshape:</strong> Most <code>ALTER TABLE</code> forms acquire an <code>ACCESS EXCLUSIVE</code> lock on the table, the strictest table lock PostgreSQL has: it conflicts with <em>every</em> other lock mode, including the <code>ACCESS SHARE</code> lock that a plain <code>SELECT</code> takes, so while it is held nobody can read or write the table at all. The lock is normally held until the end of the transaction that ran the <code>ALTER</code>. The dangerous moment is not holding the lock — metadata-only changes hold it for milliseconds — but <em>waiting</em> for it: a reshape queued behind one long-running transaction then stands ahead of later queries that conflict with it, so a single stuck <code>ALTER</code> can stall fresh reads and writes behind it even though those queries would not have conflicted with the transaction actually holding the table.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked procedure — bounded, retryable reshapes:</strong></p>
+  <pre><code>BEGIN;
+SET LOCAL lock_timeout = '3s';
+ALTER TABLE persons ADD COLUMN nickname VARCHAR(30);
+COMMIT;</code></pre>
+  <p><code>lock_timeout</code> aborts a statement that waits longer than the given time for a lock. With it set, the <code>ALTER</code> above either takes the lock within 3 seconds and completes, or fails fast with a lock-timeout error — and because PostgreSQL applies each <code>ALTER TABLE</code> atomically, a failed attempt changes nothing, so the whole block can simply be retried in a quieter moment. Without the timeout, the same statement waits indefinitely and quietly becomes the head of the queue described above. Keeping the transaction short matters just as much: do not open <code>BEGIN</code>, edit interactively for minutes, and only then run the <code>ALTER</code>, because the lock acquired at the end is held until your <code>COMMIT</code>.</p>
+  <p><strong>Diagnosis when a reshape appears stuck:</strong> inspect who holds what with the <code>pg_locks</code> view, joined to session activity:</p>
+  <pre><code>SELECT a.pid, a.state, a.query_start, l.mode, l.granted
+FROM pg_locks l
+JOIN pg_stat_activity a ON a.pid = l.pid
+WHERE l.relation = 'persons'::regclass
+ORDER BY l.granted, a.query_start;</code></pre>
+  <p>Rows with <code>granted = false</code> are waiting; the granted holder with the oldest <code>query_start</code> is usually the long transaction they are all queued behind. <strong>Final result:</strong> a 3-second bound turns an invisible, queue-blocking stall into an explicit, retryable error, and the <code>pg_locks</code> query names the session actually responsible.</p>
+</div>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Rename moves a name, drop removes a field. Rows survive a rename but do not survive a drop. Next the lecture changes a column type, where text age must become a true number.</p>
@@ -595,6 +670,52 @@ COMMIT;</code></pre>
   <p><strong>Scope:</strong> the USING cast runs on every stored row. If even one text value cannot parse as a number, the whole statement fails and the column stays as it was. <strong>Assumption:</strong> every stored age value is plain digits such as <code>'40'</code>.</p>
 </div>
 <p>Across systems the spelling splits. PostgreSQL uses the <code>ALTER COLUMN ... TYPE ... USING</code> form above. MySQL instead uses <code>MODIFY COLUMN age INT;</code> or <code>CHANGE COLUMN age age INT;</code> and converts values on its own without a USING clause. SQL Server uses <code>ALTER COLUMN age INT;</code> and fails if a value does not convert. Oracle uses <code>MODIFY (age NUMBER);</code>. Snowflake and Databricks accept <code>ALTER COLUMN ... TYPE</code> style changes with their own cast rules. The lesson travels: Postgres asks for the cast in words, others convert quietly, but the risk of a bad value is the same everywhere.</p>
+
+<div class="example-box">
+  <p><strong>Beyond the bare cast — <code>USING</code> accepts any per-row expression:</strong> The direct form <code>USING age::integer</code> assumes every stored value already parses cleanly. PostgreSQL allows any expression over the old row instead, including references to <em>other</em> columns, which turns the type change into a cleansing step. A cleansing form for messy text ages is:</p>
+  <pre><code>ALTER TABLE persons ALTER COLUMN age TYPE INTEGER
+USING CASE WHEN btrim(age) &lt;&gt; '' AND btrim(age) !~ '[^0-9]'
+           THEN btrim(age)::integer
+      END;</code></pre>
+  <p>Read it row by row: <code>btrim</code> strips surrounding spaces, the non-empty test plus the pattern test (no character outside the digits <code>0</code>–<code>9</code> anywhere) together require digits-only text, and the <code>CASE</code> returns that integer — or nothing (NULL) when either test fails, because a <code>CASE</code> with no matching branch returns NULL. The trace over five messy stored values is:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stored text</th>
+        <th>Direct cast <code>age::integer</code></th>
+        <th>Cleansing <code>USING</code> above</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>'40'</code></td>
+        <td>40</td>
+        <td>40</td>
+      </tr>
+      <tr>
+        <td><code>' 40 '</code></td>
+        <td>40 (the cast tolerates the spaces)</td>
+        <td>40</td>
+      </tr>
+      <tr>
+        <td><code>'forty'</code></td>
+        <td>Statement fails; every row keeps its old value</td>
+        <td>NULL — the bad value is quarantined, not fatal</td>
+      </tr>
+      <tr>
+        <td><code>''</code> (empty text)</td>
+        <td>Statement fails</td>
+        <td>NULL</td>
+      </tr>
+      <tr>
+        <td>NULL</td>
+        <td>NULL</td>
+        <td>NULL — the pattern test on NULL yields NULL, so the branch is skipped</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two consequences follow. First, the cleansing form trades all-or-nothing failure for explicit NULLs, so the rows that became NULL are findable afterwards with <code>WHERE age IS NULL</code> and can be repaired by a targeted <code>UPDATE</code>. Second, because the expression is not applied to the column's stored <code>DEFAULT</code>, re-check any default after a type change and re-set it in the new type if needed. The same freedom also permits conversions that read across columns — for example retyping an age-in-years column while converting to months with <code>USING (age::integer * 12)</code>. <strong>Final result:</strong> clean values convert exactly as the bare cast did, and dirty values become visible NULLs instead of aborting the whole reshape.</p>
+</div>
 <h3 id="7.4.2-moving-back-from-integer-to-text">7.4.2 Moving Back From Integer to Text</h3>
 <p>The reverse move needs no extra cast instruction. Integer values always have a plain text form, so the system accepts the change directly:</p>
 <pre><code>ALTER TABLE persons ALTER COLUMN age TYPE VARCHAR(20);</code></pre>
@@ -682,6 +803,32 @@ ADD CONSTRAINT unique_web_url UNIQUE (linkurl);</code></pre>
 <p>Across systems the shared form works on PostgreSQL, Snowflake, Databricks, Oracle, and SQL Server. MySQL accepts it too, and also offers the shorter <code>ALTER TABLE weblinks ADD UNIQUE (linkurl);</code> and <code>CREATE UNIQUE INDEX unique_web_url ON weblinks (linkurl);</code>. Keep the named-constraint form from the lecture; the name you pick is the name later error messages will quote.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> UNIQUE stops repeats in new inserts and in updates, but it allows several empty marks in most systems, since empty is treated as unknown rather than equal. <strong>Assumption:</strong> stored addresses are already distinct when the rule is added.</p>
+
+<div class="key-concept">
+  <p><strong>UNIQUE has two NULL treatments, and the default is a choice, not a law.</strong> By default — spelled explicitly <code>NULLS DISTINCT</code> — two empty marks are <em>not</em> considered equal, so a UNIQUE column happily stores any number of NULLs; only real, non-NULL repeats are rejected. Since PostgreSQL 15, <code>NULLS NOT DISTINCT</code> reverses that treatment: NULLs count as equal for uniqueness, so at most one row may hold NULL. PostgreSQL's own documentation warns that this default is implementation-defined in the SQL standard and differs between systems, so portable code must state which treatment it assumes.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Insert sequence on a nullable UNIQUE column</th>
+        <th>Plain <code>UNIQUE</code> (NULLs distinct)</th>
+        <th><code>UNIQUE NULLS NOT DISTINCT</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Row A with NULL, then Row B with NULL</td>
+        <td>Both stored — NULL never equals NULL</td>
+        <td>Row B rejected — the second NULL repeats the first</td>
+      </tr>
+      <tr>
+        <td>Row C repeating Row A's real value <code>'x'</code></td>
+        <td>Rejected under both treatments</td>
+        <td>Rejected under both treatments</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> add a nullable backup address to the links table with <code>ALTER TABLE weblinks ADD CONSTRAINT unique_backup_url UNIQUE NULLS NOT DISTINCT (backup_url);</code>. Insert a row whose <code>backup_url</code> is omitted: it stores NULL and passes. Insert a second row that also omits it: the guard rejects it as a duplicate of the first NULL — behaviour the plain named guard from section 7.6.3 would have allowed. Drop the <code>NOT DISTINCT</code> wording and the same two inserts both pass. <strong>Takeaway:</strong> "unique" silently answers two different questions about NULL; on a nullable column, choose the answer deliberately instead of inheriting the default.</p>
+</div>
 </div>
 <h3 id="7.6.4-seeing-the-rule-reject-a-repeat">7.6.4 Seeing the Rule Reject a Repeat</h3>
 <div class="example-box">
@@ -720,6 +867,41 @@ VALUES ('http://www.amazon.com', 'blank');</code></pre>
 <p>A named form works the same and reads better in error messages: <code>ALTER TABLE weblinks ADD CONSTRAINT weblinks_isenabled_yn CHECK (isenabled IN ('Y','N'));</code>. PostgreSQL, Snowflake, Databricks, Oracle, and SQL Server all accept the named form. MySQL parses CHECK for years but only enforces it from version 8.0.16 onward, so on older MySQL setups a bad letter would slip through. Keep the lecture form for classroom work; use the named form in real work so the failure names your rule.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> the guard watches inserts and updates on rows where the flag holds a value. It does not rewrite old rows and it lets empty marks through. <strong>Assumption:</strong> existing rows hold only Y, N, or empty marks when the rule is added, or the add itself is rejected.</p>
+
+<div class="key-concept">
+  <p><strong>Formal semantics — a CHECK test has three outcomes, and only one fails.</strong> A row is rejected only when the check expression evaluates to <em>false</em>. <em>True</em> passes, and so does <em>unknown</em> (the NULL outcome), because any comparison touching NULL yields NULL rather than true or false. Trace the lecture rule <code>CHECK (isenabled IN ('Y','N'))</code> over four stored values: <code>'Y'</code> gives true and passes; <code>'N'</code> gives true and passes; <code>'Q'</code> gives false and is rejected; NULL gives unknown and passes. The UNKNOWN propagation rules that follow from this are: <code>TRUE OR UNKNOWN = TRUE</code>, <code>FALSE AND UNKNOWN = UNKNOWN</code>, and <code>NOT UNKNOWN = UNKNOWN</code>.</p>
+  <p><strong>Worked pitfall — an <code>OR</code> can silently surrender the guard.</strong> Suppose a wider rule tries to say "the flag matters whenever a target is present": <code>CHECK (isenabled IN ('Y','N') OR linktarget IS NOT NULL)</code>. Trace a row with flag <code>'Q'</code> and target <code>'blank'</code>: the first half is false, the second half is true, and <code>FALSE OR TRUE = TRUE</code> — the bad flag sails through. Trace flag NULL with target NULL: <code>UNKNOWN OR FALSE = UNKNOWN</code> — also passes. To actually require a present flag when a target is present, add an explicit not-empty test as its own guard, <code>CHECK (linktarget IS NULL OR isenabled IS NOT NULL)</code>, alongside the <code>IN</code> rule: flag NULL with target present now gives <code>FALSE OR FALSE = FALSE</code> and is rejected, while <code>'Q'</code> is still caught by the first rule. <strong>Takeaway:</strong> under three-valued logic, combining a CHECK with <code>OR</code> weakens it; requiring a value means testing <code>IS NOT NULL</code> explicitly, because the <code>IN</code> test alone treats NULL as unknown-and-therefore-acceptable.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — adopting a CHECK on a large live table in two steps:</strong> The plain <code>ADD CHECK</code> from section 7.7.2 scans every existing row before the rule exists, and the table's other updates wait behind that scan. PostgreSQL offers a two-step adoption that removes the long wait. Step 1 installs the rule without scanning: <code>ALTER TABLE weblinks ADD CONSTRAINT weblinks_isenabled_yn CHECK (isenabled IN ('Y','N')) NOT VALID;</code> — from this moment every <em>new</em> insert and update is checked, but pre-existing rows are not yet verified. Step 2 fixes any legacy rows the scan would have caught, then verifies the backlog: <code>UPDATE weblinks SET isenabled = 'N' WHERE isenabled = 'Q';</code> followed by <code>ALTER TABLE weblinks VALIDATE CONSTRAINT weblinks_isenabled_yn;</code>. Validation scans the table but runs under a weaker <code>SHARE UPDATE EXCLUSIVE</code> lock, so ordinary reads and writes continue during it, unlike the <code>ACCESS EXCLUSIVE</code> lock of the one-step form. If a legacy violation remains, validation fails and the constraint simply stays unvalidated until the rows are cleaned and validation is retried.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>System</th>
+        <th>Install without verifying old rows</th>
+        <th>Verify the old rows afterwards</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>PostgreSQL</td>
+        <td><code>ADD CONSTRAINT name CHECK (…) NOT VALID</code></td>
+        <td><code>VALIDATE CONSTRAINT name</code></td>
+      </tr>
+      <tr>
+        <td>SQL Server</td>
+        <td><code>ADD CONSTRAINT name CHECK (…) WITH NOCHECK</code></td>
+        <td><code>ALTER TABLE … WITH CHECK CHECK CONSTRAINT name</code></td>
+      </tr>
+      <tr>
+        <td>Snowflake</td>
+        <td><code>ADD CONSTRAINT name CHECK (…) ENABLE NOVALIDATE</code></td>
+        <td>Re-enable the constraint with validation</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Scope:</strong> this two-step form exists for <code>CHECK</code> (and not-null and foreign-key) constraints; a <code>UNIQUE</code> rule cannot defer its check this way, because its backing index must be built and verified before the rule can stand — the contrast is visible in section 7.6.3, where adding the guard already scans and indexes every old row. <strong>Final result:</strong> the guard is fully enforced on new writes from the first minute, the expensive verification of old rows runs later without blocking the table, and a leftover <code>'Q'</code> row is a cleanup task rather than a failed migration.</p>
+</div>
 </div>
 <h3 id="7.7.3-proving-the-rule-blocks-bad-input">7.7.3 Proving the Rule Blocks Bad Input</h3>
 <div class="example-box">

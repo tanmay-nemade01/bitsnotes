@@ -590,6 +590,41 @@
   <li><strong>The Driver Node (Master Node)</strong>: The driver program runs the main process of the application and instantiates the <code>SparkSession</code> or <code>SparkContext</code>. It acts as the central coordinator. The driver does not typically execute intensive mathematical operations on raw data chunks. Instead, it maintains cluster metadata, constructs directed acyclic graphs representing computational logic, translates high-level transformations into physical execution stages, tracks partition assignments, and monitors worker health. In production environments, the driver node runs on a lightweight computing node, though GPU acceleration may be allocated when coordinating deep neural network pipelines.</li>
   <li><strong>Worker Nodes (Child Nodes / Slaves)</strong>: Worker nodes represent distributed computational resources within the cluster. Each worker node controls local hardware resources, including CPU cores, semiconductor RAM, local scratch disks, and dedicated accelerators such as GPUs. Worker nodes receive physical task assignments from the driver, load assigned data partitions into local memory, execute specified transformations in parallel, and transmit final aggregated results back to the driver.</li>
 </ol>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Missing Runtime Roles (Executor, Cluster Manager, Deploy Mode):</strong> The driver/worker split above omits the process that actually executes tasks on a worker node. In Apache Spark's cluster architecture, a worker node is a machine; it does not run tasks directly. The driver first asks an external <em>cluster manager</em> for resources, then launches its own <em>executors</em> on worker nodes. Each executor is a per-application process that runs computations in multiple threads, executes the tasks sent to it, and keeps data in memory or disk storage across those tasks. Because every application gets its own executor processes for its whole lifetime, tasks from different applications run in different JVMs and cannot share in-memory data without writing it to external storage.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Component</th>
+        <th>Role</th>
+        <th>Where It Runs</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Cluster manager</strong></td>
+        <td>External resource allocator across applications; hands the driver executors on worker nodes. Supported managers are Spark's own Standalone manager, Hadoop YARN, and Kubernetes.</td>
+        <td>Cluster control plane, outside any single application</td>
+      </tr>
+      <tr>
+        <td><strong>Executor</strong></td>
+        <td>Launched for one application on one worker node; runs tasks in threads and holds the application's cached blocks and shuffle files across tasks (the storage behind Sections 7.6.2–7.6.3).</td>
+        <td>One set of processes per application, on worker nodes</td>
+      </tr>
+      <tr>
+        <td><strong>Deploy mode: <code>client</code></strong></td>
+        <td>The submitter launches the driver process outside the cluster; only executors run on worker nodes.</td>
+        <td>Driver on the submitting machine, executors in-cluster</td>
+      </tr>
+      <tr>
+        <td><strong>Deploy mode: <code>cluster</code></strong></td>
+        <td>The framework launches the driver process inside the cluster, so the submitting machine need not stay online.</td>
+        <td>Driver and executors both in-cluster</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two placement consequences follow from this split. First, the driver must listen for and accept incoming connections from its executors throughout its lifetime, so it must be network-addressable from every worker node. Second, because the driver schedules all tasks, it should run close to the worker nodes on the same local network; sending requests to a distant driver over wide-area links adds scheduling latency to every action. If an executor's node fails, the cluster manager can supply a replacement executor and the driver re-schedules the lost tasks — the recovery protocol traced in Section 7.4.3 operates at executor/task granularity, not at whole-machine granularity.</p>
+</div>
 <h3 id="7.2.2-mathematical-model-of-work-partitioning-and-parallelism">7.2.2 Mathematical Model of Work Partitioning and Parallelism</h3>
 <p>To enable parallel execution across cluster nodes, a monolithic dataset must be partitioned into discrete, non-overlapping subsets.</p>
 <div class="key-concept">
@@ -861,6 +896,40 @@ flowchart TB
 <h3 id="7.3.5-industry-context-temporary-in-memory-dataframes-vs-permanent-databases">7.3.5 Industry Context: Temporary In-Memory DataFrames vs Permanent Databases</h3>
 <p>In commercial machine learning deployments, engineers distinguish RDDs and DataFrames from traditional databases such as Oracle, PostgreSQL, or MySQL. An RDD is an ephemeral computational data structure that exists strictly within active memory during the lifespan of a Spark job. When the <code>SparkSession</code> terminates, all in-memory RDD partitions dissolve.</p>
 <p>To preserve model weights, extracted features, or inference predictions permanently, the application must explicitly write results out to relational databases, document stores, or cloud object storage (such as Amazon S3 or Google Cloud Storage). Modern production pipelines often stage raw data in cloud buckets, process features in ephemeral PySpark DataFrames, and export final model metrics to persistent operational data stores.</p>
+<div class="important-note">
+  <p><strong>Completing the Abstraction Taxonomy — RDD vs. DataFrame vs. Dataset:</strong> Sections 7.3.1–7.3.4 develop the RDD in depth and Section 7.3.5 mentions DataFrames, but production PySpark pipelines are usually built on the other two abstractions. Spark provides three distributed-collection APIs, and the choice determines whether the optimizer in Section 7.5 can see your computation:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Abstraction</th>
+        <th>How It Works</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>RDD (baseline above)</strong></td>
+        <td>Untyped collection of arbitrary JVM/Python objects; user lambdas are opaque closures.</td>
+        <td>Maximum flexibility for custom per-element logic.</td>
+        <td>The optimizer cannot inspect inside lambdas, so no predicate pushdown, column pruning, or join reordering.</td>
+      </tr>
+      <tr>
+        <td><strong>DataFrame</strong></td>
+        <td>A Dataset organized into named columns — conceptually a relational table whose rows are <code>Row</code> objects with a known schema. Available in Python, Scala, Java, and R; constructed from structured files, Hive tables, external databases, or existing RDDs.</td>
+        <td>Schema-aware optimized execution engine: the Catalyst optimizer (Section 7.5) can push filters and projections into Parquet readers and choose join strategies.</td>
+        <td>Schema must be declared or inferred up front; arbitrary Python objects per row lose static checking.</td>
+      </tr>
+      <tr>
+        <td><strong>Dataset</strong></td>
+        <td>Typed collection of JVM objects manipulated with functional transformations (<code>map</code>, <code>filter</code>, <code>flatMap</code>), combining RDD-style strong typing and lambdas with the Spark SQL optimized execution engine. Available in Scala and Java only — Python does not have the Dataset API.</td>
+        <td>Compile-time type safety plus optimizer visibility, via encoders that map objects to and from the engine's internal row format.</td>
+        <td>Unavailable in PySpark; encoder (de)serialization adds CPU cost for complex object graphs.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The practical rule for the ETL pipelines of Section 7.1.5 is therefore: express filtering, projection, aggregation, and joins as DataFrame operations whenever the schema is known, so the optimizer can act on them; drop to RDD operations only for genuinely unstructured per-record logic that DataFrames cannot express. All three APIs share the same lazy transformation/action execution model and lineage-based fault tolerance developed in Sections 7.4–7.6.</p>
+</div>
 
 <h3 id="7.3.6-shared-variables-broadcast-and-accumulators">7.3.6 Shared Variables: Broadcast Variables and Accumulators</h3>
 <p>Immutability keeps parent partitions pristine, but it leaves a practical question open from the banking-ledger analogy in Section 7.3.1: how does a read-only reference value—such as the authoritative \(10\%\) interest rate—reach every worker without being copied into every task, and how can workers safely contribute to a single aggregate counter? Spark answers with two deliberately restricted <em>shared variables</em> that relax closure isolation in controlled ways.</p>
@@ -1184,6 +1253,15 @@ flowchart TB
 <h3 id="7.5.5-practical-trade-offs-in-distributed-ml-workloads">7.5.5 Practical Trade-Offs in Distributed ML Workloads</h3>
 <p>While lazy evaluation provides immense performance benefits through plan optimization, developers must structure their code to avoid common pitfalls.</p>
 <p>In distributed machine learning pipelines, lazy evaluation enables <strong>predicate pushdown</strong> and <strong>column pruning</strong> when reading partitioned datasets (such as Apache Parquet files). If a machine learning pipeline requests only two feature columns out of a 200-column dataset and filters by <code>country == 'US'</code>, the Catalyst optimizer pushes the filter and projection directly into the Parquet reader, loading only the exact required bytes from storage and saving gigabytes of cluster memory.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Runtime Re-Optimization (Adaptive Query Execution):</strong> The static picture in Sections 7.5.2–7.5.3 — inspect the whole DAG once, fuse, and push predicates down before execution — is only the plan-time half of Spark SQL optimization. For DataFrame/SQL workloads, <em>Adaptive Query Execution</em> (AQE) additionally re-optimizes the query plan in the middle of query execution, based on accurate runtime statistics collected from completed stages, instead of trusting pre-execution estimates that may be badly wrong on skewed data. Three runtime adjustments matter most:</p>
+  <ul>
+    <li><strong>Coalescing post-shuffle partitions:</strong> after a shuffle, contiguous small partitions are merged toward an advisory target size (default \(64\text{ MB}\)). <em>Worked trace:</em> a shuffle produces \(200\) partitions of \(8\text{ MB}\) each (\(1.6\text{ GB}\) total) because the pre-execution partition count was oversized; AQE coalesces them into \(\lceil 1600 / 64 \rceil = 25\) tasks of about \(64\text{ MB}\), eliminating \(175\) nearly-empty tasks and their scheduling overhead — without the user guessing the right partition count in advance.</li>
+    <li><strong>Splitting skewed shuffle partitions:</strong> a partition far larger than the advisory target is split into smaller ones, so one straggler reducer (Section 7.2.3) no longer sets the stage makespan. <em>Worked trace:</em> a single \(2\text{ GB}\) skewed partition is split into \(\lceil 2048 / 64 \rceil = 32\) pieces of about \(64\text{ MB}\) that run in parallel.</li>
+    <li><strong>Converting join strategies at runtime:</strong> if runtime statistics show one join side is actually tiny, AQE converts a planned sort-merge join into a broadcast hash join (or a shuffled hash join when every post-shuffle partition is small), avoiding sorting both sides and reading shuffle files locally instead.</li>
+  </ul>
+  <p><strong>Optimizer boundary:</strong> AQE is a Spark SQL/DataFrame engine feature. It sees relational operators, partition sizes, and join keys — information an RDD <code>groupByKey()</code> or <code>reduceByKey()</code> hides inside opaque lambdas. The same skewed job expressed as an RDD aggregation therefore receives no automatic skew splitting or join conversion; the repair must be applied manually at the RDD level (repartitioning or restructuring the keyspace, Section 7.6.1). Expressing the aggregation as a DataFrame <code>groupBy</code> is what purchases the runtime adaptation.</p>
+</div>
 
 <h2 id="7.6-transformations-actions-and-in-memory-persistence">7.6 Transformations, Actions, and In-Memory Persistence</h2>
 <p>To write efficient distributed pipelines, machine learning practitioners must understand the operational taxonomy of Spark primitives and manage in-memory persistence and cache eviction policies.</p>
@@ -1232,6 +1310,75 @@ flowchart TB
   <li><code>take(n)</code>: Retrieves the first \(n\) elements to the driver.</li>
   <li><code>saveAsTextFile(path)</code>: Persists RDD partitions to distributed file storage.</li>
 </ul>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Missing Transformations and Actions:</strong> The lists above give the canonical examples, but the full RDD operation families contain several variants that fill specific gaps the baseline examples cannot express. The table below lists only those missing operations:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing Operation</th>
+        <th>Family</th>
+        <th>How It Works</th>
+        <th>When the Baseline Examples Are Not Enough</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>mapPartitions(func)</code></td>
+        <td>Narrow</td>
+        <td>Runs once per partition on an iterator of elements, rather than once per element.</td>
+        <td>Per-partition setup that must happen once — opening a database connection, loading a broadcast model, initializing a parser — instead of once per record.</td>
+      </tr>
+      <tr>
+        <td><code>mapPartitionsWithIndex(func)</code></td>
+        <td>Narrow</td>
+        <td>Like <code>mapPartitions</code>, but also passes the integer partition index to the function.</td>
+        <td>Partition-aware logic such as per-partition diagnostics, seeded sampling per partition, or writing partition-keyed output files.</td>
+      </tr>
+      <tr>
+        <td><code>sample(withReplacement, fraction, seed)</code></td>
+        <td>Narrow</td>
+        <td>Returns a fraction of the data, with or without replacement, driven by an explicit random-generator seed.</td>
+        <td>A reproducible train/validation split; the seed is what keeps the lineage deterministic (Section 7.4.2) across recomputation.</td>
+      </tr>
+      <tr>
+        <td><code>union(other)</code></td>
+        <td>Narrow</td>
+        <td>Concatenates two datasets without deduplication or shuffle; the result keeps both parents' partitions.</td>
+        <td>Merging independently read sources before a downstream transformation — unlike <code>intersection</code>/<code>distinct</code> below, which are wide.</td>
+      </tr>
+      <tr>
+        <td><code>distinct()</code>, <code>intersection(other)</code></td>
+        <td>Wide</td>
+        <td>Deduplicate within a dataset, or keep elements present in both datasets; both require a shuffle so equal elements meet on one node.</td>
+        <td>Set semantics that per-element <code>filter</code> cannot compute, at full shuffle cost.</td>
+      </tr>
+      <tr>
+        <td><code>sortByKey(ascending, numPartitions)</code>, <code>cogroup(other)</code></td>
+        <td>Wide</td>
+        <td><code>sortByKey</code> returns key-value pairs globally sorted by key (keys must be ordered); <code>cogroup</code> groups two datasets by key into tuples of iterables, including outer-join forms.</td>
+        <td>Range-partitioned output and multi-dataset grouping that <code>groupByKey</code> on a single dataset cannot express.</td>
+      </tr>
+      <tr>
+        <td><code>aggregateByKey(zero)(seqOp, combOp)</code></td>
+        <td>Wide</td>
+        <td>Aggregates per key from a neutral zero value with a sequence operation (value × aggregate) and a combine operation (aggregate × aggregate), allowing the aggregate type to differ from the input value type.</td>
+        <td>Means, variances, and other (sum, count) pairs where <code>reduceByKey</code> requires the aggregate type to equal the value type — while still combining map-side like <code>reduceByKey</code>.</td>
+      </tr>
+      <tr>
+        <td><code>coalesce(n)</code> vs. <code>repartition(n)</code></td>
+        <td>Narrow vs. wide</td>
+        <td><code>coalesce</code> decreases the partition count by merging existing partitions locally, with no data movement — useful after filtering down a large dataset. <code>repartition</code> reshuffles all data over the network to create more or fewer partitions and balance them, and always shuffles.</td>
+        <td>Post-filter compaction should use <code>coalesce</code>; random rebalancing and increasing parallelism require paying for <code>repartition</code>'s shuffle. Confusing the two either wastes a shuffle or fails to rebalance skew.</td>
+      </tr>
+      <tr>
+        <td><code>reduce(func)</code>, <code>countByKey()</code>, <code>collectAsMap()</code>, <code>foreach(func)</code>, <code>first()</code></td>
+        <td>Actions</td>
+        <td><code>reduce</code> aggregates all elements to one driver value (the function must be associative and commutative for tree aggregation); <code>countByKey</code> returns a key-to-count map; <code>collectAsMap</code> returns a driver-side map; <code>foreach</code> runs a function per element for side effects such as accumulator updates; <code>first</code> returns one element without collecting the dataset.</td>
+        <td>Driver-side results that <code>collect()</code>/<code>count()</code> cannot produce directly — with the caveat from Section 7.3.6 that <code>foreach</code> side effects other than accumulators are discarded on executors.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <h3 id="7.6.2-memory-hierarchy-and-cache-eviction-mathematics">7.6.2 Memory Hierarchy and Cache Eviction Mathematics</h3>
 <p>By default, an RDD is ephemeral; its partitions are computed dynamically during an action and discarded from memory immediately afterward. In iterative machine learning algorithms (such as gradient descent, k-means clustering, or alternating least squares), the same training dataset is accessed across hundreds of iterations. Re-evaluating the lineage graph on every gradient update introduces severe performance degradation.</p>
 <p>Spark provides <code>.cache()</code> and <code>.persist()</code> mechanisms to retain computed RDD partitions in memory. Persisting data balances the memory hierarchy between high-speed semiconductor RAM and local disk storage.</p>
@@ -1241,6 +1388,46 @@ flowchart TB
   <p>The Least Recently Used (LRU) cache manager selects the candidate partition \(\mathcal{P}_{\text{evict}}\) satisfying:</p>
   <p>\[ \mathcal{P}_{\text{evict}} = \arg\min_{\mathcal{P}_i \in \mathcal{C}} t_{\text{access}}(\mathcal{P}_i) \]</p>
   <p>If the persistence storage level is configured as <code>MEMORY_AND_DISK</code>, \(\mathcal{P}_{\text{evict}}\) is serialized and spilled to the worker's local magnetic disk. If configured as <code>MEMORY_ONLY</code>, \(\mathcal{P}_{\text{evict}}\) is evicted from RAM; if needed then, it is recomputed from its lineage graph.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Full StorageLevel Family and the PySpark Serialization Rule:</strong> Section 7.6.2 names the default levels, but <code>persist()</code> accepts a larger family built from three independent choices — where partitions live (memory, disk, or both), whether they are stored deserialized or serialized, and whether each partition is replicated. Spark's cache also monitors usage on each node and drops old data partitions in a least-recently-used (LRU) fashion, which is the eviction rule formalized above. The levels missing from Section 7.6.2 are:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing Storage Level</th>
+        <th>How It Works</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>MEMORY_AND_DISK_SER</code></strong> (Java/Scala)</td>
+        <td>Stores partitions as serialized byte arrays in memory (one per partition) and spills partitions that do not fit to disk instead of recomputing them.</td>
+        <td>Combines the small memory footprint of serialized storage with disk fallback, avoiding both recomputation and deserialized-object bloat.</td>
+        <td>Serialized levels are more CPU-intensive to read; in Python this level offers no choice at all (see rule below).</td>
+      </tr>
+      <tr>
+        <td><strong>Replicated levels: <code>MEMORY_ONLY_2</code>, <code>MEMORY_AND_DISK_2</code>, <code>DISK_ONLY_2</code>, <code>DISK_ONLY_3</code></strong></td>
+        <td>Identical to the unreplicated level, except each partition is stored on two (the <code>_3</code> suffix: three) cluster nodes.</td>
+        <td>Fast fault recovery: tasks continue on the surviving replica without waiting to recompute a lost partition — valuable when Spark serves requests interactively.</td>
+        <td>Multiplies storage consumption by the replication factor across the cluster for the entire lifetime of the cached RDD.</td>
+      </tr>
+      <tr>
+        <td><strong><code>OFF_HEAP</code></strong> (experimental)</td>
+        <td>Similar to <code>MEMORY_ONLY_SER</code>, but stores serialized data in off-heap memory outside the JVM heap, which must be explicitly enabled.</td>
+        <td>Keeps large cached datasets out of the JVM heap, reducing garbage-collection pressure (the overhead flagged in Section 7.3.3).</td>
+        <td>Experimental status and a separate memory pool to size; not a default choice for ordinary iterative training.</td>
+      </tr>
+      <tr>
+        <td><strong><code>StorageLevel.NONE</code> (default)</strong></td>
+        <td>No persistence: partitions are computed per action and discarded, exactly the ephemeral behavior described at the start of Section 7.6.2.</td>
+        <td>Zero storage cost for single-use datasets.</td>
+        <td>Every further action recomputes the lineage from source.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>PySpark rule that overrides the Java/Scala intuition:</strong> in Python, stored objects are always serialized with the Pickle library, so choosing a serialized level does not change anything — the available Python levels are <code>MEMORY_ONLY</code>, <code>MEMORY_ONLY_2</code>, <code>MEMORY_AND_DISK</code>, <code>MEMORY_AND_DISK_2</code>, <code>DISK_ONLY</code>, <code>DISK_ONLY_2</code>, and <code>DISK_ONLY_3</code>. The serialization saving claimed for <code>MEMORY_ONLY_SER</code> in the warning box of Section 7.6.3 is therefore a JVM-language effect; in PySpark the real choice is memory vs. disk vs. both, and unreplicated vs. replicated. Two related defaults complete the picture: <code>cache()</code> is shorthand for <code>persist(StorageLevel.MEMORY_ONLY)</code>, and evicted <code>MEMORY_ONLY</code> partitions are recomputed on the fly rather than spilled — so non-trivial compute functions argue for <code>MEMORY_AND_DISK</code>, while cheap filtering argues for recomputation over disk reads.</p>
 </div>
 <h3 id="7.6.3-worked-example-cache-eviction-under-least-recently-used-lru-policy">7.6.3 Worked Example: Cache Eviction Under Least Recently Used (LRU) Policy</h3>
 <p>To see how Spark manages memory buffers under memory pressure, we trace partition caching and eviction.</p>
@@ -1545,6 +1732,40 @@ flowchart LR
   <li><strong>Synchronous vs. Asynchronous Pipelining</strong>: Synchronous pipelines (such as GPipe) enforce weight update barriers at batch boundaries to maintain gradient correctness, whereas asynchronous pipelines (such as PipeDream) allow stale weight updates to eliminate bubbles at the expense of convergence stability.</li>
 </ul>
 <p>Modern enterprise infrastructures integrate these principles directly into deep learning compilers and orchestration operators, automating model partitioning and tensor routing across high-speed NVLink GPU interconnects.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Pipeline Schedules Beyond GPipe (1F1B, Interleaved, Zero Bubble):</strong> Section 7.7.5 presents GPipe as the pipelining mechanism, but modern pipeline-parallel training offers a schedule frontier trading bubble size against stashed-activation memory. GPipe runs all \(M\) forward micro-batches through every stage before any backward pass, so early stages must stash activations for all \(M\) micro-batches; its bubble fraction \((K-1)/(M+K-1)\) falls only by raising \(M\), which raises that memory linearly. The missing schedules attack the other side of the trade-off:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing Schedule</th>
+        <th>How It Works</th>
+        <th>Strength vs. GPipe</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1F1B (one-forward-one-backward)</strong></td>
+        <td>Each device first runs a short warmup of forward passes, then alternates one forward with one backward pass for each micro-batch; the drain mirrors the warmup.</td>
+        <td>With the same \(M\) it yields a similar bubble ratio to GPipe but with a distinct peak-memory advantage: backward passes are scheduled early, so activations are freed by faster memory clearance instead of all being stashed until the end.</td>
+        <td>More intricate scheduling; peak memory still grows with in-flight micro-batches, which must be bounded explicitly.</td>
+      </tr>
+      <tr>
+        <td><strong>1F1B interleaved (virtual pipeline)</strong></td>
+        <td>Built on 1F1B, each device is assigned multiple (non-contiguous) model chunks — virtual stages — and interleaves their micro-batches.</td>
+        <td>Further reduces the bubble size relative to plain 1F1B at the same device count.</td>
+        <td>Assigning multiple stages per device increases point-to-point communication and raises peak memory, eroding part of the 1F1B saving.</td>
+      </tr>
+      <tr>
+        <td><strong>Zero Bubble (ZB)</strong></td>
+        <td>Splits each backward pass into two parts — one computing the gradient with respect to the input (<code>B</code>) and one computing gradients with respect to the parameters (<code>W</code>) — then hand-schedules <code>W</code> work into the bubbles that <code>B</code> work cannot fill, under synchronous training semantics.</td>
+        <td>The first schedule to achieve zero pipeline bubbles under synchronous semantics; reported throughput exceeds 1F1B by up to \(23\%\) under a similar memory limit (and \(31\%\) when the memory constraint is relaxed).</td>
+        <td>Requires splitting backward computation at finer granularity than standard layer APIs and a scheduler (hand-crafted or searched) that respects both dependencies and the memory limit.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Read together with the activation-checkpointing trade-off already noted in Section 7.7.5, the schedule choice is a three-way frontier: GPipe buys simplicity with \(O(M)\) stashed activations (or roughly \(20\%\) extra recomputation if activations are discarded and recomputed in the backward pass), 1F1B buys memory headroom by clearing activations early at the same bubble ratio, and Zero Bubble spends scheduling complexity to remove the bubble itself. Asynchronous schedules such as PipeDream eliminate bubbles altogether but replace exact synchronous semantics with stale-weight updates, the convergence risk flagged in Section 7.7.3.</p>
+</div>
 
 
 <h2 id="key-industry-applications">Key Industry Applications</h2>

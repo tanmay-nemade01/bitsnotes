@@ -60,7 +60,10 @@ if (DRY_RUN) {
 
 // ─── Cache & MD5 Helpers ──────────────────────────────────────────────────────
 
+const TEXT_HASH_EXTENSIONS = new Set(['.html', '.htm', '.json', '.css', '.js', '.mjs', '.svg', '.txt', '.md']);
+
 let uploadCache = {};
+let cacheMigrated = false;
 if (fs.existsSync(CACHE_FILE)) {
   try {
     uploadCache = JSON.parse(fs.readFileSync(CACHE_FILE, 'utf-8'));
@@ -69,10 +72,23 @@ if (fs.existsSync(CACHE_FILE)) {
   }
 }
 
-function getFileMd5(filePath) {
+function getRawFileMd5(filePath) {
   try {
     const content = fs.readFileSync(filePath);
     return crypto.createHash('md5').update(content).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+function getFileMd5(filePath) {
+  try {
+    const ext = path.extname(filePath).toLowerCase();
+    if (TEXT_HASH_EXTENSIONS.has(ext)) {
+      const normalized = fs.readFileSync(filePath, 'utf-8').replace(/\r\n/g, '\n');
+      return crypto.createHash('md5').update(normalized, 'utf-8').digest('hex');
+    }
+    return getRawFileMd5(filePath);
   } catch {
     return '';
   }
@@ -100,6 +116,23 @@ function updateCacheEntry(key, hash) {
     }
   }
   uploadCache[key] = hash;
+}
+
+function isCacheHit(remoteKey, normalizedHash, filePath) {
+  if (FORCE_UPLOAD) return false;
+  const cached = getCachedHash(remoteKey);
+  if (!cached) return false;
+  if (cached === normalizedHash) return true;
+
+  if (filePath && TEXT_HASH_EXTENSIONS.has(path.extname(filePath).toLowerCase())) {
+    const rawHash = getRawFileMd5(filePath);
+    if (cached === rawHash) {
+      updateCacheEntry(remoteKey, normalizedHash);
+      cacheMigrated = true;
+      return true;
+    }
+  }
+  return false;
 }
 
 // ─── Metadata Helpers ────────────────────────────────────────────────────────
@@ -421,7 +454,7 @@ for (const subjectName of subjectFolders) {
   if (fs.existsSync(subjectJsonPath)) {
     const subjectJsonHash = getFileMd5(subjectJsonPath);
     const remoteSubjectJsonKey = `notes/${subjectName}/subject.json`;
-    if (FORCE_UPLOAD || getCachedHash(remoteSubjectJsonKey) !== subjectJsonHash) {
+    if (!isCacheHit(remoteSubjectJsonKey, subjectJsonHash, subjectJsonPath)) {
       uploadQueue.push({
         localPath: subjectJsonPath,
         remoteKey: remoteSubjectJsonKey,
@@ -515,7 +548,7 @@ for (const subjectName of subjectFolders) {
     // Add HTML note to upload queue ONLY if it changed or was fixed
     const htmlHash = getFileMd5(htmlPath);
     const remoteHtmlKey = `notes/${subjectName}/${lectureFolder}/${htmlFile}`;
-    if (fixed || FORCE_UPLOAD || getCachedHash(remoteHtmlKey) !== htmlHash) {
+    if (fixed || !isCacheHit(remoteHtmlKey, htmlHash, htmlPath)) {
       let uploadLocalPath = htmlPath;
       if (containsMath(currentHtmlContent) && !currentHtmlContent.includes('class="katex"')) {
         const renderedHtml = renderMathInHtml(currentHtmlContent);
@@ -540,7 +573,7 @@ for (const subjectName of subjectFolders) {
       const jsonPath = path.join(lecturePath, jsonFile);
       const jsonHash = getFileMd5(jsonPath);
       const remoteJsonKey = `notes/${subjectName}/${lectureFolder}/${jsonFile}`;
-      if (FORCE_UPLOAD || getCachedHash(remoteJsonKey) !== jsonHash) {
+      if (!isCacheHit(remoteJsonKey, jsonHash, jsonPath)) {
         uploadQueue.push({
           localPath: jsonPath,
           remoteKey: remoteJsonKey,
@@ -562,7 +595,7 @@ for (const subjectName of subjectFolders) {
           revisionSheets[lectureFolder] = revisionSheet;
           const revisionHash = getFileMd5(revisionPath);
           const remoteRevisionKey = `revision/${subjectName}/${lectureFolder}.json`;
-          if (FORCE_UPLOAD || getCachedHash(remoteRevisionKey) !== revisionHash) {
+          if (!isCacheHit(remoteRevisionKey, revisionHash, revisionPath)) {
             uploadQueue.push({
               localPath: revisionPath,
               remoteKey: remoteRevisionKey,
@@ -586,7 +619,7 @@ for (const subjectName of subjectFolders) {
       const cssPath = path.join(lecturePath, cssFile);
       const cssHash = getFileMd5(cssPath);
       const remoteCssKey = `notes/${subjectName}/${lectureFolder}/${cssFile}`;
-      if (FORCE_UPLOAD || getCachedHash(remoteCssKey) !== cssHash) {
+      if (!isCacheHit(remoteCssKey, cssHash, cssPath)) {
         uploadQueue.push({
           localPath: cssPath,
           remoteKey: remoteCssKey,
@@ -604,7 +637,7 @@ for (const subjectName of subjectFolders) {
       const jsPath = path.join(lecturePath, jsFile);
       const jsHash = getFileMd5(jsPath);
       const remoteJsKey = `notes/${subjectName}/${lectureFolder}/${jsFile}`;
-      if (FORCE_UPLOAD || getCachedHash(remoteJsKey) !== jsHash) {
+      if (!isCacheHit(remoteJsKey, jsHash, jsPath)) {
         uploadQueue.push({
           localPath: jsPath,
           remoteKey: remoteJsKey,
@@ -630,7 +663,7 @@ for (const subjectName of subjectFolders) {
       else if (mediaFile.toLowerCase().endsWith('.webp')) cType = 'image/webp';
       else if (mediaFile.toLowerCase().endsWith('.gif')) cType = 'image/gif';
 
-      if (FORCE_UPLOAD || getCachedHash(remoteMediaKey) !== mediaHash) {
+      if (!isCacheHit(remoteMediaKey, mediaHash, mediaPath)) {
         uploadQueue.push({
           localPath: mediaPath,
           remoteKey: remoteMediaKey,
@@ -698,21 +731,36 @@ for (const subjectName of subjectFolders) {
 
   // Build one small bundle per subject so the cram page makes a single fetch.
   if (Object.keys(revisionSheets).length > 0) {
-    const bundle = {
-      version: 1,
-      subject: subjectName,
-      generatedAt: new Date().toISOString(),
-      sheets: revisionSheets,
-    };
-    const bundleDir = path.join(STAGING_DIR, 'revision', subjectName);
-    fs.mkdirSync(bundleDir, { recursive: true });
-    const bundlePath = path.join(bundleDir, 'all.json');
-    fs.writeFileSync(bundlePath, JSON.stringify(bundle, null, 2), 'utf-8');
-    uploadQueue.push({
-      localPath: bundlePath,
-      remoteKey: `revision/${subjectName}/all.json`,
-      contentType: 'application/json',
-    });
+    const sortedRevisionSheets = {};
+    for (const key of Object.keys(revisionSheets).sort()) {
+      sortedRevisionSheets[key] = revisionSheets[key];
+    }
+    const bundleHash = crypto
+      .createHash('md5')
+      .update(JSON.stringify({ version: 1, subject: subjectName, sheets: sortedRevisionSheets }), 'utf-8')
+      .digest('hex');
+    const remoteBundleKey = `revision/${subjectName}/all.json`;
+
+    if (!isCacheHit(remoteBundleKey, bundleHash, null)) {
+      const bundle = {
+        version: 1,
+        subject: subjectName,
+        generatedAt: new Date().toISOString(),
+        sheets: sortedRevisionSheets,
+      };
+      const bundleDir = path.join(STAGING_DIR, 'revision', subjectName);
+      fs.mkdirSync(bundleDir, { recursive: true });
+      const bundlePath = path.join(bundleDir, 'all.json');
+      fs.writeFileSync(bundlePath, JSON.stringify(bundle, null, 2), 'utf-8');
+      uploadQueue.push({
+        localPath: bundlePath,
+        remoteKey: remoteBundleKey,
+        contentType: 'application/json',
+        hash: bundleHash,
+      });
+    } else {
+      skippedCount++;
+    }
   }
 
   // Sort lectures by their stable sortOrder (real lecture number, never index).
@@ -1046,6 +1094,9 @@ try {
     }
 
     await uploadBatches(finalBatches, { concurrency: CONCURRENCY, label: 'Index' });
+    if (cacheMigrated) {
+      saveCache();
+    }
     console.log(`\n${GREEN}${BOLD}Success! Sync to R2 completed successfully.${RESET}\n`);
 
     // Run canonical URL verification script after upload completes

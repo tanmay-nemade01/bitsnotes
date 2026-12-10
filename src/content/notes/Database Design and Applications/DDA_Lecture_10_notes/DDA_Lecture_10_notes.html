@@ -447,6 +447,64 @@
   <p>A server with 64 GB of RAM costs more, in memory alone, than a 4 TB hard disk that holds 60 times more data. That single number explains the whole hierarchy: we cannot afford to keep everything in RAM, so we keep the active working set there and leave the rest on disk. This is the same reasoning an organization uses when it pays its best people premium salaries for the top roles while the rest of the team, at far lower cost, still does essential work.</p>
 </div>
 <p>Notice what the numbers say about the professor's point: we want both efficiency (speed) and sound economics (cost), and the resolution is not to pick one technology but to <em>combine</em> them in layers. The most-used, most-urgent data sits in the fastest, most expensive layer; rarely-touched data sinks to the cheapest, slowest layer. When you open an application, the operating system does not copy the whole program from disk into RAM — it copies the pieces that are actually needed right now, and it keeps them there as long as they are being used. Everything else waits on disk, safe but asleep.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the complete hierarchy, classified.</strong> The prose above names RAM, SSD, and HDD; the full storage hierarchy has seven levels, and textbooks classify them into three bands by role. <em>Primary storage</em> is volatile and processor-adjacent (registers, cache, main memory); <em>secondary (online) storage</em> is non-volatile and directly accessible (flash, magnetic disk); <em>tertiary (offline) storage</em> is non-volatile but requires mounting or loading before access (optical jukeboxes, magnetic tape). The volatility boundary sits exactly between main memory and flash: everything from flash downward keeps its contents without power, which is why safe, durable data must eventually reach flash or below.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Level</th>
+        <th>Class</th>
+        <th>Volatile?</th>
+        <th>Speed / cost trend</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>CPU registers</td>
+        <td>Primary</td>
+        <td>Yes</td>
+        <td>Fastest; smallest; most expensive per bit</td>
+      </tr>
+      <tr>
+        <td>Cache (L1 / L2 / L3)</td>
+        <td>Primary</td>
+        <td>Yes</td>
+        <td>Processor-cycle scale; very expensive per bit</td>
+      </tr>
+      <tr>
+        <td>Main memory (RAM)</td>
+        <td>Primary</td>
+        <td>Yes</td>
+        <td>Fast; expensive per bit (the 3–4 dollars-per-GB tier above)</td>
+      </tr>
+      <tr>
+        <td>Flash memory (SSD)</td>
+        <td>Secondary</td>
+        <td>No</td>
+        <td>Fast random access; mid-range cost per bit</td>
+      </tr>
+      <tr>
+        <td>Magnetic disk (HDD)</td>
+        <td>Secondary</td>
+        <td>No</td>
+        <td>Millisecond mechanical access; cheap per bit</td>
+      </tr>
+      <tr>
+        <td>Optical disk / jukebox</td>
+        <td>Tertiary</td>
+        <td>No</td>
+        <td>Slow, removable; very cheap per bit</td>
+      </tr>
+      <tr>
+        <td>Magnetic tape</td>
+        <td>Tertiary</td>
+        <td>No</td>
+        <td>Sequential only; cheapest archival tier</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading rule:</strong> descending the table, access time rises and cost per bit falls — a level that was both faster <em>and</em> cheaper than its neighbour would make the neighbour pointless. The database's hot data must climb to the top bands to be fast, and its durable data must descend to flash or below to survive — the tension every later section (buffering, indexing, HSM tiering) manages.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope: the hierarchy has a price.</strong> The storage hierarchy buys cost-effectiveness, but it costs you two things. First, <em>volatility at the top</em>: anything sitting only in RAM evaporates on a power cut, so any data that must survive (your bank balance, your submitted assignment) has to be written down to a non-volatile level — and writing to disk is slow. Second, <em>latency at the bottom</em>: data on disk is safe but far away from the processor, and fetching it is the single biggest delay in the whole pipeline. Database design is largely the art of balancing these two — deciding what gets written where, and how much of it can live in memory.</p>
 </div>
@@ -478,6 +536,19 @@ flowchart TD
 <p>One real-world anchor before we move on: the hierarchy you just met is not an academic toy. Every modern laptop runs this exact stack — SSD for the warehouse, RAM for the staging area, cache for the top floor — and cloud storage follows the same tiered logic, which is why hot and cold storage tiers are priced differently. When you choose where to put a database, you are choosing how many elevator trips your queries will pay for. That brings us to the machine at the bottom of the stack: what actually happens inside the hard disk when we ask for a block? The next section opens the case and looks at the moving parts.</p>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> storage is a hierarchy because speed costs money — volatile RAM is fast but expensive and forgetful, non-volatile disk is cheap but slow — and in the von Neumann machine the processor works only on main memory, never directly on the disk. Data travels disk → memory → processor in fixed-size blocks, and every query cost in this course is ultimately a count of those block trips. <strong>Bridge:</strong> next we open the hard disk itself and meet the mechanical parts — platters, tracks, sectors, arms — that make each trip expensive.</p>
+</div>
+<h3 id="10.1.4-inside-flash-ssds-pages-erase-blocks-and-the-ftl">10.1.4 Inside Flash SSDs: Pages, Erase Blocks, and the FTL</h3>
+<p>Sections 10.1.2 and 10.4.10 state that an SSD is "an order faster" because it has no seek or rotational latency. That is true but incomplete: flash is not a magic disk without moving parts, it is a different physical contract — <em>read by page, write by page, erase by block, and never overwrite in place</em> — and the database consequences (cheap random reads, expensive small updates, finite device life) follow from that contract.</p>
+<div class="key-concept">
+  <p><strong>Formal mechanism — NAND flash and the flash translation layer.</strong> Storage-class SSDs are built from NAND flash. A read fetches a whole <em>page</em> (very commonly 4,096 bytes, comparable to a disk sector) and takes roughly 20–100 microseconds, versus 5–10 milliseconds for a random magnetic-disk access — the two-to-three-orders-of-magnitude gap behind the "order faster" claim. A page <em>cannot be overwritten directly</em>: updating it means writing the new version to an already-erased page and marking the old physical page deleted. Erasure happens only at <em>erase-block</em> granularity (typically 256 KB to 1 MB, holding well over a hundred pages) and takes about 2–5 ms, and each page survives only about \(10^5\) to \(10^6\) erase cycles before errors become likely. A software layer inside the device, the <em>flash translation layer</em> (FTL), maintains a logical-to-physical page map so the SSD presents the same block interface as a magnetic disk above it: the database asks for logical block \(n\), the FTL knows which physical page currently holds it.</p>
+  <p>Three write-side mechanisms fall out of that single rule. <em>Garbage collection:</em> when free erased pages run low, the controller copies the still-live pages out of a mostly-deleted erase block, then erases the whole block to reclaim it — extra physical writes the application never asked for (the seed of <em>write amplification</em>). <em>Wear leveling:</em> because erase cycles are a finite budget, the FTL deliberately assigns frequently updated ("hot") data to lightly erased pages and rarely updated ("cold") data to heavily erased pages, spreading erasures evenly. <em>Parallelism:</em> unlike a single-arm disk, an SSD services many independent random requests concurrently (queue depth \(QD\text{-}n\)), so its random-read throughput scales with outstanding requests in a way no HDD can match.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked sizing — how big is the FTL map?</strong> A 64 GiB flash device with 4,096-byte pages contains:</p>
+  <p>\[ \frac{64 \times 1024^3}{4096} = 16{,}777{,}216 \text{ logical pages} \]</p>
+  <p>If each translation-table entry stores one 4-byte physical page number, the in-memory map costs:</p>
+  <p>\[ 16{,}777{,}216 \times 4 \text{ bytes} = 67{,}108{,}864 \text{ bytes} = 64 \text{ MiB} \]</p>
+  <p><strong>Sense-check:</strong> the table is \(4/4096 = 1/1024\) of the device capacity — small, but far too large to ignore, which is why real controllers compress and cache portions of the map. The same arithmetic explains why an "update one byte" from the database is never one byte on flash: it is a page write, a remapping, and eventually an erase-block garbage collection — the physical reason small random writes, cheap on the read side, are the expensive case on the write side.</p>
 </div>
 
 <h2 id="10.2-anatomy-of-the-magnetic-hard-disk">10.2 Anatomy of the Magnetic Hard Disk</h2>
@@ -560,6 +631,20 @@ flowchart TD
   <p><strong>Scope: what MTTF is — and is not.</strong> MTTF is a <em>statistical average</em> measured over a large population of drives, not a promise about your individual disk. A drive with MTTF of five years can die next week; a drive rated for six months can run for a decade. The average says nothing about when <em>your</em> failure will come; it only tells you the odds. Real drives also fail in a characteristic <em>bathtub curve</em> — early failures, then a long quiet middle, then rising failures as parts wear out — which is why manufacturers run burn-in tests and why older disks worry system administrators. The honest reading of MTTF is: <em>a higher number postpones the worry, it never removes it.</em></p>
 </div>
 <p>This is not an alien topic. In any class of people who have used computers for two, three, four, or five years, a show of hands for "have you ever experienced a hard disk failure?" will draw multiple hands; if it has not happened to you, chances are very high that your system gets changed very frequently. Understand that any person can make mistakes, and the computer and hardware we build can fail as well. Respect the possibility of failures, and build resilience toward them. The professor's warning here is the seed of the next topic: because failure is a <em>when</em>, not an <em>if</em>, we design storage so that a failure does not mean lost data — which is exactly what redundancy and RAID, in section 10.4, are for.</p>
+<div class="key-concept">
+  <p><strong>Formal reliability vocabulary — MTTF is one of four related quantities.</strong> For a non-repairable component such as a disk, the <em>mean time to failure</em> \(\text{MTTF}\) is the average run time before failure. Its reciprocal is the constant <em>failure rate</em> \(\lambda = 1/\text{MTTF}\) (the bathtub curve of 10.3.3 is the warning that \(\lambda\) is only roughly constant in a device's middle life). For a <em>repairable</em> system, the correct measure is <em>mean time between failures</em>:</p>
+  <p>\[ \text{MTBF} = \text{MTTF} + \text{MTTR} \]</p>
+  <p>where \(\text{MTTR}\) is the mean time to repair (detect, replace, and rebuild). Disk vendors routinely quote MTBF for claims that are strictly MTTF, because a failed magnetic disk is almost never repaired and returned to service — the distinction matters precisely when repair time (hot-swap, rebuild — section 10.4) is part of the design. The resulting <em>availability</em>, the fraction of time the system is usable, is:</p>
+  <p>\[ A = \frac{\text{MTTF}}{\text{MTTF} + \text{MTTR}} \]</p>
+  <p>Two consequences follow immediately. Availability is driven as much by repair speed as by hardware quality — halving MTTR can help as much as doubling MTTF. And a large vendor figure such as an MTTF of 1,200,000 hours (about 137 years) never means a disk lives 137 years: it means that among 1,000 new disks about one fails within 1,200 hours, while the typical individual drive still has an expected service life of only a few years.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked scaling — a big array fails often.</strong> Take disks with \(\text{MTTF} = 100{,}000\) hours (about 11.4 years) and \(\text{MTTR} = 10\) hours.</p>
+  <p>Single-disk availability: \(A = 100{,}000 / (100{,}000 + 10) \approx 0.9999\), i.e. about 99.99%.</p>
+  <p>Array first-failure time: with \(N = 100\) independent disks, the mean time until <em>some</em> disk fails is \(\text{MTTF}/N\):</p>
+  <p>\[ \frac{100{,}000}{100} = 1{,}000 \text{ hours} \approx 42 \text{ days} \]</p>
+  <p><strong>Sense-check:</strong> the per-disk failure rate is \(\lambda = 10^{-5}\) per hour, so 100 disks give a combined rate of \(10^{-3}\) per hour — one failure every 1,000 hours, exactly the reciprocal computed above. This is the quantitative reason section 10.4 exists: at web scale, a disk failure is a routine weekly event, and redundancy (which changes the question from "will a disk fail?" to "will a second disk fail before repair?") is what converts those frequent failures from data loss into background maintenance.</p>
+</div>
 <h3 id="10.3.4-measuring-performance-like-an-appraisal">10.3.4 Measuring Performance Like an Appraisal</h3>
 <p>The same discipline applies when you join a company: interviewers will assess what your contribution has been. Your resume should highlight quantifiable value — I improved the per-hour time, I increased the efficiency, I increased the performance, I enhanced the revenue — based on the X days, months, or years you spent in an organization. Similarly, for storage and access we define metrics up front and then measure whether our choices actually improved things: access time, the time from access through transfer to main memory, and mean time to failure are the parameters on which disk performance is judged.</p>
 <table>
@@ -708,6 +793,49 @@ flowchart TD
 <blockquote>
   <p>Real-world: the grading of "which RAID level?" in an interview question is almost always a trade-off question — a database server (small critical data, write-heavy log) usually runs RAID 1 or RAID 10, a file server runs RAID 5 or RAID 6, and a scratch tier runs RAID 0.</p>
 </blockquote>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — what each level charges per write, and what rebuild costs.</strong> The table above prices capacity and survival, but the decisive operational column is the <em>small-write penalty</em>: how many physical disk I/Os one random block write costs. Parity levels must read the old data and old parity before writing anything (read-modify-write), or the new parity cannot be computed.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Level</th>
+        <th>Small random write</th>
+        <th>Large sequential write</th>
+        <th>Rebuild of one failed disk</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>RAID 0</td>
+        <td>1 write</td>
+        <td>1 write per block</td>
+        <td>Impossible — data is gone</td>
+      </tr>
+      <tr>
+        <td>RAID 1 / RAID 10</td>
+        <td>2 writes (both copies / one mirrored pair)</td>
+        <td>2 writes per block</td>
+        <td>Copy from the surviving mirror — fastest rebuild</td>
+      </tr>
+      <tr>
+        <td>RAID 5</td>
+        <td>2 reads (old data, old parity) + 2 writes = 4 I/Os</td>
+        <td>Full stripe: parity computed from new data, no reads — cheap</td>
+        <td>Read all surviving disks, recompute by XOR</td>
+      </tr>
+      <tr>
+        <td>RAID 6</td>
+        <td>3 reads (old data, old \(P\), old \(Q\)) + 3 writes = 6 I/Os</td>
+        <td>Full stripe: both parities computed from new data, no reads</td>
+        <td>Read all surviving disks; reconstruct from \(P\) and \(Q\)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — one small RAID 6 update.</strong> Updating a single block requires the controller to read the old data block, the old XOR parity \(P\), and the old Reed–Solomon-style parity \(Q\); apply the delta to each; then write the new data, new \(P\), and new \(Q\) — six physical I/Os for one logical write. The exception proves the rule: a write covering a <em>complete stripe</em> (all data blocks at once) needs no reads at all, because both parities are computed purely from the new data. That is why parity RAID loves large sequential writes and punishes small random ones, and why read-mostly file servers choose RAID 5/6 while write-heavy database logs choose RAID 1/10.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — the array is most fragile during rebuild, and parity has a write hole.</strong> Rebuilding a failed multi-terabyte disk reads every surviving disk end-to-end, which takes hours and stresses the survivors — exactly the window in which a second failure (or a latent unreadable sector, "bit rot") causes real data loss. RAID 6's second parity exists largely for this window: a latent sector failure found during a RAID 5 rebuild is effectively a second disk failure for that sector. Two standard countermeasures belong in every design: <em>scrubbing</em>, where idle-time full reads detect and repair latent sectors from parity while the array is healthy, and a <em>hot spare</em>, an idle disk that begins the rebuild immediately, shrinking the vulnerable window by cutting repair time. Separately, power loss mid-write can leave data and parity inconsistent (the <em>write hole</em>): hardware controllers guard it with battery-backed write cache, while software RAID must rescan and recompute parity on restart — one more reason rebuild and resync time, not just capacity, decides a RAID choice.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> RAID packages three primitives — mirroring (double every write, tolerate failures), striping (split every transfer across disks, gain speed), and parity (one XOR block guards many, cheap but write-hungry) — into levels that trade off capacity, speed, and fault tolerance: RAID 0 for speed with no safety, RAID 1 for safety with 50% capacity, RAID 5/6 for cheap safety with one or two failures tolerated, RAID 10 for databases that want both speed and safety. <strong>Bridge:</strong> with the physical storage fully understood — what disks are, how they fail, and how arrays protect them — we now turn to how the <em>database</em> itself arranges its data on those disks: files, records, and blocks.</p>
 </div>
@@ -750,6 +878,14 @@ flowchart TD
   <p><strong>Record layout detail — the null bitmap.</strong> A variable-length record cannot simply drop a NULL field, because the fields after it would shift and the reader could no longer tell which value belongs to which attribute. The standard solution is a <em>null bitmap</em>: a compact array of bits stored immediately after the fixed-size record header, with one bit per attribute of the relation. A reader consults the bitmap before interpreting each field, so a NULL attribute consumes no data bytes at all while every non-NULL field still lands at a predictable offset. This is the storage-level answer to a question normalization only poses abstractly: how does a tuple with missing values actually sit inside a block?</p>
   <p>For a relation with \(m\) attributes the bitmap occupies \(\lceil m/8 \rceil\) bytes — a single byte for the five-attribute <code>EMPLOYEE</code> record of 10.6.1. Production row formats typically place it just after a fixed header and guard it with a flag bit, so tables with no NULLs do not pay for it at all. The polarity is a convention the engine fixes (some systems mark NULL with a 1, others with a 0); what is invariant is the one-bit-per-attribute layout and the rule that the bitmap is read <em>before</em> the field bytes.</p>
   <p>One further refinement from the reference material: in a representation aimed at very wide, mostly-empty rows, the bitmap lives at the start of the record and NULL attributes store <em>no</em> value and no offset/length pair at all. That saves more space at the cost of extra work to extract each attribute — the same space-versus-speed trade-off that runs through this whole lecture. <strong>Sense-check:</strong> the bitmap grows with the number of <em>columns</em>, not rows, so its overhead is negligible for an ordinary table and pays for itself exactly in the sparse schemas it was designed for.</p>
+</div>
+<div class="key-concept">
+  <p><strong>The missing half of the layout — offset-length pairs.</strong> The bitmap above says <em>which</em> attributes hold values; it does not say <em>where</em> a variable-length value sits. The standard record representation answers with a fixed-size front part: fixed-length attributes store their bytes inline, while every variable-length attribute stores an <em>(offset, length)</em> pair — offset naming the byte position where its content begins inside the record, length giving its byte count. The variable contents themselves are packed consecutively after the fixed part, so the front part is the same size for every record of the relation and a reader can jump straight to any attribute without scanning the ones before it. (The slotted page of 10.5.5 then solves the companion problem: locating whole records within a block.)</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked layout — an EMPLOYEE record with two variable attributes.</strong> Let <code>ssn</code> be CHAR(9) fixed, <code>salary</code> an 8-byte number, and <code>dept_id</code> a 4-byte integer; let <code>name</code> and <code>address</code> be variable-length, each described by a 2-byte offset plus a 2-byte length. The fixed part is: null bitmap 1 byte + ssn 9 + salary 8 + dept_id 4 + name pair 4 + address pair 4 = <strong>30 bytes</strong>.</p>
+  <p>Store <code>name = "Asha Rao"</code> (8 bytes) and <code>address = "12 Lake View"</code> (12 bytes). The variable contents begin at byte 30, so the pairs read: name = (offset 30, length 8); address = (offset 38, length 12); the record is \(30 + 8 + 12 = 50\) bytes in total.</p>
+  <p><em>Extraction trace:</em> to read only the address, the engine reads the fixed part, sees pair (38, 12), jumps to byte 38 of the record, and copies 12 bytes — it never touches the name bytes. If <code>salary</code> is NULL, the bitmap bit is set and its 8 bytes are ignored, while every offset stays valid because the front part never changes size. <strong>Sense-check:</strong> updating <code>name</code> to a longer string changes only bytes from offset 30 onward and the two offsets after it — the fixed part is the record's table of contents, and that stability is exactly what the fixed-length arithmetic of 10.5.2 was reaching for.</p>
 </div>
 <h3 id="10.5.4-deleting-and-inserting-records">10.5.4 Deleting and Inserting Records</h3>
 <p>Say record number three is deleted. What we would ideally like is that there is no hole in the middle: we want the space compacted, everything pushed up. That is not easy in practice. To remove the gap we must remove that space and copy everything from record three onward; internally, pointer exchanges happen as well. Similarly, if we want to insert record 11 between records 2 and 3, we must copy everything down from that point, store the new record, and fix up the pointers. Nothing here is a cakewalk, and a database system must handle it properly.</p>
@@ -868,6 +1004,15 @@ flowchart TD
 <h3 id="10.7.3-buffer-replacement-policies">10.7.3 Buffer Replacement Policies</h3>
 <p>Which block gets thrown out when the buffer is full is decided by <em>buffer replacement policies</em> — "recently used" and others, such as least recently used (LRU). We will not go into the details here before moving to indexing and hashing.</p>
 <p>The two named policies deserve one line each so the vocabulary sticks. <em>Recently used</em> (more exactly, <em>most recently used</em> is a candidate for retention) keeps the blocks that were just touched, on the reasoning that a query working through a file region will keep touching them. <em>Least recently used</em> (LRU) evicts the block that has gone the longest without being touched, on the reasoning that it is least likely to be needed soon. Both are heuristics — the future is guessed from the past — and real engines tune between them (and against the query plans they can see) because no single policy wins for every workload. What matters for this course is the pattern, not the policy list: the buffer manager holds the blocks, the replacement policy decides which leaves, and both exist so that the expensive disk movements of section 10.3 happen as rarely as possible.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the complete buffer-manager contract.</strong> Section 10.7.2 covered fetch/evict/write-back; three mechanisms complete the picture. <em>Pinning:</em> a process pins a block before reading or writing it in memory, and unpins when done; the manager keeps a pin count per block and <em>never evicts a pinned block</em> (pin count zero is a precondition for victim selection) — otherwise a concurrent eviction would silently swap the bytes under an active reader or writer. If every block ends up pinned, no new block can enter and processing stalls outright, so pin discipline is a correctness issue, not a tuning detail. <em>Dirty-aware victims:</em> evicting a clean block is free, evicting a dirty block costs a write-back first, so practical policies prefer clean victims and background writers flush dirty blocks ahead of need. <em>Policy beyond LRU:</em> FIFO evicts by arrival time; <em>MRU</em> (most recently used) evicts the block just finished with — optimal for a nested-loop join's inner relation, whose blocks are re-scanned in a cycle so the just-used block is needed <em>last</em>, the exact opposite of LRU's assumption; and <em>toss-immediate</em> frees a block the moment an operation knows it will never be referenced again (one pass of the outer relation in the same join). Production engines also protect hot metadata — dictionary and index blocks are accessed by nearly every query and are retained preferentially. MySQL InnoDB's buffer pool makes the scan problem concrete: it is an LRU variant that inserts newly read pages at the <em>midpoint</em> of the list (an old sublist of 3/8 of the pool); only a second access promotes a page to "young", so a one-time table scan churns through the old sublist instead of evicting the frequently used young pages — scan resistance that plain LRU cannot provide.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — when MRU beats LRU (nested-loop inner scan).</strong> A buffer holds 3 blocks. The inner relation's blocks \(1, 2, 3, 4\) are scanned in order, then scanned again: reference string \(1, 2, 3, 4, 1, 2, 3, 4\).</p>
+  <p><em>LRU:</em> loads 1, 2, 3; access 4 evicts 1 (least recent); access 1 evicts 2; access 2 evicts 3; access 3 evicts 4; access 4 evicts 1 — <strong>8 faults in 8 accesses</strong>, a miss on every single reference.</p>
+  <p><em>MRU (evict the most recently used unpinned block):</em> loads 1, 2, 3; access 4 evicts 3 (just used, so needed last in the cycle); buffer holds 1, 2, 4 — accesses 1 and 2 now hit; access 3 evicts 2; access 4 hits — <strong>5 faults in 8 accesses</strong>.</p>
+  <p><strong>Sense-check:</strong> the workload did not change, only the guess about the future did: for a cyclic scan, "used longest ago" means "needed next", so LRU evicts precisely the wrong block every time. This is why database buffer managers — unlike operating-system page replacers guessing from the past alone — exploit knowledge of the plan being executed (toss-immediate for single-pass blocks, MRU for cyclic inner blocks), and why no single policy, LRU included, is right for every workload.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> a block is the fixed unit of disk-to-memory transfer; the buffer is the reserved region of main memory (RAM) that holds blocks; the buffer manager fetches blocks, evicts them when space runs out, and writes modified blocks back to disk before reusing their slots; replacement policies such as least recently used decide what is evicted. <strong>Bridge:</strong> now that the data is on disk and the engine can move it into memory, the remaining question is the big one — <em>how do we find a particular record fast?</em> That is indexing: the topic that dominates the rest of the lecture.</p>
 </div>

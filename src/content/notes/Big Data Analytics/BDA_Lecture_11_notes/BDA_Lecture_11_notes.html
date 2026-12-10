@@ -700,6 +700,41 @@ Raw Data Source      ---&gt; Message Queue       ---&gt; In-Memory Queue (Kafka)
   <p><em>Apache Kafka</em> is a distributed, fault-tolerant, publish–subscribe commit-log system for high-throughput ingestion. Texts describe Kafka as capturing web activity, stock ticks, and instrumentation data with partitioned, replicated low-latency logs; Spark Streaming / Structured Streaming connect via Kafka sources and sinks (alongside Flume, Kinesis, sockets, files).</p>
 </div>
 <p>Kafka retains messages for a configurable window (commonly on the order of 7 days by default in many deployments). Spark can read topics and write results back to Kafka or other stores. ZooKeeper (or KRaft in newer Kafka) coordinates cluster metadata—mentioned in stack diagrams beside Kafka as the messaging backbone.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Partition order, offsets and Spark-managed read positions:</strong> A Kafka topic is spread over partitions, and ordering guarantees stop at the partition boundary:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Kafka / Spark-Kafka Mechanism</th>
+        <th>How It Works</th>
+        <th>Consequence for Streaming</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Key-based partitioning</strong></td>
+        <td>Events with the same key (e.g., a vehicle or account ID) are written to the same partition</td>
+        <td>All events for one key stay together; different keys may be read in parallel with no cross-partition order</td>
+      </tr>
+      <tr>
+        <td><strong>Per-partition order</strong></td>
+        <td>Any consumer of a topic-partition reads its events in exactly the order they were written</td>
+        <td>Per-key sequence is trustworthy; a global "arrival order" across partitions is not</td>
+      </tr>
+      <tr>
+        <td><strong>Offset per partition</strong></td>
+        <td>Each record in a partition carries a monotonically increasing offset identifying its position</td>
+        <td>Spark records offset <em>ranges per topic-partition</em> per trigger, so a resumed query continues exactly where it left off</td>
+      </tr>
+      <tr>
+        <td><strong>Retention, not consumption-deletion</strong></td>
+        <td>Events are retained for a configured time/size, then discarded; reading them does not delete them</td>
+        <td>A lagging query whose checkpointed offsets age out of retention loses data — Spark can fail the query (<code>failOnDataLoss</code>) instead of silently skipping</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two Spark-specific rules complete the picture. First, Structured Streaming manages consumed offsets internally (in its checkpoint, Addition 2) rather than relying on Kafka auto-commit: <code>startingOffsets</code> applies only when a <em>new</em> query starts, and resuming always picks up from the checkpointed position. Second, ingest can be rate-bounded with <code>maxOffsetsPerTrigger</code>, which splits the allowed total proportionally across topic-partitions — the backpressure knob that keeps a burst from overwhelming one trigger. Each Kafka source row also exposes <code>topic</code>, <code>partition</code>, <code>offset</code> and <code>timestamp</code> columns, so partition-aware debugging is a query away.</p>
+</div>
 <div class="warning-box">
   <p><strong>Assumption:</strong> Consumers must commit offsets correctly; at-least-once delivery plus non-idempotent sinks can still create duplicates unless exactly-once / idempotent patterns are designed (next section).</p>
 </div>
@@ -787,6 +822,16 @@ Raw Data Source      ---&gt; Message Queue       ---&gt; In-Memory Queue (Kafka)
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> Infinite <code>groupBy</code> keys without watermarks; storing full raw history in state instead of aggregates; forgetting state rebuild cost after failure without checkpoints.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Checkpointing, write-ahead logs and state-store recovery:</strong> The word <em>checkpoint</em> above hides the entire fault-tolerance mechanism of Structured Streaming. When a query is started with a <code>checkpointLocation</code> on an HDFS-compatible file system, Spark persists, for every trigger: (i) the <em>offset range</em> of source data being processed (written via a write-ahead log before/while processing), (ii) query progress metadata, and (iii) the running state behind aggregations, deduplication and joins. On failure or restart from the same location, the engine first restores that state, then replays source data from the last committed offsets — which is only possible because sources are replayable and sinks are idempotent (Addition 3).</p>
+  <pre><code>aggDF.writeStream
+    .outputMode("complete")
+    .option("checkpointLocation", "path/to/HDFS/dir")
+    .format("parquet").option("path", "path/to/destination/dir")
+    .start()</code></pre>
+  <p><strong>State stores.</strong> Stateful operators write their keyed state to a pluggable state store: the original HDFS-backed provider, or — since Spark 3.2 — a RocksDB-backed provider that keeps state in native memory and local disk on each executor instead of JVM heap, with changelog checkpointing (uploading only state <em>changes</em> since the last checkpoint) available as a lower-latency alternative to full snapshot uploads. Either way, state is hash-partitioned by key, so the number of shuffle partitions and the provider class must not change across restarts from one checkpoint.</p>
+  <p><strong>Restart constraints (the usual production trap).</strong> A query restarted from an existing checkpoint must keep the same input sources, and must not change stateful schema: grouping keys/aggregates of a streaming aggregation, deduplication columns, stream–stream join type or equi-join columns, or the user-defined state schema/timeout of arbitrary stateful operations. Filters and same-schema projections may change; a state-schema change requires a fresh checkpoint (or byte-encoded state, e.g. Avro, migrated by hand). Durable sinks such as file and Kafka therefore always pair with a <code>checkpointLocation</code>; console and memory sinks persist nothing and are debugging-only.</p>
+</div>
 <h3 id="11.4.3-high-throughput-scalability-and-exactly-once-guarantees">11.4.3 High Throughput, Scalability, and Exactly-Once Guarantees</h3>
 <div class="key-concept">
   <p>Streaming platforms target three operational guarantees:</p>
@@ -800,6 +845,36 @@ Raw Data Source      ---&gt; Message Queue       ---&gt; In-Memory Queue (Kafka)
 </div>
 <div class="warning-box">
   <p><strong>Assumption:</strong> "Exactly-once" end-to-end requires sink support; source-side replay alone yields at-least-once unless outputs are idempotent or transactional.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The delivery-semantics spectrum:</strong> "Exactly-once" is one end of a three-point spectrum, and each point is bought with a different mechanism:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Guarantee</th>
+        <th>Failure Behaviour</th>
+        <th>Mechanism Required</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>At-most-once</strong></td>
+        <td>Process, then acknowledge: a crash between the two loses the event (zero effects)</td>
+        <td>None — cheapest, but lossy; acceptable only where dropping one event is harmless</td>
+      </tr>
+      <tr>
+        <td><strong>At-least-once</strong></td>
+        <td>Acknowledge after processing / replay on failure: a crash causes re-delivery (duplicate effects unless absorbed)</td>
+        <td>Replayable source with offsets (e.g., Kafka); duplicates must be tolerated or deduplicated downstream</td>
+      </tr>
+      <tr>
+        <td><strong>Exactly-once effect</strong></td>
+        <td>Reprocessing happens internally, but each event affects the output once — never zero, never twice</td>
+        <td>Checkpointed offsets + write-ahead logging of each trigger's offset range + an <em>idempotent</em> sink that makes replay overwrite/no-op rather than duplicate</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Structured Streaming is designed for the third row: sources expose offsets, the engine checkpoints progress and state, and built-in sinks are made idempotent. But the guarantee is only as strong as the weakest link — the socket source offers no replayable offsets (testing only), continuous processing provides at-least-once guarantees, and the Kafka sink is rated at-least-once because Kafka writes are at-least-once: a producer retry of a message the broker actually stored can duplicate a record, so consumers of that topic should deduplicate on a primary key. File sinks, by contrast, are exactly-once in Spark's support matrix. The practical reading: <em>exactly-once is an end-to-end property of source + engine + sink, never of the engine alone.</em></p>
 </div>
 <p>Texts stress scalable processing for growing volume and near-real-time completion—matching these operational pillars.</p>
 <h3 id="11.4.4-streaming-static-data-joins-and-output-diversity">11.4.4 Streaming-Static Data Joins and Output Diversity</h3>
@@ -871,6 +946,49 @@ Raw Data Source      ---&gt; Message Queue       ---&gt; In-Memory Queue (Kafka)
 Micro-Batching:        Incoming Events (Interval: e.g., 2s) ---&gt; Micro-Batch Table ---&gt; Spark Engine ---&gt; Result Sink</code></pre>
 <div class="warning-box">
   <p><strong>Scope:</strong> Micro-batch latency is bounded below by the trigger interval; continuous mode trades engineering maturity and resource use for lower latency.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The trigger taxonomy:</strong> "Trigger interval" is only one of five ways to decide when a micro-batch (or continuous checkpoint) fires:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Trigger</th>
+        <th>Firing Rule</th>
+        <th>Typical Use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Unspecified (default)</strong></td>
+        <td>Next micro-batch starts as soon as the previous one completes</td>
+        <td>Maximum throughput; latency adapts to load automatically</td>
+      </tr>
+      <tr>
+        <td><strong>ProcessingTime</strong> <code>trigger(processingTime="2 seconds")</code></td>
+        <td>Fixed-interval micro-batches: wait for the interval if finished early; start immediately if processing overran the interval; no batch at all if no new data</td>
+        <td>Predictable cadence for dashboards and periodic sinks</td>
+      </tr>
+      <tr>
+        <td><strong>Once</strong> (deprecated)</td>
+        <td>One micro-batch over all currently available data, then the query stops</td>
+        <td>Superseded by AvailableNow — kept here only to recognise legacy code</td>
+      </tr>
+      <tr>
+        <td><strong>AvailableNow</strong> <code>trigger(availableNow=True)</code></td>
+        <td>Like Once (process everything available, then stop) but split into possibly several micro-batches per source options (e.g., <code>maxFilesPerTrigger</code>), advancing watermarks per batch including a final no-data batch</td>
+        <td>Spin-up-cluster, drain, shut-down jobs with bounded, predictable state</td>
+      </tr>
+      <tr>
+        <td><strong>Continuous</strong> <code>trigger(continuous="1 second")</code></td>
+        <td>Long-running tasks process records continuously; the interval is only the checkpoint cadence. Experimental, at-least-once, map-like operations only</td>
+        <td>Millisecond-latency forwarding (e.g., Kafka-to-Kafka) where aggregation is not needed</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — backlog when processing outruns the trigger.</strong> Suppose events arrive at \(\lambda = 1000\) events/s, a ProcessingTime trigger of \(I = 2\,\text{s}\) is set, but each micro-batch needs \(P = 3\,\text{s}\) of processing. Because \(P > I\), the engine does not wait for the next interval boundary — the next batch starts immediately after the previous one finishes. Effective throughput is therefore \(\lambda_{\text{eff}} = \lambda I / P = 1000 \times 2/3 \approx 667\) events/s, below the arrival rate, so backlog grows by roughly \((1000 - 667) \times t\) — about \(333\) events/s of accumulating lag, visible as rising <em>inputRowsPerSecond − processedRowsPerSecond</em> in query progress.</p>
+  <p><strong>Fixes, in order:</strong> shorten the interval (smaller batches, often faster per batch), widen <code>maxOffsetsPerTrigger</code>/parallelism so \(P\) drops below \(I\), or drop the fixed interval entirely and use the default trigger. <strong>Final answer:</strong> end-to-end latency \(\approx\) trigger wait \(+\) processing time only while \(P \le I\); once \(P > I\), latency is dominated by backlog drain time, not by \(I\).</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Abstraction, clock, and scheduler form the design triad. <strong>Bridge:</strong> Spark itself walked from DStreams to Structured Streaming along these axes.</p>
@@ -1048,6 +1166,38 @@ activityQuery.awaitTermination()</code></pre>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> Forgetting <code>awaitTermination</code>; using <code>complete</code> mode on sinks that cannot rewrite full tables; assuming transformations differ between batch and streaming DataFrames (they share API names; supported ops and modes still have rules).</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Event-time window types in Structured Streaming:</strong> The DStream windows of 11.6.1 are processing-time constructs. In Structured Streaming, a window is instead a <em>grouping by the event-time column</em>, expressed with <code>window(eventTimeCol, windowDuration, slideDuration)</code>, and Spark supports three types:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Window Type</th>
+        <th>How It Works</th>
+        <th>Row Membership</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Tumbling (fixed)</strong></td>
+        <td>Fixed-size, non-overlapping, contiguous intervals: <code>window(ts, "10 minutes")</code></td>
+        <td>Each row belongs to exactly one window</td>
+      </tr>
+      <tr>
+        <td><strong>Sliding</strong></td>
+        <td>Fixed-size intervals with <code>slide &lt; duration</code>: <code>window(ts, "10 minutes", "5 minutes")</code></td>
+        <td>A row at 12:07 lands in both 12:00–12:10 and 12:05–12:15 — state is kept per (window, key) group</td>
+      </tr>
+      <tr>
+        <td><strong>Session</strong></td>
+        <td>Dynamic length via <code>session_window(ts, "5 minutes")</code>: a session starts with an input, expands while inputs arrive within the gap, and closes after a gap with no input</td>
+        <td>Window boundaries are data-driven, not clock-aligned; needs at least one grouping key besides the session window, and update mode is unsupported</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — session grouping.</strong> Take gap \(=5\) minutes for one user with events at 10:00, 10:03 and 10:20. The 10:00 event opens session \([10{:}00, 10{:}05)\); the 10:03 event arrives within the gap, so the session expands to \([10{:}00, 10{:}08)\); no event follows within 5 minutes, so it closes. The 10:20 event opens a second session \([10{:}20, 10{:}25)\). <strong>Final answer: two sessions — counts 2 and 1 — not three fixed clock windows.</strong> Sense-check: with a tumbling 10-minute window the same events would instead produce \([10{:}00,10{:}10)\) count 2 and \([10{:}20,10{:}30)\) count 1 by clock alignment, regardless of the 10:03 gap. Session windows answer "bursts of activity per user"; tumbling/sliding windows answer "totals per clock interval".</p>
+</div>
 <h3 id="11.7.4-streaming-static-joins-and-interactive-sink-querying">11.7.4 Streaming-Static Joins and Interactive Sink Querying</h3>
 <p>With <code>format("memory")</code>, query the live result table:</p>
 <pre><code>spark.sql("SELECT * FROM activity_counts").show()</code></pre>
@@ -1055,6 +1205,36 @@ activityQuery.awaitTermination()</code></pre>
 <pre><code>staticMetadataDF = spark.read.json("cloud_data/static_metadata")
 joinedStreamingDF = streamingDF.join(staticMetadataDF, "Device", "inner")</code></pre>
 <p>This is the fleet-management join expressed in API form: motion \(\bowtie\) rest.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Stream–stream joins:</strong> The join above is stateless because the static side is complete. Joining <em>two streams</em> is fundamentally stateful: at any instant both sides are incomplete, and a row arriving now may match a row that arrives on the other stream much later. Spark therefore buffers past input from <em>both</em> sides as streaming state and matches every new row against that buffer. That creates the central problem — without a bound, state grows forever:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stream–Stream Join Type</th>
+        <th>State-Bounding Requirement</th>
+        <th>Caveat</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Inner</strong></td>
+        <td>Watermarks on both inputs + an event-time constraint (a time-range condition such as <code>clickTime BETWEEN impressionTime AND impressionTime + INTERVAL 1 HOUR</code>, or equal event-time windows) are <em>optional</em> but required for state cleanup</td>
+        <td>Without them, all past input is retained indefinitely</td>
+      </tr>
+      <tr>
+        <td><strong>Left / Right / Full Outer</strong></td>
+        <td>Watermark + event-time constraint are <em>mandatory</em> (on the opposite side for the NULL-generating direction)</td>
+        <td>NULL ("no match") results can only be emitted once watermarks pass the constraint window — and may be delayed further if no new data arrives to advance a micro-batch</td>
+      </tr>
+      <tr>
+        <td><strong>Left Semi</strong></td>
+        <td>Watermark on the right input + event-time constraint mandatory, so unmatched left rows can be evicted</td>
+        <td>Same delay semantics as outer joins for eviction decisions</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two support rules matter in practice. First, stream–stream joins are supported only in <strong>append</strong> output mode. Second, the stream–static matrix is asymmetric: stream–static supports inner, left-outer and left-semi (right/full outer unsupported), while static–stream supports inner and right-outer — the outer side must be the streaming side whose state can produce NULLs. Example decision: join ad impressions to clicks with <code>clickAdId = impressionAdId AND clickTime &gt;= impressionTime AND clickTime &lt;= impressionTime + INTERVAL 1 HOUR</code>, watermark both event-time columns, and the engine can evict impressions that no future click (within the hour, within allowed lateness) can match.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Unbounded tables + explicit schemas + writeStream lifecycle implement Structured Streaming. <strong>Bridge:</strong> Sources, sinks, and output modes (complete/update/append) plus watermarks finish the picture.</p>
 </div>
@@ -1082,6 +1262,46 @@ joinedStreamingDF = streamingDF.join(staticMetadataDF, "Device", "inner")</code>
 <p>Texts list basic sources (filesystem, sockets) and advanced sources (Kafka, Flume, Kinesis) for the older SparkStreaming stack—the same source taxonomy carries into Structured Streaming connectors.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> Console and memory sinks are for development, not durable production serving.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Missing built-in sources and custom sinks:</strong> The enumerations above omit the testing family's remaining members and the escape hatch for sinks Spark does not ship:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>How It Works</th>
+        <th>Fault Tolerance / Limitation</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Rate source</strong> <code>format("rate")</code></td>
+        <td>Generates rows at <code>rowsPerSecond</code>; each row is a <code>timestamp</code> plus a monotonically increasing <code>value</code></td>
+        <td>Fault-tolerant; for testing/benchmarking load behaviour, not real data</td>
+      </tr>
+      <tr>
+        <td><strong>Rate-per-micro-batch source</strong> <code>format("rate-micro-batch")</code></td>
+        <td>Generates a fixed <code>rowsPerBatch</code> per trigger regardless of query lag (batch 0: values 0–999, batch 1: 1000–1999, …)</td>
+        <td>Fault-tolerant; deterministic per-batch input makes trigger/backlog experiments reproducible</td>
+      </tr>
+      <tr>
+        <td><strong>Socket source</strong> (already listed)</td>
+        <td>UTF-8 TCP text from a listening server socket at the driver</td>
+        <td><em>Not</em> fault-tolerant — no replayable offsets, so no end-to-end guarantee; local tests only</td>
+      </tr>
+      <tr>
+        <td><strong><code>foreachBatch</code> sink</strong></td>
+        <td>Runs <code>func(batchDF, epoch_id)</code> on each micro-batch's output DataFrame — reuse any batch writer, write to several destinations (cache the batch first to avoid recomputation)</td>
+        <td>At-least-once by default, but deduplicating on <code>epoch_id</code> yields an exactly-once effect; incompatible with continuous mode</td>
+      </tr>
+      <tr>
+        <td><strong><code>foreach</code> sink</strong></td>
+        <td>Per-row custom logic via <code>open(partitionId, epochId) → process(row) → close(error)</code>, one writer instance per task/partition</td>
+        <td>At-least-once; <code>(partitionId, epochId)</code> is not guaranteed stable across reprocessing, so it cannot be used for deduplication — prefer <code>foreachBatch</code> when exactly-once effect matters</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Read together with the fault-tolerance column of the built-in sinks — file: exactly-once, Kafka and foreach: at-least-once, console/memory: not fault-tolerant — the source/sink choice is what converts the engine's checkpointed replay (Addition 2) into a real delivery guarantee (Addition 3).</p>
 </div>
 <h3 id="11.8.2-the-three-output-modes-complete-update-and-append">11.8.2 The Three Output Modes: Complete, Update, and Append</h3>
 <div class="important-note">

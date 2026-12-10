@@ -367,6 +367,52 @@
           <li><strong>Execute and validate:</strong> Test the complete nested statement to ensure proper filtering and sorting.</li>
         </ol>
       </div>
+      <div class="key-concept">
+        <p><strong>Completing the Placement Taxonomy — Scalar Subqueries in the SELECT List and HAVING:</strong> Section 24.1.1 noted that a scalar subquery can be placed wherever a single value is accepted, but the worked examples so far use only the <code>WHERE</code> clause, and <code>FROM</code> is covered in Section 24.5. The two remaining placements complete the taxonomy:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Placement</th>
+              <th>Cardinality Contract</th>
+              <th>Logical Timing</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>SELECT List</strong></td>
+              <td>Exactly one row and one column <em>per output row or group</em>; zero rows yields <code>NULL</code> in that output cell, more than one row is a cardinality error. A correlated subquery computes a different value for each outer row.</td>
+              <td>Output expressions are computed for each surviving row (or group) after <code>WHERE</code> filtering and grouping.</td>
+            </tr>
+            <tr>
+              <td><strong>HAVING</strong></td>
+              <td>Exactly one row and one column, compared against an aggregate or grouping key of each group.</td>
+              <td>Evaluated <em>after</em> <code>GROUP BY</code> aggregation, so it filters whole groups rather than individual rows.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>SELECT-list example — a per-director count attached to each director row:</strong></p>
+        <pre><code>SELECT d.director_id,
+       (SELECT COUNT(*)
+        FROM movies m
+        WHERE m.director_id = d.director_id
+          AND m.movie_length &gt; 120) AS long_film_count
+FROM directors d
+ORDER BY d.director_id;</code></pre>
+        <p>The inner <code>COUNT(*)</code> aggregate always returns exactly one row, so the scalar contract holds even for a director with no long films (the count is \( 0 \)). Because <code>m.director_id</code> references the outer alias <code>d</code>, the subquery is correlated and conceptually re-evaluates per director; Section 24.6.6 shows how an engine can instead compute these counts grouped by director and join them back. Always give such a subquery a meaningful alias such as <code>long_film_count</code> — an unaliased scalar subquery receives an auto-generated output name.</p>
+        <p><strong>HAVING example — director totals above twice the per-film average:</strong></p>
+        <pre><code>SELECT d.director_id,
+       SUM(r.revenues_domestic + r.revenues_international) AS total_revenue
+FROM directors d
+INNER JOIN movies mv ON d.director_id = mv.director_id
+INNER JOIN movies_revenues r ON mv.movie_id = r.movie_id
+GROUP BY d.director_id
+HAVING SUM(r.revenues_domestic + r.revenues_international) &gt; 2 * (
+    SELECT AVG(revenues_domestic + revenues_international)
+    FROM movies_revenues
+)
+ORDER BY total_revenue DESC;</code></pre>
+        <p>The subquery returns the global per-film average \( 332.103 \), so each director's <em>total</em> is compared with \( 2 \times 332.103 = 664.206 \). This complements Section 24.3.3, where the same benchmark in <code>WHERE</code> filtered individual films <em>before</em> grouping: a director total in <code>HAVING</code> can qualify even when some of that director's films fall below the per-film average.</p>
+      </div>
       <h3 id="24.1.2-mathematical-formulation-of-scalar-baseline-comparisons">24.1.2 Mathematical Formulation of Scalar Baseline Comparisons</h3>
       <p>In relational algebra and database filtering, scalar comparisons evaluate each tuple against an aggregate metric computed across a relation. For a relation \( R \) containing \( N \) movie records, let \(\text{movie\_length}_i \in \mathbb{R}^+\) denote the duration in minutes for film \( i \in \{1, 2, \dots, N\} \).</p>
       <p>The global baseline mean duration across all movie records in the relation is formulated as: \[ \text{AvgLength} = \frac{1}{N} \sum_{i=1}^{N} \text{movie\_length}_i \] where:</p>
@@ -1253,6 +1299,60 @@ ORDER BY d.director_id;</code></pre>
           <li><strong>Scope Shadowing:</strong> Using identical table aliases for both inner and outer queries, causing inner columns to shadow outer attributes and preventing correlation.</li>
         </ul>
       </div>
+      <h3 id="24.6.6-decorrelation-unnesting-and-dependent-execution">24.6.6 Decorrelation: How Engines Avoid Row-by-Row Re-execution</h3>
+      <p>Sections 24.6.1–24.6.3 describe correlated execution <em>conceptually</em>: one inner evaluation per outer row. That is the semantics the result must match, not necessarily the physical plan. Modern optimizers perform <strong>decorrelation</strong> (also called <em>unnesting</em>): they rewrite a correlated subquery into an equivalent join or grouped aggregation that is computed once and then matched back to outer rows. Common shapes are:</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Subquery Form</th>
+            <th>Common Unnested Shape</th>
+            <th>Typical Fallback to Dependent Execution</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Uncorrelated scalar</strong></td>
+            <td>Inner query evaluated once; the single value is reused for every outer row or group</td>
+            <td>Volatile expressions (for example <code>random()</code>) that must be re-evaluated rather than reused</td>
+          </tr>
+          <tr>
+            <td><strong><code>IN</code> / <code>= ANY</code></strong></td>
+            <td>Semi-join over the deduplicated inner keys, so each outer row appears at most once</td>
+            <td>Subquery contains aggregates, <code>HAVING</code>, <code>LIMIT</code>, or a <code>UNION</code>; or the predicate is not a top-level <code>WHERE</code>/<code>ON</code> term — exact criteria are engine-specific</td>
+          </tr>
+          <tr>
+            <td><strong><code>EXISTS</code> / <code>NOT EXISTS</code></strong></td>
+            <td>Semi-join / anti-join on the correlation equality (a trivially correlated <code>EXISTS</code> can be optimized as if it were an <code>IN</code>)</td>
+            <td>Nullable compared expressions block most anti-join rewrites, because a rewrite must preserve three-valued logic exactly; non-equality correlations may also resist unnesting</td>
+          </tr>
+          <tr>
+            <td><strong>Correlated scalar aggregate</strong></td>
+            <td><code>GROUP BY</code> the correlation keys once into a derived table, then join it back to the outer query on those keys</td>
+            <td>Correlation is not an equality on groupable keys, or the aggregate mixes inner and outer rows in a way that cannot be pre-grouped</td>
+          </tr>
+          <tr>
+            <td><strong><code>FROM</code> derived table (non-<code>LATERAL</code>)</strong></td>
+            <td>Merged (pulled up) into the outer query block for joint optimization, or materialized once and scanned</td>
+            <td><code>LIMIT</code>, <code>DISTINCT</code>, or aggregation inside the derived table — which barriers apply is engine-dependent</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="example-box">
+        <p><strong>Worked decorrelation — the certificate-minimum query from Section 24.6.3 rewritten:</strong> The correlated form computes, for each outer movie \( m_1 \), the value \( G(\text{cert}(m_1)) = \min \{ \text{movie\_length}(m_2) \mid \text{cert}(m_2) = \text{cert}(m_1) \} \). Because this depends on the outer row only through the certificate key, it can be computed <em>once per certificate</em> instead of once per movie:</p>
+        <pre><code>SELECT mv1.movie_name, mv1.movie_lang, mv1.age_certificate, mv1.movie_length
+      FROM movies mv1
+      INNER JOIN (
+          SELECT age_certificate AS cert, MIN(movie_length) AS min_len
+          FROM movies
+          GROUP BY age_certificate
+      ) g ON g.cert = mv1.age_certificate
+      WHERE mv1.movie_length &gt; g.min_len
+      ORDER BY mv1.movie_length ASC;</code></pre>
+        <p><em>Trace:</em> The derived table produces exactly one row per certificate value holding that group's minimum length. The join attaches the matching minimum to every movie in the group, and the <code>WHERE</code> clause keeps only movies longer than their own group's minimum — the same surviving set as the correlated version, with the shortest film of each certificate still excluded. A movie with <code>age_certificate IS NULL</code> is dropped by both forms: the join finds no match, and in the correlated form the inner <code>MIN</code> over an empty set is <code>NULL</code>, making the comparison <code>UNKNOWN</code>.</p>
+      </div>
+      <div class="important-note">
+        <p><strong>Why decorrelation matters and when it is refused:</strong> Dependent (row-by-row) execution conceptually costs one inner evaluation per outer row — \( \mathcal{O}(N \times M) \) without supporting access paths — whereas a grouped decorrelation costs one grouped pass over the inner relation plus a join. But a rewrite is only legal when it preserves duplication, <code>NULL</code>, and empty-set semantics exactly (recall Section 24.7.2: a <code>MAX</code> aggregate ignores <code>NULL</code>s that a quantified predicate does not). When no semantics-preserving unnesting exists, engines fall back to dependent execution — for example a nested-loop join with memoization of repeated parameter values — which is correct but slower. The practical lesson is to write correlations as equalities on keys where possible: those are precisely the predicates optimizers can decorrelate.</p>
+      </div>
 
       <h2 id="24.7-advanced-subquery-predicates-any-and-all-operators">24.7 Advanced Subquery Predicates: ANY and ALL Operators</h2>
       <h3 id="24.7.1-quantified-comparison-predicates-and-quantifier-semantics">24.7.1 Quantified Comparison Predicates and Quantifier Semantics</h3>
@@ -1290,11 +1390,119 @@ ORDER BY d.director_id;</code></pre>
           <li>\( x \ne \text{ALL}(S) \iff x \notin S \)</li>
         </ol>
       </div>
+      <div class="important-note">
+        <p><strong>Completing the Reduction Table — All Six Operators Against Both Quantifiers:</strong> The equivalences above cover only four inequality combinations plus equality. For a finite, non-empty set \( S \) in which no comparison evaluates to <code>UNKNOWN</code>, every quantified predicate reduces as follows:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Predicate</th>
+              <th>Reduction</th>
+              <th>Predicate</th>
+              <th>Reduction</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>= ANY</code></td>
+              <td>\( x \in S \)</td>
+              <td><code>= ALL</code></td>
+              <td>\( \forall s \in S : x = s \)</td>
+            </tr>
+            <tr>
+              <td><code>&lt;&gt; ANY</code></td>
+              <td>\( \exists s \in S : x \ne s \)</td>
+              <td><code>&lt;&gt; ALL</code></td>
+              <td>\( x \notin S \)</td>
+            </tr>
+            <tr>
+              <td><code>&lt; ANY</code></td>
+              <td>\( x &lt; \max(S) \)</td>
+              <td><code>&lt; ALL</code></td>
+              <td>\( x &lt; \min(S) \)</td>
+            </tr>
+            <tr>
+              <td><code>&lt;= ANY</code></td>
+              <td>\( x \le \max(S) \)</td>
+              <td><code>&lt;= ALL</code></td>
+              <td>\( x \le \min(S) \)</td>
+            </tr>
+            <tr>
+              <td><code>&gt; ANY</code></td>
+              <td>\( x &gt; \min(S) \)</td>
+              <td><code>&gt; ALL</code></td>
+              <td>\( x &gt; \max(S) \)</td>
+            </tr>
+            <tr>
+              <td><code>&gt;= ANY</code></td>
+              <td>\( x \ge \min(S) \)</td>
+              <td><code>&gt;= ALL</code></td>
+              <td>\( x \ge \max(S) \)</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Reading the two equality rows:</strong> <code>= ALL</code> is almost never true for a varied set — with \( S = \{10, 20\} \) and \( x = 10 \), the comparison \( 10 = 20 \) fails, so <code>x = ALL(S)</code> is <code>FALSE</code> even though \( x \in S \). Its mirror <code>&lt;&gt; ANY</code> is then <code>TRUE</code>, because \( x \) is unequal to <em>at least one</em> element (20), even though it equals another. Neither predicate reduces to a single <code>MIN</code> or <code>MAX</code> extremum.</p>
+        <p><strong>Why the inequality reductions break with NULLs or an empty set:</strong> The aggregate functions <code>MIN</code> and <code>MAX</code> ignore <code>NULL</code> inputs and return <code>NULL</code> over an empty set, but quantified predicates do neither. With \( S = \{10, \text{NULL}\} \) and \( x = 15 \), <code>x &gt; ALL(S)</code> evaluates \( 15 &gt; 10 \) as <code>TRUE</code> and \( 15 &gt; \text{NULL} \) as <code>UNKNOWN</code>, so the whole predicate is <code>UNKNOWN</code> — whereas the naive rewrite <code>x &gt; (SELECT MAX(...))</code> returns <code>TRUE</code>. Likewise <code>x &gt; ALL</code> over an empty set is vacuously <code>TRUE</code>, while <code>x &gt; NULL</code> would be <code>UNKNOWN</code>. The next subsection gives the calculus that predicts these outcomes exactly.</p>
+      </div>
       <h3 id="24.7.2-mathematical-formulation-of-quantified-set-inclusions">24.7.2 Mathematical Formulation of Quantified Set Inclusions</h3>
       <p>Let \( v \) represent a scalar attribute value and \( S \) represent the multi-set produced by an inner subquery.</p>
       <p>The logical equivalence relating set inclusion to the <code>ANY</code> operator is expressed as: \[ v \in S \iff v = \text{ANY}(S) \iff \exists s \in S \, (v = s) \]</p>
       <p>When evaluating inequality comparisons against quantified sets, the operators reduce to infimum and supremum extremum conditions. We formulate the extremum reductions as: \[ x < \text{ALL}(S) \iff \forall s \in S \, (x < s) \iff x < \min(S) \] \[ x > \text{ANY}(S) \iff \exists s \in S \, (x > s) \iff x > \min(S) \] where \( \min(S) \) denotes the minimum (infimum) of the scalar result set \( S \).</p>
       <p>Similarly, the upper extremum reductions evaluate as: \[ x > \text{ALL}(S) \iff \forall s \in S \, (x > s) \iff x > \max(S) \] \[ x < \text{ANY}(S) \iff \exists s \in S \, (x < s) \iff x < \max(S) \]</p>
+      <div class="key-concept">
+        <p><strong>The Three-Valued-Logic Calculus Behind Every Predicate in This Lecture:</strong> Quantified predicates are not new operators — they are shorthand for repeated comparisons combined by logical <code>OR</code> and <code>AND</code>:</p>
+        <p>\[ x\ \theta\ \mathrm{ANY}(S) \iff \bigvee_{s \in S} (x\ \theta\ s) \qquad\text{and}\qquad x\ \theta\ \mathrm{ALL}(S) \iff \bigwedge_{s \in S} (x\ \theta\ s) \]</p>
+        <p>Thus <code>IN</code> is a disjunction of equalities and <code>NOT IN</code> is a conjunction of inequalities. An empty disjunction is <code>FALSE</code> and an empty conjunction is <code>TRUE</code>, which is exactly the vacuous-truth rule for <code>ALL</code>. Combining the three-valued rules <code>TRUE OR UNKNOWN = TRUE</code>, <code>FALSE OR UNKNOWN = UNKNOWN</code>, <code>FALSE AND UNKNOWN = FALSE</code>, and <code>TRUE AND UNKNOWN = UNKNOWN</code> gives one complete decision procedure:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Predicate</th>
+              <th>TRUE When</th>
+              <th>FALSE When</th>
+              <th>UNKNOWN When</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>x IN (S)</code></td>
+              <td>At least one comparison is <code>TRUE</code></td>
+              <td>All comparisons <code>FALSE</code>, or \( S \) is empty</td>
+              <td>No <code>TRUE</code>, but at least one comparison is <code>UNKNOWN</code> (NULL on either side)</td>
+            </tr>
+            <tr>
+              <td><code>x NOT IN (S)</code></td>
+              <td>All comparisons <code>TRUE</code>, or \( S \) is empty</td>
+              <td>At least one comparison is <code>FALSE</code></td>
+              <td>No <code>FALSE</code>, but at least one comparison is <code>UNKNOWN</code></td>
+            </tr>
+            <tr>
+              <td><code>x &theta; ANY (S)</code></td>
+              <td>At least one comparison is <code>TRUE</code></td>
+              <td>All comparisons <code>FALSE</code>, or \( S \) is empty</td>
+              <td>No <code>TRUE</code>, but at least one comparison is <code>UNKNOWN</code></td>
+            </tr>
+            <tr>
+              <td><code>x &theta; ALL (S)</code></td>
+              <td>All comparisons <code>TRUE</code>, or \( S \) is empty</td>
+              <td>At least one comparison is <code>FALSE</code></td>
+              <td>No <code>FALSE</code>, but at least one comparison is <code>UNKNOWN</code></td>
+            </tr>
+            <tr>
+              <td><code>EXISTS (S)</code> / <code>NOT EXISTS (S)</code></td>
+              <td>\( |S| \ge 1 \) / \( |S| = 0 \)</td>
+              <td>\( |S| = 0 \) / \( |S| \ge 1 \)</td>
+              <td>Never — row presence is tested, values are not compared, so even a row of <code>NULL</code>s makes <code>EXISTS</code> true</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Worked trace with \( S = \{10, 20, \text{NULL}\} \):</strong></p>
+        <ul>
+          <li><strong>\( x = 25 \):</strong> <code>x &gt; ANY(S)</code> is <code>TRUE</code> (\( 25 &gt; 10 \)); <code>x &gt; ALL(S)</code> is <code>UNKNOWN</code> (<code>TRUE AND TRUE AND UNKNOWN</code>); <code>x IN (S)</code> and <code>x NOT IN (S)</code> are both <code>UNKNOWN</code>; <code>EXISTS(S)</code> is <code>TRUE</code>.</li>
+          <li><strong>\( x = 20 \):</strong> <code>x IN (S)</code> is <code>TRUE</code> and <code>x NOT IN (S)</code> is <code>FALSE</code>, because one definite comparison settles a disjunction/conjunction regardless of the <code>NULL</code> member; <code>x &gt; ALL(S)</code> is <code>FALSE</code> because \( 20 &gt; 20 \) is false.</li>
+          <li><strong>\( x = 5 \):</strong> <code>x &gt; ANY(S)</code> is <code>UNKNOWN</code> (<code>FALSE OR FALSE OR UNKNOWN</code>), while <code>x &gt; ALL(S)</code> is <code>FALSE</code> (the first comparison already fails).</li>
+          <li><strong>Empty set \( S = \varnothing \):</strong> <code>IN</code> and <code>&gt; ANY</code> are <code>FALSE</code>; <code>NOT IN</code> and <code>&gt; ALL</code> are <code>TRUE</code>; <code>EXISTS</code> is <code>FALSE</code> and <code>NOT EXISTS</code> is <code>TRUE</code>.</li>
+        </ul>
+        <p>In a <code>WHERE</code> clause only <code>TRUE</code> keeps a row, so <code>FALSE</code> and <code>UNKNOWN</code> behave alike for filtering — but they differ wherever the predicate itself is a value: in the <code>SELECT</code> list, in <code>CHECK</code> constraints (which reject <code>FALSE</code> but pass <code>UNKNOWN</code>), under <code>NOT</code>, and in <code>IS UNKNOWN</code> tests. Predicting the exact truth value therefore matters beyond this lecture.</p>
+      </div>
       <h3 id="24.7.3-worked-examples-customer-order-quantities-and-product-price-thresholds">24.7.3 Worked Examples: Customer Order Quantities and Product Price Thresholds</h3>
       <div class="example-box">
         <p>#### Example 1: Finding Customers Who Placed an Individual Line Item Order with Quantity Greater Than 20 Using ANY</p>
@@ -1479,6 +1687,25 @@ ORDER BY d.director_id;</code></pre>
       WHERE p.unit_price &lt; 100;</code></pre>
         <p><em>Deduplication Analysis:</em> If a supplier sells 50 products under $100, the <code>INNER JOIN</code> generates 50 intermediate rows for that single supplier before discarding 49 duplicates in a subsequent sorting/hashing pass. The <code>EXISTS</code> semi-join outputs the supplier record exactly once on first match, eliminating unnecessary row materialization.</p>
       </div>
+      <div class="example-box">
+        <p>#### Example 4: Suppliers With No Product Under $100 Using NOT EXISTS (Anti-Join)</p>
+        <p><strong>Objective:</strong> Retrieve every supplier that offers <em>no</em> product priced under 100 dollars — the exact complement of Example 1. Formally, in relational terms this is an <strong>anti-join</strong>, keeping outer rows for which no matching inner row exists: \[ \{ s \in \text{Suppliers} \mid \nexists p \in \text{Products} : p.\text{supplier\_id} = s.\text{supplier\_id} \land p.\text{unit\_price} &lt; 100 \} \]</p>
+        <pre><code>SELECT s.supplier_id, s.company_name, s.country
+      FROM suppliers s
+      WHERE NOT EXISTS (
+          SELECT 1
+          FROM products p
+          WHERE p.supplier_id = s.supplier_id
+            AND p.unit_price &lt; 100
+      );</code></pre>
+        <p><em>Execution Trace:</em></p>
+        <ol>
+          <li>For a supplier with 50 cheap products, the inner probe finds the first product under $100, <code>EXISTS</code> becomes <code>TRUE</code>, so <code>NOT EXISTS</code> is <code>FALSE</code> and the supplier is discarded without scanning the other 49 matches.</li>
+          <li>For a supplier whose cheapest product costs $100 or more, the inner probe returns zero rows, <code>NOT EXISTS</code> is <code>TRUE</code>, and the supplier is emitted exactly once.</li>
+          <li><strong>NULL-safety:</strong> a product row with <code>supplier_id IS NULL</code> can never satisfy the correlation equality (the comparison is <code>UNKNOWN</code>, not a match), so it cannot wrongly exclude any supplier. Contrast <code>supplier_id NOT IN (SELECT supplier_id FROM products WHERE unit_price &lt; 100)</code>: if that subquery returns even one <code>NULL</code>, every non-matching supplier evaluates to <code>UNKNOWN</code> and the whole result is empty — the trap from Section 24.2. <code>NOT EXISTS</code> tests row existence per outer row and is immune to it.</li>
+        </ol>
+        <p><em>Sense-check:</em> This result and the 29 suppliers from Example 1 partition the <code>suppliers</code> table exactly: every supplier with at least one product under $100 is in Example 1, and every other supplier is here.</p>
+      </div>
       <h3 id="24.8.4-student-questions-and-answers">24.8.4 Student Questions and Answers</h3>
       <div class="important-note">
         <p><strong>Q:</strong> Why use the EXISTS operator instead of an INNER JOIN when filtering records based on related table data?</p>
@@ -1544,6 +1771,56 @@ ORDER BY d.director_id;</code></pre>
           <li><strong>Using INNER JOIN for Presence Testing:</strong> Causing accidental outer row multiplication and erroneous aggregate results when testing for related record presence.</li>
           <li><strong>Over-specifying Inner Projection:</strong> Worrying about what to put in <code>SELECT 1</code> versus <code>SELECT *</code> inside <code>EXISTS</code>. The query planner ignores the projection completely.</li>
         </ul>
+      </div>
+      <div class="key-takeaway">
+        <p><strong>Choosing the Predicate — One Decision Table for the Whole Lecture:</strong> Sections 24.1–24.8 introduced six ways to involve an inner query. They are interchangeable in many simple cases, so choose by the question being asked:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>If the Question Is…</th>
+              <th>Use</th>
+              <th>Watch Out For</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>“Is this value above/below one computed benchmark?”</td>
+              <td>Scalar comparison in <code>WHERE</code> (or the <code>SELECT</code>-list / <code>HAVING</code> placements from Section 24.1.1)</td>
+              <td>Inner query must return at most one row; zero rows yields <code>NULL</code>, so every comparison becomes <code>UNKNOWN</code> and no outer row survives</td>
+            </tr>
+            <tr>
+              <td>“Does this value appear in a list of qualifying keys?”</td>
+              <td><code>IN</code> (equivalently <code>= ANY</code>)</td>
+              <td>Duplicates in the list are irrelevant; an empty list is <code>FALSE</code> for every row</td>
+            </tr>
+            <tr>
+              <td>“Does at least one matching inner row exist?”</td>
+              <td><code>EXISTS</code></td>
+              <td>Semi-join: stops at the first match, emits each outer row once, inner projection is irrelevant, and the result is never <code>UNKNOWN</code></td>
+            </tr>
+            <tr>
+              <td>“Must no matching inner row exist?”</td>
+              <td><code>NOT EXISTS</code></td>
+              <td>Anti-join and NULL-safe — prefer it over <code>NOT IN</code> whenever the inner column is nullable (Section 24.8.3, Example 4)</td>
+            </tr>
+            <tr>
+              <td>“Must this value beat <em>every</em> value in a set?”</td>
+              <td><code>&gt; ALL</code> (and its <code>&lt;=</code>, <code>&gt;=</code>, <code>&lt;</code> counterparts)</td>
+              <td>Empty set is vacuously <code>TRUE</code>; a <code>NULL</code> member with no definite failure yields <code>UNKNOWN</code> — add <code>IS NOT NULL</code> inside the subquery if that is not intended</td>
+            </tr>
+            <tr>
+              <td>“I need values from the inner table in the output, or a count of matches.”</td>
+              <td><code>JOIN</code> (with <code>GROUP BY</code> / <code>DISTINCT</code> as needed)</td>
+              <td><code>IN</code> and <code>EXISTS</code> cannot project inner columns; a join emits one row per match, so aggregate or deduplicate deliberately</td>
+            </tr>
+            <tr>
+              <td>“The benchmark is different for each group.”</td>
+              <td>Correlated scalar subquery, or its decorrelated grouped-derived-table form (Section 24.6.6)</td>
+              <td>Write the correlation as an equality on the grouping key; omitting it silently turns the per-group benchmark into one global value</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Takeaway:</strong> Ask three questions in order — <em>(1)</em> Do I need inner values in the output? If yes, join. <em>(2)</em> Am I testing presence, or comparing against a value/set? Presence → <code>EXISTS</code>/<code>NOT EXISTS</code>; a single benchmark → scalar; a set → <code>IN</code>/<code>ANY</code>/<code>ALL</code> with the Section 24.7.2 truth table as the arbiter. <em>(3)</em> Can NULLs reach this predicate? If yes, favour <code>NOT EXISTS</code> over <code>NOT IN</code> and check the empty-set case before trusting <code>ALL</code>.</p>
       </div>
 
 

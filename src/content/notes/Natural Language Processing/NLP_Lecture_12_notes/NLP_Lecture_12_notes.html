@@ -458,6 +458,32 @@ W_Q \in \mathbb{R}^{d \times d_k}, \quad W_K \in \mathbb{R}^{d \times d_k}, \qua
 
 <div class="key-concept">
 
+<p><strong>Formal derivation — why the unscaled variance is \(d_k\).</strong> Write the raw score for query \(i\) against key \(j\) as a sum over the \(d_k\) components:</p>
+
+\[
+s_{ij} = \mathbf{q}_i \cdot \mathbf{k}_j = \sum_{l=1}^{d_k} q_{i,l}\,k_{j,l}
+\]
+
+<p>At initialisation, assume the components \(q_{i,l}\) and \(k_{j,l}\) are independent, with \(E[q_{i,l}] = E[k_{j,l}] = 0\) and \(\operatorname{Var}(q_{i,l}) = \operatorname{Var}(k_{j,l}) = 1\). Then each product term has \(E[q_{i,l}k_{j,l}] = E[q_{i,l}]E[k_{j,l}] = 0\) and \(\operatorname{Var}(q_{i,l}k_{j,l}) = E[q_{i,l}^2]E[k_{j,l}^2] = 1\), so the variance of the sum is:</p>
+
+\[
+E[s_{ij}] = 0, \qquad \operatorname{Var}(s_{ij}) = \sum_{l=1}^{d_k} 1 = d_k, \qquad \operatorname{Std}(s_{ij}) = \sqrt{d_k}
+\]
+
+<p>Dividing by \(\sqrt{d_k}\) therefore restores unit variance at any head dimension:</p>
+
+\[
+\operatorname{Var}\!\left(\frac{s_{ij}}{\sqrt{d_k}}\right) = \frac{d_k}{d_k} = 1
+\]
+
+<p><strong>Numeric check:</strong> for \(d_k = 64\) the unscaled standard deviation is \(8\), so score gaps of \(16\)–\(24\) (two to three standard deviations) are common at initialisation. A gap of \(16\) already gives a softmax ratio of \(e^{16} \approx 8.9 \times 10^6\), driving weights to \(0\) or \(1\), where the softmax gradient factor \(p(1-p)\) is nearly zero and \(W_Q, W_K\) barely learn. After scaling, the standard deviation is \(1\) and gaps stay in a trainable range.</p>
+
+<p><strong>Caveats:</strong> independence and unit variance are initialisation assumptions — learned projections need not satisfy them later. Scaling also does not change the <em>ranking</em> of scores for a given query (every score is divided by the same positive constant); it only flattens the softmax so that weights do not saturate before \(W_Q\) and \(W_K\) have learned meaningful separations.</p>
+
+</div>
+
+<div class="key-concept">
+
 <p><strong>Step 2 — Softmax normalisation.</strong> The softmax converts raw scores into a probability distribution over all context tokens:</p>
 
 \[
@@ -786,6 +812,32 @@ W_Q^{(h)} \in \mathbb{R}^{d \times d_k}, \quad W_K^{(h)} \in \mathbb{R}^{d \time
 
 </div>
 
+<div class="example-box">
+
+<p><strong>Worked calculation — how large the KV cache actually is.</strong> During autoregressive decoding the model generates one new token at a time, so the key and value vectors of every earlier token are stored and reused instead of recomputed; this stored tensor is the <em>KV cache</em>. For a single sequence its size in bytes is:</p>
+
+\[
+\text{KV-cache bytes} = 2 \times L \times H_{kv} \times d_{head} \times T \times b
+\]
+
+<p>where the factor \(2\) counts keys <em>and</em> values, \(L\) is the number of layers, \(H_{kv}\) is the number of key-value heads (equal to the number of query heads in standard multi-head attention, the number of groups in GQA, and \(1\) in MQA), \(d_{head}\) is the per-head dimension, \(T\) is the current sequence length, and \(b\) is bytes per element. The cache therefore grows <em>linearly</em> in both depth and context length, and a batch of \(B\) sequences multiplies it by \(B\).</p>
+
+<p><strong>Trace:</strong> take \(L = 32\) layers, \(32\) query heads, \(d_{head} = 128\), a \(T = 4096\)-token context, and fp16 storage (\(b = 2\) bytes):</p>
+
+<ul>
+
+  <li><strong>Standard MHA</strong> (\(H_{kv} = 32\)): per token per layer \(2 \times 32 \times 128 \times 2 = 16{,}384\) bytes; total \(16{,}384 \times 32 \times 4096 = 2{,}147{,}483{,}648\) bytes \(= 2\) GiB.</li>
+
+  <li><strong>GQA with 8 KV heads</strong> (\(H_{kv} = 8\)): exactly one quarter of the above, \(536{,}870{,}912\) bytes \(= 512\) MiB.</li>
+
+  <li><strong>MQA</strong> (\(H_{kv} = 1\)): \(2 \times 1 \times 128 \times 2 \times 32 \times 4096 = 67{,}108{,}864\) bytes \(= 64\) MiB.</li>
+
+</ul>
+
+<p>So moving from MHA to GQA-8 divides the cache by \(4\), and to MQA by \(32\) — at the cost of fewer distinct key-value projections for the query heads to share. This is why the cache, not the weights, often becomes the binding memory constraint at long context lengths, and why every decoding step additionally pays the bandwidth cost of reading this entire cache back.</p>
+
+</div>
+
 <h3 class="subsection-title" id="12.2.4">12.2.4 Self-Attention vs Cross-Attention</h3>
 
 <div class="key-concept">
@@ -879,6 +931,74 @@ PE_{(1, 3)} = \cos\!\left(\frac{1}{10000^{2/4}}\right) = \cos\!\left(\frac{1}{10
 <div class="warning-box">
 
 <p><strong>Scope and practical limits:</strong> With 1024 or more features (as in real models like GPT or BERT), the combination of many different-frequency sinusoids produces effectively unique position vectors for practical sequence lengths (up to a few thousand tokens). However, for extremely long sequences (millions of tokens), the high-frequency components <em>do</em> repeat. This is one reason why modern models often use <em>learned positional embeddings</em> (trainable vectors for each position) or <em>relative positional encodings</em> (which encode the <em>distance</em> between tokens rather than absolute position) instead of sinusoidal encoding. The sinusoidal approach was chosen for the original transformer because it generalises to sequence lengths not seen during training — a learned embedding for position 5001 does not exist if the model was trained on sequences up to length 5000, but the sinusoidal formula can compute it.</p>
+
+</div>
+
+<div class="important-note">
+
+<p><strong>Beyond sinusoidal addition — three further positional mechanisms.</strong> Sinusoidal encoding is one point in a larger design space. The variants below differ in <em>where</em> position enters the computation — added once to the embedding, applied as a rotation inside every attention layer, or added as a bias to the scores — and that choice determines whether the model sees absolute position, relative distance, or both, and whether it can extrapolate to sequences longer than those seen in training.</p>
+
+<table>
+
+  <tr>
+
+    <th>Mechanism</th>
+
+    <th>How position enters</th>
+
+    <th>Absolute or relative?</th>
+
+    <th>Beyond training length</th>
+
+  </tr>
+
+  <tr>
+
+    <td><strong>Learned absolute</strong></td>
+
+    <td>A trainable table \(E^{pos} \in \mathbb{R}^{L_{max} \times d}\) is added: \(\mathbf{h}_i = \mathbf{x}_i + E^{pos}_i\)</td>
+
+    <td>Absolute — one free vector per position, learned from data</td>
+
+    <td>No row exists past \(L_{max}\); positions near the limit occur in few training examples and are poorly trained</td>
+
+  </tr>
+
+  <tr>
+
+    <td><strong>RoPE (rotary)</strong></td>
+
+    <td>Queries and keys are rotated by a position-dependent angle in each layer; nothing is added to \(\mathbf{x}_i\)</td>
+
+    <td>Relative — the query-key dot product depends only on the distance \(m - n\) (derived below)</td>
+
+    <td>The rotation is a fixed function of position, so longer sequences are defined, though quality still degrades far past the training length</td>
+
+  </tr>
+
+  <tr>
+
+    <td><strong>ALiBi (linear bias)</strong></td>
+
+    <td>A fixed penalty proportional to distance is added directly to the attention scores; no positional embedding at all</td>
+
+    <td>Relative — distant tokens are penalised by construction</td>
+
+    <td>Strongest extrapolation of the three: the bias needs no training at any length, so a model trained on length 1024 can be evaluated at length 2048</td>
+
+  </tr>
+
+</table>
+
+<p><strong>RoPE mechanics.</strong> Split each query vector into pairs of dimensions \((q_{2i}, q_{2i+1})\) and rotate pair \(i\) by angle \(m\theta_i\) for a token at position \(m\), with \(\theta_i = 10000^{-2i/d_k}\):</p>
+
+\[
+\begin{bmatrix} \tilde{q}_{2i} \\ \tilde{q}_{2i+1} \end{bmatrix} = \begin{bmatrix} \cos(m\theta_i) &amp; -\sin(m\theta_i) \\ \sin(m\theta_i) &amp; \cos(m\theta_i) \end{bmatrix} \begin{bmatrix} q_{2i} \\ q_{2i+1} \end{bmatrix}
+\]
+
+<p>Keys are rotated identically with their own position \(n\). Because rotations compose, \((R_m \mathbf{q})^\top (R_n \mathbf{k}) = \mathbf{q}^\top R_{n-m} \mathbf{k}\): the score depends on the <em>relative</em> offset \(n - m\) even though each vector was rotated by its absolute position — absolute rotation in, relative dependency out. The rotation is applied to queries and keys in every head and layer, never to values, and position \(0\) is the identity rotation.</p>
+
+<p><strong>ALiBi mechanics.</strong> For head \(h\) with a fixed slope \(m_h\), the causal score becomes \(\frac{\mathbf{q}_i \cdot \mathbf{k}_j}{\sqrt{d_k}} - m_h (i - j)\) for \(j \le i\): a linear penalty in distance with no learned parameters and no positional vectors to store. Different heads use different slopes, so some heads are strongly local and others attend over long ranges.</p>
 
 </div>
 
@@ -1004,6 +1124,26 @@ A'_{ij} = \begin{cases} A_{ij} & \text{if } j \leq i \\ -\infty & \text{if } j >
 
 <p>The professor explained: "Because of the residual connection and because you are doing add and sum, sometimes you may have very large values which are not normalised. To keep them in a definite value — real-world values are generally normalised, falling in a certain curve — we try to normalise all the values."</p>
 
+<div class="key-concept">
+
+<p><strong>Where the norm sits matters: post-LN versus pre-LN.</strong> The form above places normalisation <em>after</em> the residual addition. Writing \(F\) for either sublayer (attention or feed-forward) and \(x_l\) for the residual stream entering block \(l\), the two placements are:</p>
+
+\[
+x_{l+1} = \text{LN}\bigl(x_l + F(x_l)\bigr) \;\;\text{(post-LN)}, \qquad x_{l+1} = x_l + F\bigl(\text{LN}(x_l)\bigr) \;\;\text{(pre-LN)}
+\]
+
+<p>In <strong>post-LN</strong> (the original transformer design) the residual stream itself is renormalised after every sublayer. In <strong>pre-LN</strong> (now the more common arrangement) each sublayer reads a normalised copy of the stream, while the stream itself carries the unnormalised sum \(x_l + F(\cdot)\) upward, with a final normalisation before the output head. The gradient consequence is the practical difference: in post-LN, mean-field analysis shows expected parameter gradients near the output layer are large at initialisation, so training needs a learning-rate warm-up to avoid instability; in pre-LN the identity path on the residual stream keeps gradients well-behaved at initialisation and the warm-up stage can be removed.</p>
+
+<p><strong>RMSNorm — dropping the mean-centering.</strong> Many modern networks replace LayerNorm with RMSNorm, which rescales by the root-mean-square instead of the standard deviation — no mean subtraction and, in the usual form, no additive bias term:</p>
+
+\[
+\text{RMSNorm}(\mathbf{x}) = \mathbf{g} \odot \frac{\mathbf{x}}{\text{RMS}(\mathbf{x})}, \qquad \text{RMS}(\mathbf{x}) = \sqrt{\frac{1}{d}\sum_{j=1}^{d} x_j^2 + \epsilon}
+\]
+
+<p><strong>Numeric trace:</strong> for \(\mathbf{x} = [1, 2, 3, 4]\), LayerNorm subtracts \(\mu = 2.5\) and divides by \(\sigma = \sqrt{1.25} \approx 1.118\), giving \([-1.34, -0.45, 0.45, 1.34]\) before the gain and bias. RMSNorm instead computes \(\text{RMS}(\mathbf{x}) = \sqrt{(1+4+9+16)/4} = \sqrt{7.5} \approx 2.739\) and gives \([0.37, 0.73, 1.10, 1.46]\) before the gain. LayerNorm is invariant to shifting <em>and</em> scaling the input; RMSNorm keeps only the scaling invariance — the mean of the vector survives — in exchange for a cheaper statistic (one reduction, no centering).</p>
+
+</div>
+
 <h3 class="subsection-title" id="12.4.4">12.4.4 Complete Encoder Block</h3>
 
 <p>The full encoder block processes data through these stages in sequence:</p>
@@ -1031,6 +1171,20 @@ A'_{ij} = \begin{cases} A_{ij} & \text{if } j \leq i \\ -\infty & \text{if } j >
 </ul>
 
 <p>The output at the end is the contextual word embedding for each input token. This block can be repeated 16–32 times (configurable as a hyperparameter). Each repetition refines the representations — early layers capture surface-level patterns, middle layers capture syntactic structure, and later layers capture semantic relationships.</p>
+
+</div>
+
+<div class="key-concept">
+
+<p><strong>The feed-forward sublayer in modern models: gated units (SwiGLU).</strong> The two-linear-layer ReLU network \(\text{FFN}(\mathbf{x}) = \max(0, \mathbf{x}W_1 + \mathbf{b}_1)W_2 + \mathbf{b}_2\) is the original design. Gated variants used in current LLMs replace the fixed ReLU cutoff with a <em>learned, component-wise gate</em> and need a third projection matrix:</p>
+
+\[
+\text{FFN}_{\text{SwiGLU}}(\mathbf{x}) = \bigl(\text{Swish}_{\beta}(\mathbf{x}W_1 + \mathbf{b}_1) \odot (\mathbf{x}W_2 + \mathbf{b}_2)\bigr)W_3 + \mathbf{b}_3, \qquad \text{Swish}_{\beta}(z) = z\,\sigma(\beta z)
+\]
+
+<p>where \(\sigma\) is the sigmoid function and \(\odot\) is component-wise multiplication. One linear projection supplies candidate values and the other, passed through the smooth Swish function, gates how much of each component passes through — so each hidden unit's throughput is a learned function of the input, rather than ReLU's fixed rule of zeroing every negative pre-activation. Experiments on GLU variants report quality improvements over the typically used ReLU or GELU activations.</p>
+
+<p><strong>Trade-off:</strong> the third matrix adds parameters and compute at the same hidden width, so gated models typically set the hidden size \(d_{ff}\) below the plain feed-forward rule of \(4d\). The sublayer remains <em>position-wise</em> — the same weights are applied independently to every token — and mixing information <em>across</em> positions is still exclusively the attention sublayer's job.</p>
 
 </div>
 
@@ -1886,6 +2040,85 @@ print(car.path_similarity(boat))        # 0.125</code></pre>
 </table>
 
 <p>Path similarity is strict (only close synsets score high); WUP is more forgiving for words that share a meaningful ancestor.</p>
+
+</div>
+
+<div class="important-note">
+
+<p><strong>Beyond path and WUP: information-content (IC) similarities.</strong> Both measures above treat every edge and every level of the taxonomy alike. The IC family instead weights the <em>lowest common subsumer</em> (LCS — the most specific common ancestor) by how <em>informative</em> it is in a corpus. Define the information content of a synset \(c\) as:</p>
+
+\[
+IC(c) = -\log p(c)
+\]
+
+<p>where \(p(c)\) is the proportion of corpus occurrences belonging to \(c\) or to any of its hyponyms. A rare, deep ancestor has small \(p(c)\) and hence large \(IC\); the root <em>entity</em> has \(p = 1\) and \(IC = 0\). Because \(p(c)\) comes from a corpus, every IC score depends on which IC file is used — NLTK, for example, reports Resnik similarity for dog–cat as \(7.911\) with a Brown-corpus IC file but \(7.204\) with an IC file built from a different corpus.</p>
+
+<table>
+
+  <tr>
+
+    <th>Measure</th>
+
+    <th>Formula</th>
+
+    <th>Range and behaviour</th>
+
+  </tr>
+
+  <tr>
+
+    <td><strong>Leacock–Chodorow</strong></td>
+
+    <td>\(-\log\bigl(p / (2D_{max})\bigr)\): \(p\) = shortest path length, \(D_{max}\) = maximum taxonomy depth</td>
+
+    <td>Not bounded in \([0,1]\); larger means more similar. Rescales raw path length by the depth of the taxonomy it sits in</td>
+
+  </tr>
+
+  <tr>
+
+    <td><strong>Resnik</strong></td>
+
+    <td>\(IC(\text{LCS})\)</td>
+
+    <td>Scores only the shared ancestor. Two pairs with the same LCS tie however far below it the synsets sit; scale follows the IC corpus</td>
+
+  </tr>
+
+  <tr>
+
+    <td><strong>Lin</strong></td>
+
+    <td>\(\dfrac{2\,IC(\text{LCS})}{IC(s_1) + IC(s_2)}\)</td>
+
+    <td>In \([0,1]\); \(1\) exactly when the synsets coincide. Balances shared information against the total information of both synsets</td>
+
+  </tr>
+
+  <tr>
+
+    <td><strong>Jiang–Conrath</strong></td>
+
+    <td>Distance \(IC(s_1) + IC(s_2) - 2\,IC(\text{LCS})\); NLTK returns its reciprocal \(1 / \text{distance}\)</td>
+
+    <td>Small distance means similar. Identical synsets give distance \(0\), so the reciprocal is undefined and implementations must guard the division</td>
+
+  </tr>
+
+</table>
+
+<p><strong>Worked numbers (illustrative IC values, not corpus measurements):</strong> suppose a corpus gives \(IC(s_1) = 6.0\), \(IC(s_2) = 6.5\), and \(IC(\text{LCS}) = 5.0\). Then Resnik \(= 5.0\); Lin \(= 2(5.0)/(6.0 + 6.5) = 10/12.5 = 0.80\); Jiang–Conrath distance \(= 6.0 + 6.5 - 2(5.0) = 2.5\), so similarity \(= 1/2.5 = 0.4\). For Leacock–Chodorow, a shortest path of \(p = 4\) edges in a taxonomy of maximum depth \(D_{max} = 16\) gives \(-\log(4/32) = -\log(0.125) \approx 2.08\).</p>
+
+<pre><code class="language-python">from nltk.corpus import wordnet as wn
+from nltk.corpus import wordnet_ic
+brown_ic = wordnet_ic.ic('ic-brown.dat')
+dog, cat = wn.synset('dog.n.01'), wn.synset('cat.n.01')
+print(dog.lch_similarity(cat))              # path scaled by taxonomy depth
+print(dog.res_similarity(cat, brown_ic))    # IC of the LCS only
+print(dog.jcn_similarity(cat, brown_ic))    # reciprocal of IC distance
+print(dog.lin_similarity(cat, brown_ic))    # shared IC over total IC</code></pre>
+
+<p>For sense selection (Section 12.8.3) these measures drop into the same maximum-similarity slot as path similarity, but they separate candidates that path distance alone ties: synsets sharing a rare, specific ancestor score above synsets sharing only a broad one at the same graph distance.</p>
 
 </div>
 

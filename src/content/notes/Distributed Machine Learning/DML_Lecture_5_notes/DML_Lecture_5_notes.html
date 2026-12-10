@@ -364,6 +364,40 @@
   <li><em>Spatial Decoupling:</em> Producers do not need to know the network IP addresses, hardware locations, or total counts of consuming nodes. They only require the network endpoint of the broker.</li>
   <li><em>Heterogeneous Processing:</em> A single stream of published data can be consumed simultaneously by multiple independent workers, each executing completely distinct business or algorithmic logic.</li>
 </ol>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Synchronization Decoupling and Delivery Guarantees:</strong> The three benefits listed above are usually completed by a fourth decoupling dimension, <em>synchronization decoupling</em>: whether the producer blocks until the consumer receives and acts on the message, or fires asynchronously and learns the outcome later (or never). Pull-based consumption (Kafka polling, AMQP <code>basic_get</code>) and push-based delivery (<code>basic_consume</code>) differ precisely on this axis. Synchronization choice is inseparable from the second idea the broker must make explicit — the <em>delivery guarantee</em> agreed between producer, broker, and consumer:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Guarantee</th>
+        <th>Meaning Under Failure</th>
+        <th>Mechanism That Creates It</th>
+        <th>Cost / Required Consumer Discipline</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>At-Most-Once</strong></td>
+        <td>Delivered zero or one time; a failure may lose the message, never duplicate it</td>
+        <td>Producer does not wait for acknowledgement, or consumer commits its offset / sends <code>basic_ack</code> <em>before</em> processing</td>
+        <td>Lowest latency; acceptable only when loss is tolerable (e.g., redundant telemetry samples)</td>
+      </tr>
+      <tr>
+        <td><strong>At-Least-Once</strong></td>
+        <td>Delivered one or more times; a failure may duplicate the message, never lose it</td>
+        <td>Producer retries until broker acknowledges; consumer processes <em>first</em>, then commits offset / sends <code>basic_ack</code></td>
+        <td>Default for durable brokers; duplicates are unavoidable, so processing must be made idempotent</td>
+      </tr>
+      <tr>
+        <td><strong>Effectively-Once</strong></td>
+        <td>Delivered one or more times on the wire, but applied exactly once in effect</td>
+        <td>At-least-once transport plus deduplication: producer IDs with sequence numbers, transactional produce–consume–produce chains, or an idempotent-consumer key checked against recently processed message IDs</td>
+        <td>Highest assurance; requires cooperation across the whole pipeline, and holds only inside the brokers/transactions that participate</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The practical consequence for machine-learning pipelines is that <em>at-least-once is the operating point</em> of both systems developed below: a crashed inflight inference or training step is redelivered or re-read from its last committed offset, and the worker must tolerate re-executing the same feature batch or weight update without corrupting state. True network-level exactly-once delivery to an external system (a database, a GPU training loop) is not attainable; what production systems build is at-least-once delivery plus idempotent application logic.</p>
+</div>
 <p>Producers and consumers may reside on the same physical host during local development, but in production environments they are distributed across multiple remote machines and cloud microservices.</p>
 <h3 id="5.1.2-protocol-stack-amqp-mqtt-and-the-osi-reference-model">5.1.2 Protocol Stack: AMQP, MQTT, and the OSI Reference Model</h3>
 <p>Message transmission across distributed machines relies on standardized network communication protocols. To understand how messaging systems function, we examine their position within the classical Open Systems Interconnection (OSI) seven-layer reference model developed by Andrew S. Tanenbaum:</p>
@@ -382,6 +416,40 @@
   <li><em>Advanced Message Queuing Protocol (AMQP):</em> A programmable application layer protocol designed for enterprise messaging middleware. AMQP specifies a binary wire protocol where messages are encapsulated into structured frames containing routing headers, delivery properties, and binary payloads. AMQP standardizes messaging primitives including exchanges, bindings, and queues, enabling client libraries in any programming language to interoperate with conforming brokers like RabbitMQ.</li>
   <li><em>Message Queuing Telemetry Transport (MQTT):</em> A lightweight, publish-subscribe application layer messaging protocol optimized for constrained embedded hardware, high-latency links, and low-bandwidth networks. In the automotive industry, MQTT is widely adopted for in-vehicle controller area network (CAN bus) signal monitoring, where multiple embedded electronic control units publish sensor telemetries to specific signal topics.</li>
 </ul>
+<div class="key-concept">
+  <p><strong>MQTT Delivery Mechanics — QoS Levels, Retained Messages, and Sessions:</strong> MQTT brokers route by hierarchical <code>/</code>-separated topic names, exactly as the automotive example above suggests, but three further mechanisms determine what a subscriber actually observes. Subscriptions may use the single-level wildcard <code>+</code> (matches one level, e.g., <code>vehicle/+/rpm</code>) and the multi-level wildcard <code>#</code> (matches the remaining levels, e.g., <code>vehicle/#</code>) — the MQTT analogue of AMQP's <code>*</code> and <code>#</code> topic-exchange tokens in Section 5.3.1, with a different separator and wildcard alphabet. On top of routing, each publish carries a Quality-of-Service level that fixes the acknowledgement handshake between publisher, broker, and subscriber:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>QoS Level</th>
+        <th>Guarantee and Handshake</th>
+        <th>Duplicate Risk</th>
+        <th>Cost and Typical ML/IoT Use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>0 — At Most Once</strong></td>
+        <td>Fire-and-forget: no acknowledgement; the packet is sent and the sender moves on</td>
+        <td>None — but the message may never arrive</td>
+        <td>Minimal bandwidth and latency; suitable for high-rate sensor streams where the next sample supersedes the last</td>
+      </tr>
+      <tr>
+        <td><strong>1 — At Least Once</strong></td>
+        <td><code>PUBLISH</code> is answered by <code>PUBACK</code>; if the acknowledgement is lost, the publisher retransmits</td>
+        <td>Duplicates possible — the original may have arrived but its acknowledgement was lost</td>
+        <td>The workhorse level for telemetry ingestion; downstream feature builders must deduplicate by message or device-sequence ID</td>
+      </tr>
+      <tr>
+        <td><strong>2 — Exactly Once</strong></td>
+        <td>Four-step handshake (<code>PUBLISH</code> / <code>PUBREC</code> / <code>PUBREL</code> / <code>PUBCOMP</code>) so each side can release state only when the peer has confirmed</td>
+        <td>None within the publish leg</td>
+        <td>Reserved for low-rate, high-value commands (actuator control, billing events); the extra round trips are wasteful for bulk telemetry</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two session features matter for intermittently connected edge producers. A <em>retained message</em> is stored by the broker per topic and replayed immediately to every future subscriber, so a dashboard joining late still receives the most recent sensor state without waiting for the next publish. A client may also register a <em>Last Will and Testament</em>: a message the broker publishes automatically if the client dies ungracefully (for example, an ECU announcing <code>vehicle/engine/status = offline</code>), which converts silent disappearance into an observable event. Finally, a <em>persistent session</em> (clean-start disabled) makes the broker queue QoS 1/2 messages for a disconnected subscriber and resume delivery on reconnect, whereas a clean session discards that state — the MQTT counterpart of Kafka's retained log in Section 5.2.2, realised per-subscriber rather than per-partition.</p>
+</div>
 <h3 id="5.1.3-mathematical-formulation-of-messaging-throughput">5.1.3 Mathematical Formulation of Messaging Throughput</h3>
 <p>The data transmission capacity of a distributed messaging channel depends on the message payload volume and the publishing frequency.</p>
 <div class="key-concept">
@@ -487,6 +555,37 @@
   <li><em>Group B (Model Training Pipeline):</em> Simultaneously, a batch machine learning worker in Group B may be reading messages from offset 0 to reconstruct historical training features.</li>
 </ul>
 <p>Each consumer group maintains its own private offset checkpoint. If a consumer worker crashes, a replacement worker resumes execution precisely from the last committed offset. Furthermore, if an application requires historical playback, the consumer can rewind its offset cursor to re-read earlier messages.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — How Kafka Replication Makes Offsets Durable:</strong> Section 5.2.1 introduced partitions as logical logs, but each partition log is physically replicated. Every partition has one <em>leader</em> replica that serves all reads and writes and zero or more <em>follower</em> replicas that pull and append the leader's entries in the same order. Two watermarks per replica organise the guarantee: the <em>log-end offset</em> (every record the leader has appended) and the <em>high watermark</em> (the highest offset replicated to <em>all</em> in-sync replicas). Consumers may read only up to the high watermark, so they never observe a record that could still vanish in a leader failure. The set of caught-up replicas is the <em>in-sync replica set (ISR)</em>; only ISR members are eligible to become leader when the current leader fails, which is what converts an offset from a local bookmark into a committed, survivable position.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Producer Setting</th>
+        <th>Acknowledgement Point</th>
+        <th>Durability Meaning</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>acks=0</code></td>
+        <td>Immediately, without waiting for the broker</td>
+        <td>At-most-once: the write may be lost before it ever reaches a disk</td>
+      </tr>
+      <tr>
+        <td><code>acks=1</code></td>
+        <td>When the partition leader has appended the record</td>
+        <td>At-least-once with a loss window: if the leader dies before followers replicate, the acknowledged record can still disappear</td>
+      </tr>
+      <tr>
+        <td><code>acks=all</code></td>
+        <td>When every ISR member has appended the record</td>
+        <td>Committed: the record survives the loss of any minority of replicas, down to the topic's <code>min.insync.replicas</code> floor; writes block or fail rather than acknowledge below that floor</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Retries introduce a second hazard: if the producer resends after a lost acknowledgement, the same record may be appended twice. The <em>idempotent producer</em> closes this hole by having the broker assign each producer session an ID, with the producer attaching a per-partition sequence number to every batch; the broker deduplicates on the (producer ID, sequence) pair, preserving order without duplicates. Extending the same idea, <em>transactions</em> let a consume–transform–produce chain atomically commit its output records together with its input offsets, and consumers configured with <code>read_committed</code> isolation see only committed output — the boundary of the effectively-once guarantee named in Section 5.1.1. It stops at the Kafka boundary: writing the same result to an external feature store still requires idempotent application logic.</p>
+  <p>Retention, finally, is a policy choice among three standard modes rather than a single clock: <em>time/size-based deletion</em> (<code>delete</code> cleanup) drops whole log segments once age or byte limits pass, which is the replay window described above; <em>log compaction</em> (<code>compact</code> cleanup) instead retains only the latest record per key, turning the topic into a durable changelog / state store (the pattern behind change-data-capture feature tables); and the two combine (<code>compact,delete</code>) when both latest-value compactness and a bounded history are required. Choosing the wrong mode is a correctness bug, not a tuning detail: a compacted topic cannot replay intermediate events, and a delete-only topic cannot answer "current value per entity" without a separate scan.</p>
+</div>
 <h3 id="5.2.3-mathematical-formulation-of-partition-indexing-and-offset-tracking">5.2.3 Mathematical Formulation of Partition Indexing and Offset Tracking</h3>
 <div class="key-concept">
   <p><strong>Partition Indexing and Offset Tracking Formulation:</strong> Let a Kafka topic \(\mathcal{T}\) be partitioned into \(P \in \mathbb{N}\) disjoint ordered logs:</p>
@@ -616,6 +715,42 @@ finally:
     <li><strong>Assuming Global Ordering:</strong> Relying on offset numbers to establish absolute temporal sequence across different partitions. To preserve strict total ordering, all causally dependent messages must be routed to the <em>same</em> partition using a common partition key.</li>
   </ul>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Who Gets Which Partition, and How Failure Is Detected:</strong> Section 5.2.2 stated that each consumer group tracks its own offsets, but the assignment of partitions to group members is computed by a <em>partition assignor</em> strategy, and the choice determines how much work a membership change destroys. The canonical strategies form a progression:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Assignor</th>
+        <th>Assignment Rule</th>
+        <th>Weakness It Addresses / Leaves</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Range</strong></td>
+        <td>Per topic, contiguous ranges of partitions are dealt to members in order</td>
+        <td>Simple, but members subscribed to different topic subsets can leave ranges unbalanced</td>
+      </tr>
+      <tr>
+        <td><strong>Round-Robin</strong></td>
+        <td>All partitions across all subscribed topics are dealt one-by-one around the members</td>
+        <td>Balanced counts, yet any membership change reshuffles nearly every assignment</td>
+      </tr>
+      <tr>
+        <td><strong>Sticky</strong></td>
+        <td>Balances like round-robin, but preserves each member's previous partitions wherever possible</td>
+        <td>Minimises movement on join/leave; classic (eager) rebalancing still revokes everything first</td>
+      </tr>
+      <tr>
+        <td><strong>Cooperative Sticky</strong></td>
+        <td>Sticky assignment combined with incremental rebalance rounds</td>
+        <td>Only partitions that must move are revoked; unaffected members keep processing throughout</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The eager/cooperative distinction is the operational heart of the matter. In the classic protocol a single group leader collects member metadata, computes the assignment, and submits it to the broker's group coordinator; an <em>eager</em> rebalance then revokes <em>all</em> partitions from <em>all</em> members before the new assignment takes effect, so consumption pauses group-wide even if only one member changed. A <em>cooperative</em> (incremental) rebalance revokes only the partitions that are moving to a new owner, in rounds, while every other member continues from its committed offset — the difference between a five-minute pipeline stall on every rolling deploy and a near-invisible rearrangement. Newer group protocols move assignment computation to the coordinator itself and make incremental assignment the default behaviour.</p>
+  <p>Rebalances are triggered by the failure detector, which runs on two independent clocks visible in the Section 5.2.4 code. A background heartbeat thread must keep the session alive within <code>session.timeout.ms</code>; miss it and the coordinator declares the member dead and redistributes its partitions. Separately, the consuming thread must return from <code>poll()</code> within <code>max.poll.interval.ms</code> — the pitfall flagged above — because a thread blocked in long inference looks, to the coordinator, exactly like a dead one. The standard remedy is architectural, not configurational: keep <code>poll()</code> pumping on a dedicated heartbeat path and hand records to a worker pool, so processing time never masquerades as failure. Static group membership (<code>group.instance.id</code>) further suppresses spurious rebalances when a consumer restarts with the same identity during a rolling upgrade.</p>
+</div>
 <h3 id="5.2.5-student-questions-and-answers">5.2.5 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> How exactly do we determine that a particular partition belongs to a specific topic, and is there a hardware marker?</p>
@@ -669,6 +804,16 @@ finally:
   <li><code>auto_ack=True</code>: The broker marks the message as delivered and purges it from the queue immediately upon sending it across the network socket. If the consumer crashes before completing processing, the message is lost forever.</li>
   <li><code>auto_ack=False</code>: The broker keeps the message safely stored in the queue in an unacknowledged state. Only after the consumer completes its business logic and explicitly transmits a <code>basic_ack</code> frame does the broker remove the record. If the consumer connection drops before sending an acknowledgement, the broker re-queues the message for delivery to another active worker.</li>
 </ul>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Rest of RabbitMQ's Reliability Surface:</strong> Consumer acknowledgement is only half of the delivery contract. Four further mechanisms decide whether a published ML task survives the journey from producer to worker:</p>
+  <ul>
+    <li><em>Publisher confirms.</em> A consumer <code>basic_ack</code> says nothing about whether the broker accepted the message in the first place. In confirm mode (<code>confirm.select</code>) the broker replies to the <em>publisher</em> with its own acknowledgement, issued only once the message has been routed and — for persistent messages to durable queues — written to disk, or replicated to a quorum (below). Publishing with a <em>mandatory</em> flag additionally returns unroutable messages via <code>basic.return</code> instead of silently discarding them when no queue is bound. Without confirms, a producer can believe a training job was dispatched while the broker dropped it during a restart.</li>
+    <li><em>Prefetch (<code>basic_qos</code>) as fair dispatch.</em> By default the broker pushes messages to consumers as fast as they arrive, round-robin, regardless of how busy each worker is — a fast inference worker and a worker stuck on a 30-second GPU call receive identical shares. Setting a prefetch count caps the number of <em>unacknowledged</em> deliveries outstanding on a channel: the broker stops pushing to a channel at its cap until an acknowledgement frees a slot. Prefetch 1 gives near-perfect load fairness at a throughput cost; values in the low hundreds usually retain throughput without letting one slow consumer hoard the backlog. This is the queue-side counterpart of Kafka's pull model: backpressure expressed through acknowledgement withholding.</li>
+    <li><em>Quorum queues vs classic queues.</em> A classic queue lives on one node (mirroring was removed in modern RabbitMQ); a <em>quorum queue</em> replicates its log via Raft across a majority of member nodes, is always durable, and persists every message regardless of its delivery-mode flag. The publisher confirm then fires only after a quorum has accepted the message. Quorum queues also bound poison messages: each failed redelivery increments a delivery count, and past the delivery limit (20 by default in current releases) the message is dropped or dead-lettered instead of looping forever.</li>
+    <li><em>Dead-letter exchanges (DLX) with explicit triggers.</em> A queue may name a DLX to which messages are republished when exactly four events occur: the consumer negatively acknowledges with <code>requeue=False</code> (<em>rejected</em>), the per-message TTL expires (<em>expired</em>), the queue exceeds its length limit (<em>maxlen</em>), or a quorum queue's delivery limit is exceeded (<em>delivery_limit</em>). Dead-lettered messages carry an <code>x-death</code> header recording queue, reason, and count per event, so a monitoring consumer can distinguish "model endpoint down, retry me" from "payload will never parse, quarantine me". A TTL-based DLX cycle (reject → DLX → delayed queue → original queue) implements delayed retry for transient failures; quorum queues additionally offer native delayed retry with linear back-off.</li>
+  </ul>
+  <p>Together these mechanisms answer the failure question Section 5.3.5 raised — how a producer or operator detects a dead consumer — at three timescales: heartbeat/connection loss triggers automatic requeueing of unacknowledged deliveries, prefetch keeps a merely <em>slow</em> consumer from being buried, and the delivery limit plus DLX quarantine the genuinely <em>poisoned</em> message that no consumer can process.</p>
+</div>
 <h3 id="5.3.3-mathematical-formulation-of-queuing-stability-and-price-variations">5.3.3 Mathematical Formulation of Queuing Stability and Price Variations</h3>
 <p>In a distributed queuing architecture where producers generate event messages and consumer workers process them, system stability is governed by queuing theory rate limits.</p>
 <div class="key-concept">
@@ -690,6 +835,15 @@ finally:
     <li><strong>Finite Memory Limits:</strong> Real-world brokers enforce high-watermark memory limits. When RAM usage reaches a threshold (typically 40% of physical RAM), RabbitMQ blocks incoming publisher TCP sockets to prevent crashes.</li>
     <li><strong>Service Homogeneity:</strong> The aggregate service rate \(\mu_{\text{service}}\) assumes non-blocking worker threads. If a downstream consumer hangs on a slow external database call, its effective \(\mu_{\text{worker}}\) drops to zero.</li>
   </ul>
+</div>
+<div class="key-concept">
+  <p><strong>Queueing Rigor — Little's Law and the Blow-Up Near Saturation:</strong> The stability condition \(\lambda_{\text{arrival}} \le \mu_{\text{service}}\) says <em>whether</em> a queue survives; it does not say how long messages wait or how much buffer to provision. Define the <em>utilisation</em> \(\rho = \lambda_{\text{arrival}} / \mu_{\text{service}}\) and let \(L\) be the mean number of messages in the system (queued plus in-service) and \(W\) the mean time a message spends in the system. <strong>Little's Law</strong> \(L = \lambda_{\text{arrival}} \cdot W\) holds for <em>any</em> stable queueing system regardless of arrival or service distributions: over a long window, the area under the queue-length curve counts each message's residence time exactly once, and dividing by the window length yields mean occupancy equals arrival rate times mean residence. It therefore applies unchanged to the multi-worker service rate \(\mu_{\text{service}} = M \cdot \mu_{\text{worker}}\) above.</p>
+  <p>To see <em>how fast</em> delay degrades, specialise to the classical M/M/1 model (Poisson arrivals, exponential service, one logical server) as a yardstick:</p>
+  \[ L = \frac{\rho}{1 - \rho}, \qquad W = \frac{1}{\mu_{\text{service}} - \lambda_{\text{arrival}}} \]
+  <div class="example-box">
+    <p><strong>Worked Trace:</strong> A broker queue drains at \(\mu_{\text{service}} = 10{,}000\) messages/s. At \(\lambda_{\text{arrival}} = 9{,}000\) messages/s, utilisation is \(\rho = 0.90\), so \(L = 0.9 / 0.1 = 9\) messages and \(W = 1 / (10{,}000 - 9{,}000) = 1\) ms. Raise arrivals by only 10% to \(\lambda_{\text{arrival}} = 9{,}900\) messages/s (\(\rho = 0.99\)): now \(L = 99\) messages and \(W = 10\) ms — a tenfold queue and delay increase from a ten-percent load increase. At \(\rho \to 1\) both quantities diverge, which is why production systems provision headroom (operate near \(\rho \approx 0.7\)) rather than sizing workers to exactly meet mean arrival rate.</p>
+  </div>
+  <p>Two operational readings follow. First, buffer sizing and Section 5.1.4's deterministic outage calculation \(B_{\text{buffered}} = R_{\text{throughput}} \times T_{\text{downtime}}\) are the same law seen from opposite sides: Little's Law with \(W = T_{\text{downtime}}\) gives the mean backlog a consumer outage accumulates. Second, means hide tails — the very latency budgets of Section 5.4.2 are violated by high-percentile queueing delay long before the mean breaches \(\tau_{\text{sentence}}\), so capacity planning must target utilisation headroom, not merely \(\lambda_{\text{arrival}} \le \mu_{\text{service}}\).</p>
 </div>
 <h3 id="5.3.4-worked-example-real-time-stock-analytics-dashboard-with-pika">5.3.4 Worked Example: Real-Time Stock Analytics Dashboard with Pika</h3>
 <div class="example-box">
@@ -1071,6 +1225,12 @@ print("\nLecture translation completed successfully.")</code></pre>
   <p>Averaging across \(M\) independent models scales down prediction variance by a factor of \(M\), directly enhancing model stability.</p>
 </div>
 <div class="key-concept">
+  <p><strong>Extension — Correlated Errors Impose a Variance Floor:</strong> The \(\sigma^2 / M\) result rests on uncorrelated errors, but the workers of Section 5.5.1 consume the <em>same</em> feature stream and are often trained on overlapping data, so their errors correlate. Let every pair of distinct models share error correlation \(\rho_e \in [0, 1]\), i.e., \(\text{Cov}(\epsilon_i, \epsilon_j) = \rho_e \sigma^2\) for \(i \ne j\). Expanding the variance of the average — \(M\) variance terms plus \(M(M-1)\) covariance terms, each scaled by \(1/M^2\) — gives:</p>
+  \[ \text{Var}\left( \hat{y}_{\text{ensemble}} - y \right) = \frac{\sigma^2}{M} + \frac{M - 1}{M} \rho_e \sigma^2 = \sigma^2 \left[ \rho_e + \frac{1 - \rho_e}{M} \right] \]
+  <p><strong>Numeric Sense-Check:</strong> With \(\sigma^2 = 0.16\) and a moderate correlation \(\rho_e = 0.5\): at \(M = 4\) the variance is \(0.16 \times (0.5 + 0.125) = 0.100\), not the \(0.04\) obtained under independence; at \(M = 100\) it is \(0.16 \times (0.5 + 0.005) \approx 0.081\). As \(M \to \infty\) the variance tends to the floor \(\rho_e \sigma^2 = 0.08\): adding more broker-fed workers stops helping once the shared, correlated component of error dominates.</p>
+  <p><strong>Broker-Level Implication:</strong> Ensemble diversity, not ensemble size, is the scarce resource in a distributed inference fanout. Workers that differ only by random seed (near-identical training data and architecture) sit at high \(\rho_e\) and buy almost no variance reduction beyond a handful of replicas, whereas architecturally heterogeneous workers — the Random Forest / MLP / CNN / Transformer mix of Section 5.5.1 — decorrelate errors and approach the \(\sigma^2 / M\) regime. The aggregator's accuracy budget should therefore be spent on model diversity and on detecting correlated drift (all workers missing the same shifted inputs), not on indiscriminately scaling \(M\).</p>
+</div>
+<div class="key-concept">
   <p><strong>Federated Averaging (FedAvg) Parameter Update:</strong> In a federated training round \(t\), let \(K \in \mathbb{N}\) denote the total number of participating edge clients. Let \(n_k \in \mathbb{N}\) represent the count of training samples stored locally on client \(k\), and let \(n = \sum_{k=1}^{K} n_k\) denote the total sample volume across all participating clients.</p>
   <p>If \(w_k^{(t+1)} \in \mathbb{R}^d\) is the weight parameter vector resulting from local gradient optimization on client \(k\) during round \(t\), the central server computes the global parameter vector \(w^{(t+1)} \in \mathbb{R}^d\) as the weighted average:</p>
   <p>\[ w^{(t+1)} = \sum_{k=1}^{K} \frac{n_k}{n} w_k^{(t+1)} \]</p>
@@ -1352,6 +1512,34 @@ print("\nLecture translation completed successfully.")</code></pre>
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Beyond the Three-System Matrix — Two Further Architectures:</strong> The matrix above compares the three systems taught in class, but two further open-source designs recur in production shortlists and sharpen the log-vs-queue distinction by decoupling it from storage:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>System</th>
+        <th>Core Abstraction and Storage</th>
+        <th>Consumption Semantics</th>
+        <th>Distinctive Mechanism / ML Fit</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Apache Pulsar</strong></td>
+        <td>Topics are segmented <em>managed ledgers</em>: stateless broker processes serve producers/consumers while Apache BookKeeper bookies own durable, replicated storage; each topic is owned by exactly one broker at a time</td>
+        <td>Persistent subscriptions with server-stored cursors; replay by resetting the cursor, like Kafka offsets</td>
+        <td>Compute/storage separation scales brokers and storage independently, and <em>tiered storage</em> offloads cold ledger segments to object storage — attractive when retraining needs long-lived event history without hot-disk cost for all of it</td>
+      </tr>
+      <tr>
+        <td><strong>NATS with JetStream</strong></td>
+        <td>Core NATS is subject-based publish/subscribe with no storage; <em>JetStream</em> adds a persistence layer: a <em>stream</em> bound to subject patterns appends messages with server-assigned sequence numbers</td>
+        <td>Core delivery is at-most-once and never replayed; JetStream <em>consumers</em> are server-side stateful views tracking each client's position, giving at-least-once delivery with redelivery until acknowledged</td>
+        <td>One system spans the spectrum from fire-and-forget telemetry to durable replayable streams by toggling JetStream; consumers can start from beginning, latest, a sequence, or a time — a compact fit for edge fleets that must choose per-topic between "latest sample only" and "audit-grade history"</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Read against Sections 5.2 and 5.3, Pulsar generalises Kafka's log (consumer cursors become first-class, storage becomes a separate tier), while JetStream generalises the subject-routing of MQTT/AMQP fanout by attaching an optional log underneath it. Neither displaces the two lessons of the matrix: decide first whether consumption must be destructive or replayable, and only then which broker's mechanism — partition log, exchange routing, managed ledger, or stream-plus-consumer — implements that decision at your throughput and latency budget.</p>
+</div>
 <p><strong>When to Pick Which System:</strong></p>
 <ul>
   <li><strong>Choose Apache Kafka when:</strong></li>

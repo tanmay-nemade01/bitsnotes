@@ -318,6 +318,13 @@ SELECT first_name, last_name FROM actors;</code></pre>
 <div class="example-box">
   <p><strong>Worked example — the smallest possible UNION.</strong> Side one returns 2 rows: (Ab, Cole) and (Alec, Gu). Side two returns 2 rows: (Ab, Cole) and (Milan, No). Stacking gives 3 rows, not 4: (Ab, Cole) appears in both sides but survives only once, so <strong>the answer is 3 rows — (Ab, Cole), (Alec, Gu), (Milan, No)</strong>. Sense-check: 2 + 2 − 1 shared = 3, which matches.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond table-born SELECTs — VALUES literal sets.</strong> A set operator's operands need not come from tables at all. A <em>VALUES list</em> (a literal row set written row by row, e.g. <code>VALUES ('red'), ('green'), ('blue')</code>) computes a constant table, and PostgreSQL allows VALUES anywhere a SELECT is allowed — including as either side of UNION, INTERSECT, or EXCEPT. Under the hood a VALUES list behaves like UNION ALL over single-row SELECTs, with the same column-count and type-resolution rules as any compound query (section 18.1.5 below). Snowflake reaches the same object through a FROM clause instead: <code>SELECT integer_val FROM (VALUES (1), (2), (4)) AS set_a(integer_val)</code> names the literal column \(integer\_val\) explicitly, whereas PostgreSQL's bare VALUES columns default to generated names \(column1\), \(column2\), and so on.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — literal colour sets.</strong> Let side one be <code>VALUES ('red'), ('green'), ('blue')</code> and side two be <code>VALUES ('green'), ('yellow')</code>. Then <code>side one UNION side two</code> gives 4 distinct values (red, green, blue, yellow — green kept once), <code>side one INTERSECT side two</code> gives 1 value (green), and <code>side one EXCEPT side two</code> gives 2 values (red, blue). Sense-check: 3 + 2 − 1 shared = 4 for the UNION, and the INTERSECT/EXCEPT answers partition side one's 3 values into 1 shared plus 2 unshared. This is the fastest way to hand-trace any set operator before touching real tables: write the operands as VALUES, predict the result, then run it.</p>
+  <p><strong>Scope:</strong> every row in one VALUES list must carry the same number of expressions, and keep lists small — PostgreSQL warns that very large VALUES lists can exhaust memory or slow the query, so literals are a prototyping and testing tool, not a bulk-loading mechanism.</p>
+</div>
 <p>Building each SELECT on its own and running it on its own before combining is the working habit shown throughout: test side one, test side two, then stack them. That habit catches wrong columns and wrong filters early, while each query is still small enough to check by eye.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> UNION stacks rows; it never matches or joins them side by side the way a JOIN does. Rows line up by column <em>position</em>, not by column name, so two same-named columns in different positions still land on each other. The operator applies after each side is fully computed, which is why filters belong inside the sides (next section) and the sort belongs at the very end (section 18.1.3).</p>
@@ -392,6 +399,21 @@ ORDER BY first_name;</code></pre>
   <p><strong>Worked example — one sort for the whole stack, 171 records.</strong> Sorted by \(first\_name\) from the top, <strong>the answer lists 171 unique records, opening with names such as Ab, Adrian, and Alec</strong>. The same end-placement rule applied to the birth-date task: ORDER BY on \(date\_of\_birth\) in ascending order arranged the 57 combined rows oldest first, with a value such as 1982 shading the early rows. Sense-check: the earliest rows carry the smallest dates and the opening names sit at the very start of the alphabet — both confirm the sort ran over the combined list, not one side.</p>
 </div>
 <p>The sort rule generalizes: ORDER BY sits after the last SELECT and may name an output column or its position; it arranges the finished stack. That is why a sort placed inside one side either errors or sorts only to be re-merged — the combined result is the only thing worth ordering.</p>
+<div class="key-concept">
+  <p><strong>The parenthesized exception — per-branch ORDER BY and LIMIT.</strong> Wrap a branch in parentheses and its own ORDER BY/LIMIT clause becomes legal and selects that branch's top rows <em>before</em> stacking. Without parentheses, PostgreSQL attaches a trailing ORDER BY or LIMIT to the whole compound result (or its right-hand input), never to the branch you meant. MySQL documents the same pattern explicitly: <code>(SELECT ... ORDER BY ... LIMIT 10) UNION (SELECT ... ORDER BY ... LIMIT 10)</code>. The per-branch ORDER BY only matters because LIMIT follows it — it decides <em>which</em> rows survive the limit; the final row order still comes from an ORDER BY after the last branch, or is unspecified:</p>
+  <pre><code>(SELECT first_name, last_name FROM directors
+ ORDER BY date_of_birth LIMIT 3)
+UNION ALL
+(SELECT first_name, last_name FROM actors
+ ORDER BY date_of_birth LIMIT 3)
+ORDER BY first_name;</code></pre>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — top-3-per-branch versus global top-3.</strong> The query above takes the 3 earliest-born directors and the 3 earliest-born actors, then stacks them: up to <strong>6 rows</strong> (exactly 6 here, because UNION ALL keeps every row), finally sorted by \(first\_name\). Delete the two parenthesized LIMITs and instead write one <code>ORDER BY date_of_birth LIMIT 3</code> after the last SELECT, and the answer is the 3 earliest-born people <em>overall</em> across both tables — a different question with a different row count. Sense-check: per-branch limits cap each side separately (3 + 3 = 6 maximum), while a global limit caps the finished stack at 3. Choosing between them is choosing what "top 3" means: top 3 of each source, or top 3 of the union.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — the final ORDER BY sees only first-branch names.</strong> Output column names come from the first SELECT, so the closing ORDER BY must use those names or aliases — naming a column that exists only in the second branch fails (the classic case: first branch aliased its outputs \(fname\)/\(lname\), then <code>ORDER BY last_name</code> raises an unknown-column error even though \(last\_name\) is a real column of the second table). PostgreSQL further restricts a compound ORDER BY to an output column name or number; arbitrary expressions are refused. MySQL adds a quieter trap: a branch-level ORDER BY <em>without</em> LIMIT is optimized away entirely, so it cannot be relied on to preserve branch order in the final result.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> the tag column changes duplicate behavior — two otherwise identical rows from different tables now differ in their tag, so UNION keeps both. Tag first and the dedupe count grows; that is usually the point (lineage beats compactness), but it means tagged and untagged versions of the "same" UNION legitimately return different counts. ORDER BY sees only output-column names, so sorting by a table-only column that was projected away fails.</p>
 </div>
@@ -438,8 +460,57 @@ WHERE first_name LIKE 'A%';</code></pre>
 <div class="warning-box">
   <p><strong>Scope:</strong> matching counts are necessary but not enough on their own — aligned slots must also carry compatible types (text onto text, dates onto dates), or the database rejects or implicitly converts the mismatch. Column <em>names</em> need not match across sides; the combined output takes its headings from the first SELECT, so a well-named first side doubles as the report's header row.</p>
 </div>
+<div class="key-concept">
+  <p><strong>How the shared type is actually resolved.</strong> "Compatible types" has a precise algorithm behind it, applied separately to each output slot. In PostgreSQL the rules run in order: (1) if every input already has the same known type, that type wins; (2) unknown-typed inputs (bare literals such as <code>'b'</code> or <code>NULL</code> with no declared type) are ignored for resolution, and if <em>all</em> inputs are unknown the slot resolves to \(text\); (3) if the known inputs span different type categories (text versus numeric, say), the compound fails outright; (4) otherwise resolution walks left to right keeping a candidate type — a later type replaces the candidate only when the candidate can implicitly convert <em>to</em> it but not vice versa — and every input is then converted to the final type, failing if any conversion is not implicit. INTERSECT and EXCEPT resolve types by exactly the same rules.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mixed inputs in one slot</th>
+        <th>Resolved type (PostgreSQL)</th>
+        <th>Why</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>1.2</code> with <code>1</code></td>
+        <td>\(numeric\)</td>
+        <td>Integer converts implicitly to numeric, so the wider numeric type wins.</td>
+      </tr>
+      <tr>
+        <td><code>1</code> with <code>CAST('2.2' AS REAL)</code></td>
+        <td>\(real\)</td>
+        <td>\(real\) cannot convert back to integer, but integer converts to \(real\).</td>
+      </tr>
+      <tr>
+        <td>all inputs bare <code>NULL</code> or quoted literals</td>
+        <td>\(text\)</td>
+        <td>Unknown types are ignored, then default to the preferred string type.</td>
+      </tr>
+      <tr>
+        <td>text category with numeric category</td>
+        <td>error</td>
+        <td>Different type categories cannot be matched; cast one side explicitly.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — the nested-NULL trap in three-way stacks.</strong> Compound operators resolve types <em>pairwise</em>, left to right, which produces a famous failure: <code>SELECT NULL UNION SELECT NULL UNION SELECT 1;</code> errors with "UNION types text and integer cannot be matched", because the inner pair of NULLs first resolves to \(text\), and \(text\) then collides with the integer 1. The fix is to give the leftmost branch the intended type — for example <code>CAST(NULL AS INT)</code> — which is exactly why the typed-NULL advice in section 18.2.2 matters once three or more uneven feeds are stacked. Snowflake shows the same principle from the other side: unioning a VARCHAR column holding <code>'Smith, Jane'</code> with an INTEGER column fails because the text cannot convert to a number, and casting <em>both</em> sides to VARCHAR makes the stack run. When a compound query reports a type-mismatch error, cast the mismatched slot on both branches to one chosen type rather than hunting for the "wrong" value.</p>
+</div>
 <div class="warning-box">
   <p>The recurring mistake is the leftover check column: a debugging column added to one side during testing (\(nationality\) shown to verify a filter) that never gets removed — or never gets mirrored — before stacking. Any column-count error should trigger one reflex: diff the two select lists slot by slot until the unpaired slot shows itself.</p>
+</div>
+<h3 id="18.1.6-matching-columns-by-name">18.1.6 Matching Columns by Name</h3>
+<p>Everything so far aligned columns by <em>position</em> — slot one with slot one, whatever the names say. Snowflake offers a second alignment mode for UNION: <code>UNION BY NAME</code> and <code>UNION ALL BY NAME</code> match columns by <em>name</em> instead. PostgreSQL and MySQL have no equivalent keyword and always align positionally, so BY NAME is a Snowflake dialect feature to reach for when writing Snowflake-specific merges — and a syntax error when the same text is run elsewhere.</p>
+<div class="key-concept">
+  <p>Three rules define BY NAME. First, the two sides need <strong>not</strong> return the same number of columns: a column present on only one side is filled with NULL for the other side's rows — the manual NULL padding of section 18.2.2, performed automatically. Second, the output column order is the order in which unique column names are first encountered reading left to right. Third, matching follows identifier rules: unquoted names match case-insensitively, while quoted names must match case-sensitively. Columns whose names simply differ are <em>not</em> aligned at all; each appears in the output with NULLs where the other side supplied values, so differently-named columns must first be brought to a shared alias.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — reversed column order.</strong> The directors side selects <code>first_name, last_name</code> while the actors side selects the same two columns in reverse, <code>last_name, first_name</code>. Positional UNION would silently land last names under the \(first\_name\) heading. Written as <code>SELECT first_name, last_name FROM directors UNION ALL BY NAME SELECT last_name, first_name FROM actors;</code> each actor's first name still lands in \(first\_name\), because the match is by name. Sense-check: coupling this with the literal source tag of section 18.1.3 keeps lineage visible while the names — not the slots — guarantee correct placement.</p>
+  <p><strong>Uneven feeds without hand padding.</strong> If the directors side selects \(first\_name\), \(last\_name\), \(nationality\) and the actors side selects only \(first\_name\), \(last\_name\), then <code>UNION BY NAME</code> stacks them directly: actor rows emerge with NULL in \(nationality\). This is the standard use case when schemas evolve — columns added, dropped, or reordered in one feed no longer break the merge.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Scope:</strong> in Snowflake's syntax, BY NAME attaches only to UNION (with or without ALL); INTERSECT and EXCEPT remain positional and still demand equal column counts. Two further cautions: alias both sides to one shared name before using BY NAME whenever the underlying column names differ, or the merge degenerates into side-by-side NULL columns; and remember the feature is dialect-specific — the same query text that runs beautifully on Snowflake is a syntax error on PostgreSQL, where positional alignment plus explicit NULL padding remains the portable pattern.</p>
 </div>
 
 <h2 id="18.2-union-tables-with-different-numbers-of-columns">18.2 UNION Tables with Different Numbers of Columns</h2>
@@ -538,6 +609,48 @@ SELECT column_one, column_two FROM table_two;</code></pre>
 </div>
 <div class="important-note">
   <p>A portability flag belongs here. PostgreSQL, Snowflake, Databricks, and SQL Server all spell the operator INTERSECT as the lecture does. Oracle agrees on INTERSECT too (its divergence is only EXCEPT, which it calls MINUS). MySQL is the exception: older versions lack INTERSECT entirely and emulate the overlap with an INNER JOIN or an IN-subquery — a workaround worth knowing when a query must run on MySQL.</p>
+</div>
+<div class="important-note">
+  <p><strong>Dialect support, consolidated.</strong> The operators travel, but their spelling, variants, and version history differ enough to deserve one table. The ALL variants behave as defined in section 18.3.4 wherever they exist; the table records only <em>where</em> each spelling and variant is offered:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Engine</th>
+        <th>INTERSECT / difference spelling</th>
+        <th>Variant notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>PostgreSQL</td>
+        <td><code>INTERSECT</code> / <code>EXCEPT</code></td>
+        <td><code>[ ALL | DISTINCT ]</code> after UNION, INTERSECT, and EXCEPT alike; DISTINCT is the default (section 18.3.4).</td>
+      </tr>
+      <tr>
+        <td>MySQL before 8.0.31</td>
+        <td>neither operator exists</td>
+        <td>Textbook-era MySQL (as in <em>Learning SQL</em>'s examples) could only emulate them — see the rewrite cautions below.</td>
+      </tr>
+      <tr>
+        <td>MySQL 8.0.31 and current manuals</td>
+        <td><code>INTERSECT</code> / <code>EXCEPT</code></td>
+        <td>INTERSECT was added in MySQL 8.0.31; current MySQL documentation lists all three operators with <code>ALL</code> and <code>DISTINCT</code> modifiers.</td>
+      </tr>
+      <tr>
+        <td>Snowflake</td>
+        <td><code>INTERSECT</code> / <code>MINUS</code> or <code>EXCEPT</code></td>
+        <td>MINUS and EXCEPT are interchangeable; UNION additionally offers <code>BY NAME</code> matching (section 18.1.6). The documented INTERSECT/MINUS syntax carries no ALL modifier.</td>
+      </tr>
+      <tr>
+        <td>Oracle</td>
+        <td><code>INTERSECT</code> / <code>MINUS</code></td>
+        <td>Same difference operator, different keyword — MINUS where other engines write EXCEPT.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="warning-box">
+  <p><strong>Rewriting for pre-8.0.31 MySQL.</strong> Where the operators are absent, engineers emulate INTERSECT as a semi-join (keep left rows that have a match on the right, e.g. via EXISTS) and EXCEPT as an anti-join (keep left rows with no match, e.g. via NOT EXISTS or a LEFT JOIN filtered on a NULL key). Two pitfalls decide whether the rewrite is faithful. First, a plain JOIN multiplies rows — a left row matching three right rows appears three times — so add DISTINCT to reproduce the set operators' deduplication. Second, prefer EXISTS/NOT EXISTS over IN/NOT IN for the anti-join form: if the subquery can return a NULL, <code>NOT IN</code> comparisons degrade to UNKNOWN and the rewrite silently returns no rows, whereas the set operator treats NULLs in matching slots as equal (section 18.3.1's scope note above). On any current engine, of course, write the native operator instead — emulation is purely a legacy-compatibility tool.</p>
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> INTERSECT compares full rows, not keys — a product matching on \(product\_id\) but differing on \(product\_name\) is <em>not</em> shared and drops out. NULL handling follows distinctness semantics: two rows that are NULL in the same slot count as matching for set operators, unlike the never-true <code>NULL = NULL</code> in ordinary WHERE tests. And unlike EXCEPT, INTERSECT is symmetric: swapping the sides leaves the answer unchanged.</p>
@@ -747,6 +860,21 @@ UNION
 </div>
 <div class="key-takeaway">
   <p><strong>Takeaway:</strong> same-operator chains run left to right; INTERSECT outranks UNION and EXCEPT, which share a level; parentheses are the portable way to force any other grouping. The six-versus-seven trace is the compact proof that operator order is semantics, not style.</p>
+</div>
+
+<h3 id="18.4.5-symmetric-difference" class="subsection-title">18.4.5 Symmetric Difference: Rows in Exactly One Set</h3>
+<p>One question none of the three operators answers alone is "what changed between the two lists, in either direction?" — rows present in exactly one of them. The <em>symmetric difference</em> \(A \mathbin{\triangle} B\) answers it by composing EXCEPT with itself:</p>
+<div class="key-concept">
+  <p>\[
+  A \mathbin{\triangle} B \;=\; (A \setminus B) \;\cup\; (B \setminus A) \;=\; (A \cup B) \setminus (A \cap B)
+  \]</p>
+  <p>The left form reads directly off section 18.4: rows only in the first list, unioned with rows only in the second. The right form subtracts the overlap from the combined stack. Either way, shared rows vanish and one-sided rows survive — in both directions at once, which is exactly what a feed-to-feed reconciliation ("what was added <em>and</em> what disappeared since yesterday?") needs.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — the mystery operation, correctly grouped.</strong> With \(A = \{1, 2, 4, 7, 9\}\) and \(B = \{3, 5, 7, 9\}\): \(A \setminus B = \{1, 2, 4\}\) and \(B \setminus A = \{3, 5\}\), so <strong>\(A \mathbin{\triangle} B = \{1, 2, 3, 4, 5\}\)</strong>. Cross-check by the right-hand form: \(A \cup B = \{1, 2, 3, 4, 5, 7, 9\}\) minus the overlap \(A \cap B = \{7, 9\}\) gives the same five values. Sense-check: every survivor sits in exactly one input, and both 7 and 9 — the shared values — are absent.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — parentheses are load-bearing here.</strong> Written flat as <code>A EXCEPT B UNION B EXCEPT A</code>, the query does <em>not</em> compute the symmetric difference: same-level operators associate left to right (section 18.4.4), so it evaluates as \(((A \setminus B) \cup B) \setminus A = \{3, 5\}\) — only half the intended answer, with a plausible-looking result. Each EXCEPT must be parenthesized: <code>(A EXCEPT B) UNION (B EXCEPT A)</code>. This is the textbook case for the section 18.4.4 rule: whenever a chain mixes EXCEPT with UNION, parenthesize the intended groupings rather than trusting the default reading.</p>
 </div>
 
 

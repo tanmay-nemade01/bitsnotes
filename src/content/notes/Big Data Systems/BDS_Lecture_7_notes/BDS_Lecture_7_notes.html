@@ -463,6 +463,19 @@
 <div class="example-box">
   <p><strong>Compare the two architectures on the same job:</strong> one iteration, 100 GB of input, on a default cluster. Disk-based MapReduce: read 100 GB, write map output 100 GB (×3 = 300 GB physical), read it back, write final result 100 GB (×3). In-memory Spark: read 100 GB once, keep intermediates in RAM (no physical writes), write 100 GB final result (×3 = 300 GB physical). The in-memory path removes the two middle disk round-trips entirely — which is exactly why the memory-first design exists.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Formalising the comparison — disk traffic over \(k\) iterations:</strong> the examples above count one pass. For an iterative job the gap becomes a formula. Let \(D\) be the size of the dataset materialised by each iteration, \(r\) the storage replication factor (\(r = 3\) on a default HDFS cluster), and \(k\) the number of iterations. Counting only disk bytes moved (computation time is common to both designs):</p>
+  <p>Disk-based MapReduce re-reads \(D\), writes the intermediate \(D\) (physically \(rD\) bytes after replication), and reads it back in every iteration — per-iteration traffic \((2 + r)D\), hence</p>
+  \[ B_{\mathrm{disk}}(k) \approx k\,(2 + r)\,D \]
+  <p>The in-memory design reads the input once, keeps every intermediate in distributed RAM, and writes only the final result (physically \(rD\)):</p>
+  \[ B_{\mathrm{mem}}(k) \approx D_{\mathrm{input}} + rD \]
+  <p>Let \(f\) (\(0 \le f \le 1\)) be the fraction of each intermediate that spills to disk (Section 7.3.6). Spilled bytes are written and re-read, adding roughly \(2fkD\):</p>
+  \[ B_{\mathrm{mem,spill}}(k) \approx D_{\mathrm{input}} + rD + 2fkD \]
+  <p>So the in-memory advantage is not a constant — it grows linearly in \(k\) when \(f = 0\) (the disk design pays \((2+r)D\) per iteration forever, the memory design pays it once), and it erodes linearly in both \(f\) and \(k\) when spillover occurs. The fraction of the disk design's per-iteration traffic that spillover hands back is \(2f/(2+r)\): with \(r = 3\) and \(f = 0.5\), about one-fifth of the avoided traffic returns — and real spill-over costs more than its byte count suggests, because spilled data is read back from disk latency, not memory latency. Spillover also quickly dominates the in-memory design's <em>own</em> traffic (the \(2fkD\) term exceeds the one-off \(rD\) final write once \(f &gt; r/(2k)\), a very small threshold for large \(k\)) — which is the quantitative form of the "size memory to the data" advice in 7.3.6.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace with the model:</strong> take \(D = 40\) GB of intermediate data per iteration, \(r = 3\), \(k = 20\) iterations, input \(D_{\mathrm{input}} = 40\) GB. Disk-based: \(B_{\mathrm{disk}} \approx 20 \times (2 + 3) \times 40 = 4{,}000\) GB ≈ 4 TB of disk traffic. In-memory, no spill: \(B_{\mathrm{mem}} \approx 40 + 3 \times 40 = 160\) GB — a 25× reduction, all from eliminating the per-iteration round trips. With \(f = 0.25\) spilling each iteration: \(2fkD = 2 \times 0.25 \times 20 \times 40 = 400\) GB extra, total ≈ 560 GB — still 7× better than disk, but the spill term, not the read/write terms, now dominates. <strong>Reading the result:</strong> for many-iteration jobs the decision is rarely "Spark or Hadoop" in the abstract; it is whether \(f\) stays near zero, i.e. whether the working set fits in RAM.</p>
+</div>
 <h3 id="7.3.6-spillover-to-disk">7.3.6 Spillover to Disk</h3>
 <p>Memory may be limited. If the data is so large that it cannot fit into this memory, then a certain portion of the data is saved on the disk. This is <em>spillover</em>, and the spilled portion can be transparently stored on the disk. The system keeps working, though performance degrades as more data spills.</p>
 <p>The word to notice is <em>transparently</em>: the program does not crash, and the developer does not write any special code. The engine quietly moves the overflow to disk and carries on. The cost is hidden performance: every spilled byte reintroduces the disk latency the architecture was built to avoid. This is the trade-off behind the later advice to size cluster memory to the data — spillover is the in-memory architecture's safety valve, not its normal mode.</p>
@@ -501,6 +514,46 @@
 <h3 id="7.4.3-why-distributed-partitions">7.4.3 Why "Distributed": Partitions</h3>
 <p>Each RDD is divided into <em>logical partitions</em> so that it can be computed on in parallel across the cluster. The cluster has multiple nodes, each node has memory, and the RDD's partitions are spread over them so you can operate on the RDD in parallel. An RDD can contain any type of objects, depending on the language.</p>
 <p>A partition is a logical slice of the RDD — "logical" because it exists in the engine's plan, not as a physical file. Each partition can be processed independently by a separate task, and independent tasks can run at the same time on different cores and different machines. More partitions generally mean more parallelism: an RDD split into 40 partitions can in principle keep 40 tasks busy, while a single-partition RDD is processed by one task no matter how big the cluster is. When an RDD is read from HDFS, a natural partition boundary is the HDFS block — one block, one partition — so the engine processes exactly where the data lives. This is the same "move compute to the data" principle we used in Hadoop.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how partitions are born, sized, and resized:</strong> Section 7.4.2 showed <code>sc.parallelize(data)</code> with no partition count, and the transformation table in 7.4.6 lists <code>coalesce</code> without saying what it does. Partition count is a real tuning knob: Spark runs one task per partition, so too few partitions leave cores idle, while far too many add scheduling overhead per task. The usual rule of thumb is roughly 2–4 partitions per CPU core in the cluster.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Operation</th>
+        <th>What it controls</th>
+        <th>Data movement</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>parallelize(data, n)</code></td>
+        <td>Slices a driver-side collection into \(n\) partitions; the default comes from the cluster's total parallelism (executor cores)</td>
+        <td>Copies the collection from the driver to the executors once</td>
+      </tr>
+      <tr>
+        <td><code>textFile(path, minPartitions)</code></td>
+        <td>One partition per input block by default (128 MB HDFS blocks); the second argument can only raise the count, never go below the block count</td>
+        <td>Reads in place — partitions align with where blocks already live</td>
+      </tr>
+      <tr>
+        <td><code>repartition(n)</code></td>
+        <td>Sets <em>exactly</em> \(n\) partitions, up or down; also rebalances uneven data randomly across partitions</td>
+        <td>Always reshuffles all data over the network — expensive, so use deliberately</td>
+      </tr>
+      <tr>
+        <td><code>coalesce(n)</code></td>
+        <td>Decreases to \(n\) partitions with no shuffle: each new partition simply claims several parent partitions (e.g. 1000 → 100 means 10 parents per child)</td>
+        <td>No data movement by default; pass <code>shuffle=true</code> only if you also need the data redistributed</td>
+      </tr>
+      <tr>
+        <td><code>partitionBy(partitioner)</code></td>
+        <td>For pair RDDs: places every record with key \(k\) in the partition the partitioner chooses — hash partitioners spread keys by hash code, range partitioners by key range (needed before a sorted or key-aligned join)</td>
+        <td>Redistributes by key so equal keys land together</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Choosing between the two resizers:</strong> after a <code>filter</code> that drops most records, many partitions are nearly empty — <code>coalesce</code> merges them cheaply because whole parent partitions are simply handed to a new owner. <code>repartition</code> instead re-deals every record, which pays off when you need <em>more</em> parallelism than you have, or when surviving records are bunched unevenly. The asymmetry is the lesson: shrinking is usually free, growing or rebalancing costs a shuffle.</p>
+</div>
 <h3 id="7.4.4-why-resilient-the-lineage-graph">7.4.4 Why "Resilient": The Lineage Graph</h3>
 <p>Resilience is the very important part. When an RDD is created, and every time an operation is applied to it, those operations are recorded. If the RDD gets corrupted, a <em>lineage graph</em> of operations helps to reconstruct it when a node fails and a part of the RDD is lost. The RDD is distributed across multiple nodes; if one node fails, you trace back through the operations stored in the graph and replay them to reconstruct the RDD that was lost. That is why the structure is called resilient.</p>
 <p>Every RDD remembers its own family tree. The tree's nodes are operations — "created from a list," "mapped with this function," "filtered with this predicate" — and its edges point from each RDD to the RDDs it was built from. When a node dies and a partition disappears, the engine finds the lost partition in the lineage, locates its parent partitions, and replays the recorded operations to rebuild it — on another healthy machine if needed.</p>
@@ -508,6 +561,15 @@
 RDD-A  →  map(x =&gt; x * 2)  →  RDD-B
 RDD-B  →  filter(x =&gt; x &gt; 5)  →  RDD-C</code></pre>
 <p>If a partition of RDD-C is lost, the engine rebuilds it from RDD-B's surviving partitions by re-running the filter — and if RDD-B's needed partition is also gone, it replays the map over RDD-A, whose contents are still on disk or in the original program. The recipe metaphor holds exactly: to recover a dish, you do not need a backup of the finished dish; you need the recipe and the raw ingredients.</p>
+<div class="key-concept">
+  <p><strong>Conditions on lineage replay — when the recipe metaphor breaks:</strong> replay reconstructs a lost partition only if three conditions hold, and each failure mode has a standard remedy.</p>
+  <ul>
+    <li><strong>Determinism:</strong> replaying an operation must produce the same output. A transformation that reads the current time, a random number generator seeded per task, or a mutable external table gives a <em>different</em> dish the second time — Spark's own checkpoint documentation warns that checkpointed data "may be different from the data that was used during the action, due to non-determinism of the underlying operation and retries". Fix the seed, or checkpoint the result, before relying on replay.</li>
+    <li><strong>Surviving parents:</strong> the input partitions the recipe starts from must still exist (on disk, or recomputable themselves). If a required parent is also lost, recovery walks further back — cost grows with lineage depth, so a 50-step lineage may replay 50 steps for one lost partition.</li>
+    <li><strong>Dependency width:</strong> for an operation whose output partition depends on <em>many</em> input partitions (a grouped or joined RDD), losing one output partition can force re-fetching or recomputing data from many parents, not just one sibling partition — recovery amplification.</li>
+  </ul>
+  <p><strong>Checkpointing cuts the lineage:</strong> calling <code>rdd.checkpoint()</code> (after <code>sc.setCheckpointDir(...)</code>) materialises the RDD to stable storage at the end of its first action and <em>removes all references to its parent RDDs</em> — the lineage graph is truncated at that point, and recovery of later partitions starts from the checkpointed snapshot instead of from the original source. Persisting to memory only marks the RDD for caching; checkpointing is the stronger, disk-backed guarantee, and it is also the standard escape hatch for very long iterative lineages where replay cost would otherwise grow without bound. The trade-off is a write of the full dataset now versus unbounded replay cost later — checkpoint every few iterations of a long loop, not after every step.</p>
+</div>
 <h3 id="7.4.5-a-short-history-rdd-dataframe-dataset">7.4.5 A Short History: RDD, DataFrame, Dataset</h3>
 <p>The RDD concept started in 2011, and it was meant to deal with unstructured data: we do not want to impose a schema, we are not interested in the optimizations done for structured data, and we want low-level operations. In 2013, people started putting some structure onto it, and the DataFrame came into the picture. In 2015, the Dataset came along, where we became concerned about type safety — what kind of data we are putting into the data set — so it is type safe and fast. An RDD is a distributed collection of raw objects; a Dataset is a distributed collection of JVM objects with type checking. DataBricks is the organization that contributed to RDD and this ecosystem.</p>
 <p>The three abstractions form a timeline of one idea maturing. First came raw power: RDDs, deliberately schema-free, for programmers who want to control every operation. Then came convenience: DataFrames added a schema and column-like organization, which let the engine optimize queries the way databases do. Then came safety: Datasets added compile-time type checking, so mistakes about data shapes are caught before the job runs. The old abstraction never dies — each new one sits on top of the RDD engine.</p>
@@ -669,6 +731,16 @@ val sc = new SparkContext(conf)</code></pre>
 <h3 id="7.5.4-staggler-mitigation">7.5.4 Staggler Mitigation</h3>
 <p>A <em>staggler</em> is the slowest performing node in the system. If you have heterogeneous nodes, the slowest performing node slows down the performance of the whole system, so it becomes a staggler. The problem is that slow tasks slow down end-to-end performance, and we want to mitigate that. RDDs make this easier with backup tasks. In DSM it is very difficult, which is why in distributed shared memory we always want the nodes to be homogeneous — all the same hardware and software configurations — while the distributed systems we deal with, like the Hadoop systems, allow heterogeneous nodes.</p>
 <p>A job is only as fast as its slowest task: the engine waits for every partition before reporting the final answer, so one sluggish node drags everyone else down. Spark's lineage gives it a cheap fix — <em>backup tasks</em>. When a task runs suspiciously slow, the engine starts a duplicate of that task on a healthy node and uses whichever finishes first. This works because tasks are independent recomputations of the same partition. DSM cannot do that: slow shared-memory nodes are entangled in every other node's operations, and you cannot just "re-run" a task in a world of mutable shared state. The DSM world's workaround is prevention — buy identical machines — which is why DSM clusters favor homogeneous hardware, while Hadoop-style clusters tolerate mixed hardware.</p>
+<div class="warning-box">
+  <p><strong>Pitfall — backup tasks cannot cure data skew:</strong> the backup-task remedy above assumes the slow task is slow because of its <em>node</em>. If the task is slow because of its <em>data</em>, the duplicate runs the same oversized partition and is slow too. The classic cause is a hot key: one key (a default value such as <code>-1</code>, a null-like sentinel, or one celebrity account) holds a large fraction of all records, so whichever partition the partitioner assigns it receives a disproportionate share of the work while other executors idle — and the job's runtime is set by that one partition.</p>
+  <p><strong>Diagnosing skew versus a hardware straggler:</strong></p>
+  <ul>
+    <li><em>Check partition sizes, not just task times.</em> Count records per partition (for example with <code>mapPartitions</code> collecting counts, or the Jobs/Storage pages of the Spark UI): a hardware straggler shows uniform partitions with one slow task; skew shows one partition many times larger than the rest.</li>
+    <li><em>Check key frequencies.</em> A sampled <code>countByKey</code> (or SQL <code>GROUP BY</code> on the join/aggregation key) reveals whether one key dominates.</li>
+    <li><em>Watch for spill on one executor only.</em> Skew overloads a single task's memory while the cluster average looks healthy.</li>
+  </ul>
+  <p><strong>Fixes, in diagnostic order:</strong> (1) increase the partition count so the hot partition is split finer — only helps if the skew is in the data layout, not one key; (2) pre-aggregate with <code>reduceByKey</code> so map-side combining shrinks records before they move, rather than materialising every value of the hot key in one place; (3) <em>salt</em> the hot key — append a small random suffix to most occurrences, aggregate, then strip the suffix and aggregate again — which spreads one key's records across partitions; (4) filter or correct the anomalous records producing the sentinel key at the source. Modern Spark SQL recognises the same pathology inside its adaptive execution: skewed shuffle partitions are detected from runtime statistics and split into smaller ones "to avoid data skew" — the RDD programmer must perform the equivalent diagnosis by hand.</p>
+</div>
 <p>(Note: the standard spelling of the term is <em>straggler</em>; the lecture uses <em>staggler</em>. Both refer to the same phenomenon — the slowest node throttling the whole job.)</p>
 <h3 id="7.5.5-out-of-memory-behavior">7.5.5 Out-of-Memory Behavior</h3>
 <p>When RDD data runs out of memory, the spillover goes to the disk, and performance degrades gradually. In DSM, an out-of-memory situation starts swapping: heavy page-in and page-out activity begins, the system hangs, and performance goes down significantly. That is the difference between an RDD and distributed shared memory.</p>
@@ -767,9 +839,96 @@ val sc = new SparkContext(conf)</code></pre>
 <h3 id="7.6.2-spark-core">7.6.2 Spark Core</h3>
 <p>Spark Core contains the basic functionalities of Spark, including the components for task scheduling, memory management, fault recovery, and interacting with the storage systems. It is also the home of the API that defines RDDs — Spark's main programming abstraction — with many APIs for building and manipulating these collections.</p>
 <p>Everything the RDD section described lives here: the driver program that holds the SparkContext, the scheduler that splits work into tasks, the memory manager that decides what stays in RAM and what spills, the lineage machinery that rebuilds lost partitions, and the connectors that read from and write to HDFS, HBase, and other storage. When a Spark SQL query or an MLlib model is running, Spark Core is the engine under the hood.</p>
+<div class="important-note">
+  <p><strong>Mechanism — driver, executors, and tasks:</strong> "Spark Core" names three cooperating process roles that the sections above mention only in passing. An application is a <em>driver program</em> (running <code>main</code> and holding the <code>SparkContext</code>) plus one <em>executor</em> process per worker allocation. The driver asks the cluster manager of 7.6.1 for resources, executors are launched and stay up for the whole application, and the driver sends each executor <em>tasks</em> — one task per partition of the RDD being computed — to run.</p>
+  <figure class="visual-intuition">
+    <pre class="mermaid">
+flowchart LR
+    subgraph Driver["Driver program (SparkContext)"]
+        D1["Builds RDD lineage<br/>from transformations"]
+        D2["On an action: creates one<br/>task per RDD partition"]
+    end
+    CM["Cluster manager<br/>YARN / Standalone /<br/>Kubernetes"]
+    subgraph Workers["Worker nodes"]
+        E1["Executor 1<br/>runs tasks, caches<br/>partitions in memory"]
+        E2["Executor 2<br/>runs tasks, caches<br/>partitions in memory"]
+    end
+    D1 --> D2
+    D2 -->|"serialised tasks"| E1
+    D2 -->|"serialised tasks"| E2
+    CM -.->|"allocates executor<br/>processes"| E1
+    CM -.->|"allocates executor<br/>processes"| E2
+    E1 -->|"partition results"| D2
+    E2 -->|"partition results"| D2
+    </pre>
+    <figcaption><strong>Figure 7.1:</strong> Driver–executor division of labour. The driver never computes partitions itself; executors run the tasks and report results back. Because each application gets its own executors for its lifetime, cached RDDs cannot be shared between two applications without writing to external storage.</figcaption>
+  </figure>
+  <table>
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Runs where</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Driver program</td>
+        <td>One process, client or cluster side</td>
+        <td>Holds the <code>SparkContext</code>, records lineage, and on each action creates and schedules one task per partition; must stay network-addressable because executors connect back to it for their whole lifetime</td>
+      </tr>
+      <tr>
+        <td>Executor</td>
+        <td>One long-lived process per application allocation, on worker nodes</td>
+        <td>Runs tasks in threads, keeps cached/persisted partitions in memory or spill storage between tasks, and ships task results back to the driver</td>
+      </tr>
+      <tr>
+        <td>Task</td>
+        <td>A thread inside an executor</td>
+        <td>Computes exactly one partition: deserialises its closure, runs the recorded transformations for that partition, returns the result</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why the split matters:</strong> actions such as <code>collect()</code> move every partition's result to this single driver process, so collecting a large RDD can exhaust driver memory even when the cluster coped easily — prefer <code>saveAsTextFile</code> or <code>take(n)</code> for bulk output. The driver also schedules tasks preferring executors that already hold the needed partition (<em>process-local</em>), then the node holding its input block (<em>node-local</em>) — the concrete mechanism behind the "move compute to the data" principle of 7.4.3.</p>
+</div>
 <h3 id="7.6.3-spark-sql-and-hiveql">7.6.3 Spark SQL and HiveQL</h3>
 <p>Spark SQL is the package for working with structured data. It allows querying the data via an SQL interface, and a Hive variant is also there, termed <em>HiveQL</em> — the Hive Query Language. It also allows developers to intermix SQL queries with programmatic data manipulation supported by RDDs in Python, Java, and Scala, all within a single application. That tight integration with the rich computing environment provided by Spark is what makes Spark SQL unlike any other open source data warehouse.</p>
 <p>The headline feature is <em>mixing</em>: one application can run <code>SELECT ... FROM sales WHERE ...</code> and then take the result and process it with ordinary Python or Scala code over RDDs — no separate query engine, no data handover. Hive users get a familiar entry point too, since HiveQL queries run in Spark SQL. Remember the earlier warning about Hive on MapReduce being slowed by disk at every step; Spark SQL gives the same SQL experience without the disk-bound MapReduce underneath.</p>
+<div class="important-note">
+  <p><strong>Mechanism — why a schema makes Spark SQL faster than user RDD code (Catalyst and Tungsten):</strong> Section 7.4.7 said RDDs "do not exploit any optimizer". The reason is information: an RDD of opaque JVM objects tells the engine nothing about columns, so it cannot reason about the computation. Spark SQL's interfaces instead provide Spark with <em>more information about the structure of both the data and the computation</em>, and internally Spark SQL uses this extra information to perform extra optimizations — the same execution engine then serves SQL, DataFrame, and Dataset code alike.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>What it does</th>
+        <th>Example win</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Catalyst — analysis</td>
+        <td>Resolves table and column names against the schema into a logical plan</td>
+        <td>Unknown columns and type errors are caught before any task runs</td>
+      </tr>
+      <tr>
+        <td>Catalyst — logical optimization</td>
+        <td>Rewrites the logical plan using algebraic rules (predicate pushdown, projection pruning, constant folding, join reordering)</td>
+        <td>A filter is pushed below a join to the scan, so fewer rows ever move; unneeded columns are pruned at read time</td>
+      </tr>
+      <tr>
+        <td>Physical planning</td>
+        <td>Chooses concrete operators and data distributions (e.g. broadcast vs shuffled join, number of partitions)</td>
+        <td>A tiny side of a join is broadcast instead of shuffling both sides</td>
+      </tr>
+      <tr>
+        <td>Tungsten — whole-stage code generation</td>
+        <td>Generates specialised Java bytecode for a whole pipeline of operators, evaluated row-at-a-time against a compact binary row format instead of one JVM object per row</td>
+        <td>No per-row object allocation or garbage-collection churn for scans, filters, and aggregations — the exact overheads named as RDD limitations in 7.4.7</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The caching side shows the same philosophy: Spark SQL caches tables in an in-memory <em>columnar</em> format, scans only the required columns, and tunes compression to minimise memory usage and GC pressure — impossible for an RDD of arbitrary objects, whose fields the engine cannot see. The trade-off from 7.4.5 returns here in precise form: surrender schema-freedom, and the engine gains the right to rearrange, prune, and code-generate your computation.</p>
+</div>
 <h3 id="7.6.4-spark-streaming">7.6.4 Spark Streaming</h3>
 <p>Spark Streaming enables the processing of live streams of data. It integrates with various streaming tools such as Kafka, Flume, and Kinesis. Streams like tweets coming from Twitter can be analyzed on the go. It provides an API for manipulating the data stream that closely matches the Spark Core RDD API, and it is designed to provide a degree of fault tolerance, throughput, and scalability. Data can come from Kafka, Flume, Kinesis, Twitter, HDFS, or S3; the results can go to a dashboard or be saved onto databases or HDFS storage.</p>
 <p>The design trick is that streaming reuses the RDD machinery instead of inventing a second engine: the incoming stream is chopped into small batches, each batch becomes a distributed collection of RDDs (the <em>DStream</em>), and each batch is processed with the exact RDD operations already covered. Because the batches are computed through the same lineage machinery, stream processing inherits the fault tolerance of batch processing — a lost batch is recomputed like a lost partition. This is the fraud-detection engine from section 7.1.2 made concrete: Kafka or Kinesis delivers transactions as they arrive, Spark Streaming analyzes each batch, and alerts flow to a dashboard or a database while the moment is still live.</p>

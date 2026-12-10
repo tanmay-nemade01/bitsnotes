@@ -333,6 +333,21 @@
   </ol>
   <p>The same script, given a different environment name, fetches a different value set — the mechanism stays identical, and only the inputs change.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Where Values Live, in What Order, and When an Update Takes Effect:</strong> Section 17.3.2 named three stores (database, version control, directory/registry). Production systems usually separate values into four lanes, because each lane has a different update channel:</p>
+  <table>
+    <thead>
+      <tr><th>Store Lane</th><th>Typical Contents</th><th>When a Change Takes Effect</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Code defaults in version control</strong></td><td>Non-sensitive defaults and the list of available options (17.3.2)</td><td>On the next deploy of a new artifact — fully traceable in history, but slow.</td></tr>
+      <tr><td><strong>Per-deploy environment variables</strong></td><td>Endpoints, hostnames, and other values that vary per deploy — each variable an orthogonal control, independently managed rather than bundled into named "environments"</td><td>When the process (re)starts with the new environment; a running process keeps the values it read at start-up.</td></tr>
+      <tr><td><strong>Centralized parameter store</strong></td><td>Named parameters grouped by path (for example <code>/myapp/prod/db.host</code>), with version history and per-path access policies</td><td>On the next read — values can be updated without a redeploy, but without gradual rollout or automatic rollback.</td></tr>
+      <tr><td><strong>Runtime configuration service + secrets lane</strong></td><td>Frequently changed settings, feature flags, and operational toggles; credentials in a separate secrets service with automatic rotation</td><td>Gradually, with validation before rollout and automatic rollback on alarm; secrets rotate without redeploying (17.3.5).</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Precedence:</strong> when several lanes define the same name, resolve in one fixed order — lowest to highest: code default, then file, then environment variable, then parameter/configuration service, then secret. State that order once, in one place, or the same application starts differently depending on who launched it. <strong>Failure modes:</strong> environment variables are resolved when a task starts, so a changed value silently does nothing until a restart or redeploy; conversely, a runtime-read parameter changes live behaviour with no deploy event to review — which is why the runtime lane needs the validation, gradual rollout, and alarm rollback that the deploy lane gets from the pipeline.</p>
+</div>
 <h3 id="17.3.4-when-configuration-values-change">17.3.4 When Configuration Values Change</h3>
 <p>Each configuration setting can be modeled as a tuple, so the configuration of any application is a <em>set of tuples</em>. A tuple's value typically depends on three things: <em>what application it is</em>, <em>what version of the application it is</em>, and <em>what kind of environment it is</em> — development, UAT, performance testing, staging, or production.</p>
 <p>Given that model, when do you change the configuration information?</p>
@@ -361,6 +376,22 @@
   <li><strong>Keep configuration information modular and encapsulated.</strong> Modularity matters because if you change something at one place, it should not impact other, subsequent places; modifications should stay easy to make.</li>
 </ul>
 <p>Real-world: this is the pattern industry follows — configuration information kept in the same repository as the source code, sensitive values kept in a separate, access-controlled location, and automated retrieval at deploy time.</p>
+<div class="key-concept">
+  <p><strong>System Detail — Give Configuration Its Own Gatekeepers:</strong> Section 17.2.3 showed that configuration lacks the compiler, inspection, and tests that guard source code. The remedy is to build equivalent gatekeepers at the point where values are loaded or applied, before any service is pointed at a wrong address:</p>
+  <table>
+    <thead>
+      <tr><th>Gatekeeper Layer</th><th>How It Works</th><th>Failure It Prevents</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Schema validation (type, range, required)</strong></td><td>Every named tuple declares its expected type and bounds — for example <code>db.port</code> is an integer in \(1\)–\(65535\), <code>java.runtime</code> is one of the supported versions, and <code>db.host</code> is required and non-empty. A violation fails the load.</td><td>A port written as the string <code>"5432 "</code>, or a port of <code>99999</code>, reaching the application as if it were a usable value.</td></tr>
+      <tr><td><strong>Unknown-key rejection</strong></td><td>Any tuple name not present in the declared schema is an error, not silently ignored.</td><td>A typo such as <code>db.hots</code> being dropped while the application quietly falls back to a stale default host — the classic "one character changed, everything stopped" failure from 17.2.3, caught at load time instead.</td></tr>
+      <tr><td><strong>Cross-field rules</strong></td><td>Rules spanning several tuples are checked together: backup host differs from primary host, timeout is smaller than the connection limit it guards, version setting matches an installed runtime.</td><td>Combinations that are each individually well-formed but impossible together.</td></tr>
+      <tr><td><strong>Secrets-manager fetch with rotation</strong></td><td>Credentials are stored encrypted in a dedicated secrets service; the workload identity fetches them at runtime under an access policy, and the service can rotate them automatically on a schedule.</td><td>A password copied into a file, image, or repository. Rotation replaces a long-lived secret with a short-term one <em>without redeploying the application</em> — clients re-fetch instead of the code being rebuilt around a new bundled value.</td></tr>
+      <tr><td><strong>Environment-variable injection</strong></td><td>Per-deploy values are supplied as orthogonal environment variables rather than baked into code or scattered across config files, keeping the codebase free of deploy-specific values.</td><td>Secrets and endpoints leaking into version control, and config files accumulating in different places and formats until no single place manages them.</td></tr>
+    </tbody>
+  </table>
+  <p>These layers extend the fail-fast behaviour of 17.3.6: the script now fails not only when a dependency is unreachable, but when a value is the wrong <em>kind</em> of value. Schema rules of this form must hold in addition to type constraints — a correct type with an out-of-range or inconsistent value is still an error. Sensitive values fetched at runtime should never be embedded in images or start-up scripts, where anything able to read them on the instance can recover them.</p>
+</div>
 <h3 id="17.3.6-testing-configuration-scripts">17.3.6 Testing Configuration Scripts</h3>
 <p>Testing a configuration script is not the same as testing source code; the testing happens in two parts.</p>
 <div class="key-concept">
@@ -420,6 +451,25 @@
   <p><strong>Analogy — pets versus cattle:</strong> In the traditional world, servers were treated like pets: each one had a name, a personality, and a manual history — when a pet got sick, you nursed it back to health. The automated world treats servers like cattle: they have numbers, not names — when one gets sick, you do not repair it, you replace it with a fresh one raised from the same template. The recreate-don't-repair principle is exactly this: a broken environment is cheaper to replace from the script than to nurse back to a trustworthy state.</p>
 </div>
 <p>The recreate-not-repair principle has a cascade of benefits: environment creation is repeatable (same script, same result every time), predictable in time (minutes instead of days), and auditable (the script itself records what the environment contains). Repairing, by contrast, depends on whoever happens to investigate, on what they remember, and on what they changed by hand along the way.</p>
+<div class="important-note">
+  <p><strong>System Detail — Immutable Infrastructure: Replace, Never Patch:</strong> The pets-versus-cattle analogy states the slogan; <em>immutable infrastructure</em> is the enforceable mechanism behind it. No change is ever made to a running production instance. Every change is made in version control, a fresh image is built from it, and the new instances replace the old ones, which are terminated:</p>
+  <table>
+    <thead>
+      <tr><th>Approach</th><th>How a Change Happens</th><th>Drift Behaviour</th><th>Failure Recovery</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Mutable (the pet)</strong></td><td>An engineer logs in and patches the running machine — install a package, edit a file, restart a service. The image and the machine silently diverge.</td><td>Every manual fix is undocumented variance that creeps into production; no two machines remain alike, and the image no longer describes reality.</td><td>Repair in place: the fix itself is another undocumented change, made under pressure, on a machine nobody can fully describe.</td></tr>
+      <tr><td><strong>Immutable (the cattle)</strong></td><td>The change is committed as code, a <em>golden image</em> (a baked, known-good machine image) is built from that commit, and fresh instances are launched from it. Interactive logins for patching are disabled or removed.</td><td>Variance cannot persist: a manually applied fix disappears when the instance is replaced, which motivates everyone to make the change properly, in version control.</td><td>Terminate and relaunch from the golden image — the replacement is identical to every other instance, with no diagnostic archaeology.</td></tr>
+    </tbody>
+  </table>
+  <ol>
+    <li><strong>Bake:</strong> build the complete image — operating system, middleware, application, configuration hooks — from a single version-controlled commit, and test that image.</li>
+    <li><strong>Deploy:</strong> launch new instances from the baked image and hand them traffic only after health checks pass.</li>
+    <li><strong>Retire:</strong> drain and terminate the previous instances; nothing is patched, upgraded, or repaired in place.</li>
+    <li><strong>Repeat for every change:</strong> configuration edits, patches, and upgrades all re-enter at the bake step, so the image in use always matches the commit that produced it.</li>
+  </ol>
+  <p>Immutable does not mean never changing — it means changes happen <em>earlier</em>, in the build, instead of <em>later</em>, on the machine. That is what systematically removes configuration drift, fragile hand-built artifacts, and "works of art" servers from production.</p>
+</div>
 <h3 id="17.4.4-what-environment-configuration-must-cover">17.4.4 What Environment Configuration Must Cover</h3>
 <p>When you capture environment configuration, the kinds of information you should be concerned about are:</p>
 <ul>
@@ -514,6 +564,21 @@
   <li><strong>Accidental destruction.</strong> Because the whole environment is defined by a script, if somebody deletes a line in that script — accidentally or not — there is an accidental destruction of infrastructure as well. The next run of the script removes the resource that line described.</li>
 </ul>
 <p>These are the risks, and the industry should be ready to understand them when adopting infrastructure as code.</p>
+<div class="key-concept">
+  <p><strong>System Detail — Testing and Policy Gatekeepers for IaC:</strong> The risks above are only manageable if the script is verified before it touches a fleet. Mature IaC pipelines layer four checks, each catching a different failure:</p>
+  <table>
+    <thead>
+      <tr><th>Layer</th><th>What Runs</th><th>Failure It Catches</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Static validation</strong></td><td>Syntax, type, and reference checking of the configuration, with provider and module versions pinned by constraint rather than floating</td><td>Malformed definitions and silent upstream changes — the unpinned input that later becomes error replication.</td></tr>
+      <tr><td><strong>Plan-mode tests (unit-like)</strong></td><td>The tool computes a plan against mocked provider data and asserts on the planned values, without creating anything (Terraform's test framework runs this mode with <code>command = plan</code>, and supports expecting specific failures)</td><td>Wrong computed values, bad variable logic, and invalid inputs — cheaply, before any real resource exists.</td></tr>
+      <tr><td><strong>Apply-mode tests (integration)</strong></td><td>The tool creates real, short-lived test resources, asserts on what was actually built, then destroys them</td><td>Provider behaviour that planning cannot reveal: quotas, naming collisions, slow or failed creation.</td></tr>
+      <tr><td><strong>Policy as code on the plan</strong></td><td>The plan's structured (JSON) form is fed to a policy engine such as Open Policy Agent, which evaluates rules over it and returns a list of violations — for example "no publicly reachable database", "encryption on every storage resource", "allowed regions only"</td><td>Well-formed but forbidden infrastructure — the resource that is deployed exactly as written, and should never have been written.</td></tr>
+    </tbody>
+  </table>
+  <p><strong>How the layers map to the risks:</strong> static validation and plan-mode tests stop a one-line script error before it replicates to every environment; the plan preview in 17.5.6 already surfaces accidental destruction for human review, and a policy rule can additionally deny destructive actions on protected resources outright; apply-mode tests on ephemeral resources prove the definition converges without rehearsing on production. <strong>Takeaway:</strong> code that can destroy a fleet earns the same test pyramid as application code — the difference is only that the "unit" is a planned resource and the "integration test" is a disposable real one.</p>
+</div>
 
 <div class="key-concept">
   <p><strong>Formal Definition — Declarative versus Imperative:</strong> A <em>declarative</em> specification describes the final state the system must reach and leaves the sequence of steps to the tool; an <em>imperative</em> specification lists the exact commands to run, in order. Saying "JRE 7 must be installed" is declarative; saying "run this installer, then edit this file, then restart the service" is imperative.</p>
@@ -534,6 +599,17 @@
     </tbody>
   </table>
   <p><strong>Takeaway:</strong> idempotence is what makes "run the configuration as often as you like" safe, and it is the property that turns the desired-state idea from an aspiration into a guarantee — one declared state, one stable end result, no matter how many times the definition is reapplied.</p>
+</div>
+<div class="important-note">
+  <p><strong>System Detail — State, Plan Preview, and Locking: The Missing Safety Loop:</strong> The workflow in 17.5.4 jumps from "write a script" to "the tool runs it." Declarative provisioning tools in fact run a protected cycle, because the tool must know which real object corresponds to each declared resource:</p>
+  <ol>
+    <li><strong>State (the binding record):</strong> the tool stores <em>state</em> — bindings between resources declared in configuration and the actual remote objects created for them, with their provider IDs and attributes. Before any operation it <em>refreshes</em> that record by reading the real infrastructure, so the record describes what exists now, not what was hoped for.</li>
+    <li><strong>Plan (preview before apply):</strong> the tool compares the declared configuration against the refreshed state and proposes a set of change actions — create (\(+\)), update in place (\(\sim\)), replace (\(-/+\)), or destroy (\(-\)) in one tool's notation — <em>without changing anything yet</em>. Reviewing this preview is the safeguard against the accidental-destruction risk of 17.5.6: a deleted or mistyped line shows up as an unexpected destroy <em>before</em> it is executed, not after.</li>
+    <li><strong>Lock (one writer at a time):</strong> any operation that will write state first acquires a lock where the backend supports it. A second, concurrent run cannot acquire the lock and stops instead of interleaving writes that would corrupt the binding record. Unlocking is automatic; manual force-unlock requires the lock's unique ID and is reserved for recovering your own failed lock.</li>
+    <li><strong>Apply and record:</strong> the approved actions are executed against the provider, and the state is rewritten to bind configuration to the resulting real objects.</li>
+  </ol>
+  <p><strong>Worked trace — drift detected by refresh:</strong> an operator manually installs JRE 8 on a production server declared as JRE 7. The configuration file has not changed, so a naive tool would report "nothing to do." A refresh-then-plan run first updates the state from the real machine, sees JRE 8 against the declared JRE 7, and the plan proposes one in-place update back to the desired state. A single authority converges; the oscillation in 17.5.6 needs a <em>second</em> authority repeatedly undoing it.</p>
+  <p><strong>State is sensitive infrastructure, with two handling rules:</strong> state snapshots (and saved plans) can contain secrets in clear text — the record of a database password is stored alongside the database binding — so state must be encrypted, access-controlled, and kept in a backend that supports locking, never committed to version control or a plain shared folder. And state files are machine-managed: they must never be hand-edited, only modified through the tool's own commands, or the one-to-one binding between configuration and real objects breaks.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Infrastructure as code writes machine-readable definition files that generate service components — programmable infrastructure. It fits DevOps because both teams now share code and understand each other's pain, and it is the only way to guarantee an exact production mirror for staging. The pre-IaC world was a manual ticket chain (test team → system admin → DB admin → development → testing), while the IaC workflow checks everything into version control and lets a script build the whole environment on demand. Benefits: less shadow IT, happier customers, lower OPEX and CapEx, standardization, safer change management — and skill upgrades rather than job losses. Risks: poor planning, error replication, configuration drift (desired vs actual state flipping), and accidental destruction.</p>
@@ -634,6 +710,38 @@
   <p><strong>Worked trace — 50 identical bare-metal hosts:</strong> (1) commit one Kickstart/Preseed answer file to version control; (2) 50 machines network-boot through PXE, each pulling the same installer image by TFTP; (3) each machine reads the same answer file for disk layout, packages, language, and patches; (4) once the OS is up, the configuration-management agent is installed and takes over ongoing state. All 50 arrive at the same baseline with no keyboard input — and the next 50 reuse the exact same two files.</p>
   <p><strong>Takeaway:</strong> DHCP → PXE → TFTP answers "how does an empty machine boot?"; the baseline method plus the unattended answer file answer "what does it become, and can we make fifty more just like it?" — which is what turns provisioning into infrastructure as code.</p>
 </div>
+<div class="important-note">
+  <p><strong>System Detail — Cloud First Boot: Metadata and User Data (the PXE Successor):</strong> A cloud instance does not network-boot an empty machine. The hypervisor copies a ready machine image (an AMI or equivalent) and attaches it as the instance disk, so there is no DHCP lease, PXE selection, or TFTP transfer to perform. First-boot configuration instead happens through two provider mechanisms:</p>
+  <table>
+    <thead>
+      <tr><th>Bare-Metal Step (17.6.2)</th><th>Cloud Equivalent</th><th>What Happens</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>DHCP assigns identity</td><td><strong>Provider assignment + instance metadata service</strong></td><td>The provider assigns the address and identity at launch. The instance can query a link-local metadata endpoint (<code>169.254.169.254</code>) for its own ID, type, availability zone, and attached credentials.</td></tr>
+      <tr><td>PXE selects the boot image by file name</td><td><strong>Image chosen at launch</strong></td><td>The image ID is supplied in the launch request itself; the hypervisor loads a copy of that image, so selection is an API parameter, not a network-boot negotiation.</td></tr>
+      <tr><td>TFTP transfers the image</td><td><strong>Local image copy</strong></td><td>The image is already stored by the provider next to the hypervisor; transfer is a local copy, which is why a cloud instance starts in minutes.</td></tr>
+      <tr><td>Kickstart/Preseed answer file</td><td><strong>User data (shell script or <code>#cloud-config</code> directives)</strong></td><td>At launch you pass a start-up script or cloud-init directives. On first boot the instance's launch agent runs them as root: install packages, write files, start services, create users and SSH keys.</td></tr>
+      <tr><td>Post-boot agent install</td><td><strong>Bootstrap hook + instance profile</strong></td><td>Automated bootstrap frameworks (for example CloudFormation's <code>cfn-init</code>) declare the start-up work declaratively and signal success only when every item completes; on timeout the instance is destroyed and the build marked broken. API access from the script uses an IAM instance profile — short-lived, scoped credentials — never keys embedded as plain text.</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — first boot of a cloud web server:</strong> (1) launch is requested with an image ID and a user-data script that installs the web server and starts it; (2) the provider copies the image, assigns identity, and presents the user data through the metadata service; (3) on first boot, cloud-init executes the script as root and enables the service; (4) the instance reports healthy to the load balancer. Provisioning as code and answer-file automation survive intact — only the transport changed.</p>
+  <p><strong>Pitfalls of user data:</strong> it runs <em>only on the first launch by default</em> (a reboot does not re-run it unless explicitly configured, so it is not a configuration-management substitute); it is limited to 16 KB in raw form and is base64-encoded when passed through APIs; Linux scripts run non-interactively as root, so commands needing prompts hang the boot; anything placed in user data is retrievable through the metadata endpoint by any process on the instance, so long-lived secrets must never be embedded in it — fetch them at runtime instead (Addition 1); and a script copied onto the instance is not deleted after running, so it must be removed before baking an image from that instance or it will travel into every derived image. Start-up output is captured in the cloud-init log (<code>/var/log/cloud-init-output.log</code> on common Linux images) — check it before assuming the directives ran.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — Provisioning-Network Security: the Unauthenticated Boot Chain:</strong> The DHCP → PXE → TFTP chain of 17.6.2 was designed for trusted data-center LANs, and every step trusts whoever answers first. TFTP in particular was specified with no user authentication and no login or access-control mechanism at all (RFC 1350) — any host that can reach the server can offer it a boot image, and the empty machine cannot tell a genuine image from a hostile one. Treat the provisioning network as a trust boundary:</p>
+  <table>
+    <thead>
+      <tr><th>Threat</th><th>How It Works</th><th>Standard Mitigation</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Rogue DHCP server</strong></td><td>A rogue device answers the broadcast request faster than the real server, handing out a wrong gateway, wrong boot server, or wrong address.</td><td>Isolate provisioning on its own VLAN; switch DHCP snooping and port security so only authorized ports may offer DHCP.</td></tr>
+      <tr><td><strong>Spoofed boot image</strong></td><td>The machine pulls an attacker-supplied image over unauthenticated TFTP and boots it with full privileges — before any operating system exists to object.</td><td>Keep the provisioning VLAN physically/logically closed; verify signed boot loaders and images along the firmware chain (Secure Boot); disable network boot once the machine is installed.</td></tr>
+      <tr><td><strong>Answer-file leakage</strong></td><td>Kickstart/Preseed-style answer files are fetched by every booting machine; a file that embeds credentials hands them to anyone who can request one.</td><td>Commit answer files as code with no secrets in them; fetch credentials at runtime through the authenticated lanes of 17.3.3.</td></tr>
+      <tr><td><strong>Exposed management controllers</strong></td><td>Baseboard management controllers (BMCs) that power-cycle and re-image machines sit below the operating system and outlive every OS reload.</td><td>Place BMCs on a separate out-of-band management network; administer them over authenticated, encrypted interfaces — the DMTF Redfish standard exists precisely to make this management simple and secure over ordinary web standards.</td></tr>
+    </tbody>
+  </table>
+  <p>The convenience of zero-touch provisioning and its attack surface are the same property — the machine trusts the network completely. Segmenting that network, authenticating its management plane, and verifying what the machine boots are what make the trust earned rather than assumed.</p>
+</div>
 <h3 id="17.6.3-provisioning-as-part-of-infrastructure-as-code">17.6.3 Provisioning as Part of Infrastructure as Code</h3>
 <p>Everything described above — installation, configuration, even the provisioning itself — can be managed with infrastructure as code. You can provision the infrastructure with the help of IaC. The benefits: you reduce the maneuvers for installation and configuration, you reduce operational cost, you reduce errors, and it is better for quality assurance. Those are the benefits one can think of for infrastructure as code, alongside the risks already discussed.</p>
 <div class="key-takeaway">
@@ -678,6 +786,20 @@
 </div>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Treating the change board as a rubber stamp. The approval process only adds value when the board genuinely weighs benefit against risk — including the risk of <em>not</em> making the change. A board that approves everything on autopilot (or blocks everything out of caution) turns the process into bureaucracy without protection.</p>
+</div>
+<div class="key-concept">
+  <p><strong>System Detail — The Three Change Types (Routed Differently):</strong> Not every change should queue in front of the full board. ITIL distinguishes three change models, and they are approved, recorded, and automated differently:</p>
+  <table>
+    <thead>
+      <tr><th>Change Type</th><th>Approval Path</th><th>Typical Examples</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Standard change</strong></td><td>Pre-approved by the CAB under an established, documented process; the proposer needs no per-change approval, and deployment may be fully automated — but every change is still logged for traceability</td><td>Monthly tax-table or country-code updates, website content changes, well-understood operating-system patches</td></tr>
+      <tr><td><strong>Normal change</strong></td><td>Higher risk: an individual request for change (RFC) with business outcome, risks and alternatives, and schedule, approved by the CAB or an agreed subset of it before deployment</td><td>A new feature release, a database migration, the e-grocery 1.1 → 1.2 upgrade of 17.7.1</td></tr>
+      <tr><td><strong>Emergency (urgent) change</strong></td><td>Expedited — often senior-management or emergency-CAB approval, put into production immediately on high risk, with documentation completed after the fact</td><td>An urgent security patch, restoring a failed service</td></tr>
+    </tbody>
+  </table>
+  <p><strong>The DevOps move:</strong> a reliable pipeline earns reclassification. If a team's changes show months of history with high success rates and low mean time to recovery, the change authority can agree that those deployments are low-risk enough to be standard changes — pre-approved and automated, yet still recorded in the change system, ideally created automatically by the pipeline with links to the version-controlled change. The goal is not to dodge approval; it is to make the normal-change process so streamlined that even emergency changes fit it, and to reserve human board judgement for the changes whose risk actually warrants it.</p>
 </div>
 <h3 id="17.7.3-from-documents-to-code-configuration-as-code">17.7.3 From Documents to Code: Configuration as Code</h3>
 <p>How was it traditionally? Your infrastructure was a document: you followed a checklist for creating a server, installing everything, and making sure all those commands ran successfully. Your configuration was also a document: you did configuration management manually by referring to a document that recorded, for this application, what kind of software libraries and binaries are needed, what other resources are needed, and what the versions of those resources are.</p>
@@ -874,6 +996,35 @@
 <div class="warning-box">
   <p><strong>Pitfall — the bill trap (cloud's own risk):</strong> on-demand makes infrastructure so easy to create that teams forget to delete it. Idle instances keep running and keep billing — the classic "student who left a machine running over the summer" story, and the reason every cloud team needs policies for shutting down and cleaning up unused resources. On-demand is cheap only when demand, and deletion, are both managed.</p>
 </div>
+<div class="important-note">
+  <p><strong>System Detail — On-Demand Is One Purchase Option Among Several:</strong> "Pay for what you use" describes only the default purchase option. Cloud compute is actually sold under a family of options that trade commitment against discount and interruption risk:</p>
+  <table>
+    <thead>
+      <tr><th>Purchase Option</th><th>Commitment</th><th>Interruption Risk</th><th>Best Fit</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>On-Demand Instances</strong></td><td>None — pay per second/hour only for instances actually launched</td><td>None from the pricing model</td><td>Unpredictable or bursty load, short-lived test/dev capacity, workloads whose steady-state size is not yet known</td></tr>
+      <tr><td><strong>Savings Plans</strong></td><td>Commit to a consistent usage amount (in currency per hour) for a 1- or 3-year term; usage stays flexible across instance families, sizes, and regions</td><td>None</td><td>A predictable <em>baseline</em> whose exact configuration mix still changes; the discount is bought with the usage commitment, not a fixed machine shape</td></tr>
+      <tr><td><strong>Reserved Instances</strong></td><td>Commit to a consistent instance configuration — type and region — for a 1- or 3-year term</td><td>None</td><td>A stable, known fleet that will not change shape; less flexible than Savings Plans if the instance type or region changes</td></tr>
+      <tr><td><strong>Spot Instances</strong></td><td>None — request unused provider capacity at a deep discount</td><td><strong>High:</strong> capacity can be reclaimed when the provider needs it; the workload must tolerate interruption</td><td>Fault-tolerant, stateless, or checkpointable work: batch processing, CI/build farms, rendering, big-data jobs that can restart or migrate</td></tr>
+      <tr><td><strong>Dedicated Hosts / Dedicated Instances</strong></td><td>Pay for a physical host dedicated to your instances (or single-tenant hardware by the hour)</td><td>None</td><td>Compliance isolation, or bringing existing per-socket/per-core software licences to the cloud (BYOL) so licences are not bought twice</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Layering rule:</strong> cover the predictable floor with a commitment (Savings Plans or Reserved), absorb spikes above the floor On-Demand, and overflow only interruptible work onto Spot — never a stateful service that cannot survive reclaim. The purchase option decides <em>how capacity is paid for</em>; rightsizing (matching instance size to measured need), tagging every resource to an owner, and automated shutdown of idle development instances decide <em>how much capacity exists to pay for</em>. The two controls together are what keep the bill-trap warning above from becoming the monthly bill.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Calculation — The Commitment Breakeven:</strong> The purchase-option table above says a commitment buys a discount, but not how much use justifies it. Model one unit of baseline capacity over a month of \(H\) hours (about 730), actually used for \(h\) hours. Let \(r_{od}\) be the On-Demand price per hour and \(r_{d}\) the effective discounted price per hour that the commitment charges for every hour of the term, used or not:</p>
+  \[
+  C_{\text{od}} = r_{od} \cdot h, \qquad C_{\text{commit}} = r_{d} \cdot H, \qquad u^{*} = \frac{h^{*}}{H} = \frac{r_{d}}{r_{od}}
+  \]
+  <p>So the commitment only wins when utilization \(h/H\) exceeds the price ratio \(u^{*}\). <strong>Illustrative trace</strong> (rates chosen for arithmetic clarity; providers advertise savings of up to 72% against On-Demand, i.e. a ratio as low as \(0.28\) in the best case): let \(r_{od} = \text{USD }0.10/\text{h}\) and \(r_{d} = \text{USD }0.06/\text{h}\), a 40% discount. Then \(u^{*} = 0.06/0.10 = 0.60\), i.e. \(h^{*} = 0.60 \times 730 = 438\) hours per month.</p>
+  <ol>
+    <li><strong>Below breakeven:</strong> a development instance used 200 hours a month costs USD \(200 \times 0.10 = 20\) On-Demand, but USD \(730 \times 0.06 = 43.80\) committed — the commitment wastes USD 23.80 monthly.</li>
+    <li><strong>Above breakeven:</strong> the same instance running 700 hours costs USD 70 On-Demand versus USD 43.80 committed — a saving of USD 26.20 monthly.</li>
+    <li><strong>Sensitivity:</strong> at the best advertised 72% saving, \(u^{*} = 0.28\) and \(h^{*} \approx 204\) hours — deeper discounts lower the bar, but never to zero, because the committed amount is paid for the whole term whether it is used or not.</li>
+  </ol>
+  <p><strong>Decision rule:</strong> commit only the floor of usage you are confident will exceed \(u^{*}\) — for a 40% discount, roughly three-fifths of all hours — and leave everything above that floor, and everything bursty, On-Demand. That is the arithmetic behind the layering rule above.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> On-demand infrastructure applies the everyday consumer mindset — order from a catalog, get it at your doorstep — to computing: browse the service catalog, choose, order, provision with IaC, deploy, and maintain configuration. The cloud powered new fields (DevOps for cloud platforms, MLOps) and added FaaS/serverless to the SaaS/IaaS/PaaS family. The Puppet report numbers show AWS (41.5%) and Azure (29%) leading the market. Benefits: cost saving, scalability and flexibility, faster time to market, DR and high availability support, and focus on business growth.</p>
   <p><strong>Bridge:</strong> "Scalability and flexibility" is easy to claim — the next section shows the mechanism behind it: auto scaling, the cloud feature that grows and shrinks your capacity automatically, and the two ways to drive it: schedule and prediction.</p>
@@ -946,6 +1097,70 @@
   </table>
 </div>
 <p>The two approaches answer different questions. Schedule asks "when is the spike?" Predictive asks "where is usage heading?" A mature setup uses both: scheduled scaling for known events and predictive scaling for the underlying growth trend.</p>
+<div class="key-concept">
+  <p><strong>System Detail — The Missing Third Policy: Dynamic (Reactive) Scaling:</strong> Neither a calendar nor a forecast is involved in the third canonical policy. <em>Dynamic scaling</em> continuously compares a live metric against a target value and adds or removes instances <em>now</em> — closed-loop control, where monitoring feedback is taken into account when deciding the action. In target-tracking form the operator declares only the desired operating point (for example, keep average CPU utilization at 50 percent, or keep requests per instance at a chosen rate); the provider maintains the alarms and computes how many instances that target implies, scaling out when the metric exceeds the target and scaling in — more gradually — when it falls below.</p>
+  <table>
+    <thead>
+      <tr><th>Policy</th><th>Driver</th><th>Question It Answers</th><th>Reaction</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Dynamic / target tracking</strong> (the missing member)</td><td>Current metric versus a target value</td><td>How busy are we <em>right now</em>?</td><td>Reacts within minutes, after load has already arrived</td></tr>
+    </tbody>
+  </table>
+  <p>The three policies complement rather than replace each other: schedule scaling <em>pre-positions</em> capacity before a known spike saturates the fleet, predictive scaling pre-positions capacity along a growth trend, and dynamic scaling corrects the residual error — the gap between what was forecast and what actually arrived. A fleet that relies on dynamic scaling alone is always reacting late; a fleet with only scheduled scaling cannot absorb an unplanned surge.</p>
+  <p><strong>The fleet parameters every policy acts on:</strong> an auto scaling group is bounded by three numbers — <em>minimum capacity</em> (the floor it may never scale below; the cost-saving scale-in stops here, and only a minimum of zero permits scale-to-zero when a metric is truly zero), <em>desired capacity</em> (the count the group tries to maintain), and <em>maximum capacity</em> (the ceiling, which is also a cost guardrail). A fourth parameter, <em>warm-up time</em>, declares how long a new instance needs before its application is ready; warming instances are excluded from the group's aggregated metrics, and scale-in is blocked while a scale-out is still warming. Note the axis: these policies change the <em>number</em> of instances (horizontal scale-out/scale-in). Changing an instance to a larger type is vertical scaling — a different operation, normally done by replacement, not by an auto scaling action.</p>
+  <p>For a utilization-style metric that spreads load across instances, target tracking aims at the count that would bring the metric to target:</p>
+  \[
+  N_{\text{desired}} = \left\lceil N_{\text{current}} \times \frac{M_{\text{current}}}{M_{\text{target}}} \right\rceil
+  \]
+  <p>clamped between the minimum and maximum capacities. The assumption is that the metric falls in inverse proportion to instance count — true for average CPU under an even load balancer distribution, not true for every metric (a total-requests metric does not shrink when instances are added, which is why per-target request metrics are used instead).</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Calculation — target tracking, both directions:</strong> A group runs \(N_{\text{current}} = 4\) instances at average CPU \(M_{\text{current}} = 80\%\), with a target of \(M_{\text{target}} = 50\%\), minimum 2, maximum 10.</p>
+  <ol>
+    <li><strong>Ratio:</strong> \(80 / 50 = 1.6\) — the fleet is carrying 1.6 times the load its target allows per instance.</li>
+    <li><strong>Desired count:</strong> \(N_{\text{desired}} = \lceil 4 \times 1.6 \rceil = \lceil 6.4 \rceil = 7\). The fraction is rounded <em>up</em>: half an instance cannot be launched, and rounding down would undershoot capacity — providers round conservatively in favour of availability (needing 1.5 instances launches 2).</li>
+    <li><strong>Clamp:</strong> 7 lies within \([2, 10]\), so the group launches 3 instances. The new instances count toward desired capacity immediately but are excluded from CPU metrics during warm-up, so the policy does not double-react to the same load.</li>
+    <li><strong>Scale-in:</strong> traffic later falls to 30% CPU across 7 instances: \(N_{\text{desired}} = \lceil 7 \times 30 / 50 \rceil = \lceil 4.2 \rceil = 5\). The group removes only the excess, and target tracking scales in more gradually than it scales out — removing 0.5 of an instance is treated as "remove none yet" until the metric falls far enough that oscillation is unlikely. The 2-instance floor still applies if load falls further.</li>
+  </ol>
+  <p><strong>Final result:</strong> desired capacity moves \(4 \rightarrow 7\) on the surge and \(7 \rightarrow 5\) on the fall, computed from the metric ratio each time rather than from a human's guess.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — How Dynamic Scaling Fails:</strong></p>
+  <ul>
+    <li><strong>Thrashing (oscillation):</strong> an aggressive target, a noisy metric, or a warm-up allowance shorter than real boot-and-ready time makes the group launch instances, conclude load is still high, launch more — then terminate them as load falls, and repeat. Guard with gradual scale-in, a warm-up that covers actual start-up, and a target with headroom below saturation rather than at it.</li>
+    <li><strong>Stale or sparse metrics:</strong> a metric published only every five minutes reacts to load that has already changed; providers recommend one-minute or high-resolution metrics for scaling. If metric data goes missing, the alarm state becomes insufficient-data and scaling stops entirely — a monitoring gap silently disables the policy.</li>
+    <li><strong>Cold-start lag:</strong> a launched instance contributes no capacity until the OS boots, the application starts, caches warm, and health checks pass. Reactive scaling therefore arrives <em>after</em> saturation begins; known spikes still need scheduled pre-warming (17.9.2), and new environments taking live traffic should be pre-scaled to match the healthy count before the switch.</li>
+    <li><strong>Destructive scale-in:</strong> terminating instances that hold in-flight requests or long-lived connections turns a cost saving into dropped work. Drain instances before removal, scale in gradually, and never let the minimum fall below the capacity the service needs to stay correct, not merely fast.</li>
+    <li><strong>Runaway ceiling:</strong> the maximum capacity is a budget guardrail as much as a technical limit. Set it too high and a traffic spike — or an attack, or a retry storm — converts directly into an unbounded fleet and bill; set the minimum too high and the scale-down savings of 17.9.1 are forfeited.</li>
+  </ul>
+</div>
+<div class="key-concept">
+  <p><strong>System Detail — Simple and Step Scaling: Completing the Policy Taxonomy:</strong> The dynamic (target-tracking) policy above is one of four policy types a provider such as AWS exposes for an Auto Scaling group, alongside step, simple, and predictive scaling (17.9.3). The two missing members are alarm-driven and act in predefined increments:</p>
+  <table>
+    <thead>
+      <tr><th>Policy</th><th>How the Adjustment Is Chosen</th><th>Key Parameters</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Simple scaling</strong></td><td>One fixed adjustment every time its alarm breaches — the same response to a small breach and a huge one, repeated breach by breach</td><td>A single <code>ScalingAdjustment</code> (positive adds capacity, negative removes it) plus a mandatory <em>cooldown</em> between activities so one breach cannot trigger back-to-back actions; cooldown is valid only for this policy type</td></tr>
+      <tr><td><strong>Step scaling</strong></td><td>Several adjustments banded by breach size: the farther the metric has passed the alarm threshold, the larger the adjustment in one action</td><td>Step adjustments (lower/upper bound relative to the threshold, plus an adjustment); instance warm-up, during which repeated breaches in the same band count as a single activity and scale-in is blocked</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Adjustment types (shared by simple and step):</strong> <code>ChangeInCapacity</code> adds or removes a fixed number of instances; <code>ExactCapacity</code> sets the group to an exact count; <code>PercentChangeInCapacity</code> scales by a percentage of current capacity — fractional results above 1 round down, while a fraction between 0 and 1 still adds (or removes) one instance, and a minimum adjustment magnitude can overrule a small percentage on a small group. Leave a clear margin between the scale-out and scale-in thresholds: too narrow a gap and the metric flips the group out and in repeatedly — flapping.</p>
+  <p><strong>Worked trace — step bands at work:</strong> alarm threshold 50 (percent CPU); scale-out bands add 10% beyond 60 and 30% beyond 70; scale-in bands remove 10% below 40 and 30% below 30. The group starts at 10 instances:</p>
+  <table>
+    <thead>
+      <tr><th>Metric Reaches</th><th>Band Applied</th><th>Arithmetic</th><th>Desired Capacity</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>60</td><td>+10%</td><td>\(10\% \text{ of } 10 = 1\)</td><td>11</td></tr>
+      <tr><td>70 (still rising)</td><td>+30%</td><td>\(30\% \text{ of } 11 = 3.3 \rightarrow 3\)</td><td>14</td></tr>
+      <tr><td>40 (load falls)</td><td>−10%</td><td>\(10\% \text{ of } 14 = 1.4 \rightarrow 1\)</td><td>13</td></tr>
+      <tr><td>30 (load falls further)</td><td>−30%</td><td>\(30\% \text{ of } 13 = 3.9 \rightarrow 3\)</td><td>10</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Takeaway:</strong> step scaling matches response size to breach size in a single action, where simple scaling must wait for repeated breaches — but target tracking (above) is still preferred when the metric moves proportionally with capacity, because it computes the required count directly instead of relying on hand-tuned bands.</p>
+</div>
 <h3 id="17.9.4-who-offers-auto-scaling">17.9.4 Who Offers Auto Scaling</h3>
 <p>Every cloud provider now offers auto scaling. The history:</p>
 <ul>

@@ -372,6 +372,20 @@
   <p><strong>The bandwidth for this request is about 74 MB/s.</strong> Sense-check: the seek and rotation (about 13 ms of the 14.17 ms) moved zero bytes, so the effective rate must come out far below the drive's peak media transfer rate — which is exactly why scheduling exists, and why the next topic attacks the seek component.</p>
 </div>
 <p>The aim in this game is simple: have a fast access time, keep the bandwidth consumed low, and minimize the seek time as much as possible. The seek time and the rotation latency are the two quantities a scheduling algorithm can attack; the bandwidth tells you how efficiently the transfer part is being carried out.</p>
+
+<div class="key-concept">
+  <p><strong>Where transfer time comes from.</strong> The examples so far take transfer time as a given number. It is not arbitrary: once the head is positioned, data stream past it at the rotation speed, so transferring \(b\) bytes from a track holding \(N\) bytes, on a disk spinning at \(r\) revolutions per second, takes</p>
+  <p>\[ T_{\text{transfer}} = \frac{b}{rN} \]</p>
+  <p>so the \(b\) bytes are a fraction \(b/N\) of one revolution. Substituting this into the access-time sum gives the full average access time in rotation terms, with \(T_s\) the average seek time:</p>
+  <p>\[ T_a = T_s + \frac{1}{2r} + \frac{b}{rN} \]</p>
+  <p>The middle term is the rotational latency of 16.1.2 written with \(r\) in revolutions per second instead of RPM (\(r = \text{RPM}/60\)). Note what this exposes: transfer time shrinks when the bytes per track \(N\) grows or the platter spins faster — it is a property of the drive — whereas seek time is the one term request order can change, which is why every scheduling trace in 16.2 counts head movement and nothing else.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked comparison — the same file, sequential vs random placement.</strong> Take a disk with an average seek time of 4 ms spinning at 7,500 RPM (one revolution every 8 ms, average rotational latency 4 ms), with 512-byte sectors, 500 sectors per track. A file occupies 2,500 sectors (1.28 MB).</p>
+  <p><strong>Sequential placement</strong> — the file fills 5 adjacent tracks. Reading the first track costs average seek 4 ms + rotational latency 4 ms + reading all 500 sectors (one full revolution, 8 ms) = 16 ms. Each succeeding track needs at most a rotational delay plus its reading revolution, \(4 + 8 = 12\) ms, so the whole file takes \(16 + 4 \times 12 = 64\) ms = 0.064 s. Bandwidth: \(1{,}280{,}000 / 0.064 = 20 \times 10^6\) bytes/s \(\approx\) 20 MB/s.</p>
+  <p><strong>Random placement</strong> — the same sectors are scattered so each one is a separate random access. Each sector costs seek 4 ms + rotational latency 4 ms + transfer \(0.016\) ms = 8.016 ms, and 2,500 sectors cost \(2500 \times 8.016 \approx 20{,}040\) ms \(\approx\) 20.04 s. Bandwidth: \(1{,}280{,}000 / 20.04 \approx 64 \times 10^3\) bytes/s \(\approx\) 64 KB/s.</p>
+  <p><strong>Result:</strong> identical bytes, identical drive — a factor of about 300 in delivered bandwidth, purely from whether consecutive bytes are consecutive on the platter. The random-access bill is almost all seek and rotation (8 of the 8.016 ms move no data at all), which is exactly the tax that sequential layout, clusters in 16.3.2, and the reordering algorithms of 16.2 all exist to avoid.</p>
+</div>
 <h3 id="16.1.4-magnetic-tape-vs-magnetic-disk-q-a">16.1.4 Magnetic Tape vs Magnetic Disk (Q&A)</h3>
 <div class="important-note">
   <p><strong>Q:</strong> What is the difference between a solid-state drive and a magnetic tape? Aren't both secondary storage structures?</p>
@@ -610,6 +624,14 @@
   <p>Sense-check: LOOK saves the two wasted end trips that SCAN paid for (53 → 0's final stretch and 183 → 199), and C-LOOK saves the dead 199 → 0 return that C-SCAN paid for. On this queue both come out at 208 — the same as the direction-aware SSTF path, which is no coincidence: with this small request set, any algorithm that commits to serving the low side then the high side pays the same minimum distance.</p>
 </div>
 <p>In practice, most systems implement LOOK-style behavior rather than raw SCAN: the arm "looks ahead," checks whether any request remains in the current direction, and turns around as soon as the direction is empty. The names capture the behavior — the algorithm looks before it continues.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — FSCAN and N-step-SCAN: freezing the queue against arm stickiness.</strong> Every algorithm so far assumes a queue that stands still while it is served. Under a live load that assumption fails in a specific way: if one or a few processes keep issuing requests to the same track region, the head can be monopolised there — the classic <em>arm stickiness</em> problem. Plain SCAN and LOOK do not fully prevent it, because a steady stream of arrivals just ahead of the head keeps extending the current sweep, while a request just behind the head waits through sweep after sweep. Two textbook variants break the cycle by deciding, in advance, which requests belong to the current scan:</p>
+  <ul>
+    <li><strong>N-step-SCAN</strong> segments the request queue into subqueues of length \(N\). One subqueue is processed completely using SCAN; every request that arrives meanwhile is placed in a <em>different</em> subqueue. If fewer than \(N\) requests remain at the end of a scan, all of them form the next subqueue. Large \(N\) approaches ordinary SCAN efficiency; \(N = 1\) degenerates to FIFO.</li>
+    <li><strong>FSCAN</strong> is the limiting case: two subqueues, where a scan works on whichever one holds the requests present when the scan began, and all new arrivals go into the other, empty one. Service of the new arrivals is deferred until every request that was waiting at scan start has been served.</li>
+  </ul>
+  <p>The trade is deliberate: a request that arrives mid-scan may wait one extra scan, but it is guaranteed to be served in the next cycle, so no hot track can starve the rest of the disk indefinitely. SSTF buys the lowest head movement and risks unbounded waiting; SCAN bounds waiting by geometry; FSCAN bounds waiting by <em>freeze time</em> — the set of competitors is fixed before the sweep starts, so the fairness guarantee no longer depends on where arrivals happen to land.</p>
+</div>
 <h3 id="16.2.7-choosing-a-disk-scheduling-algorithm">16.2.7 Choosing a Disk Scheduling Algorithm</h3>
 <p>How do you select an algorithm? The lecture gives three guide rails:</p>
 <ol>
@@ -620,6 +642,12 @@
 <p>If you want to pick, you can select either SSTF or a LOOK variant — those are the two reasonable defaults, as the textbook also concludes. Whatever the scheduling algorithm, it attacks the seek time only. The rotational latency is a different, harder problem: the arm should be placed on the particular track, then we are trying to find the sector, and after finding the sector, the desired block, and from there the data has to be retrieved. Rather than merely placing the head on the track, you must place it on the correct position within the block — that is why rotational latency is more difficult than seek time for any of the disk scheduling algorithms.</p>
 <div class="warning-box">
   <p><strong>Pitfall — remembering what scheduling can and cannot fix.</strong> Every algorithm in this section optimizes seek distance only. Rotational latency sits outside the scheduler's reach: once the arm arrives at the track, the disk must rotate until the exact sector arrives, and the operating system usually cannot even know which physical sector holds a given logical block — the drive hides the mapping. This is why modern disk controllers add their own hardware scheduling inside the drive: the OS sends a batch of requests and the controller orders them to reduce seek and rotation together. On the exam, never claim a scheduling algorithm reduces rotational latency; it attacks the seek component, and the rotational part stays as a floor under every access.</p>
+</div>
+<div class="important-note">
+  <p><strong>How the rotational half is actually attacked — positioning time, the drive controller, and the OS block layer.</strong> The warning above says scheduling cannot reach rotational latency. That is true of the cylinder-only algorithms of 16.2.2–16.2.6, but it is not the end of the mechanism. Define the <em>positioning time</em> of a request as its seek time plus its rotational wait: \(T_{\text{pos}} = T_{\text{seek}} + T_{\text{rot}}\). The cylinder algorithms minimise only the first term. Whoever can see both terms minimises the sum — and that is the drive controller, because the OS addresses blocks logically while the drive knows where sectors physically are.</p>
+  <p>In high-end systems this used <em>rotational positional sensing</em> (RPS): when a seek is issued, the channel is released for other I/O; the device then watches for the target sector's approach and tries to reconnect to the host at exactly the right moment. If the channel is busy, reconnection fails and the device must wait one whole extra revolution — an <em>RPS miss</em>, a full rotation added to that request's bill. The modern form of the same idea is simpler to state: the OS sends the drive a batch of queued requests, and the controller's internal scheduler orders the batch by positioning time, trading a slightly longer seek for a sector that arrives almost immediately. On a modern drive the rotational term can be nearly as large as the average seek time, so this joint optimisation is worth as much as the OS-level elevator.</p>
+  <p>Why, then, does the OS not always hand the whole queue to the drive? Because the OS has ordering obligations the drive cannot see: demand paging may outrank application I/O, writes become urgent when the page cache is running out of free pages, and a set of writes (data, then inode, then free-space map) must reach the disk in an order that keeps the file system consistent after a crash. To honour those constraints the OS may do its own scheduling and feed the controller one request at a time.</p>
+  <p>The production descendant of the algorithms in this section is the OS block-layer scheduler, which combines the textbook pieces: requests are <em>merged</em> when they target the same or adjacent sectors, kept in a queue sorted by block number so the head sweeps in one direction (LOOK behaviour), and simultaneously tracked in per-type FIFO queues with expiration deadlines — a request that waits past its deadline is dispatched next regardless of position, which is what stops the elevator's starvation of distant blocks and of reads stuck behind a stream of asynchronous writes. Current Linux systems expose this choice per device, with the selectable schedulers being <strong>mq-deadline</strong>, <strong>kyber</strong>, <strong>bfq</strong>, and <strong>none</strong> — where <em>none</em> is the deliberate "spoon-feed the drive" setting for hardware that schedules better internally than the OS can.</p>
 </div>
 <h3 id="16.2.8-practice-problem-and-exam-notes">16.2.8 Practice Problem and Exam Notes</h3>
 <p>A practice problem is given to work out. Suppose you have 5000 tracks, numbered from 0 to 4999. The arm initially starts at track 200, and it moves toward the last track. There are 1000 disk access requests, and the specific task is: what is the total amount of head movement required by the SCAN scheduling algorithm? You are asked to draw the scheduling for this problem — at least two or three of the algorithms, not necessarily all of them, but all the algorithms that have been mentioned are fair game.</p>
@@ -660,6 +688,56 @@
   <p><strong>Worked picture — booting from disk on Windows.</strong> On Windows, one particular partition is considered the <em>master boot record</em> (MBR). It holds the <em>boot code</em>, which is used to initialize the initial configurations of the system and to start the operating system — everything is done with the help of the boot code. It also holds the <em>partition table</em>, which helps to find where the boot block or the boot code is present: among all the partitions, the table tells which partition has the boot code, the boot code is located, and from there its execution starts.</p>
   <p>The sequence is: ROM code runs first → it orders the disk controller to read the MBR (the first sector of the disk) → the MBR's partition table points to the boot partition → the boot code loads that partition's boot sector → the bootstrap chain continues until the kernel is in memory. One partition is marked active, and that flag — sitting in the partition table — is what tells the system which partition to boot from.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — GPT and UEFI: the partition scheme that replaced the MBR.</strong> The MBR layout above is historically accurate but carries two hard ceilings. Its partition entries store start and size as 32-bit sector counts, which with 512-byte sectors address at most \(2^{32} \times 512\) bytes \(\approx\) 2 TB — larger disks simply cannot be described. And sector 0 has room for only four primary partition descriptions; extra logical partitions exist only by chaining an extended partition's linked list of descriptors. Modern systems therefore use the <em>GUID Partition Table</em> (GPT), part of the UEFI firmware standard:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Property</th>
+        <th>MBR (DOS-type)</th>
+        <th>GPT (GUID Partition Table)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Block addressing</td>
+        <td>32-bit sector counts (plus a legacy cylinder/head/sector triple)</td>
+        <td>64-bit logical block addresses</td>
+      </tr>
+      <tr>
+        <td>Usable disk size (512-byte sectors)</td>
+        <td>Up to about 2 TB</td>
+        <td>Far beyond current disk sizes</td>
+      </tr>
+      <tr>
+        <td>Number of partitions</td>
+        <td>4 primary slots in sector 0; one may be an <em>extended</em> partition holding logical partitions numbered from 5 through a linked list</td>
+        <td>No structural limit of 4; partitioning tools commonly allow up to 128 partitions</td>
+      </tr>
+      <tr>
+        <td>How a partition is identified</td>
+        <td>A 1-byte type code plus an active/boot flag in the table</td>
+        <td>A type GUID, a unique GUID per partition, and a partition name (UTF-16)</td>
+      </tr>
+      <tr>
+        <td>Integrity of the table itself</td>
+        <td>None — a corrupted table byte is undetectable by the scheme</td>
+        <td>Checksums over the header and the partition-entry array, so corruption is detectable</td>
+      </tr>
+      <tr>
+        <td>First sector</td>
+        <td>MBR: boot code + partition table in one sector</td>
+        <td>Protective MBR: a stub whose only job is to stop MBR-only tools from misrecognising and overwriting a GPT disk</td>
+      </tr>
+      <tr>
+        <td>Typical boot path</td>
+        <td>BIOS ROM → MBR boot code → boot partition's boot sector</td>
+        <td>UEFI firmware reads the GPT directly and loads the boot program from a designated system partition</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The protective MBR deserves emphasis because it is a safety mechanism, not wasted space: an old MBR-only partitioning tool that sees a GPT disk without it could conclude the disk is blank and happily write a fresh partition table over the real one. With the protective stub, the tool instead sees a disk that appears fully occupied, which makes accidental destruction far less likely. The general lesson is the same one as the ECC in 16.3.1: every layer of this lecture that stores metadata eventually has to answer <em>how do we know the metadata itself is intact</em> — sectors answer with ECC, GPT answers with checksums, and the MBR scheme, designed when disks were measured in megabytes, never had to.</p>
+</div>
 <h3 id="16.3.4-bad-blocks-and-sparing">16.3.4 Bad Blocks and Sparing</h3>
 <p>Not every sector stays healthy, and bad blocks must be handled. Some sectors might be <em>spared</em> — reserved for handling the bad blocks alone. A spare sector does not hold data; it holds only the configurations for setting up the data, so if something is wrong, that particular sector handles it. It helps if the spare sector is the <em>first</em> sector of the disk: then it is easier to find out the bad blocks and handle them (though it may be placed anywhere).</p>
 <div class="key-concept">
@@ -690,6 +768,44 @@
 </div>
 <div class="warning-box">
   <p><strong>Pitfall — reading the swap map.</strong> A swap map value of 0 means <em>free</em>; any positive value means <em>occupied</em>, and the size of the value is the number of mappings, not a "percentage full" or a priority. Value 1 = one process using the slot; value 3 = three processes sharing it. Do not read the counter as a reference to the <em>last</em> writer or as a version number. And remember the pairing with 16.4.1: a single swap partition can fill up, which is why real systems configure several swap areas rather than one large one.</p>
+</div>
+<h3 id="16.4.3-compressed-swap-front-ends-zswap-and-zram" class="subsection-title">16.4.3 Compressed Swap Front-Ends: zswap and zram</h3>
+<p>The Solaris-versus-Linux contrast above is about <em>when</em> a swap slot is allocated and how its occupancy is counted. Modern Linux adds a different mechanism in front of the disk swap area entirely: <strong>compression</strong>. Two facilities exist, and they sit at different layers, which is the distinction worth keeping straight.</p>
+<div class="important-note">
+  <p><strong>zswap — a compressed cache in front of the backing swap device.</strong> zswap is a lightweight compressed cache for swap pages, implemented inside the swap subsystem: when a page is being swapped out, zswap first tries to compress it into a dynamically allocated RAM pool (managed by the kernel's <code>zsmalloc</code> allocator, which hands out handles rather than raw addresses). The mapping from a swap entry — the pair (swap type, swap offset) — to the compressed page's handle is kept in a per-type xarray. On a page fault, the swap-in path asks zswap first: a hit is decompressed straight into the faulting page, with no disk access at all; a miss goes to the backing swap device as usual. When the pool reaches its size limit (configurable as a maximum percentage of RAM), zswap evicts pages on an LRU basis <em>to the backing swap device</em>, so the disk remains the ultimate store and zswap is purely a front cache. The connection back to 16.4.2 is exact: a compressed entry is invalidated and freed precisely when no page-table entries reference the swap page any more — that is, when its count in the swap map returns to 0.</p>
+  <p><strong>zram — a compressed RAM block device used as the swap device itself.</strong> zram takes the opposite layering: it creates RAM-based block devices (<code>/dev/zram0</code>, <code>/dev/zram1</code>, …) whose "sectors" live compressed in memory, and the administrator runs ordinary <code>mkswap</code>/<code>swapon</code> on such a device, so the kernel's swap subsystem treats compressed RAM as if it were a disk. There is no backing swap device underneath unless one is explicitly configured for writeback of idle or incompressible pages. The kernel documentation's sizing guidance makes the economics plain: expecting roughly a 2:1 compression ratio, there is little point creating a zram larger than about twice the size of RAM.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Property</th>
+        <th>zswap</th>
+        <th>zram-as-swap</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Layer</td>
+        <td>Cache inside the swap subsystem, in front of a real swap area</td>
+        <td>Block device; the RAM device <em>is</em> the swap area</td>
+      </tr>
+      <tr>
+        <td>What happens on pool/device full</td>
+        <td>LRU eviction writes pages through to the backing swap device</td>
+        <td>No next level by default — capacity is the compressed RAM itself</td>
+      </tr>
+      <tr>
+        <td>Cost paid</td>
+        <td>CPU cycles for compress/decompress, traded for reduced swap I/O</td>
+        <td>RAM (compressed footprint) plus CPU; saves the disk entirely while it lasts</td>
+      </tr>
+      <tr>
+        <td>Effect on a physical swap device</td>
+        <td>Fewer, later writes — valuable for SSDs, whose cells wear out per write</td>
+        <td>Zero writes while pages stay resident; no wear at all</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Both designs rest on one measured fact the disk-era schemes never exploited: typical swapped-out pages (zero-filled regions, heap pages full of repeated structures) compress well, so a few hundred megabytes of RAM can absorb gigabytes' worth of swap traffic. The shared failure mode is the <em>incompressible page</em> — encrypted or already-compressed data shrinks by nothing, so zswap stores absorb pool space at full size until LRU eviction pushes them to disk, and a zram sized for 2:1 silently holds far less unique data than its nominal size promises. Compression-before-swap is therefore a capacity gamble on page contents, not a uniform speedup: it wins exactly when the pages being evicted are the repetitive ones, which is why the same-value page — all zeros, or one repeated byte pattern — is detected and stored specially, sometimes at zero compressed length, before a general compressor even runs.</p>
 </div>
 
 <h2 id="16.5-raid-structure">16.5 RAID Structure</h2>
@@ -748,6 +864,17 @@
   <p>Sense-check: at every stripe, parity sits on a different disk, so no single disk carries all the parity (RAID 4's bottleneck) and no disk holds the parity for its own data (a disk failure would then lose both a data block and its only parity).</p>
 </div>
 <p>RAID 5 is the most common parity RAID in practice: it keeps RAID 4's block-level parallel reads, spreads the parity load across all disks, and tolerates any single disk failure — one disk's data is rebuilt from the remaining data blocks plus the parity blocks. The price is the same read-modify-write cycle as RAID 4 for small writes, since every write still touches both a data block and its parity block.</p>
+<div class="key-concept">
+  <p><strong>Formal Definition — the parity algebra behind the read-modify-write cycle.</strong> For one stripe, let the data blocks be \(D_0, D_1, \ldots, D_{n-2}\) on an \(n\)-disk RAID 5 array and let \(\oplus\) denote bitwise exclusive-OR. The parity block is</p>
+  <p>\[ P = D_0 \oplus D_1 \oplus \cdots \oplus D_{n-2} \]</p>
+  <p>considered bit by bit at the same position in every block. Two consequences follow from the single identity \(x \oplus x = 0\):</p>
+  <ul>
+    <li><strong>Reconstruction after a failure.</strong> If disk \(k\) dies, XOR-ing the parity with every surviving data block cancels each survivor twice and leaves exactly the lost block: \[ D_k = P \oplus \bigoplus_{j \neq k} D_j \]. This is the rebuild rule used in the reduced mode of 16.5.7.</li>
+    <li><strong>Incremental parity update.</strong> Suppose only \(D_k\) changes, from \(D_k^{\text{old}}\) to \(D_k^{\text{new}}\). XOR-ing the old parity equation with \(D_k^{\text{old}}\) on both sides and regrouping gives the new parity without touching the other data blocks:</li>
+  </ul>
+  <p>\[ P^{\text{new}} = P \oplus D_k^{\text{old}} \oplus D_k^{\text{new}} \]</p>
+  <p><strong>Counting the cost.</strong> A small (sub-stripe) write therefore needs four disk operations: read \(D_k^{\text{old}}\), read \(P\), write \(D_k^{\text{new}}\), write \(P^{\text{new}}\) — the read-modify-write cycle, a <em>write penalty</em> of 4 against RAID 0's 1. The derivation also shows the exception the prose misses: a <em>full-stripe write</em>, which supplies new values for every data block at once, computes \(P^{\text{new}}\) from the new data alone, so all \(n\) blocks are simply written in parallel with penalty \(n\) operations for \(n\) blocks of payload — no reads at all. Parity RAID is thus expensive exactly for small random writes and competitive for large streaming writes, which is why the same array can be excellent for a sequential file server and poor for a transaction database. RAID 6 applies the same algebra twice (parity \(P\) plus a second, independent code \(Q\)), so its small-write cycle reads one data block and two parity blocks and writes all three back: six operations, the worst penalty of the common levels.</p>
+</div>
 <h3 id="16.5.8-raid-level-6-p-q-redundancy">16.5.8 RAID Level 6 — P+Q Redundancy</h3>
 <p>A further variation is RAID 6, the <em>P plus Q redundancy</em> level: some of the disks hold redundant information of the parity bits or parity blocks. For example, out of six disks, for 4 bits of data there should be 2 bits of parity across the disks. Because of the redundancy, the time taken to access the information is always more here, and placing the information itself takes some time.</p>
 <p>RAID 6 stores two independent redundancy codes — the conventional parity \(P\) plus a second code \(Q\) computed with error-correcting codes such as Reed–Solomon — so it survives <em>two</em> disk failures at once. With 4 data bits and 2 parity bits per group, the usable space overhead is 50%, and every write must update both \(P\) and \(Q\), which makes writes the slowest of the parity levels. The payoff is the window of safety: while one failed disk is being rebuilt (a process that can take hours on large arrays), a second disk can fail without data loss.</p>
@@ -787,6 +914,79 @@
 <div class="important-note">
   <p><strong>Real-world (ZFS pools):</strong> instead of the traditional partitioning-plus-file-system arrangement, ZFS manages volumes in terms of <em>pools</em>. In the traditional design, the file system is separate from the disks and there is an interface between the file system and the disk storage — the <em>volume manager</em>. In ZFS, a separate storage pool holds the file systems: whenever memory is allocated for a file system it is done from the pool, and whenever the space is not going to be used by a particular file system it is released back to the pool — both allocation and freeing happen from the same pool. By this, the time taken to access is somewhat less: whether space has to be allocated for the file system or removed from it, everything is done faster when compared to the traditional volume and file system, and it is easier to manage the space with respect to the file system.</p>
   <p>The pool works like a shared bank account for all the file systems in the machine: no file system owns a fixed chunk, any file system can draw from the common free space, and space released by one becomes available to all. In the traditional design, a file system is glued to a fixed volume, and growing it means resizing or rebuilding the volume — the pool removes that limit entirely.</p>
+</div>
+<div class="important-note">
+  <p><strong>Synthesis — the RAID levels compared quantitatively.</strong> Sections 16.5.3–16.5.9 introduce each level by its mechanism. The choice between them is arithmetic, and it reduces to three numbers per level: what fraction of the raw capacity is usable, how many simultaneous disk failures survive, and how many disk operations one small random write costs (the <em>small-write penalty</em>, counting reads plus writes for a single-block update on a healthy array). With \(N\) data disks (or \(n\) total disks for the distributed-parity levels):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Level</th>
+        <th>Usable capacity</th>
+        <th>Failures survived</th>
+        <th>Small-write operations</th>
+        <th>Defining cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>0</strong> — striping</td>
+        <td>100% (\(N\) of \(N\))</td>
+        <td>None — any failure loses data</td>
+        <td>1 (write only)</td>
+        <td>Availability below a single disk</td>
+      </tr>
+      <tr>
+        <td><strong>1</strong> — mirroring</td>
+        <td>50% (\(N\) of \(2N\))</td>
+        <td>1 per mirrored pair</td>
+        <td>2 writes, in parallel (no reads)</td>
+        <td>Double the disks; writes never faster than one disk</td>
+      </tr>
+      <tr>
+        <td><strong>2</strong> — Hamming ECC</td>
+        <td>\(N/(N+m)\), \(m\) grows like \(\log_2 N\) (4 data disks → 3 ECC disks)</td>
+        <td>1</td>
+        <td>Every disk joins every I/O (parallel access)</td>
+        <td>Memory-style redundancy disks cannot justify on disks</td>
+      </tr>
+      <tr>
+        <td><strong>3</strong> — bit-interleaved parity</td>
+        <td>\(N/(N+1)\)</td>
+        <td>1</td>
+        <td>Every disk joins every I/O, one at a time</td>
+        <td>Highest transfer rate, lowest I/O request rate</td>
+      </tr>
+      <tr>
+        <td><strong>4</strong> — block parity, dedicated disk</td>
+        <td>\(N/(N+1)\)</td>
+        <td>1</td>
+        <td>4 (2 reads + 2 writes)</td>
+        <td>Single parity disk bottlenecks all writes</td>
+      </tr>
+      <tr>
+        <td><strong>5</strong> — distributed parity</td>
+        <td>\((n-1)/n\)</td>
+        <td>1</td>
+        <td>4 (2 reads + 2 writes)</td>
+        <td>Penalty spread over all disks; most common parity level</td>
+      </tr>
+      <tr>
+        <td><strong>6</strong> — P+Q dual parity</td>
+        <td>\((n-2)/n\)</td>
+        <td>2</td>
+        <td>6 (3 reads + 3 writes)</td>
+        <td>Slowest writes; buys a second failure during rebuild</td>
+      </tr>
+      <tr>
+        <td><strong>0+1 / 1+0</strong> — combined</td>
+        <td>50%</td>
+        <td>1 (1+0: per pair; 0+1: a whole stripe)</td>
+        <td>2 writes, in parallel</td>
+        <td>Best performance-plus-reliability, at mirroring's disk cost</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the table as a selection rule:</strong> RAID 0 only where data loss is acceptable; RAID 1 (or 1+0) where reliability and fast recovery matter more than capacity — rebuild is a straight copy from the surviving mirror, the fastest rebuild of any level; RAID 5 where large volumes must survive a failure cheaply, accepting that a small write costs four operations and that rebuilding a large modern array takes hours; RAID 6 where that rebuild window is long enough that a second failure during it is a realistic risk — controllers typically measure a write-performance drop of over 30% against RAID 5 for the extra safety. Rebuild time belongs in the selection because it sets the exposure window: parity levels are not degraded-but-safe, they are degraded-and-counting, and every hour of rebuild is an hour in which the array's remaining redundancy is one disk thinner than the table promises.</p>
 </div>
 <div class="key-takeaway">
   <p>One sentence for the whole section: RAID uses redundancy to buy reliability and striping to buy performance, the parity levels (3–6) buy reliability at a lower space cost than mirroring, and 1+0 plus the extensions (snapshots, replication, hot spare, checksums) close the remaining gaps — but no scheme prevents every failure, so detection and correction always remain part of the job.</p>

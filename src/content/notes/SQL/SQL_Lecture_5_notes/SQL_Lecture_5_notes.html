@@ -651,6 +651,24 @@ ORDER BY movie_lang;</code></pre>
 <div class="key-concept">
   <p><strong>Formalize — precedence as arithmetic:</strong> AND binds first the way multiplication binds before addition. \(a\ OR\ b\ AND\ c\) always parses as \(a\ OR\ (b\ AND\ c)\), never as \((a\ OR\ b)\ AND\ c\). Brackets override the default the way they do in arithmetic: \((a\ OR\ b)\ AND\ c\) forces the union first, then trims by the certificate test. The rule is shared across PostgreSQL, MySQL, Snowflake, Databricks, and SQL Server, so bracket habits transfer directly between systems.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Extension — the full search-condition precedence chain:</strong> AND over OR is only the bottom of the ladder. Inside one WHERE condition the operators bind in this order, highest first:</p>
+  <table>
+    <thead>
+      <tr><th>Rank</th><th>Operators</th><th>How to read it</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1 — first</td><td>Parentheses \((…)\)</td><td>The innermost bracketed condition resolves before anything outside it</td></tr>
+      <tr><td>2</td><td>\(BETWEEN\), \(IN\), \(LIKE\), \(ILIKE\), \(SIMILAR\ TO\)</td><td>Range, list, and pattern tests each complete into one predicate</td></tr>
+      <tr><td>3</td><td>\(=,\ <>,\ <,\ >,\ <=,\ >=\)</td><td>Plain comparisons complete into one predicate per row</td></tr>
+      <tr><td>4</td><td>\(IS\ NULL\), \(IS\ NOT\ NULL\), \(IS\ TRUE\), \(IS\ DISTINCT\ FROM\), …</td><td>IS-tests classify a completed value as missing, true, or distinct</td></tr>
+      <tr><td>5</td><td>\(NOT\)</td><td>Negates the single completed predicate behind it — it does not reach inside that predicate</td></tr>
+      <tr><td>6</td><td>\(AND\)</td><td>Joins completed predicates that must all hold</td></tr>
+      <tr><td>7 — last</td><td>\(OR\)</td><td>Joins completed AND-groups; one true group is enough</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked parse:</strong> \(NOT\ movie\_lang = 'English'\ AND\ age\_certificate = '18'\ OR\ director\_id = 8\) resolves in three passes. Pass 1 finishes every comparison: \(movie\_lang = 'English'\), \(age\_certificate = '18'\), \(director\_id = 8\). Pass 2 applies \(NOT\) to the first finished predicate only, then \(AND\): \(NOT\ (movie\_lang = 'English')\ AND\ (age\_certificate = '18')\). Pass 3 applies \(OR\): that whole AND-group \(OR\ (director\_id = 8)\). Two consequences follow. First, \(NOT\ a = b\) always means \(NOT\ (a = b)\) — negation never splits a comparison in half. Second, the \(AND\) inside \(x\ BETWEEN\ low\ AND\ high\) belongs to the BETWEEN itself, so \(movie\_length\ BETWEEN\ 100\ AND\ 200\ AND\ movie\_lang = 'English'\) reads as \((movie\_length\ BETWEEN\ 100\ AND\ 200)\ AND\ (movie\_lang = 'English')\), never as a three-way AND. Value-building operators (\(+\), \(-\), \(*\), \(/\), \(%\), \(||\)) bind tighter than every rank above, so arithmetic inside a comparison finishes before the comparison is judged.</p>
+</div>
 <div class="diagram-container my-6 text-center">
 <svg viewBox="0 0 560 300" class="diagram-svg" role="img" aria-label="Two overlapping circles for English and Chinese merged into one union bubble of 43 rows, with only the certificate 12 slice of that union shaded">
   <rect x="80" y="24" width="300" height="190" rx="16" fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="7 6"/>
@@ -944,6 +962,23 @@ SELECT * FROM movies WHERE movie_lang != 'English' ORDER BY movie_lang;</code></
 <div class="key-takeaway">
   <p><strong>Recap and bridge:</strong> ORDER BY sorts, LIMIT caps, OFFSET pages — always in that end-of-query order. The next section teaches FETCH, the standard-SQL twin of LIMIT.</p>
 </div>
+<h3 id="5.9.4-keyset-seek-pagination-after-a-bookmark">5.9.4 Keyset (Seek) Pagination After a Bookmark</h3>
+<div class="important-note">
+  <p><strong>Beyond OFFSET — paging by bookmark instead of by counting:</strong> \(OFFSET\ m\) re-runs from the head of the sorted result on every page: page 2 discards the first page's rows, page 100 discards 990 rows just to show 10, and a row inserted or deleted before the current page shifts every later boundary. <em>Keyset pagination</em> — also called seek pagination — instead stores the sort keys of the last row already shown, called the <em>bookmark</em>, and asks for the next rows strictly after that bookmark. No skipped rows are counted off; the next page starts at the bookmark value itself.</p>
+</div>
+<pre><code>-- Page 1: sort by the display key, then a unique tiebreaker
+SELECT * FROM movies ORDER BY movie_length ASC, movie_id ASC LIMIT 5;
+-- Bookmark = last row of page 1, say (movie_length, movie_id) = (127, 42)
+-- Page 2: rows strictly after the bookmark, same order, same cap
+SELECT * FROM movies
+WHERE movie_length &gt; 127 OR (movie_length = 127 AND movie_id &gt; 42)
+ORDER BY movie_length ASC, movie_id ASC LIMIT 5;</code></pre>
+<div class="example-box">
+  <p><strong>Worked trace on toy ordered pairs \((movie\_length, movie\_id)\):</strong> page 1 under \(ORDER\ BY\ movie\_length\ ASC,\ movie\_id\ ASC\) ends at \((127,\ 42)\). The page-2 condition \(movie\_length > 127\ OR\ (movie\_length = 127\ AND\ movie\_id > 42)\) keeps every row longer than 127, plus the 127-minute rows whose ids follow 42 — and drops the 127-minute rows with smaller ids, because those were already shown. PostgreSQL and MySQL accept the row shorthand \((movie\_length,\ movie\_id) > (127,\ 42)\), which means exactly that \(OR\)-expansion: first key greater, or first keys equal and second key greater. For a descending order flip each comparator: \(movie\_length < 127\ OR\ (movie\_length = 127\ AND\ movie\_id < 42)\). Final rule: <strong>the bookmark must carry a unique tiebreaker</strong> — a bookmark on \(movie\_length\) alone cannot tell two 127-minute rows apart, so tied rows would repeat or vanish at the boundary.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Limits of the bookmark:</strong> keyset paging walks sequentially — next page, previous page — and cannot jump straight to page 40 the way \(OFFSET\ 390\) can, so shallow page-number interfaces still belong to OFFSET. A NULL in the sort key breaks the bookmark, because \(NULL > 127\) is UNKNOWN and WHERE drops it; keep NULL-key rows out of a keyset walk with \(IS\ NOT\ NULL\), or handle that group separately. The client must return the bookmark values (often encoded opaquely) with every page request.</p>
+</div>
 
 <h2 id="5.10-fetch-as-the-standard-form-of-limit">5.10 FETCH as the Standard Form of LIMIT</h2>
 <h3 id="5.10.1-syntax-and-defaults">5.10.1 Syntax and Defaults</h3>
@@ -988,6 +1023,13 @@ SELECT * FROM movies WHERE movie_lang != 'English' ORDER BY movie_lang;</code></
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Extension — \(FETCH\ FIRST\ n\ ROWS\ WITH\ TIES\) for tie-safe top-N:</strong> \(ONLY\) cuts at exactly \(n\) rows, even when the cut lands in the middle of a tie. Rows equal on every ORDER BY expression come back in an implementation-dependent order, so "the five longest" can silently keep one 150-minute movie and drop two others of the same length. The standard FETCH clause offers a second ending, \(WITH\ TIES\): return the first \(n\) rows <em>plus every additional row tied with the \(n\)-th row on the ORDER BY expressions</em>. \(ORDER\ BY\) is mandatory with \(WITH\ TIES\), and \(n\) becomes a minimum count rather than an exact count. PostgreSQL's \(LIMIT\) has no \(WITH\ TIES\) twin — \(LIMIT\ 5\) always means exactly five rows — so tie-safe leaderboards use the FETCH spelling.</p>
+  <pre><code>SELECT * FROM movies ORDER BY movie_length DESC FETCH FIRST 5 ROWS WITH TIES;</code></pre>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — the boundary tie:</strong> toy lengths in descending order run 168, 165, 160, 155, 150, 150, 150, 148. \(FETCH\ FIRST\ 5\ ROWS\ ONLY\) returns the first five and cuts inside the three-way 150 tie, keeping an arbitrary one of the 150s. \(FETCH\ FIRST\ 5\ ROWS\ WITH\ TIES\) returns seven rows: the same first five plus the two remaining 150s, stopping before 148. Final counts <strong>5 versus 7</strong>. Sense-check: every returned length is at or above the fifth row's length, and no dropped row shares it. One caution: adding a unique tiebreaker such as \(movie\_id\) to ORDER BY makes every key distinct, so \(WITH\ TIES\) then returns exactly \(n\) rows — use the tiebreaker when an exact count matters more than tie fairness.</p>
+</div>
 <h3 id="5.10.2-worked-examples">5.10.2 Worked Examples</h3>
 <div class="example-box">
   <p><strong>Example 1 — first row of movies:</strong> Run \(SELECT\ *\ FROM\ movies\). Add \(FETCH\ FIRST\ 1\ ROW\ ONLY\). One row returns. Changing the count to 5 as \(FETCH\ FIRST\ 5\ ROWS\ ONLY\) returns rows 1 through 5. Final counts <strong>1</strong> then <strong>5</strong>. Sense-check: FETCH 1 returns exactly one row — the singular ROW matches the count.</p>
@@ -1166,6 +1208,30 @@ SELECT * FROM actors WHERE first_name ILIKE '%tim%';</code></pre>
 <div class="key-takeaway">
   <p><strong>Recap and bridge:</strong> \(%\) floats, \(_\) pins, LIKE is strict on case, ILIKE folds it. The next section handles the value that no pattern can match — the missing marker NULL.</p>
 </div>
+<h3 id="5.13.5-similar-to-and-regular-expression-pattern-matching">5.13.5 SIMILAR TO and Regular-Expression Pattern Matching</h3>
+<div class="important-note">
+  <p><strong>Beyond LIKE — two stronger pattern families:</strong> \(LIKE\) offers only \(%\) and \(_\): no alternation, no character classes, no repetition counts, so "starts with Q or Y" needs two OR arms. PostgreSQL-family systems add two predicate families. <em>SIMILAR TO</em> (standard SQL since SQL:1999) keeps LIKE's whole-string matching and wildcards, then adds regular-expression machinery: \(|\) alternation, \(()\) grouping, \([…]\) character classes, and quantifiers \(*\), \(+\), \(?\), \(\{m,n\}\). <em>POSIX regular-expression operators</em> \(\sim\), \(\sim*\), \(!\sim\), \(!\sim*\) match <em>anywhere</em> in the string unless anchored with \(^\) for the start and \(\$\) for the end, with \(\sim*\) / \(!\sim*\) folding case and \(!\) negating.</p>
+</div>
+<table>
+  <thead>
+    <tr><th>Predicate</th><th>Match scope</th><th>Case</th><th>Extra power over LIKE</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><strong>SIMILAR TO / NOT SIMILAR TO</strong></td><td>Whole string must match, exactly like LIKE</td><td>Sensitive</td><td>\(|\) alternation, grouping, \([QY]\) classes, \(\{m,n\}\) repetition counts</td></tr>
+    <tr><td><strong>\(\sim\)</strong></td><td>Anywhere, unless \(^\) / \(\$\) anchor it</td><td>Sensitive</td><td>Classes, quantifiers, alternation, anchors in one pattern</td></tr>
+    <tr><td><strong>\(\sim*\)</strong></td><td>Anywhere, unless anchored</td><td>Insensitive</td><td>Same machinery with case folded — no <code>'%…%'</code> padding needed</td></tr>
+    <tr><td><strong>\(!\sim\) / \(!\sim*\)</strong></td><td>Anywhere, negated</td><td>Sensitive / insensitive</td><td>"Contains a match, but not this one" in a single test</td></tr>
+  </tbody>
+</table>
+<pre><code>SELECT * FROM actors WHERE last_name SIMILAR TO '[QY]%';
+SELECT * FROM actors WHERE first_name ~* 'tim';
+SELECT * FROM actors WHERE first_name ~ '^[A-Z][a-z]+$';</code></pre>
+<div class="example-box">
+  <p><strong>Worked traces on toy names:</strong> <code>first_name ~ '^T'</code> keeps Tim but drops tim, Bill, and Alice, because <code>^</code> pins T to the first slot and <code>~</code> is case sensitive. Switching to <code>~*</code> with the same anchored pattern keeps both Tim and tim. <code>first_name SIMILAR TO '_(i|a)%'</code> keeps Tim (second letter i) and drops Alice (second letter l) and Tom (second letter o): the <code>()</code> group makes "i or a" one slot, which LIKE cannot state without an OR chain. <code>first_name ~ '^[A-Z][a-z]+$'</code> — capital letter, then one or more small letters, anchored at both ends — keeps Alice and drops ALICE. Cross-database spellings of the same regex idea: MySQL writes <code>last_name REGEXP '^[QY]'</code>, Snowflake writes <code>regexp_like(last_name, '^[MU].*')</code> — one idea, three spellings, so check the target system before porting a pattern.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls:</strong> scope is the silent fault. \(first\_name\ \sim\ 'T'\) matches any name <em>containing</em> T, while \(first\_name\ SIMILAR\ TO\ 'T'\) matches only the one-letter name "T" — forgetting the \(\sim\) family's anywhere-search (or SIMILAR TO's whole-string rule) changes the answer with no error. The dot also changes meaning: in \(\sim\) patterns \(.\) means any single character, but in SIMILAR TO patterns a period is a literal dot. Finally, complex regular expressions can consume arbitrary time and memory on hostile patterns, so keep user-supplied patterns out of these operators unguarded.</p>
+</div>
 
 <h2 id="5.14-is-null-and-is-not-null-for-missing-values">5.14 IS NULL and IS NOT NULL for Missing Values</h2>
 <h3 id="5.14.1-meaning-of-null">5.14.1 Meaning of NULL</h3>
@@ -1244,6 +1310,20 @@ SELECT * FROM movies_revenues WHERE revenues_domestic IS NOT NULL;</code></pre>
   </table>
   <p><strong>Worked use:</strong> to keep only rows whose <code>date_of_birth</code> really differs from a backup column, write \(WHERE\ date\_of\_birth\ IS\ DISTINCT\ FROM\ birth\_backup\). Rows holding two different real dates pass, and so do rows where one side is NULL — unlike \(date\_of\_birth\ <> birth\_backup\), which silently drops every row with a NULL on either side. The mirror \(IS\ NOT\ DISTINCT\ FROM\) finds rows that agree, including two NULLs, so it is the NULL-safe replacement for \(=\) when a missing marker must count as a match.</p>
   <p><strong>Cross-database note:</strong> \(IS\ DISTINCT\ FROM\) and \(IS\ NOT\ DISTINCT\ FROM\) are standard-SQL predicates and run in PostgreSQL. MySQL spells the equality side \(<=>\), its NULL-safe equal operator, which its manual calls equivalent to standard \(IS\ NOT\ DISTINCT\ FROM\). The portability lesson is identical in both: never use bare \(=\) or \(<>\) when a NULL may sit on either side — choose the NULL-safe form so the predicate always votes TRUE or FALSE.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Extension — the \(IS\ TRUE\) predicate family:</strong> the 3VL table above classifies every predicate as TRUE, FALSE, or UNKNOWN, but \(IS\ NULL\) alone cannot pick out the FALSE and UNKNOWN buckets of a <em>compound</em> condition. Six standard predicates close that gap — \(IS\ TRUE\), \(IS\ NOT\ TRUE\), \(IS\ FALSE\), \(IS\ NOT\ FALSE\), \(IS\ UNKNOWN\), \(IS\ NOT\ UNKNOWN\) — and each one always votes TRUE or FALSE, never UNKNOWN, even when its operand is NULL:</p>
+  <table>
+    <thead>
+      <tr><th>Input</th><th>\(IS\ TRUE\)</th><th>\(IS\ NOT\ TRUE\)</th><th>\(IS\ FALSE\)</th><th>\(IS\ NOT\ FALSE\)</th><th>\(IS\ UNKNOWN\)</th><th>\(IS\ NOT\ UNKNOWN\)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>TRUE</td><td>TRUE</td><td>FALSE</td><td>FALSE</td><td>TRUE</td><td>FALSE</td><td>TRUE</td></tr>
+      <tr><td>FALSE</td><td>FALSE</td><td>TRUE</td><td>TRUE</td><td>FALSE</td><td>FALSE</td><td>TRUE</td></tr>
+      <tr><td>UNKNOWN</td><td>FALSE</td><td>TRUE</td><td>FALSE</td><td>TRUE</td><td>TRUE</td><td>FALSE</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked partition — where \(IS\ NOT\ TRUE\) beats \(NOT\):</strong> take the predicate \(P = (date\_of\_birth > '2000\text{-}01\text{-}01')\) over three toy actors — born 2005 (\(P\) is TRUE), born 1990 (\(P\) is FALSE), and born NULL in the Zhang-row sense (\(P\) is UNKNOWN, because any comparison against NULL is UNKNOWN). \(WHERE\ P\) keeps only the 2005 row. \(WHERE\ NOT\ P\) still keeps only the 2005 row's complement FALSE row — the NULL row votes \(NOT\ UNKNOWN = UNKNOWN\) and drops out. But \(WHERE\ P\ IS\ NOT\ TRUE\) keeps <em>both</em> the 1990 and the missing-birth rows, because the table above gives UNKNOWN under \(IS\ NOT\ TRUE\) a TRUE vote. Final contrast: <strong>\(NOT\) flips an UNKNOWN and loses it; \(IS\ NOT\ TRUE\) files it deliberately</strong>. \(IS\ UNKNOWN\) isolates exactly the missing-data rows of a compound condition, and on a plain boolean column it partitions the same rows as \(IS\ NULL\). Cross-database spellings: PostgreSQL uses the six forms as written; MySQL writes \(expr\ IS\ TRUE\), \(expr\ IS\ FALSE\), \(expr\ IS\ UNKNOWN\) (so \(NULL\ IS\ UNKNOWN\) is true); Databricks/Spark accepts \(IsRhd\ IS\ TRUE\) on a boolean column — the same always-true-or-false vote in each system.</p>
 </div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> the top fault is \(=\) NULL, which runs with no error but returns zero rows — silence rather than a message. The second is quoted \('null'\) on typed columns, which errors on dates but quietly matches nothing on text. The third is assuming an empty string equals NULL: in PostgreSQL and Snowflake they differ, while Oracle treats empty strings as NULL — check the target system before relying on either.</p>

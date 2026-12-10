@@ -572,9 +572,65 @@ LANGUAGE SQL;</code></pre>
   <p>Build the adder, then run it twice. First create it with the statement from 32.1.1. Then call <code>SELECT fn_mysum(1, 2);</code> — the engine binds <code>$1 = 1</code> and <code>$2 = 2</code>, runs <code>SELECT 1 + 2</code>, and returns <strong>3</strong>. Call <code>SELECT fn_mysum(10, 20);</code> — now <code>$1 = 10</code> and <code>$2 = 20</code>, the body runs <code>SELECT 10 + 20</code>, and the answer is <strong>30</strong>. Sense-check: both answers equal ordinary addition, so the function adds two integers and returns their sum.</p>
 </div>
 <p>The call must supply arguments matching the declared types. Calling <code>fn_mysum</code> with no arguments fails with an error saying no function matches the given name and argument types, possibly suggesting an explicit type cast. That message looks alarming the first time, but the cause is plain: the engine cannot find a zero-argument version of a function that was declared with two integer parameters. PostgreSQL allows several functions to share one name with different signatures (overloading), so matching uses the name plus the argument types together, not the name alone.</p>
+<div class="key-concept">
+  <p><strong>How the engine picks one overload — function type resolution.</strong> Matching by name plus argument types is the headline, but with several candidates the engine resolves the call in a fixed order: <strong>Step 1 — gather candidates.</strong> For an unqualified name, only functions visible through the current <code>search_path</code> with matching name and argument count are considered; a schema-qualified name such as <code>public.fn_mysum(1, 2)</code> considers only that schema. If two schemas on the path hold identical argument types, the one earliest on the path wins. Functions declared with defaulted trailing parameters also match calls that omit those positions. <strong>Step 2 — exact match.</strong> If one candidate accepts exactly the supplied types, it runs, no conversion inserted. <strong>Step 3 — best match.</strong> Otherwise candidates that need a conversion with no implicit cast are discarded; among the survivors the engine keeps those with the most exact-type positions, then those accepting a <em>preferred</em> type of the input's type category at the most remaining positions. If more than one candidate still ties, the call fails as ambiguous rather than guessing.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — resolution and ambiguity.</strong> Suppose <code>fn_mysum(integer, integer)</code> and <code>fn_mysum(numeric, numeric)</code> coexist. Call <code>fn_mysum(1, 2)</code>: both argument types are integer, so the integer overload is the exact match from Step 2 and runs with no casts. Call <code>fn_mysum(1, 2.5)</code>: no exact match exists; the integer overload is discarded because numeric converts to integer only by assignment cast, not implicitly, while the numeric overload needs only the implicit integer-to-numeric conversion — so the numeric overload is the sole survivor and wins. The defaults trap is sharper: declare <code>foo(int)</code> and <code>foo(int, int DEFAULT 42)</code> — creation accepts both, but <code>SELECT foo(10)</code> matches both (the second by omitting its default) and the engine reports an ambiguous function call. Sense-check: exactness beats conversion, and a tie with no better match is an error, not a coin flip.</p>
+  <p><strong>Diagnostics:</strong> a “function … does not exist” error usually means no visible candidate matched name, count, and an implicitly convertible type — check the argument count first, then the types, then whether the schema holding the function is on <code>search_path</code>. An “ambiguous function” error means two candidates tied; fix it by casting one argument to force the intended overload, for example <code>fn_mysum(1::integer, 2::integer)</code>.</p>
+</div>
 <h3 class="subsection-title" id="32.1.4-the-body-is-a-string">32.1.4 The Body Is a String</h3>
 <p>One design point deserves emphasis because it gives PostgreSQL functions much of their power. The code inside the body is passed to the engine as a string. That string layer turns the function into a black box for the execution machinery: anything the chosen language can express may travel inside that string, from trivial selects to long dynamic statements built up piece by piece. Other database engines attach function code directly to the statement instead of passing it as a string, so this flexibility is a genuine differentiator. Never underrate what can ride inside that string.</p>
 <p>A kitchen analogy helps: the <code>CREATE FUNCTION</code> line is the menu entry with the dish name and portion promise, while the string body is the sealed recipe envelope handed to the kitchen. The menu never changes, but the envelope can hold a one-line recipe or a banquet plan. The analogy breaks at one point: a kitchen reads intent, while the engine parses text strictly, so a typo inside the string fails at run time rather than being smoothed over.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — a second body form: <code>BEGIN ATOMIC</code> and <code>RETURN</code> (<code>sql_body</code>).</strong> Every function so far passes its body as a dollar-quoted string constant, which the engine parses at execution time — that is why a wrong <code>RETURNS</code> type in 32.4 survives creation and only fails on the first call. PostgreSQL also accepts the SQL-standard body form, written without quotes and without <code>AS</code>: either a single <code>RETURN expression</code> or a <code>BEGIN ATOMIC … END</code> block of statements. This form is parsed at <em>definition</em> time, so syntax and name errors surface at <code>CREATE FUNCTION</code> instead of on first call, and the engine records dependencies between the function and the tables it reads — dropping a referenced table with <code>CASCADE</code> then behaves correctly instead of leaving a dangling function whose string body names a vanished table. The price is that constructs not resolvable at definition time (such as polymorphic argument types) cannot use this form, and it exists only for <code>LANGUAGE SQL</code>.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked conversion — the same adder in both forms.</strong> String form (the module default):</p>
+  <pre><code>CREATE FUNCTION fn_mysum_str(a integer, b integer)
+RETURNS integer AS
+$$
+  SELECT $1 + $2;
+$$
+LANGUAGE SQL;</code></pre>
+  <p>Standard-body form, multi-statement block:</p>
+  <pre><code>CREATE FUNCTION fn_mysum_atomic(a integer, b integer)
+RETURNS integer
+LANGUAGE SQL
+BEGIN ATOMIC
+  SELECT a + b;
+END;</code></pre>
+  <p>Single-expression form, for a one-expression body:</p>
+  <pre><code>CREATE FUNCTION fn_mysum_return(a integer, b integer)
+RETURNS integer
+LANGUAGE SQL
+RETURN a + b;</code></pre>
+  <p>All three are called identically — <code>SELECT fn_mysum_atomic(10, 20)</code> returns <strong>30</strong> — so the choice is about when errors are caught and how dependencies are tracked, not about call syntax. Sense-check: a misspelled table name in the <code>BEGIN ATOMIC</code> body fails the <code>CREATE</code> statement itself, while the same typo inside the dollar-quoted string would only fail when the function is first called.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Body form</th>
+      <th>Parsed when</th>
+      <th>Dependency tracking for DROP</th>
+      <th>Best fit</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>String body: <code>AS $$ … $$</code></td>
+      <td>At execution (first call)</td>
+      <td>None recorded from body text; a dropped table can leave a dangling function</td>
+      <td>Module default; works for every language and polymorphic types</td>
+    </tr>
+    <tr>
+      <td><code>sql_body</code>: <code>BEGIN ATOMIC … END</code> or <code>RETURN expr</code></td>
+      <td>At definition (<code>CREATE FUNCTION</code>)</td>
+      <td>Dependencies recorded, so <code>DROP … CASCADE</code> on referenced objects works correctly</td>
+      <td><code>LANGUAGE SQL</code> only; standard-conforming and portable in shape</td>
+    </tr>
+  </tbody>
+</table>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> a SQL function is a named, typed, stored query — header, parameters, return contract, string body, language tag. <strong>Bridge:</strong> the string-body idea explains the next section directly, because passing code as a string is exactly why quoting rules matter so much.</p>
 </div>
@@ -645,6 +701,51 @@ LANGUAGE SQL RETURNS NULL ON NULL INPUT;</code></pre>
 </div>
 <div class="key-takeaway">
   <p><strong>Takeaway:</strong> strictness decides whether the body ever sees a NULL; volatility, cost, and parallel labels decide how freely the planner may reorder or repeat the call. Declare them when the assumed default does not match the function's real behavior — otherwise the engine optimizes on a promise nobody made.</p>
+</div>
+
+<h3 class="subsection-title" id="32.1.6-security-invoker-and-security-definer">32.1.6 Security Invoker and Security Definer</h3>
+<div class="important-note">
+  <p><strong>Whose privileges run the body?</strong> Table 32.1.5 covers attributes that change answers and planner choices, but one attribute changes <em>who the function acts as</em>: <code>SECURITY INVOKER</code> (the default) runs the body with the caller's privileges, while <code>SECURITY DEFINER</code> runs it with the <em>function owner's</em> privileges. An invoker function therefore fails for a low-privilege caller who lacks access to the underlying tables; a definer function deliberately lets that caller read through the owner's rights — which is exactly why it must be written defensively.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Attribute</th>
+      <th>Body executes as</th>
+      <th>Practical effect</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>SECURITY INVOKER</code> (default)</td>
+      <td>The calling user</td>
+      <td>Caller needs privileges on every table the body touches; least surprise, least privilege by construction</td>
+    </tr>
+    <tr>
+      <td><code>SECURITY DEFINER</code></td>
+      <td>The function owner</td>
+      <td>Caller needs only <code>EXECUTE</code> on the function; the body can reach tables the caller cannot — powerful and dangerous</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked pattern — a privileged audit helper, locked down.</strong> An operations-owned counter that dashboards call but cannot query directly:</p>
+  <pre><code>BEGIN;
+CREATE OR REPLACE FUNCTION fn_internal_customer_fax_gaps()
+RETURNS bigint AS
+$$
+  SELECT COUNT(*) FROM public.customers WHERE fax IS NULL;
+$$
+LANGUAGE SQL
+SECURITY DEFINER
+SET search_path = public, pg_temp;
+REVOKE ALL ON FUNCTION fn_internal_customer_fax_gaps() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION fn_internal_customer_fax_gaps() TO dashboard_role;
+COMMIT;</code></pre>
+  <p>Three clauses do the safety work. <code>SECURITY DEFINER</code> makes the body run as the owner (say a DBA role), so <code>dashboard_role</code> needs no direct read access to <code>customers</code>. <code>SET search_path = public, pg_temp</code> pins name resolution during execution — with <code>pg_temp</code> listed <em>last</em>, a temporary table a caller created (the temp schema is searched first by default and is writable by anyone) cannot mask the real <code>customers</code> table, and the caller's own objects are excluded from resolution entirely. The <code>REVOKE … FROM PUBLIC</code> plus selective <code>GRANT</code>, wrapped with the <code>CREATE</code> in one transaction, closes the default window in which every new function is executable by <code>PUBLIC</code>. Sense-check: the dashboard role gets the number 22-style answer, but running the raw <code>SELECT COUNT(*)</code> itself still fails on privileges — the function is the only door, and it only opens onto the count.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — a definer function without a pinned <code>search_path</code> is hijackable.</strong> Unqualified names inside the body resolve through the search path in force at execution, so a malicious caller who can create objects in an early-path schema (above all a temporary table or function shadowing the intended one) can redirect the owner's privileges onto attacker-chosen objects. Pin <code>search_path</code> to trusted schemas with <code>pg_temp</code> last — schema-qualifying every referenced object achieves the same end — and never add <code>SECURITY DEFINER</code> to a function whose body performs writes the caller could not perform directly unless that escalation is the deliberate, reviewed purpose. The <code>SET</code> clause used here applies its value on entry and restores the prior setting on exit, so it does not leak into the caller's session.</p>
 </div>
 
 <h2 class="section-title" id="32.2-dollar-quoting">32.2 Dollar Quoting</h2>
@@ -1082,6 +1183,57 @@ LANGUAGE SQL;</code></pre>
 </div>
 <p>Hire-year cohorts and sales-threshold product lists are ready-made team reports: human resources calls one name with a year, merchandising calls another with a money bar, and neither rewrites the joins.</p>
 
+<h3 class="subsection-title" id="32.11.3-missing-return-shapes-setof-scalar-and-record">32.11.3 Missing Return Shapes: SETOF Scalar and Returning Record</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — two rungs the ladder above skips.</strong> Sections 32.11.1–32.11.2 return sets of <em>whole table rows</em> (<code>SETOF employees</code>, <code>SETOF products</code>). The same <code>SETOF</code> modifier also applies to a single base type, and a function can return the pseudo-type <code>record</code>, whose column shape is supplied by the caller instead of declared at creation. Both fill real gaps between “one packed row” (32.10) and “fully shaped table” (32.14).</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Missing shape</th>
+      <th>How it works</th>
+      <th>Caller syntax</th>
+      <th>Trade-off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>RETURNS SETOF integer</code> (set of one scalar type)</td>
+      <td>Employer-year list: one integer per row, no table row behind it</td>
+      <td><code>SELECT * FROM fn_hire_years() AS y(hire_year);</code> gives the lone column a usable name</td>
+      <td>Shape is fixed at creation, but needs a column alias at the call site to read well</td>
+    </tr>
+    <tr>
+      <td><code>RETURNS record</code> / <code>RETURNS SETOF record</code></td>
+      <td>Row shape is <em>not</em> declared in the function; the calling query must state the expected columns and types</td>
+      <td><code>SELECT * FROM fn_top_order() AS t(order_id smallint, total_order double precision);</code></td>
+      <td>Flexible — one function can serve several shapes — but a wrong call-site type list fails at call time, and the planner cannot know the shape from the declaration alone</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked example — hire years as a scalar set, latest order as a record.</strong> First the scalar set, built from the employees table of 32.11.1:</p>
+  <pre><code>CREATE OR REPLACE FUNCTION fn_hire_years()
+RETURNS SETOF integer AS
+$$
+  SELECT DISTINCT EXTRACT(YEAR FROM hire_date)::integer FROM employees;
+$$
+LANGUAGE SQL;</code></pre>
+  <p><code>SELECT * FROM fn_hire_years() AS y(hire_year);</code> returns one row per distinct hire year under the header <code>hire_year</code> — no table row exists to borrow names from, so the alias column list does that job. Now the record variant, reusing the latest-order idea of 32.10.1 but answering only two columns:</p>
+  <pre><code>CREATE OR REPLACE FUNCTION fn_latest_order_summary()
+RETURNS record AS
+$$
+  SELECT order_id, customer_id FROM orders
+  ORDER BY order_date DESC, order_id DESC
+  LIMIT 1;
+$$
+LANGUAGE SQL;</code></pre>
+  <p>The caller must declare the shape: <code>SELECT * FROM fn_latest_order_summary() AS t(order_id smallint, customer_id bpchar);</code> returns order <strong>11077</strong> with its customer. Sense-check: the two declared types match the two emitted columns position by position — the same mirror discipline as 32.13, except the declaration lives at the call site rather than in the function header.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — a record function called without a column definition list fails.</strong> <code>SELECT * FROM fn_latest_order_summary();</code> errors with a “cannot accept record” complaint, because the parser cannot expand <code>*</code> without knowing the columns. If the shape is stable and known in advance, prefer <code>RETURNS TABLE</code> (32.14) or a named composite type, which lock the shape at creation and catch mismatches early; reach for <code>record</code> only when different callers genuinely need different column sets from one body — the pattern behind generic connectors such as <code>dblink</code>, whose result columns depend on the remote query each caller asks for.</p>
+</div>
+
 <h2 class="section-title" id="32.12-functions-as-table-sources">32.12 Functions as Table Sources</h2>
 <h3 class="subsection-title" id="32.12.1-select-from-a-function">32.12.1 Select From a Function</h3>
 <div class="important-note">
@@ -1104,6 +1256,25 @@ FROM fn_employees_hire_by_year(1993);</code></pre>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> <code>SELECT fn(args)</code> fetches the value; <code>SELECT ... FROM fn(args)</code> queries the set. <strong>Bridge:</strong> the final return shape generalizes further — instead of borrowing a table's shape, the function declares its own columns.</p>
+</div>
+
+<h3 class="subsection-title" id="32.12.2-lateral-per-row-invocation">32.12.2 Lateral Per-Row Invocation of a Set-Returning Function</h3>
+<div class="important-note">
+  <p><strong>Gap in 32.12.1:</strong> every <code>FROM fn(...)</code> call so far passes constant arguments, so the function runs <em>once</em> for the whole query. The standard way to run a set-returning function <em>per row of another table</em> is a <code>LATERAL</code> item: the function is evaluated once for each preceding <code>FROM</code> row, with that row's values bound as its arguments, and its result rows join back onto the row that produced them. For table functions the <code>LATERAL</code> keyword is optional — arguments may reference preceding <code>FROM</code> items either way — but writing it makes the dependency explicit.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — top 2 orders for every customer, reusing 32.14's function shape.</strong> Suppose <code>fn_api_customer_top_orders(p_customerid bpchar, p_limit integer)</code> exists as declared in 32.14.2. The lateral form asks one question per customer row:</p>
+  <pre><code>SELECT c.customer_id, t.order_id, t.product_name, t.total_order
+FROM customers c,
+     LATERAL fn_api_customer_top_orders(c.customer_id, 2) AS t;</code></pre>
+  <p>Step through it: for the <code>VINET</code> row, the function runs with <code>p_customerid = 'VINET'</code> and returns its top 2 lines (the 173- and 126-scale rows eyeballed in 32.14.2); for the next customer row it runs again with that customer's id. The output interleaves customer id with each returned line, so each customer shows up to two rows — the classic top-N-per-group shape, with the ranking kept inside the reusable function instead of spelled out as a window-function query. Sense-check: 2 output rows per customer × 91 customers = up to 182 rows, minus customers whose function returns fewer lines (or none, under a plain comma join). The variant that keeps order-less customers visible joins the same lateral call on the left:</p>
+  <pre><code>SELECT c.customer_id, t.order_id, t.total_order
+FROM customers c
+LEFT JOIN LATERAL fn_api_customer_top_orders(c.customer_id, 2) AS t ON true;</code></pre>
+  <p>Now a customer with no orders still appears once, with NULLs in the function columns — the <code>ON true</code> keeps the join from discarding source rows, and the lateral item computes the (empty) function result per row regardless.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Cost pitfall — lateral execution is N+1 by construction.</strong> The function body runs once per outer row, so 91 customers mean 91 executions of the top-orders query, each re-scanning and re-sorting that customer's lines. That trade is worth it when the per-row logic is complex or lives only inside the function, but for a purely relational top-N a single grouped/windowed query over the base tables usually reads the data once. Reach for <code>LATERAL</code> when reusing a tested function matters more than the extra executions — and raise the function's <code>COST</code>/<code>ROWS</code> estimates honestly (32.1.5) so the planner prices the repetition truthfully.</p>
 </div>
 
 <h2 class="section-title" id="32.13-column-order-in-returns-table">32.13 Column Order in Returns Table</h2>
@@ -1212,6 +1383,28 @@ FROM products;</code></pre>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> defaults shorten routine calls; trailing position is mandatory; row-typed inputs compose as computed columns. <strong>Bridge:</strong> parameters can also wrap views — the next section adds the one thing views lack, an input.</p>
+</div>
+
+<h3 class="subsection-title" id="32.15.3-named-mixed-notation-and-variadic-parameters">32.15.3 Named and Mixed Notation, and VARIADIC Parameters</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — two ways to pass arguments that positional-only calling misses.</strong> Section 32.15.1 states the trailing-defaults rule for positional calls: omitted arguments must come off the right end. <em>Named notation</em> removes that restriction: writing <code>parameter_name =&gt; value</code> binds by name in any order, so any combination of defaulted parameters can be omitted — including a defaulted parameter in the <em>middle</em> of the list. <em>Mixed notation</em> combines both: positional arguments first, then named ones. Separately, a parameter declared <code>VARIADIC</code> (always the last input parameter, declared as an array type) accepts a variable number of same-typed arguments, gathered by the engine into one array.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace 1 — skipping a middle default by name.</strong> Reuse <code>fn_sum_three(x integer, y integer DEFAULT 10, z integer DEFAULT 10)</code> from 32.15.1. Positionally, <code>SELECT fn_sum_three(1, 5)</code> binds <code>y = 5</code> and defaults <code>z</code> — there is no positional way to set <code>z</code> while defaulting <code>y</code>. By name there is:</p>
+  <pre><code>SELECT fn_sum_three(x =&gt; 1, z =&gt; 5);   -- y defaults to 10, returns 16
+SELECT fn_sum_three(1, z =&gt; 5);        -- mixed notation, also 16</code></pre>
+  <p>Step through: <code>y</code> takes its declared default 10, <code>z</code> takes the explicitly named 5, and the body computes \(1 + 10 + 5\) for <strong>16</strong>. Named arguments may appear in any order, and an older <code>:=</code> spelling of the same separator is still accepted for compatibility — <code>=&gt;</code> is the form to write. Named notation requires the parameters to have been declared with names; an unnamed parameter list cannot be called by name.</p>
+  <pre><code>-- Worked trace 2 — a variable-arity helper:
+CREATE OR REPLACE FUNCTION fn_least_amount(VARIADIC p_amounts numeric[])
+RETURNS numeric AS
+$$
+  SELECT MIN(p_amounts[i]) FROM generate_subscripts(p_amounts, 1) AS g(i);
+$$
+LANGUAGE SQL;</code></pre>
+  <p><code>SELECT fn_least_amount(10, -1, 5, 4.4);</code> gathers the four literals into the array <code>p_amounts</code> and returns <strong>-1</strong>. Passing an already-built array needs the keyword at the call: <code>SELECT fn_least_amount(VARIADIC ARRAY[10, -1, 5]::numeric[]);</code> — without <code>VARIADIC</code> at the call, the array would be matched against the element type and rejected. That keyword form is also the <em>only</em> way to pass an empty array, <code>fn_least_amount(VARIADIC ARRAY[]::numeric[])</code>, which returns NULL <code>MIN</code> over zero elements; a bare <code>fn_least_amount()</code> fails, because a variadic parameter must match at least one actual argument in element form. Sense-check: the element-wise call and the array call return the same minimum, so gathering-then-scanning is exactly what the engine does internally.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls — notation rules that bite.</strong> In mixed notation a named argument can never come <em>before</em> a positional one (<code>fn(x =&gt; 1, 5)</code> is a syntax error), and named notation cannot be used to call aggregate functions. For <code>VARIADIC</code>, the gathered element parameters carry no names of their own, so <code>fn_least_amount(p_amounts =&gt; 10)</code> fails — naming works only in the <code>VARIADIC p_amounts =&gt; ARRAY[…]</code> array form. And if the function is declared <code>STRICT</code>, strictness tests the variadic array <em>as a whole</em>: one NULL element inside a non-NULL array does not trigger the short-circuit from 32.1.5, so the body still runs.</p>
 </div>
 
 <h2 class="section-title" id="32.16-functions-over-views">32.16 Functions Over Views</h2>

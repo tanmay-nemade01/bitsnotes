@@ -569,6 +569,26 @@
   <p><strong>Bridge:</strong> The 2-byte number in each row is only a pointer — next we see what it points to and why the name itself is called a link.</p>
 </div>
 
+<h3 id="9.2.4-modern-variable-length-and-indexed-directories">9.2.4 Modern Variable-Length and Indexed Directory Entries</h3>
+<div class="key-concept">
+  <p><strong>Beyond the fixed 16-byte row — how a modern directory block actually works.</strong> The classic table above is the teaching model. A current ext4 directory is still a file of blocks mapping a name byte-string to an inode number, but each entry is variable-length: the next entry is found by adding a stored record length, not by a fixed \(16\)-byte stride.</p>
+  <table>
+    <thead>
+      <tr><th>Field (ext4 entry)</th><th>Size</th><th>Role</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>inode</code></td><td>\(4\) bytes</td><td>inode number; \(0\) means the entry is unused and is skipped</td></tr>
+      <tr><td><code>rec_len</code></td><td>\(2\) bytes</td><td>distance to the next entry, a multiple of \(4\); the last entry in a block stretches its <code>rec_len</code> to the end of the block, carrying any slack</td></tr>
+      <tr><td><code>name_len</code> + <code>file_type</code></td><td>\(1+1\) bytes</td><td>name length in bytes, and the kind of the target (regular, directory, device, symlink, …) without loading its inode first</td></tr>
+      <tr><td><code>name</code></td><td>variable</td><td>the name bytes themselves, at most \(255\) bytes per component; entries are never split across blocks</td></tr>
+    </tbody>
+  </table>
+  <p>Worked sizing: the name <code>home</code> (\(4\) bytes) needs \(8+4=12\) bytes of entry, while <code>file_name.txt</code> (\(13\) bytes) needs \(8+13=21\), padded up to a \(4\)-byte multiple, \(24\) bytes. Replacing a short name with a longer one, or deleting an entry (leave <code>inode</code> \(=0\), or fold the space into the previous entry's <code>rec_len</code>), changes only that record's length — the fixed-stride offset math \(\text{offset}_k = 16\times k\) is replaced by a walk: \(\text{next} = \text{current} + \text{rec\_len}\). That is why modern systems allow \(255\)-byte names with no collision between names that merely share a \(14\)-character prefix.</p>
+</div>
+<div class="important-note">
+  <p><strong>Indexed directories — when a linear scan stops being enough.</strong> Section 9.5 assumed one data block per directory. A directory with thousands of entries would force a linear scan through many blocks for every lookup. ext4 therefore optionally organizes large directories as a hashed B-tree (htree) keyed by a hash of the entry name: the tree root lives in the first directory block (with <code>.</code> and <code>..</code> kept at its front, exactly as in 9.2.3), interior nodes are hidden inside the directory file masquerading as unused <code>inode</code> \(=0\) entries spanning a whole block, and leaf blocks hold the entries in hash order. A lookup hashes the wanted name, jumps to the leaf whose hash range contains it, and scans only that leaf (plus neighbours on hash collisions) — the same B-tree idea as an index, carried inside the directory file itself. Listing the directory still reads every block in order, so <code>ls</code> output is unchanged; only single-name lookup gets faster.</p>
+</div>
+
 <h2 id="9.3-the-link-between-name-and-content-inodes">9.3 The Link Between Name and Content — Inodes</h2>
 <h3 id="9.3.1-the-file-name-as-a-link">9.3.1 The File Name as a Link</h3>
 <p>The first two bytes in each directory entry — the I-node number — are the only connection between the name of a file and its contents. For that reason, a file name inside a directory is called a <em>link</em> in this context. Do not confuse this use of link with hard link or soft link in their fuller forms; here link simply means the name acts as a bridge in the directory hierarchy that points to the I-node.</p>
@@ -807,6 +827,28 @@
   <p><strong>Why it is useful anyway:</strong> it reminds you that namei is not scanning the disk in some optimized order; it is literally consuming the characters you typed from first to last, one slash-separated piece at a time.</p>
 </div>
 <p>The aside serves as a memory hook rather than a technical rule: follow the string order. The same hook helps with the exam: when asked to “show the working inode at each step,” list components left-to-right and update \(W\) after each match — exactly the loop invariant above.</p>
+<h3 id="9.4.6-traversal-guards-permissions-errors-and-symlink-rules">9.4.6 Traversal Guards: Search Permission, Errors and Symlink Rules</h3>
+<div class="important-note">
+  <p><strong>What the loop above leaves implicit — the checks at every hop.</strong> The classic namei description in the textbooks adds one verification per iteration that the simplified loop omits: before searching the working directory, the kernel verifies that the working inode really is a directory <em>and</em> that this process may search it. Search permission is the directory's execute bit — it permits lookup of a known name inside the directory. Read permission is different: read alone lets a process list the names in a directory but does not grant searching it, so a readable-but-not-searchable directory still fails the walk. (A privileged process holding the override capability bypasses the check.)</p>
+  <table>
+    <thead>
+      <tr><th>Walk event</th><th>Result</th><th>Why</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>No search permission on the current directory</td><td><code>EACCES</code> — Permission denied</td><td>the hop itself is forbidden, even if the final file would be readable</td></tr>
+      <tr><td>Component not found in the directory</td><td><code>ENOENT</code> — No such file or directory</td><td>the search completes with no matching entry</td></tr>
+      <tr><td>Non-final component is found but is neither directory nor symlink</td><td><code>ENOTDIR</code> — Not a directory</td><td>a regular file cannot contain a further name; a trailing slash forces the same directory check on the final component</td></tr>
+      <tr><td>Symlink chain loops, or exceeds the follow limit</td><td><code>ELOOP</code> — Too many levels of symbolic links</td><td>Linux follows at most \(40\) symbolic links in one pathname resolution</td></tr>
+      <tr><td>Component or resolved pathname too long</td><td><code>ENAMETOOLONG</code> — File name too long</td><td>a single component is capped at \(255\) bytes (see 9.2.4), and the whole resolved path has a length limit</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Symlink rules the walk must respect.</strong> An intermediate symlink is resolved starting from the directory that contains the link: a relative target such as <code>../data</code> is interpreted relative to that containing directory, while an absolute target restarts the walk at the process root. The final component is special — whether it is followed depends on the calling operation: <code>open</code> and <code>stat</code> operate on the file the link points to, whereas <code>lstat</code>, <code>readlink</code> and <code>unlink</code> operate on the link itself. That is why the same final name can succeed through one call and fail, or remove the link rather than its target, through another.</p>
+</div>
+<h3 id="9.4.7-dot-dot-at-the-root-and-crossing-mount-points">9.4.7 Dot-Dot at the Root and Crossing Mount Points</h3>
+<div class="example-box">
+  <p><strong>Worked trace — where the simplified loop needs mount logic.</strong> Suppose a separate file system is mounted on the directory <code>/usr</code> of the root file system, and a process in <code>/usr/src/uts</code> issues <code>cd ../../..</code>. The first <code>..</code> moves the working inode to <code>/usr/src</code> and the second to the root inode of the mounted <code>/usr</code> file system — ordinary hops inside one file system. The third <code>..</code> is different: its entry points back to that same root inode, so the kernel detects a mount boundary — working inode is a file-system root and the component is <code>..</code> — looks up the mount-table entry for the <code>/usr</code> file system, releases the mounted root, and switches the working inode to the mounted-on directory, <code>/usr</code> in the parent file system. Searching for <code>..</code> there yields the parent file system's root, <code>/</code>, and the <code>cd</code> finishes with the process oblivious that it crossed between file systems.</p>
+  <p>The downward version is the same machinery in reverse: when a lookup component is the mount-point directory itself, the walk continues into the mounted file system's root inode rather than into the covered directory's old contents — after mounting, that pathname simply refers to the new file system's tree. And at the very top of the whole tree there is nowhere further to climb: <code>/..</code> is the same as <code>/</code>, because the global root has no parent mount to cross into. In every case <code>.</code> means "stay" and <code>..</code> means "the parent directory", with the parent of a mounted file system's root defined as the directory holding the mount point.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap — 9.4 in one line:</strong> The <em>namei</em> (“name I”) algorithm turns a path \(p\) into an inode by initializing working inode \(W\) to \(\text{root}\) for absolute paths or \(\text{wd}\) for relative, then looping left-to-right — read directory of \(W\), match component \(c\) to a 14-byte name, grab its 2-byte inode \(N\), release \(W\), set \(W \leftarrow N\) — with symlink prefix replacement as the only detour, finally returning \(W\) for the file.</p>
   <p><strong>Bridge:</strong> Once the final \(W\) is known, the next cost appears — each hop inside that loop can touch disk, so even a simple <code>cat</code> pays an inode-plus-data-block price at every level.</p>
@@ -909,6 +951,20 @@
     </tbody>
   </table>
   <p>Applied to the 8-transfer walk: the first <code>cat</code> misses on root, <code>home</code>, <code>spiderman</code> and <code>hello.txt</code>, so every inode and block pair is fetched from disk. On the second <code>cat</code> those pairs are already resident — directory and file blocks are hits in the buffer cache, and inode structures are hits in the parallel inode cache with the same hit/miss rule — so the disk transfers drop to zero while the namei walk itself is unchanged.</p>
+</div>
+<div class="important-note">
+  <p><strong>The third cache in front of the walk — the dentry cache.</strong> Above the buffer cache and the inode cache sits a cache the counting above does not name: the directory entry cache (<em>dcache</em>). A <em>dentry</em> records one resolved hop — “component name \(c\) inside this parent directory refers to this inode” (a <em>positive</em> dentry) or “\(c\) does not exist here” (a <em>negative</em> dentry, stored with a null inode). Dentries live only in RAM and are never written to disk; they exist purely so the next walk can reuse a previous result.</p>
+  <table>
+    <thead>
+      <tr><th>Cache layer</th><th>Key → value</th><th>Warm-walk effect</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>dcache</td><td>(parent directory, name) → inode, or known-absent</td><td>positive hit: hop resolved with no directory-block read; negative hit: repeated miss fails fast with no scan</td></tr>
+      <tr><td>inode cache</td><td>inode number → in-core inode copy (mode, size, block pointers)</td><td>hit: metadata reused without fetching the inode structure</td></tr>
+      <tr><td>buffer cache</td><td>(device, block number) → one image of a disk block</td><td>hit: directory or file block reused without a disk transfer</td></tr>
+    </tbody>
+  </table>
+  <p>On a dcache miss the VFS creates the missing dentries along the path and loads the inodes by calling the parent directory's filesystem lookup routine — which is where the disk fetches counted in 9.5.2 actually happen. Creation, deletion and rename must keep the cache consistent (a stale positive entry would resurrect a deleted name; a stale negative entry would hide a newly created one), so namespace changes invalidate or update the affected dentries. The permissions check from 9.4.6 still applies per directory: the dcache accelerates <em>finding</em> the next working inode, it does not grant the right to search it.</p>
 </div>
 <p>Real-world: on a modern ext4 host the block size may be \(1\,\text{K}\), \(2\,\text{K}\) or \(4\,\text{K}\) rather than classic \(1\,\text{K}\), and the inode number is 32-bit, but the “two per level” pattern stays identical — inode then block, lookup, next inode. Tools like <code>stat</code> and <code>debugfs</code> let you inspect the same inode numbers (<code>stat /home</code> shows <code>Inode: 13</code> in the demo's vintage numbering) without running the full walk by hand.</p>
 <div class="warning-box">
@@ -1032,6 +1088,29 @@
     <li><code>df -T -t ext4</code> → filtered plus typed; <code>df -T -x ext3</code> → excluded plus typed.</li>
   </ul>
   <p>A handy memory aid: <strong>little t = tiny filter, big T = big Table adds a column.</strong></p>
+</div>
+<h3 id="9.6.5-capacity-accounting-missing-flags-and-df-versus-du">9.6.5 Capacity Accounting, Missing Flags and df versus du</h3>
+<div class="key-concept">
+  <p><strong>Where the numbers come from, and what Use% really divides.</strong> <code>df</code> does not walk files; it reports the counters of the mounted file system that contains its argument (or of every mounted file system with no argument). Those counters separate total blocks into space allocated to files, space available to an ordinary user, and space reserved by the system for privileged use. POSIX accounting states the identity and the percentage explicitly:</p>
+  <p>\[ \text{Total} = \text{Used} + \text{Available} + \text{Reserved} \qquad \text{Capacity} = \frac{\text{Used}}{\text{Used} + \text{Available}} \times 100\% \]</p>
+  <p>Worked consequence: a \(100\,\text{G}\) file system with \(\text{Used}=95\,\text{G}\), \(\text{Available}=0\) and \(\text{Reserved}=5\,\text{G}\) reports \(100\%\) full and refuses new files from ordinary users, even though \(5\,\text{G}\) of blocks are still unallocated — they are the reserve, usable only with privilege. Conversely \(9.4\,\text{G}\) used of \(98\,\text{G}\) in the demo gives \(9.4/(9.4+84)\approx 10\%\), displayed as the familiar \(11\%\) once the exact block counts are used. When <code>Available</code> reaches zero the percentage can even exceed \(100\%\) if a privileged writer overruns the reserve. The same counter logic applies to \(-\!i\): a file system can exhaust inodes (every small file still needs one) while block percentage looks healthy.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the flags already met — completing the <code>df</code> family.</strong></p>
+  <table>
+    <thead>
+      <tr><th>Option</th><th>Meaning</th><th>Note</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>-P</code></td><td>POSIX portable format: exactly one line per file system, fixed header labels</td><td>default units are \(512\)-byte blocks unless <code>-k</code> is given; this is the form scripts should parse</td></tr>
+      <tr><td><code>-k</code>, <code>-B SIZE</code></td><td>report in \(1024\)-byte units, or scale by <code>SIZE</code> (e.g. <code>-BM</code> = MiB units)</td><td>the plain <code>df</code> default here is the \(1\,\text{K}\)-block unit of 9.6.1</td></tr>
+      <tr><td><code>-H</code></td><td>SI sizes in powers of \(1000\) (<code>1.1G</code>)</td><td>contrast <code>-h</code>, which uses powers of \(1024\)</td></tr>
+      <tr><td><code>-l</code></td><td>local file systems only</td><td>hides network mounts such as NFS</td></tr>
+      <tr><td><code>--total</code></td><td>append one grand-total line over all listed file systems</td><td>duplicate/binds are elided so the total is not double-counted</td></tr>
+      <tr><td><code>--output=FIELDS</code></td><td>choose columns: <code>source, fstype, itotal, iused, iavail, ipcent, size, used, avail, pcent, file, target</code></td><td>cannot be combined with <code>-i</code>, <code>-P</code> or <code>-T</code></td></tr>
+    </tbody>
+  </table>
+  <p><strong><code>df</code> is not <code>du</code>.</strong> <code>df</code> reads file-system counters; <code>du</code> walks a directory tree and sums the device blocks of the files it can reach by name. Expect the two to disagree, for identifiable reasons: allocated metadata and inode blocks count in <code>df</code> but not in a per-file <code>du</code> sum; a deleted file that is still open keeps its blocks allocated (9.3.1) so <code>df</code> still counts them while no name remains for <code>du</code> to find; <code>du</code> by default counts a hard-linked file only once (use <code>du -l</code> to count every link); and a sparse file has a large apparent size but few device blocks, which <code>du -b</code>/<code>--apparent-size</code> reports differently from its default device-usage figure. Diagnosis order when space “vanishes”: <code>df -h</code> (which file system), <code>df -i</code> (inode exhaustion?), then <code>du -x -h --max-depth=1</code> on that mount (which reachable tree holds the blocks?).</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap — 9.6 in one line:</strong> <code>df</code> reports file system use as <code>1K-blocks Used Available Use%</code>, and flags reshape it — <code>-a</code> adds dummy file systems, <code>-i</code> swaps blocks for <code>Inodes IUsed IFree</code>, <code>-h</code> scales to <code>98G/9.4G/84G 11%</code> for humans, <code>-T</code> adds the <code>Type</code> (<code>ext4</code>, <code>ext3</code>, <code>ntfs</code>, <code>fat</code>, <code>squashfs</code>, <code>tmpfs</code>), <code>-t</code>/<code>-x</code> filter by type while a path argument like <code>df -h /</code> narrows to one mount.</p>
@@ -1268,6 +1347,9 @@
   <p>Trace for <code>/dev/sda1</code>: namei resolves the path to the device inode; the kernel reads its type and extracts \(8:1\); because the type is <code>b</code> it indexes the block switch table with major \(8\), then calls that entry's open pointer with minor \(1\). Character devices take the identical route through the character table, which is how one major serves many units — the minor disambiguates them inside the driver. Afterwards the paths diverge exactly as in section 9.7: block reads go through the buffer cache to the driver's <code>strategy</code> routine, while character reads call the driver's <code>read</code> routine directly.</p>
   <p><strong>Scope of the numbers:</strong> majors \(8\) (disk) and \(7\) (loop) are the familiar Linux assignments from <code>lsblk</code>; the minor values above are illustrative. The invariant is the dispatch rule — major selects the table entry, minor selects the unit.</p>
 </div>
+<div class="important-note">
+  <p><strong>How these nodes stay current — kernel-maintained <code>/dev</code> and udev.</strong> The <code>mknod</code> route above creates a device file once, by hand. On a running modern system most nodes are maintained automatically in two cooperating layers. First, <em>devtmpfs</em>: the kernel mounts a tmpfs on <code>/dev</code> at boot, and every driver-core device that requests a device node gets one created in it when the device registers (and removed when it unregisters), by default owned by root with mode \(0600\) unless the subsystem overrides it — so hot-plugging a disk makes its node appear with no manual step. Second, <em>udev</em>: the kernel emits a uevent whenever a device is added or removed, and the udev daemon matches its rules against the device's attributes to set node ownership/permissions and record properties in the udev database. Crucially, the kernel assigns bare names (<code>sda</code>, <code>sdb</code>, …) in discovery order, so they are not a stable identity; udev therefore adds meaningful symlinks — such as the <code>/dev/disk/by-id/…</code>, <code>by-path/…</code> and <code>by-uuid/…</code> families — that identify a device by its own properties and follow it across reboots and re-enumeration. (udev cannot rename the node itself, only add such symlinks.) Scripts should open the persistent symlink, and tools such as <code>lsblk</code> read the udev database for exactly this enriched view.</p>
+</div>
 <h3 id="9.8.2-lsblk-list-block-devices">9.8.2 lsblk — List Block Devices</h3>
 <p><em>lsblk</em> stands for list block and reports only block devices. Its columns were walked one by one:</p>
 <ul>
@@ -1344,6 +1426,24 @@
     <li><strong>Scope:</strong> <code>lsblk</code> without flags shows the current topology; add <code>-f</code> for file system types if needed, but the lecture demo used the default columns listed above.</li>
   </ul>
 </div>
+<div class="important-note">
+  <p><strong>Scriptable <code>lsblk</code> — the flags a monitoring script actually needs.</strong> The default tree output above is for humans; its column set is explicitly subject to change between versions, so scripts should request named columns and a stable shape instead of parsing the default table. The working set is:</p>
+  <table>
+    <thead>
+      <tr><th>Option</th><th>Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>-o NAME,MAJ:MIN,SIZE,TYPE,MOUNTPOINT</code></td><td>print exactly these columns (a leading <code>+</code>, as in <code>-o +UUID</code>, adds to the defaults)</td></tr>
+      <tr><td><code>-n</code></td><td>suppress the header line, for line-oriented parsers</td></tr>
+      <tr><td><code>-b</code></td><td>exact sizes in bytes, avoiding rounded <code>K</code>/<code>M</code>/<code>G</code> values</td></tr>
+      <tr><td><code>-p</code></td><td>full device paths (<code>/dev/sda1</code>) instead of bare names</td></tr>
+      <tr><td><code>-d</code></td><td>one device only, without its holders or slaves (e.g. <code>lsblk -d /dev/sda</code>)</td></tr>
+      <tr><td><code>-f</code></td><td>filesystem view: <code>NAME,FSTYPE,FSVER,LABEL,UUID,FSAVAIL,FSUSE%,MOUNTPOINTS</code> in one flag</td></tr>
+      <tr><td><code>-J</code>, <code>-r</code>, <code>-P</code></td><td>JSON, raw, or shell <code>key="value"</code> pairs — machine-readable output (combine <code>-J</code> with <code>-o</code>)</td></tr>
+    </tbody>
+  </table>
+  <p>Underneath, <code>lsblk</code> finds each device by its major:minor pair through the kernel's sysfs block directory (<code>/sys/dev/block</code>) and enriches it from the udev database — the same routing pair from 9.8.1, now used as a lookup key. A robust fleet check is therefore column-explicit and header-free, e.g. <code>lsblk -dn -o NAME,MAJ:MIN,SIZE,TYPE,MOUNTPOINT /dev/sda</code>, or the JSON form <code>lsblk -J -o NAME,MAJ:MIN,SIZE,TYPE,MOUNTPOINTS /dev/sda</code> for a real parser.</p>
+</div>
 <h3 id="9.8.3-fdisk-partition-tables-and-details">9.8.3 fdisk — Partition Tables and Details</h3>
 <p><em>fdisk</em> is the partition tool known to Linux administrators for creating and editing partitions, but here it was used to inspect.</p>
 <ul>
@@ -1394,6 +1494,26 @@
     <li><strong>Start <code>2048</code> is not magic:</strong> it is \(2048 \times 512 = 1\) MB alignment padding. If a question asks why the first partition starts at 2048, answer “1 MB alignment / DOS label reserved area,” not “random offset.”</li>
     <li><strong>Sector size is two places:</strong> both “sector size 512” (logical) and “I/O size 512” appear; quote \(512\) bytes for both as seen in the demo.</li>
   </ul>
+</div>
+<h3 id="9.8.4-gpt-partition-tables-beyond-the-dos-label">9.8.4 GPT Partition Tables Beyond the DOS Label</h3>
+<div class="key-concept">
+  <p><strong>The other label <code>fdisk</code> understands.</strong> Everything above inspects a <code>DOS</code> (MBR) label. Modern firmware-based systems overwhelmingly use <strong>GPT</strong> (GUID Partition Table) instead, and <code>fdisk</code> creates and reads both. What changes is only the labelling scheme — the disks, sectors and partitions are the same objects you met in <code>lsblk</code>:</p>
+  <table>
+    <thead>
+      <tr><th>GPT aspect</th><th>What it replaces or adds</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>\(64\)-bit logical block addresses</td><td>the DOS label's \(32\)-bit start-sector and sector-count fields, whose ceiling shows in the worked calculation below</td></tr>
+      <tr><td>Checksums over the table</td><td>corruption of the partition data is detectable instead of silently trusted</td></tr>
+      <tr><td>A UUID and a name per partition (and per disk)</td><td>partitions are identified by globally unique values, not only by position such as <code>sda1</code></td></tr>
+      <tr><td>Protective MBR in sector \(0\)</td><td>one dummy entry marks the whole disk as in use, so an MBR-only tool does not misrecognize a GPT disk as empty and overwrite it</td></tr>
+      <tr><td>No four-slot ceiling</td><td>the specification places no small fixed limit on partition count (tools commonly cap it at \(128\)); there is no primary/extended/logical trichotomy to manage</td></tr>
+      <tr><td>Native to UEFI firmware</td><td>on a new empty disk under EFI, current <code>fdisk</code> defaults an interactive session to a GPT label</td></tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — why \(32\) bits became the wall.</strong> A DOS partition entry stores its start and length as counts of \(512\)-byte sectors in \(32\) bits, so the largest addressable sector count is \(2^{32}\). The ceiling is therefore \[ 2^{32} \times 512\ \text{bytes} = 2^{41}\ \text{bytes} = 2\ \text{TiB} \] — a DOS-labelled disk larger than \(2\,\text{TiB}\) cannot be described at \(512\)-byte sectors, no matter how much physical space exists. GPT's \(64\)-bit block addresses move that ceiling so far beyond present devices (\(2^{64}\) sectors) that addressing width stops being the practical limit; partition count, firmware support and tool limits become the constraints instead. The \(100\,\text{GB}\) demo disk sits far below \(2\,\text{TiB}\), which is why its DOS label was perfectly adequate there.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap — 9.8 in one line:</strong> Every device file routes by <em>major</em> (driver family — \(8\) for disks <code>sda</code>/<code>sda1</code>, \(7\) for loop <code>loop0…loop22</code>) and <em>minor</em> (instance — \(0\) for whole disk, \(1\) for <code>sda1</code>, \(0…22\) for loops), visible as <code>MAJ:MIN</code> in <code>lsblk</code> with <code>RM</code>/<code>RO</code>/<code>TYPE</code>/<code>MOUNTPOINT</code> and at sector level as \(512\)-byte sectors, start \(2048\) (≈1 MB), <code>DOS</code> label, <code>100GB</code> size, <code>p</code>/<code>F</code>/<code>L</code> views, and <code>permission denied</code> without <code>sudo</code> in <code>fdisk</code>.</p>

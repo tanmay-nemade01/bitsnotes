@@ -399,6 +399,13 @@
 <p>\[ \min_{G, F} \max_{D_X, D_Y} \; \mathcal{L}_{\text{GAN}}(G, D_Y, X, Y) + \mathcal{L}_{\text{GAN}}(F, D_X, Y, X) + \lambda\big(\mathcal{L}_{\text{cyc}}(G, F) + \mathcal{L}_{\text{cyc}}(F, G)\big) \]</p>
 <p>Here \(\lambda\) (lambda) balances how strongly the round-trip constraint pulls against realism. In the discussion it was left implicit, but standard presentations include it explicitly - the original CycleGAN work sets \(\lambda = 10\), deliberately letting the consistency demand dominate so that content survives translation. We maximize this objective with respect to both discriminators and minimize it with respect to both generators - the same minimax game we solved for earlier GANs, now with four players instead of two.</p>
 <p>One more practical detail: the discrimination is <strong>patch-wise</strong>. Instead of scoring every pixel jointly into a single real/fake verdict, the critic breaks the image into patches and evaluates realness patch by patch, averaging those local judgments. Concretely, the critic is a purely convolutional classifier whose every output unit looks at a small receptive field and votes on whether that region looks real. Local texture is what gives fakes away, so judging locally sharpens the learning signal. This is the same trick used in pix2pix, reused here for both critics.</p>
+<div class="key-concept">
+  <p><strong>Implementation detail — the objective as actually trained.</strong> The logarithmic form above is the formulation usually presented first, but the original CycleGAN training replaces it in two ways that matter in practice:</p>
+  <p><strong>Least-squares adversarial loss.</strong> Instead of the log-likelihood terms, the generator is trained to minimize \(\mathbb{E}_{x\sim p_{\text{data}}(x)}\big[(D_Y(G(x))-1)^{2}\big]\), while the critic minimizes \(\mathbb{E}_{y\sim p_{\text{data}}(y)}\big[(D_Y(y)-1)^{2}\big] + \mathbb{E}_{x\sim p_{\text{data}}(x)}\big[D_Y(G(x))^{2}\big]\), with the mirrored pair for \(F\) and \(D_X\). Squared-error targets keep pulling even badly scored fakes toward the target score of \(1\), which gives smoother gradients than the saturating log form when the critic is winning — the stated reason this variant is "more stable during training and generates higher quality results."</p>
+  <p><strong>Identity loss.</strong> An extra term regularizes each generator toward the identity when it is fed a real image from its own output domain:</p>
+  <p>\[ \mathcal{L}_{\text{identity}}(G, F) = \mathbb{E}_{y\sim p_{\text{data}}(y)}\big[\|G(y)-y\|_{1}\big] + \mathbb{E}_{x\sim p_{\text{data}}(x)}\big[\|F(x)-x\|_{1}\big] \]</p>
+  <p>Without it, nothing stops tint drift: in painting-to-photograph translation the generator freely turned daytime paintings into sunset photographs, because that mapping is equally consistent with the adversarial and cycle terms. The identity term pins colour composition — a generator fed a real photograph should hand it back essentially unchanged. A third stabilizer is procedural rather than mathematical: each critic is updated partly on a replay buffer of 50 previously generated images, not only on the newest generator output, which reduces oscillation as the generator moves.</p>
+</div>
 <h3 id="13.1.7-where-cyclegan-breaks">13.1.7 Where CycleGAN Breaks</h3>
 <p>CycleGAN has real limitations, and seeing them is instructive.</p>
 <div class="warning-box">
@@ -411,6 +418,40 @@
   <li><strong>Reaching for CycleGAN when pairs exist.</strong> With true paired data, pix2pix usually gives cleaner, more faithful results - CycleGAN's freedom becomes a liability, not a feature.</li>
 </ol>
 <p>Real-world: this limitation profile matters wherever style migration meets people - photo editing apps translating portraits must either segment the human first or accept artifact bleed onto skin, hair, and clothing. The broader field lesson is that unsupervised translation trades supervision for a consistency assumption, and every assumption draws a boundary around the method.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — three successors that each relax a different CycleGAN assumption.</strong> CycleGAN is not the whole unpaired-translation landscape. The variants below keep the problem (two unpaired buckets) but replace the supervision signal, which is exactly the design choice that decides whether geometric edits are possible:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Variant</th>
+      <th>Supervision signal replacing the cycle</th>
+      <th>What it fixes</th>
+      <th>Trade-off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>StarGAN</strong></td>
+      <td>A single generator and discriminator conditioned on a target-domain label; one model translates among many domains instead of training one pair per domain pair</td>
+      <td>Scalability: \(n\) domains need one shared model, not \(n(n-1)\) pairwise models, and all datasets train jointly</td>
+      <td>Still needs domain labels for every training image; the target must be named, so truly unlabelled bucket-to-bucket translation is a poorer fit</td>
+    </tr>
+    <tr>
+      <td><strong>UNIT</strong></td>
+      <td>A <em>shared-latent assumption</em>: both domains are encoded into one common latent space (VAE-style encoders), and translation is encode-then-decode across domains, tied together with GAN losses</td>
+      <td>Removes the round trip entirely; content is whatever survives the shared bottleneck, so the map need not be reversible</td>
+      <td>The shared-latent assumption is itself strong and untestable from marginals alone — if the true domains share no common latent description, the constraint misleads</td>
+    </tr>
+    <tr>
+      <td><strong>CUT (contrastive unpaired translation)</strong></td>
+      <td>Patch-level contrastive learning: the encoder features of a patch in the output are pulled toward the features of the <em>corresponding</em> input patch and pushed away from other patches (negatives drawn from within the same input image)</td>
+      <td>One-sided translation only — no backward generator, no cycle — so information-discarding and geometric edits that a round trip forbids become learnable</td>
+      <td>Patch correspondence is a local assumption: it preserves layout patch-by-patch and can struggle when the correct output requires large-scale rearrangement of parts</td>
+    </tr>
+  </tbody>
+</table>
+<p>Reading the table against Section 13.1.7: the rider-stripe and dog-to-cat failures are not bugs of one implementation but consequences of the reversible, whole-image signal. StarGAN changes the <em>scaling</em> assumption (many domains), UNIT changes the <em>representation</em> assumption (one shared latent), and CUT changes the <em>supervision</em> assumption (patch mutual information instead of a round trip) — each successor keeps unpaired training while dropping a different piece of CycleGAN's premise.</p>
 
 <h2 id="13.2-biggan-scale-fidelity-and-control-knobs">13.2 BigGAN: Scale, Fidelity, and Control Knobs</h2>
 <h3 id="13.2.1-why-big-and-how-deep">13.2.1 Why "Big", and How Deep</h3>
@@ -506,6 +547,12 @@
 <h3 id="13.2.4-conditional-generation-class-information-at-every-layer">13.2.4 Conditional Generation: Class Information at Every Layer</h3>
 <p>BigGAN is a <em>conditional</em> GAN: besides the random vector, you specify a target class - dogs, outdoor scenes, even X-ray images (the same conditioning idea applies across domains). The class label passes through an embedding layer (a lookup table turning each label into a learned numeric vector), and the resulting embedding is injected into the generator and also into the discriminator, so the critic knows which class it should be judging.</p>
 <p>The subtle part: class information is fed at <strong>every layer</strong> of the generator, not just at the input. If you inject it only at the first layer, the class signal fades away as activations pass through the many subsequent layers - like whispering instructions once at the start of an assembly line and hoping the last station still remembers them. Feeding it into every block keeps the conditioning alive all the way to the output.</p>
+<div class="key-concept">
+  <p><strong>Mechanism — how the class actually enters each side.</strong> "Injected at every layer" still hides two different mechanisms. In the generator, the shared class embedding is linearly projected, separately for each residual block, into per-channel <strong>gains and biases for that block's normalization layers</strong> (conditional BatchNorm): the gain projection is centred at \(1\) and the bias projection at \(0\), so at initialization the block behaves like an ordinary normalized block and training learns class-dependent rescaling from there. The same projected vector can also carry that block's chunk of \(z\) (Section 13.2.5), so one conditioning vector sets both "which class" and "which random variant" per layer.</p>
+  <p>In the discriminator the mechanism is <strong>projection</strong>, not concatenation. Let \(\phi(x)\) be the discriminator's feature vector for image \(x\), let \(e_y\) be the learned embedding of the requested class \(y\), let \(V\) be a learned matrix, and let \(\psi(\phi(x))\) be an unconditional realness score computed from the features alone. The critic's score is</p>
+  <p>\[ D(x, y) = \psi\big(\phi(x)\big) + \phi(x)^{\top} V\, e_y \]</p>
+  <p>The second term is an inner-product similarity between the image features and a learned class prototype \(V e_y\). Read the sum as two questions asked at once: \(\psi\) asks "does this look like a real image at all?", while \(\phi(x)^{\top} V e_y\) asks "does it look like class \(y\) specifically?". A realistic dog shown when the requested class is a cat can satisfy the first term but scores poorly on the second, so the generator is pushed toward requested-class exemplars rather than merely plausible images. Concatenating the label to the input instead would let early discriminator layers largely ignore it; the projection term keeps class evidence in the final logit by construction.</p>
+</div>
 <h3 id="13.2.5-splitting-the-latent-vector-layer-specialization">13.2.5 Splitting the Latent Vector: Layer Specialization</h3>
 <p>The second structural innovation concerns how \(z\) enters the network. Rather than handing the whole vector to the first layer, BigGAN splits \(z\) into chunks - think \(z_1, z_2, z_3, z_4, z_5\) - and sends different chunks to different layers of the generator.</p>
 <p>Why bother? Feeding the entire vector only at the entrance entangles all the characteristics of the image into one mixed signal. Splitting lets different layers specialize: one subset of values steers texture types, another shapes, another controls how much a face smiles, another whether eyeglasses appear, another skin tone. Each layer becomes responsible for particular characteristics because its own chunk of randomness controls them.</p>
@@ -524,6 +571,11 @@
 <p>So the pipeline becomes:</p>
 <p>\[ z \;\longrightarrow\; \text{mapping network (8 fully connected layers)} \;\longrightarrow\; w \;\longrightarrow\; A(w)\ \text{per block} \;\longrightarrow\; \text{style parameters steering generation} \]</p>
 <p>The network transforms raw randomness into style coordinates before touching the image.</p>
+<div class="key-concept">
+  <p><strong>The truncation trick, transplanted to \(\mathcal{W}\).</strong> BigGAN's knob (Section 13.2.3) resampled latent components inside a band around \(0\). StyleGAN applies the same fidelity-versus-variety idea one stage later, in the intermediate space it just built — because \(\mathcal{W}\) has no fixed sampling distribution to truncate, the "centre" must be measured from the mapping network itself. Compute the centre of mass \(\bar{w} = \mathbb{E}_{z\sim P(z)}\big[f(z)\big]\) over samples from the input distribution, then shrink each code's deviation from that centre by a factor \(\psi\):</p>
+  <p>\[ w' = \bar{w} + \psi\,(w - \bar{w}) \]</p>
+  <p>Trace the knob: \(\psi = 1\) is the untouched code; \(\psi = 0.7\) pulls the sample 30% of the way toward the mean face; \(\psi = 0.5\) halfway; and \(\psi = 0\) collapses every sample to the single point \(\bar{w}\) — on a face dataset, an "average face" that every trained network seems to agree on. Pushing \(\psi\) negative even produces an "anti-face" with flipped attributes (viewpoint, age, hair length). Two properties make this version attractive: unlike BigGAN, where only a subset of trained models tolerated truncation, \(\mathcal{W}\)-truncation works reliably without special regularization to make the generator truncation-friendly — and it can be applied <em>selectively by resolution</em> (for example \(\psi = 0.7\) on the \(4\times4\) to \(32\times32\) blocks only), shrinking global structure toward the mean while leaving fine stochastic detail untouched.</p>
+</div>
 <h3 id="13.3.2-adain-adaptive-instance-normalization">13.3.2 AdaIN: Adaptive Instance Normalization</h3>
 <p>How do style parameters actually steer a block? Through <em>adaptive instance normalization</em>, or AdaIN. The formula discussed in class was read out as "x-i minus mu of x-i, divided by sigma of x-i, multiplied by y-s-i and y-b-i":</p>
 <p>\[ \text{AdaIN}(x_i, y) = y_{s,i}\,\frac{x_i - \mu(x_i)}{\sigma(x_i)} + y_{b,i} \]</p>
@@ -548,11 +600,61 @@
 <p>Version 1 had a visible flaw: <em>droplet artifacts</em>. Blob-like marks resembling water droplets appear in flat regions of the image, seemingly out of nowhere. The culprit is AdaIN itself - the instance-level adaptive normalization leaves those traces, especially where the image is smooth.</p>
 <p>This matters beyond aesthetics. Machine-generated faces became hard to distinguish by eye, so websites appeared that test whether a face photo is artificially generated - a useful reality check now that fakes look authentic unless you know the technology's tell-tale signs.</p>
 <p>StyleGAN2 fixed the droplets by removing AdaIN. In class this was described as replacing version 1's mean-and-standard-deviation computation with a modified calculation of the statistics; standard accounts describe the same redesign more precisely as <em>weight demodulation</em>, where the normalization moves from the activations into scaled-down convolution weights whose per-channel gain is divided out after the convolution. Both descriptions point at the same fix: drop the per-instance normalization block, keep learned per-channel scaling. Droplet artifacts disappear once that normalization block is gone.</p>
+<div class="key-concept">
+  <p><strong>Weight demodulation, written out.</strong> StyleGAN2 did not merely delete AdaIN; it folded the whole modulation-normalization pair into the convolution weights. Let \(w_{ijk}\) be a convolution weight (\(i\) = input feature map, \(j\) = output feature map, \(k\) = spatial footprint) and let \(s_i\) be the style scale for input map \(i\). <strong>Step 1 — modulation:</strong> scaling input map \(i\) by \(s_i\) before the convolution is identical to scaling the weights:</p>
+  <p>\[ w'_{ijk} = s_i \cdot w_{ijk} \]</p>
+  <p><strong>Step 2 — what normalization was protecting against.</strong> If the incoming activations are roughly unit-variance noise, the output map \(j\) ends up with standard deviation \(\sigma_j = \sqrt{\sum_{i,k} {w'_{ijk}}^{2}}\) — the style scale leaks straight into the output magnitude through the norm of the modulated weights. AdaIN removed that leak by measuring it on the actual activations; demodulation removes it analytically instead. <strong>Step 3 — demodulation:</strong> divide each output map's weights by that same norm (summed over all \(i,k\) for fixed \(j\)):</p>
+  <p>\[ w''_{ijk} = w'_{ijk}\,/\,\sqrt{\sum_{i,k} {w'_{ijk}}^{2} + \epsilon} \]</p>
+  <p><strong>Numeric trace.</strong> Suppose one output map has modulated weights \(w' = [3, 4]\) over its two inputs. The norm is \(\sqrt{3^{2}+4^{2}} = 5\), so the demodulated weights are \([0.6, 0.8]\), with norm \(\sqrt{0.36+0.64} = 1\). Now double the style scale, \(w' = [6, 8]\): the norm doubles to \(10\), and demodulation returns exactly \([0.6, 0.8]\) again. The style still steers the <em>relative</em> weighting of input channels, but can no longer blow up the output magnitude — which is precisely the leak the generator had been exploiting by growing droplet spikes to smuggle signal strength past instance normalization.</p>
+  <p><strong>Path-length regularization (the second StyleGAN2 change, used again in Section 13.3.6).</strong> A well-behaved generator should respond to a fixed-size step in \(w\) with a fixed-magnitude change in the image, in every direction. With Jacobian \(\mathbf{J}_w = \partial g(w)/\partial w\) of the synthesis network \(g\) and a random image-space direction \(y \sim \mathcal{N}(0, I)\), training penalizes variation in the response length \(\lVert \mathbf{J}_w^{\top} y \rVert_{2}\) around a running-average target \(a\):</p>
+  <p>\[ \mathbb{E}_{w,\,y\sim\mathcal{N}(0,I)}\Big[\big(\lVert \mathbf{J}_w^{\top} y \rVert_{2} - a\big)^{2}\Big], \qquad \mathbf{J}_w^{\top} y = \nabla_{w}\big(g(w)\cdot y\big) \]</p>
+  <p>The identity on the right makes the term computable by ordinary backpropagation — no explicit Jacobian is ever formed — and minimizing it pushes \(\mathbf{J}_w\) toward an orthogonal map (up to global scale), so no latent direction is stretched or squeezed relative to the others. That is the smoothing that later makes GAN inversion reliable: nearby codes genuinely produce nearby images, in all directions equally.</p>
+</div>
 <p>But StyleGAN2 introduces its own problem: phase artifacts.</p>
 <h3 id="13.3.5-phase-artifacts-texture-sticking-and-stylegan3">13.3.5 Phase Artifacts, Texture Sticking, and StyleGAN3</h3>
 <p>Phase artifacts are hard to explain in words but obvious in pictures. Consider a synthesized smile: the teeth show left-right symmetry, and the tip of the nose sits centered above them. Now rotate or shift the face in the image. The head moves - but the midpoint of the teeth stays put. One part of the image lags while another swings away, a clear phase mismatch between image regions. Features literally stick in place. This failure is called <em>texture sticking</em>, and the normalization design of StyleGAN2 is again the responsible block.</p>
 <p>StyleGAN3 attacks it with a more complex architecture: extra layers in the generator working alongside the mapping network, plus query-based features for sampling detail at arbitrary positions - the phrase in class was partly garbled, but the standard account is a redesigned generator that treats the image as a continuous signal rather than a grid of pixels, so textures ride along when the content rotates or translates. Texture sticking goes away. The cost: StyleGAN3 is the most expensive of the three to run, and it also produces the best results.</p>
 <p>The version story in one line: StyleGAN1 has droplets from AdaIN; StyleGAN2 removes AdaIN, killing droplets but adding texture sticking; StyleGAN3 kills sticking with more machinery and tops the quality charts.</p>
+<div class="important-note">
+  <p><strong>Mechanism — what the "continuous signal" redesign actually changes.</strong> Texture sticking was traced to <em>aliasing</em>: imperfect upsampling filters and pointwise nonlinearities leak faint traces of the pixel grid into feature maps, letting the generator reconstruct absolute pixel coordinates and glue detail to the screen instead of to the depicted surface. StyleGAN3 treats every feature map as a bandlimited continuous signal that is merely sampled on a grid, and removes each leak:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Mechanism</th>
+      <th>Alias source it removes</th>
+      <th>Cost / trade-off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Kaiser-filtered resampling</strong></td>
+      <td>Bilinear and nearest-neighbour upsampling leave after-images of the coarse grid; a windowed-sinc Kaiser filter (support \(n=6\)) attenuates alias frequencies by well over 100 dB</td>
+      <td>Very strong attenuation is required — ordinary image-processing filters are measurably insufficient; larger filter support mainly costs training time</td>
+    </tr>
+    <tr>
+      <td><strong>Filtered nonlinearities</strong></td>
+      <td>A leaky ReLU applied per pixel creates arbitrarily high frequencies in the continuous signal; wrapping each nonlinearity between \(2\times\) upsampling and downsampling (with the low-pass filter) keeps only representable frequencies</td>
+      <td>Needs a fused custom kernel for practical speed; the \(2\times\) temporary magnification is empirical — enough for subpixel equivariance in practice</td>
+    </tr>
+    <tr>
+      <td><strong>Non-critical sampling + flexible layers</strong></td>
+      <td>Sampling exactly at the bandlimit puts worst-case alias energy only ~40 dB down; lowering cutoffs in early layers (oversampling) and widening transition bands in the lowest-resolution layers pushes attenuation far higher</td>
+      <td>Early layers spend samples expressing slower-varying signals (more channels compensate); layer count becomes a free design choice rather than fixed by output resolution</td>
+    </tr>
+    <tr>
+      <td><strong>Fourier-feature input, no noise inputs</strong></td>
+      <td>A learned constant input and per-pixel noise both encode absolute position; fixed Fourier features define an infinite, translatable canvas, a learned affine layer lets \(w\) set global translation/rotation, and border padding is replaced by a small explicit margin</td>
+      <td>Removes the stochastic-detail pathway of Section 13.3.3 — fine randomness must now be synthesized hierarchically from coarse features</td>
+    </tr>
+    <tr>
+      <td><strong>Rotation variant (StyleGAN3-R)</strong></td>
+      <td>For full rotation equivariance: replace \(3\times3\) convolutions with \(1\times1\) convolutions (only resampling may mix neighbouring pixels) and use radially symmetric <em>jinc</em> filters with disc-shaped spectra</td>
+      <td>Channel count doubles to compensate for \(1\times1\) kernels; total training cost rises — at \(1024\times1024\) the translation variant took roughly +42% and the rotation variant +103% the GPU-hours of StyleGAN2</td>
+    </tr>
+  </tbody>
+</table>
+<p>The payoff is measured, not just visual: quality matches StyleGAN2 while the generator becomes equivariant to subpixel translation (and, in the R variant, rotation) — disguised as "more machinery" above, but each added piece corresponds to one named leak in the signal-processing chain.</p>
 <table>
   <thead>
     <tr>
@@ -637,6 +739,36 @@
 </div>
 <p>How is the reversal learned? Through likelihood maximization: choose the reversal-network parameters so that the data regenerated along the reversed chain has maximal probability under the model. Section 13.4.9 makes this concrete.</p>
 <p>Speed warning: iterative sampling makes generation slow - you create the image gradually, step after step, often hundreds or thousands of them. And the idea reaches beyond images: diffusion can serve natural language processing too, provided you move from a continuous distribution to a discrete one; latent diffusion models exist for text.</p>
+<div class="key-concept">
+  <p><strong>What "move to a discrete one" concretely means.</strong> Gaussian noising cannot corrupt a token: there is no meaningful "0.3 of the word <em>cat</em> plus noise" in vocabulary space, and rounding a noised embedding back to a token destroys the gradients the training relies on. Discrete diffusion therefore replaces the Gaussian forward step with a <strong>Markov transition matrix</strong> over the vocabulary: at each step a token is kept with some probability and otherwise resampled from a row of the matrix, so after enough steps every position is drawn from a stationary distribution carrying no trace of the input — the exact analogue of \(\bar{\alpha}_t \to 0\) in Section 13.4.8, with a probability matrix in place of the scalar \(\sqrt{\bar{\alpha}_t}\). The reverse model predicts a distribution over the previous token (equivalently, over the clean token) at each position. Three standard choices for the corruption matrix \(Q_t\), where \(q(x_t \mid x_{t-1}) = \text{Categorical}\big(x_{t-1} Q_t\big)\), show the design space:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Corruption matrix \(Q_t\)</th>
+      <th>Forward behaviour</th>
+      <th>Reverse-process character</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Uniform (multinomial)</strong></td>
+      <td>A replaced token is redrawn uniformly from the whole vocabulary; late states are near-uniform random tokens</td>
+      <td>The direct analogue of Gaussian diffusion, with the uniform distribution as the "pure noise" endpoint</td>
+    </tr>
+    <tr>
+      <td><strong>Embedding-neighbour</strong></td>
+      <td>Transitions favour tokens whose embeddings are near the current token, mimicking a Gaussian kernel in embedding space</td>
+      <td>Corruption is gradual in meaning, not just in identity — nearby words are confused before distant ones</td>
+    </tr>
+    <tr>
+      <td><strong>Absorbing state (masking)</strong></td>
+      <td>With growing probability a token is replaced by a special [MASK] state and can never leave it; late states are (almost) fully masked sequences</td>
+      <td>Generation becomes progressive unmasking, connecting diffusion to autoregressive and mask-based models; less-sure tokens get committed later</td>
+    </tr>
+  </tbody>
+</table>
+<p>The choice of \(Q_t\) is a first-class design decision, not a detail: it interpolates between "destroy everything to uniform noise, then rebuild" and "erase gradually, then fill in", and with a suitable matrix the same recipe trains character-level text models that scale to large vocabularies — the discrete counterpart of everything derived for images in Sections 13.4.7–13.4.9.</p>
 <h3 id="13.4.3-closest-relatives-variational-autoencoders-and-flow-models">13.4.3 Closest Relatives: Variational Autoencoders and Flow Models</h3>
 <p>Which familiar model is closest? The <em>variational autoencoder</em>. In a VAE you sample from the latent space's Gaussian distribution and push the sample through the decoder once to get data. Training maximizes data likelihood minus the KL divergence between the encoder's output distribution and the standard Gaussian (KL divergence measures how one probability distribution differs from another). Diffusion differs in one key way: the VAE decodes in a single step, while diffusion walks through many steps.</p>
 <p>The truer relative is the <em>hierarchical VAE</em>. There you chain latents - \(z_1\), then \(z_2\) from it, then \(z_3\) - with layered encoders and layered decoders unwinding them back to data. Those stacked decoding stages play the role of diffusion's repeated denoising iterations. A useful way to see diffusion: a hierarchical VAE whose encoder is fixed by design (it just adds known noise), so only the decoder chain needs learning.</p>
@@ -787,6 +919,9 @@
   <p><strong>Q:</strong> Two different draws of initial noise go through the same trained diffusion network. Do they give two different flowers? <strong>A:</strong> Yes. Sample the Gaussian once and you may get flower A; sample again and you may get flower B. Which starting draw yields which flower cannot be predicted in advance - but a trained system that removes noise well turns any draw into a plausible member of the class. Two important subtleties. First, the generated flower is generally NOT one of the exact images from the training set - it is a new variation, which is precisely the variation a generative network exists to create. Second, you can even land between two flowers, an interpolation of both. What you cannot do is systematically synthesize an unrelated vegetable, unless such an image could be composed from combinations of the training data.</p>
 </div>
 <p>Real-world: this noise-to-image pipeline is the engine inside modern text-to-image products and medical-imaging synthesis tools, where a hospital can train a generator on its own scans and then manufacture realistic-but-artificial training examples for rare conditions. The broader field placement: diffusion moved generation from adversarial games (GANs) to likelihood-based denoising, trading sampling speed for training stability and coverage - the defining trade-off of the current era.</p>
+<div class="warning-box">
+  <p><strong>Edge case — "new variation" is typical, not guaranteed: memorization.</strong> The claim above that a generated flower is generally a new variation needs a sharp qualification. Diffusion models can <em>memorize individual training images and emit them at generation time</em>: with a generate-and-filter pipeline that samples many images and checks them for near-duplicates of known training points, researchers extracted over a thousand training examples — photographs of identifiable people, trademarked logos — from production-scale text-to-image models, and found diffusion models markedly less private in this respect than earlier GANs. Memorization is worst when an image is duplicated many times in the training set, when captions uniquely identify it, and when the model is large relative to the data; deduplicating the training set and limiting duplication are the standard mitigations, with privacy-preserving training as the deeper fix. Practically: "the model reproduces its training distribution" includes reproducing <em>points</em> of that distribution verbatim when they are heavily represented — so a model trained on a hospital's scans or a studio's catalogue cannot be assumed incapable of regurgitating a specific training item, however novel typical samples look.</p>
+</div>
 
 <h2 id="key-industry-applications">Key Industry Applications</h2>
 <ul>

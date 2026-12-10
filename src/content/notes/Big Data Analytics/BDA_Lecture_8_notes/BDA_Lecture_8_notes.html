@@ -598,6 +598,31 @@ SET hive.optimize.bucketmapjoin.sortedmerge = true;</code></pre>
   </table>
   <p>Constraints: this only helps equijoins on the bucketed column, both tables must be compatibly bucketed, and a <code>FULL OUTER JOIN</code> cannot be converted because both sides must be streamed. Without compatible bucketing Hive falls back to the shuffle-based reduce-side join described above — which is why choosing the join column as the bucketing column pays off twice.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — three more Hive join behaviours the baseline strategies omit.</strong> The table above covers reduce-side, bucketed map, and sort-merge-bucket joins. A production Hive plan also chooses among the following, and getting their eligibility rules wrong is a common source of silently wrong or unexpectedly slow queries:</p>
+  <table>
+    <thead>
+      <tr><th>Missing variant</th><th>How it executes</th><th>Restriction / trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Broadcast map join (<code>MAPJOIN</code>)</strong></td>
+        <td>The small table is loaded into an in-memory hash table in <em>every</em> mapper (via the distributed cache); the large table is streamed through the mappers and probed against the hash table. There is no reducer and no shuffle.</td>
+        <td>Only when every table but one is small enough to fit in mapper memory. Hive auto-converts common joins to map joins based on input file size (<code>hive.auto.convert.join</code>, default true since Hive 0.11; the no-conditional-task size threshold defaults to 10 MB for the combined small inputs), and the local task aborts the plan if the hash table exceeds about 90% of its memory allowance. A <code>FULL</code> or <code>RIGHT OUTER</code> join can never be a broadcast map join, because detecting unmatched rows requires seeing all inputs together.</td>
+      </tr>
+      <tr>
+        <td><strong><code>LEFT SEMI JOIN</code></strong></td>
+        <td>Keeps each left-table row <em>once</em> if at least one right-table row matches the <code>ON</code> condition, and outputs only left-table columns. It is the efficient join form of an uncorrelated <code>IN</code> / <code>EXISTS</code> subquery: <code>SELECT metals.* FROM metals LEFT SEMI JOIN metal_shops ON metals.shop_id = metal_shops.shop_id;</code> returns metals whose shop exists, with no duplicated metal rows.</td>
+        <td>The right table may appear <em>only</em> in the <code>ON</code> clause — never in <code>SELECT</code> or <code>WHERE</code>. Referencing a right-table column there is an error, and there is no anti-join spelling (<code>LEFT SEMI</code> keeps matches; unmatched left rows need a different formulation).</td>
+      </tr>
+      <tr>
+        <td><strong>Reduce-side buffering rule</strong></td>
+        <td>In a common (reduce-side) join the <em>last</em> table in the join sequence is streamed through the reducer, while the rows of every other table are buffered in memory per join key (<code>hive.join.cache.size</code> defaults to 25,000 cached rows). A <code>STREAMTABLE</code> hint can force a different table to be the streamed one.</td>
+        <td>Memory per key is proportional to the buffered side's rows for that key, so the largest table should normally be placed last (streamed). Ordering the tables so a large table gets buffered is a direct cause of reducer memory pressure — and of the skew failures in Section 8.3.2.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <h3 id="8.2.2-hive-hql-join-syntax-and-execution">8.2.2 Hive HQL Join Syntax and Execution</h3>
 <p>In Hive QL, explicit table qualifications (<code>table_name.column_name</code>) resolve column ambiguities when joining multiple tables that share identical column identifiers.</p>
 <p>Consider two normalized Hive tables:</p>
@@ -737,6 +762,32 @@ GROUP BY shop_name;</code></pre>
   </ul>
 </div>
 <p>Real-world: The "join then aggregate" pattern is the shape of most reporting queries — total sales per region, total weight per shop, average spend per customer. Because each stage is a separate MapReduce job, production warehouses watch stage counts via <code>EXPLAIN</code>, and modern engines (Tez, Spark SQL) pipeline the same logic in memory to avoid repeated HDFS round-trips.</p>
+<div class="warning-box">
+  <p><strong>Pitfall — data skew: when one key owns a reducer.</strong> Both stages above partition by key: the join shuffles by <code>shop_id</code> and the aggregation by <code>shop_name</code>. Partitioning guarantees that <em>all</em> rows with the same key go to the <em>same</em> reducer. If the key distribution is skewed — say one shop accounts for 300 million of the 400 million metal rows — that single reducer must buffer and process 300 million rows while the others idle, and the stage finishes only when the slowest reducer finishes. In a join it also inflates the per-key buffer described in Section 8.2.1, which is where reducers run out of memory.</p>
+  <table>
+    <thead>
+      <tr><th>Skewed operation</th><th>Hive remedy</th><th>What changes</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Join on a hot key</td>
+        <td><code>SET hive.optimize.skewjoin = true;</code> (default false). A key is treated as a skew key once more than <code>hive.skewjoin.key</code> rows (default 100,000) share it.</td>
+        <td>Hive detects the hot keys at runtime and rejoins them in a follow-up map-side step spread over many mappers, instead of one reducer. The compile-time variant (<code>hive.optimize.skewjoin.compiletime = true</code>, using skew information stored in the metastore) splits the plan into a join for the skewed keys and a join for the remaining keys, combined with <code>UNION</code>; the skewed part runs map-side unless the same key is skewed in both tables.</td>
+      </tr>
+      <tr>
+        <td><code>GROUP BY</code> on a hot key (e.g. <code>SUM(weight)</code> per <code>shop_name</code>)</td>
+        <td><code>SET hive.groupby.skewindata = true;</code> (default false; declares that the data contains skew to optimize group-by queries).</td>
+        <td>Hive plans the aggregation for skewed input — partial aggregation spreads the hot group's rows across tasks before a final combine — instead of routing every row of the hot group to one reducer.</td>
+      </tr>
+      <tr>
+        <td>Manual rewrite when no switch applies</td>
+        <td>Random sub-bucketing ("salting"): append a random suffix in \(0, \dots, r-1\) to the hot key on the streaming side, and replicate the other side \(r\) times, once per suffix.</td>
+        <td>The hot key's rows now spread over \(r\) reducers, each joining against its replicated slice; for grouping, partial sums per (key, suffix) are summed again per key. Correctness is preserved because every suffix slice still sees all rows it can match. Cost: the replicated side grows by a factor of \(r\), so salting is a remedy for <em>identified</em> hot keys, not a default.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Diagnostic habit: when one stage of the two-stage pipeline in this section takes far longer than the others, check the reducer key distribution before adding hardware — a single hot <code>shop_name</code> is the usual cause, and no number of extra reducers helps a key that hashing forces onto exactly one of them.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> A subquery wraps an inner <code>SELECT</code> into a parenthesized, aliased derived table; the outer query aggregates over it. The join-plus-aggregate query becomes two chained MapReduce jobs — join first, then group-by. Subqueries give us multi-step SQL within one statement; next we move off the SQL side entirely and look at coordinating a whole cluster with Apache ZooKeeper.</p>
 </div>
@@ -815,6 +866,21 @@ GROUP BY shop_name;</code></pre>
   <p><strong>Global ordering via <code>zxid</code>:</strong> every update to the znode tree receives a monotonically increasing 64-bit ZooKeeper transaction ID. A smaller <code>zxid</code> means an earlier update in ZooKeeper's total order — this single source of ordering is what lets clients build higher-level primitives such as locks and leader election.</p>
   <p><strong>The stale-read boundary:</strong> reads are served from a server's local in-memory replica and do not join the global write order, so ZooKeeper does <em>not</em> promise simultaneously consistent cross-client views. If client A writes value <code>a'</code> and then tells client B to read, B may still see <code>a</code>; B must call <code>sync</code> on the znode first, which forces its server to catch up with the Leader before the read is served.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Inside ZAB — leader activation and the commit trace.</strong> The two phases named above (election, then atomic broadcast) hide the mechanism that makes recovery safe. Every proposal is stamped with a 64-bit <code>zxid</code> split into two halves: \( \text{zxid} = (\text{epoch} \ll 32) \mid \text{counter} \), where the high 32 bits are the leader's <em>epoch</em> (a leadership term number) and the low 32 bits count proposals within that epoch. Comparing zxids therefore compares epochs first.</p>
+  <p><strong>Leader activation.</strong> When the Leader fails, servers vote for a candidate whose log contains the highest zxid; a quorum of votes elects it. Before accepting any client write, the new Leader must (1) sync every follower — sending any proposals it is missing, or a full snapshot if it is far behind, and telling a follower to discard proposals <em>above</em> the Leader's zxid (they were never committed, because a committed proposal is by definition held by a quorum the election quorum must intersect); (2) start from zxid \((\text{epoch}_{\max} + 1,\ 0)\); and (3) get a special <code>NEW_LEADER</code> proposal committed by a quorum of follower acknowledgements. Only then does it accept writes. Any uncommitted proposals from the previous epoch that the new Leader's log contains are committed during this activation, in order, before new traffic is accepted — nothing committed is ever lost, and nothing uncommitted is silently dropped mid-stream.</p>
+  <p><strong>Active messaging — a two-phase commit per write.</strong></p>
+  <ol>
+    <li>The Leader assigns the next zxid and broadcasts <code>PROPOSE(zxid, update)</code> to all followers over FIFO TCP channels, so every server receives proposals in the same order.</li>
+    <li>Each follower writes the proposal to persistent storage, <em>then</em> replies <code>ACK(zxid)</code>.</li>
+    <li>When a quorum (including the Leader) has acknowledged, the Leader broadcasts <code>COMMIT(zxid)</code> and only then replies to the client.</li>
+    <li>Followers apply (deliver) a proposal when its <code>COMMIT</code> arrives, still in zxid order.</li>
+  </ol>
+  <p><strong>Why a quorum is enough — the intersection argument.</strong> Any two quorums \(Q_1, Q_2\) of size \(Q = \lfloor n/2 \rfloor + 1\) satisfy \(|Q_1 \cap Q_2| \ge |Q_1| + |Q_2| - n = 2Q - n \ge 1\). So the quorum that elected a new Leader always overlaps the quorum that committed the last acknowledged write — at least one voter in every election has seen every committed proposal, which is exactly why “highest zxid wins” elects a Leader that contains all committed state.</p>
+  <div class="example-box">
+    <p><strong>Worked trace — crash mid-commit in a 5-node ensemble (\(Q = 3\)).</strong> Leader \(L\) (epoch 4) proposes zxid \((4, 17)\). Followers \(F_1\) persists it and ACKs; \(F_2\) and \(F_3\) have not replied when \(L\) crashes. Persisted copies: \(L\) and \(F_1\) only — 2 of 5, below quorum, so the write was <em>never</em> acknowledged to the client. The surviving four servers elect a new Leader: any election quorum of 3 drawn from \(\{F_1, F_2, F_3, F_4\}\) intersects \(\{L, F_1\}\) only at \(F_1\), whose log holds the highest zxid \((4, 17)\). \(F_1\) therefore wins, becomes Leader at epoch 5, syncs the others (committing \((4, 17)\) during activation, before accepting new writes), and the client — which never received a reply — retries its update safely. Had \(F_2\) also ACKed before the crash, the write would have been committed (3 of 5), and the same intersection argument guarantees the new Leader still holds it.</p>
+  </div>
+</div>
 <h3 id="8.4.3-znode-types-and-notification-watches">8.4.3 ZNode Types and Notification Watches</h3>
 <p>ZooKeeper structures stored data in a hierarchical tree format similar to a Unix file system. Each node in the tree is called a <strong>ZNode</strong> (ZooKeeper Node), identified by a slash-delimited path (such as <code>/app/hadoop/master</code>). Each ZNode can store small configuration datasets (typically under a few kilobytes).</p>
 <pre><code>                      / (Root)
@@ -845,6 +911,26 @@ GROUP BY shop_name;</code></pre>
 </div>
 <div class="important-note">
   <p><strong>Q:</strong> How do ZooKeeper Watches eliminate polling in distributed systems? <strong>A:</strong> Clients register an asynchronous <strong>Watch</strong> on a specific ZNode path (such as <code>/hadoop/master</code>). When the target ZNode is modified, deleted, or created, ZooKeeper fires a one-time notification callback directly to the registered client. This push-based subscription model eliminates the need for clients to continuously poll ZooKeeper for state changes — the client sits idle and gets told the moment something changes.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Sessions are not connections — the lifecycle behind ephemerals and watches.</strong> The failure-detection story above (“session expires ⇒ ephemeral deleted”) depends on distinguishing three states that are easy to conflate:</p>
+  <ul>
+    <li><strong>Disconnected (still in session).</strong> A client that loses its TCP connection to one server automatically retries the other ensemble servers <em>within the same session</em>. Its ephemeral znodes survive, and the session remains valid as long as it reconnects before the session timeout elapses. Watches are simply not delivered while disconnected; they are re-registered on reconnect and fired then if the data changed meanwhile.</li>
+    <li><strong>Expired.</strong> If the ensemble hears nothing from the client within the negotiated session timeout, the ensemble itself expires the session: all of its ephemeral znodes are deleted and watchers on them are notified. The expired client is not told until it reconnects, at which point it learns it must create a <em>new</em> session (and recreate its ephemerals) — a session, once expired, can never be reopened.</li>
+    <li><strong>Keepalive.</strong> The client library sends <code>PING</code> heartbeats whenever the session would otherwise go idle, so expiry means real silence, not merely an idle application. The negotiated timeout is clamped by the server to between \(2 \times \text{tickTime}\) and \(20 \times \text{tickTime}\); at the common tickTime of 2 seconds that is a 4–40 second window. Too short a timeout detects failures fast but risks accidental expiry during a busy network (the client appears to flap in and out of the group); too long delays failover by exactly that timeout.</li>
+  </ul>
+  <p><strong>Which watch fires on which change.</strong> Watches are set as a side effect of reads and triggered by writes; a watch fires exactly once and must be re-registered by reading again:</p>
+  <table>
+    <thead>
+      <tr><th>Watch set by</th><th>NodeCreated</th><th>NodeDataChanged</th><th>NodeDeleted</th><th>NodeChildrenChanged</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>exists</code></td><td>✓</td><td>✓</td><td>✓</td><td>—</td></tr>
+      <tr><td><code>getData</code></td><td>— (node must already exist)</td><td>✓</td><td>✓</td><td>—</td></tr>
+      <tr><td><code>getChildren</code></td><td>—</td><td>—</td><td>✓ (the watched node itself)</td><td>✓ (a child was created or deleted)</td></tr>
+    </tbody>
+  </table>
+  <p>Two consequences follow. First, the watch event itself carries only the path and event type — the client must re-read to learn the new data or child list, and that state may have changed again in between. Second, because a watch is one-time and re-registration takes a round trip, a client can miss intermediate states (value \(a \rightarrow b \rightarrow c\) may be observed as a single jump to \(c\)). ZooKeeper guarantees ordering instead: a watcher sees the event <em>before</em> it can observe the new data, and events arrive in the order the updates were applied — but “see every intermediate value” is explicitly not promised.</p>
 </div>
 <h3 id="8.4.4-modern-alternatives-kubernetes-and-choreographic-architecture">8.4.4 Modern Alternatives: Kubernetes and Choreographic Architecture</h3>
 <p>Real-world: While legacy platforms (such as Apache Storm, HBase, Solr, and early Apache Kafka versions) relied heavily on ZooKeeper for distributed coordination, modern cloud-native architectures are transitioning away from dedicated coordination clusters:</p>
@@ -997,6 +1083,32 @@ GROUP BY shop_name;</code></pre>
   </ul>
   <p>The table's 4-dimensional coordinates in action: \(f(\text{com.cnn.com}, \text{contents}, \langle\text{empty}\rangle, t_1) \rightarrow \text{HTML}_1\), and \(f(\text{com.cnn.com}, \text{anchor}, \text{cnnsi.com}, t_2) \rightarrow \text{anchor text}\). Sense-check: the reversed key groups one site's pages together for the crawler, and the sparse qualifier design lets any number of backlinks appear without pre-declaring columns.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Row-key design patterns — making lexicographic order work for you.</strong> Because regions are contiguous key ranges and scans return rows in byte order, the row key <em>is</em> the query plan. Four patterns recur:</p>
+  <table>
+    <thead>
+      <tr><th>Pattern</th><th>Construction</th><th>What it buys / costs</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Fixed-length, zero-padded components</strong></td>
+        <td>Pad numeric components to a fixed width (binary encoding preferred over the string form, which also saves space), e.g. station <code>02</code> before station <code>10</code>.</td>
+        <td>Byte order then agrees with numeric order. Unpadded, <code>10</code> sorts before <code>2</code> and every range calculation silently breaks.</td>
+      </tr>
+      <tr>
+        <td><strong>Composite key with reversed timestamp</strong></td>
+        <td><code>station_id</code> (fixed length) concatenated with <code>Long.MAX_VALUE − timestamp</code> stored as binary: \( \text{rowkey} = \text{station\_id} \;\|\; \text{Bytes}(\text{Long.MAX\_VALUE} - t) \).</td>
+        <td>All of one station's observations sit contiguously, newest first. Getting the latest \(n\) observations is an “early-out” scan — read \(n\) rows, close the scanner — instead of reading the station's entire history to its end. (Reverse scans over chronologically stored keys are the alternative, a few percent slower.)</td>
+      </tr>
+      <tr>
+        <td><strong>Hash/salt prefix to defeat hotspots</strong></td>
+        <td>Prepend \( \text{hash}(\text{user\_id}) \bmod K \) (the same hash-modulo as Hive bucketing in Section 8.1) to the key: \( \text{salt} \;\|\; \text{user\_id} \;\|\; \text{reversed\_ts} \).</td>
+        <td>Sequential or timestamp-first writes otherwise append at the end of the <em>last</em> region — every writer pounds one RegionServer, then the next, in lockstep, instead of spreading over the cluster (a new table has a single region until it splits, whatever the keys). With a salt prefix, writes spread over \(K\) key ranges; a per-user lookup computes the salt deterministically and probes one range, while a query spanning all users must scan each of the \(K\) prefixes — the write/read trade-off in one line.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked check:</strong> keys of the form \(\text{timestamp} \;\|\; \text{user\_id}\) grow monotonically, so at any moment roughly 100% of writes land in the rightmost region. Randomizing the key-prefix order before insertion — or pre-splitting the table at creation — distributes that same write stream over all RegionServers from the first row.</p>
+</div>
 <h3 id="8.5.4-ddl-and-dml-data-operations-cli-and-api">8.5.4 DDL and DML Data Operations (CLI and API)</h3>
 <p>HBase operations are executed through the HBase Shell (Ruby-based CLI), Java Client API, REST web gateway, Thrift (Facebook), or Avro.</p>
 <p><strong>Table Creation (DDL).</strong></p>
@@ -1011,6 +1123,23 @@ put 'user_table', '2019MC04000', 'payment_info:card', '4111222233334444'</code><
 <p>The <code>get</code> command retrieves data for a specific Row Key, with optional parameters specifying Column Families, dynamic qualifiers, or historical version counts:</p>
 <pre><code>get 'user_table', '2019MC04000'
 get 'user_table', '2019MC04000', {COLUMNS =&gt; ['user_info:name'], VERSIONS =&gt; 3}</code></pre>
+<div class="important-note">
+  <p><strong>Beyond <code>put</code>/<code>get</code> — scans, filters, deletes, and atomic increments.</strong> The three operations above are only the entry points. The rest of the DML surface follows directly from the sorted-by-row-key storage:</p>
+  <pre><code>Scan scan = new Scan();
+scan.setStartRow(Bytes.toBytes("2019MC04000"));
+scan.setStopRow(Bytes.toBytes("2019MC04002"));
+scan.addColumn(Bytes.toBytes("user_info"), Bytes.toBytes("name"));
+scan.setCaching(500);   // rows fetched per batch (default ~100)
+ResultScanner scanner = table.getScanner(scan);
+Result row = scanner.next();   // rows arrive in row-key order
+scanner.close();               // scanners hold server resources; always close</code></pre>
+  <ul>
+    <li><strong>Scan = an ordered cursor over a key range.</strong> A <code>Scan</code> carries a start row, a stop row, the columns to return, and optionally a filter. The server streams matching rows back in lexicographic row-key order, fetching them client-side in batches (<code>hbase.client.scanner.caching</code>, default about 100 rows, or <code>setCaching(n)</code> per scan) so the client only round-trips to the RegionServer when a batch is exhausted. Larger batches cut RPCs but eat client memory — and if a batch takes longer than the scanner timeout (60 seconds by default) to process, the server garbage-collects the scanner and the client gets an <code>UnknownScannerException</code>. Every scanner must be closed.</li>
+    <li><strong>Filters run on the server side.</strong> A scan filter (for example <code>FirstKeyOnlyFilter</code>, used to count rows without shipping values) is evaluated by the RegionServer during the scan, so rows that fail the filter never cross the network. This reduces transfer — it does <em>not</em> create an index: the RegionServer still scans the key range's files to evaluate it, which is why a filter on a non-key attribute bounds the damage of Section 8.5.1's anti-patterns without removing them.</li>
+    <li><strong><code>delete</code> writes a tombstone, not an erasure.</strong> Deleting a cell or row marks it deleted in the MemStore/HFiles; the bytes are physically removed later, when compaction cleans out deleted and expired cells (Section 8.5.2). Until then, reads must skip the tombstoned versions.</li>
+    <li><strong>Atomic counters without read-modify-write.</strong> <code>incrementColumnValue</code> increments a numeric cell atomically on the server — thousands of increments per second are achievable — replacing the client-side pattern <code>get</code> → add 1 → <code>put</code>, which loses updates whenever two clients interleave.</li>
+  </ul>
+</div>
 <div class="important-note">
   <p><strong>Q:</strong> Why does HBase's <code>get</code> syntax require a Row Key, whereas SQL allows querying by any arbitrary column? <strong>A:</strong> HBase indexes data physically by Row Key across distributed HFiles. Querying by Row Key routes directly to the specific RegionServer hosting that key range. Searching by arbitrary non-key attributes would force HBase to scan every HFile across all RegionServers, destroying performance. Therefore, get operations require a Row Key.</p>
 </div>

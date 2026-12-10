@@ -466,6 +466,41 @@
   <p>Slow motion suits fast linear blending because the ghost is too small to see and the compute stays tiny. Fast motion repays motion compensation because the sharp middle saves edge and tracking math downstream. The trap is paying for motion work on slow clips where no eye and no model can tell the difference, or trusting motion vectors across a scene cut where no true arrow exists.</p>
 </div>
 <p>Mixed capture pipelines, sports archives mixing 24 and 30 frame-per-second sources, and guard networks with old and new cameras all lean on this exact ladder: duplicate for a quick slow fix, blend for a cheap smooth fix, compensate when fast edges must stay sharp.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Rational Rate Conversion and Frame Dropping:</strong> The ladder above only converts <em>up</em> to a faster clock. Converting <em>down</em>, such as 30 to 24 frames per second, needs the mirror rung: <em>frame dropping</em>, or discarding source frames whose timestamps fall between output slots. And neither direction is a fixed repeat/drop-every-\(n\)th guess when rates are not integer multiples: the converter walks a shared timestamp accumulator. Output slot \(k\) sits at time \(t_k = k / f_{out}\), and the converter emits the source frame whose timestamp is nearest \(t_k\), duplicating it when two output slots claim the same source frame and dropping it when no output slot claims it. For variable-rate sources the same rule runs on each frame's actual timestamp \(t_n\) rather than on frame counts, which is how jittered phone captures land on one constant-rate grid without stretching or compressing the action.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Direction</th>
+        <th>Mechanism</th>
+        <th>Worked pattern</th>
+        <th>Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Up: duplication</strong></td>
+        <td>Nearest-timestamp source frame emitted twice</td>
+        <td>24 to 30: output source indices \(0,1,2,2,3,4,\ldots\), one repeat in every five slots</td>
+        <td>Stepped motion on fast content (§5.1.2)</td>
+      </tr>
+      <tr>
+        <td><strong>Down: dropping</strong></td>
+        <td>Unclaimed source frames discarded, never blended</td>
+        <td>30 to 24: keep four, drop one, in — \(0,1,2,3,\,[4],\,5,6,7,8,\,[9],\ldots\); one irregular \(2/30\) s gap in every five keeps the average rate exact</td>
+        <td>Judder at the drop; a dropped unique event (the one-frame flash) is gone for good</td>
+      </tr>
+      <tr>
+        <td><strong>Fractional: blend / compensate</strong></td>
+        <td>Emit a computed frame nearest the slot time (§5.1.3)</td>
+        <td>Any ratio, including 25 to 30: repeated slot times land between source frames, so a blend or warp fills them</td>
+        <td>Ghosting or warp cost, paid only where slots fall between frames</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace, 24 to 30 by duplication.</strong> Output slots fall at \(0, 0.033, 0.067, 0.100, 0.133, 0.167\) s; source frames sit at \(0, 0.042, 0.083, 0.125, 0.167\) s. Nearest sources are \(0, 1, 2, 2, 3, 4\): slot three (0.100 s) is nearer source 2 (0.083 s) than source 3 (0.125 s), so source 2 repeats exactly once per five-slot period — the "roughly every fourth frame" of §5.1.2 made exact. Tooling mirrors the split: a frame-rate filter converts by duplicating and dropping on timestamps, a separate interpolating filter blends or warps, and a frame-stepping filter only decimates. <strong>Rule of the ladder:</strong> duplicate only upward, drop only downward, blend or compensate when the slot times fall between source frames — and never drop to fix a low rate or duplicate to fix a high one.</p>
+</div>
 <h3 id="5.1.4-student-questions-and-answers" class="subsection-title">5.1.4 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> When should we pick linear interpolation over motion compensation? <strong>A:</strong> Pick linear interpolation for slow motion because it is fast and good enough: the neighbour shift is small, the ghost is hidden, and one weighted sum per pixel does the job. Move to motion compensation for fast motion, where its sharper middle frames repay the added compute and added risk, since plain blends smear fast edges into double images.</p>
@@ -614,6 +649,11 @@
 </div>
 <div class="key-takeaway">
   <p>Downscale by block means, pick max pooling to guard peaks and average pooling to guard tone, and budget for aliasing whenever fine stripes shrink. The next wrinkle is shape: size can shrink evenly, but ratio changes pull on one axis only.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Scale-Dependent Prefiltering and Polyphase Decimation:</strong> §5.3.1 named the guard — "soften before shrinking" — without its design rule. Decimation by an integer factor \(M\) is two steps: low-pass filter at the old rate, then keep every \(M\)-th sample. The ideal prefilter is a brick-wall low-pass with cutoff \(\omega_c = \pi / M\) (radians per input sample), because the output grid can represent only frequencies below \(\pi / M\) in input units; anything above folds back as a false low frequency. Realizable choices approximate that brick wall: a <em>box</em> filter (the block average above — cheapest, but a poor brick-wall approximation with leaky sidelobes), a <em>Gaussian</em> filter, or a <em>bilateral</em> filter when edges must survive the shrink. For kernel resamplers the same rule stretches the kernel: downscaling by \(M\) widens a bilinear or bicubic footprint by a factor of about \(M\), so a fixed small kernel that is safe for upscaling aliases badly when reused unchanged for a large shrink.</p>
+  <p><strong>Worked fold, \(M = 2\).</strong> The new Nyquist limit is \(\pi / 2\) in old-rate units. A stripe pattern at \(\omega = 0.8\pi\) sits above that limit, so after discarding every second sample it reappears at \(2 \times (\pi / 2) - 0.8\pi = 0.2\pi\): a slow false wave that was never in the scene. A prefilter with cutoff \(\pi / 2\) removes the \(0.8\pi\) component <em>before</em> the discard, so the output is blurred but honest; with no prefilter the output is sharper-looking and wrong. Box averaging alone only attenuates the \(0.8\pi\) component partially, which is why large integer shrinks look clean in tone yet still show moiré on fences and fabrics.</p>
+  <p><strong>Polyphase efficiency:</strong> filtering first and then discarding \(M - 1\) of every \(M\) samples wastes most of the arithmetic. A polyphase implementation splits the prefilter into \(M\) branch sub-filters, each running at the low output rate on its own sample phase, and sums the branch outputs. Discarded samples are never computed, so the cost falls by roughly the factor \(M\), and each output sample is built from exactly the subset of coefficients its phase needs — the periodic pattern repeats with period \(M\). Non-integer ratios use the continuous version of the same idea: each output cell averages its input footprint weighted by overlap area, so a 5-to-3 shrink weights edge inputs fractionally instead of forcing integer blocks.</p>
 </div>
 <h3 id="5.3.2-aspect-ratio-changes" class="subsection-title">5.3.2 Aspect Ratio Changes</h3>
 <p><em>Aspect ratio</em>, or width divided by height such as 4 is to 3 or 16 is to 9, sets the frame shape. <em>Scaling</em> grows or shrinks both axes together and keeps shape. Aspect work moves in one direction only, stretching or squeezing one axis while the other holds.</p>
@@ -880,6 +920,52 @@
 <div class="key-takeaway">
   <p>Means for speed with soft edges, median for salt and pepper dots with edge care, bilateral for grain with detail intact at low speed. Time flicker needs a different axis, which comes next.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Four Missing Spatial Denoisers:</strong> §5.5.2–§5.5.3 cover only three spatial tools. Production pipelines also rely on <em>Gaussian-weighted linear</em> filtering, <em>non-local means</em> (NLM), <em>BM3D</em>, and <em>anisotropic diffusion</em>. Each fills a different hole in the mean/median/bilateral trio: smoothness with controlled falloff, repeated-patch averaging, transform-domain group shrinkage, and iterated edge-stopped smoothing.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing variant</th>
+        <th>How it works</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Gaussian-weighted linear</strong></td>
+        <td>Plain mean (§5.5.2) with weights \(w \propto \exp(-d^2 / 2\sigma^2)\) by distance from centre, instead of nine equal votes</td>
+        <td>Centre pixel keeps the largest vote, so smoothing falls off smoothly and a mild spike is tamed without flattening the whole patch</td>
+        <td>Still linear, so it still rounds true edges; \(\sigma\) tuned to the noise or blur washes out</td>
+      </tr>
+      <tr>
+        <td><strong>Non-Local Means (NLM)</strong></td>
+        <td>Compare whole patches, not single pixels: average the centre pixels of all patches in a search window whose patch distance is small</td>
+        <td>Repeating texture (brick, fabric, sonar speckle fields) averages many times while unique detail is left alone</td>
+        <td>Patch search over a 21×21 to 35×35 window is far slower than any 3×3 filter</td>
+      </tr>
+      <tr>
+        <td><strong>BM3D</strong></td>
+        <td>Group similar blocks into a 3-D stack, shrink its 3-D transform coefficients collaboratively, inverse-transform, and aggregate the overlapping block estimates</td>
+        <td>Shared structure survives shrinkage while per-block noise does not; a longtime accuracy leader among classical methods</td>
+        <td>Heaviest classical cost; two-pass (hard-shrink then Wiener) versions double it again</td>
+      </tr>
+      <tr>
+        <td><strong>Anisotropic diffusion</strong></td>
+        <td>Iterate small neighbour exchanges, each scaled by an edge-stopping conductance \(c(|\nabla I|)\) that falls toward zero across strong gradients</td>
+        <td>Flat zones flatten progressively ("cartoon" smoothing) while rims stay put, since diffusion refuses to cross them</td>
+        <td>Many iterations on a thin neighbourhood; over-iteration without a data-fidelity term decays toward a constant image</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="key-concept">
+  <p><strong>Formal mechanisms.</strong> For NLM, let \(P(n)\) be a patch (typically 5×5) centred at pixel \(n\), and measure patch dissimilarity by \(d(n, k) = \|P(n) - P(k)\|^2\). The estimate weights every pixel \(k\) in the search window \(N(n)\) by patch similarity alone — geometric distance is dropped, unlike the bilateral domain factor:</p>
+  <p>\[\hat{I}(n) = \frac{\sum_{k \in N(n)} w(n, k)\, I(k)}{\sum_{k \in N(n)} w(n, k)}, \qquad w(n, k) = \exp\!\left(-\frac{d(n, k)}{h^2}\right)\]</p>
+  <p>Here \(h\) is the decay constant: patches differing by less than the noise level (\(d \lesssim 2\sigma^2\) for zero-mean noise of variance \(\sigma^2\)) earn near-equal weight, and dissimilar patches decay exponentially. BM3D keeps the same patch-grouping idea but filters the whole stack jointly: transform each 3-D group, shrink small coefficients (noise) while keeping large ones (shared signal), inverse-transform, and weighted-average the overlapping block estimates back into one image. For anisotropic diffusion, with step \(\lambda \le 1/4\) for stability on a four-neighbourhood:</p>
+  <p>\[I^{t+1} = I^{t} + \lambda \sum_{\text{4-neighbours}} c\big(|\nabla I|\big)\, \nabla I, \qquad c(s) = \frac{1}{1 + (s / K)^2}\]</p>
+  <p>where \(K\) is the edge threshold: gradients well below \(K\) diffuse almost freely (\(c \approx 1\)), gradients well above \(K\) are nearly frozen (\(c \approx 0\)). Setting \(K \to \infty\) recovers plain Gaussian-like smoothing, exactly the bilateral limit noted in §5.5.3, while small \(K\) turns the filter into a rim-preserving flattener.</p>
+</div>
 <h3 id="5.5.4-temporal-averaging-with-alignment" class="subsection-title">5.5.4 Temporal Averaging with Alignment</h3>
 <p><em>Temporal averaging</em>, or mean-pooling matched pixels through time, kills flicker that no single-frame filter can see. <em>Alignment</em>, or warping frames so matching content shares coordinates before the mean, is what makes the average honest.</p>
 <div class="key-concept">
@@ -1029,6 +1115,12 @@
 </div>
 <div class="key-takeaway">
   <p>One trunk, three heads: one tag for sorting, one full-size map for noise, bare trunk for features. Hold the 640 by 480 in-to-out match as the map-mode signature.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Denoiser Design — DnCNN Depth, Receptive Field, and Residual Loss:</strong> §5.6.1 states <em>what</em> the net predicts (\(M_{noise}\)); a buildable denoiser must also fix <em>how deep</em> it sees and <em>what loss</em> it trains on. The reference design, DnCNN, stacks \(L\) layers of 3×3 convolution, batch normalization, and ReLU with <em>no pooling</em>, so the output map keeps the input size cell for cell — pooling would break the one-to-one size match §5.6.1 depends on. Depth buys context: each 3×3 layer widens the receptive field by one pixel per side, so \(L\) layers see a \((2L + 1) \times (2L + 1)\) window. The standard \(L = 17\) stack therefore judges each noise value against a 35×35 neighbourhood — wide enough to apply the neighbourhood pact of §5.6.3 over a whole dot cluster, not just its immediate ring.</p>
+  <p>Training predicts the residual directly. With noisy patch \(y_i\), clean patch \(x_i\), and net output \(R(y_i; \theta)\), the loss is mean squared error <em>on the noise</em>:</p>
+  <p>\[\ell(\theta) = \frac{1}{2N} \sum_{i=1}^{N} \big\| R(y_i; \theta) - (y_i - x_i) \big\|^2, \qquad I_{clean} = I_{noisy} - R(I_{noisy}; \theta)\]</p>
+  <p>Residual learning plus batch normalization is what makes a 17-layer stack trainable at all: the net only has to learn the small, zero-centred grain sheet instead of repainting the scene (§5.6.1), and normalization keeps layer inputs on a common scale so gradients neither vanish nor explode through the depth. Two deployment variants matter. A <em>fixed-level</em> net is trained at one noise variance \(\sigma^2\) and excels there, but misapplied noise levels leave haze or eat detail. A <em>blind</em> net is trained across a range of levels and estimates the level internally — one model for unknown field grain, at some accuracy cost at each single level. A <em>U-Net</em> alternative trades the flat stack for an encoder–decoder: down-sampling halves the grid per level to grow context cheaply, up-sampling restores full size, and skip connections concatenate the pre-pooling feature maps into the decoder so fine edges bypass the bottleneck instead of being rebuilt from compressed codes. Choose DnCNN-style flat depth when full-resolution fidelity at a fixed patch context is the binding constraint; choose U-Net skips when large-context judgement and sharp localization must coexist.</p>
 </div>
 <h3 id="5.6.3-worked-examples" class="subsection-title">5.6.3 Worked Examples</h3>
 <div class="example-box">
@@ -1221,6 +1313,12 @@
 <div class="key-concept">
   <p>A first-order slope test scans brightness row by row and column by column, takes the difference across a few pixels, and calls an edge where that slope tops a limit. With \(I(x)\) as intensity along a row, the discrete slope \(I(x+1) - I(x)\) near 0 means flat wall, while a jump such as \(180 - 60 = 120\) means a rim. Sobel fills that slope with a small weighted kernel, and Canny chains thin peaks, drops weak strays with two limits, and links rims into outlines.</p>
 </div>
+<div class="key-concept">
+  <p><strong>The Full Canny Chain:</strong> "Chains thin peaks, drops weak strays" compresses five stages. (1) <em>Smooth and differentiate:</em> convolve with a derivative-of-Gaussian at scale \(\sigma\), giving gradient components \((G_x, G_y)\); magnitude \(M = \sqrt{G_x^2 + G_y^2}\) and direction \(\theta = \operatorname{atan2}(G_y, G_x)\). Large \(\sigma\) suppresses grain but blurs localization and can merge nearby rims; small \(\sigma\) localizes tightly but fires on noise — Canny's design goal is maximizing the <em>product</em> of detection and localization, which the derivative-of-Gaussian approximates. (2) <em>Non-maximum suppression:</em> round \(\theta\) to one of \(0^\circ, 45^\circ, 90^\circ, 135^\circ\), then keep a pixel only if its magnitude is the largest along the gradient direction among itself and its two neighbours on that axis; all others are zeroed. This thins a wide ramp response to a one-pixel crest. (3) <em>Hysteresis thresholding:</em> with a high threshold \(T_{high}\) set two to three times the low threshold \(T_{low}\), pixels above \(T_{high}\) are confirmed edges; pixels between \(T_{low}\) and \(T_{high}\) are kept <em>only if connected</em> to a confirmed edge pixel; pixels below \(T_{low}\) are dropped. Weak-but-linked rim segments (a fading shadow edge) survive, while weak isolated noise crests do not.</p>
+</div>
+<div class="example-box">
+  <p><strong>Hysteresis trace.</strong> After suppression, one rim row reads magnitudes \(10, 60, 140, 90, 45, 12, 180, 30\) (intensity units, a soft ramp rising into a sharp step). Take \(T_{low} = 40\) and \(T_{high} = 120\). Single-threshold logic at 120 keeps only \(140\) and \(180\), breaking the soft ramp into two dots. Hysteresis instead confirms \(140\) and \(180\) as seeds, then walks outward: \(90\) and \(60\) connect to seed \(140\) and stay, \(45\) connects through \(60\) and stays, \(10\) and \(12\) fall below \(T_{low}\) and go, and the isolated \(30\) has no seed neighbour and goes. Final rim: \(60, 140, 90, 45\) plus \(180\) — one continuous outline with the stray \(30\) rejected. Sense-check: connectivity, not magnitude alone, decided the borderline pixels, which is why the same stub of magnitude \(45\) would be dropped if it floated alone in flat wall.</p>
+</div>
 <p>On the lecture's math naming: the lecture names the discrete Fourier transform for spatial-edge slopes. Keep that naming as the lecture's stated link, since frequency views do expose sharp rims as high-frequency energy. The standard edge-code form differs: Canny, Sobel, and Harris-style steps lean on spatial derivatives (first- and second-order slope tests shaped into gradient magnitude and tensor forms), not on a Fourier transform per pixel. Read the two as partners: derivatives find where the rim sits, frequency views explain why sharp rims carry high-frequency content. For an applied answer, show the slope test and name Canny or Sobel as the tool.</p>
 <p>Time holds edges too. A guard camera views a gate. A shape steps in: that start rim is a temporal edge. It paces across, then steps out: that end rim is the second edge. Start plus end mark the span where the thing was present. Space edges trace outlines in pixels; time edges stamp entry and exit in frames.</p>
 <div class="diagram-container my-6 text-center">
@@ -1272,6 +1370,14 @@
 </div>
 <h3 id="5.9.3-corners-for-motion" class="subsection-title">5.9.3 Corners for Motion</h3>
 <p><em>Corner</em>, or the point where two edges meet, pins motion better than a straight edge. Right angles count, sharp triangle tips count, and fans of lines count too. Ready tools such as Harris corners find them with first and second slope tests shaped into a tensor form: flat zones show small slopes both ways, edges show one large slope, corners show two large slopes, so the tensor's two energies separate the three cases.</p>
+<div class="key-concept">
+  <p><strong>Harris Structure Tensor and Response:</strong> The verbal three-case rule comes from a 2×2 matrix built from first partials. With image gradients \(I_x, I_y\) over a window weighted by \(w\) (Gaussian or box), the structure tensor at each pixel is:</p>
+  <p>\[M = \sum w \begin{bmatrix} I_x^2 &amp; I_x I_y \\ I_x I_y &amp; I_y^2 \end{bmatrix}, \qquad R = \det(M) - k\,\big(\mathrm{tr}(M)\big)^2 = \lambda_1 \lambda_2 - k\,(\lambda_1 + \lambda_2)^2\]</p>
+  <p>where \(\lambda_1, \lambda_2\) are the eigenvalues of \(M\) and \(k \approx 0.04\)–\(0.06\) is a free sensitivity constant. The eigenvalues are the two "energies" of the verbal rule: both near zero means flat (small slopes both ways); one large and one near zero means a straight edge (one large slope, sliding freedom along it); both large means a corner (locked both ways). Harris and Stephens avoid computing eigenvalues per pixel by scoring the response \(R\) from determinant and trace alone: a corner gives large positive \(R\), a straight edge gives negative \(R\) (the \(k\,\mathrm{tr}^2\) term dominates when one eigenvalue is ~0), and a flat zone gives \(R \approx 0\). The Shi–Tomasi variant tracks points where \(\min\{\lambda_1, \lambda_2\}\) tops a threshold instead — a stricter, more stable rule, since \(R\) can be inflated by one huge eigenvalue paired with a mediocre second one.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace, \(k = 0.05\).</strong> Corner patch: \(M = \begin{bmatrix} 100 &amp; 20 \\ 20 &amp; 80 \end{bmatrix}\), so \(\det(M) = 8000 - 400 = 7600\) and \(\mathrm{tr}(M) = 180\). Then \(R = 7600 - 0.05 \times 180^2 = 7600 - 1620 = 5980\), large and positive; the eigenvalues are \((180 \pm \sqrt{32400 - 30400})/2 \approx 112\) and \(68\) — both large, the two-slope signature. Edge patch: \(M = \begin{bmatrix} 100 &amp; 0 \\ 0 &amp; 0 \end{bmatrix}\), so \(\det(M) = 0\), \(\mathrm{tr}(M) = 100\), and \(R = 0 - 0.05 \times 10000 = -500\), negative despite the strong single slope. Flat patch: \(M = \begin{bmatrix} 1 &amp; 0 \\ 0 &amp; 1 \end{bmatrix}\) gives \(R = 1 - 0.05 \times 4 = 0.8\), effectively zero. Sense-check: one strong slope alone scores <em>below</em> flat, so \(R\) alone separates the trackable corners from both edges and flats — exactly the grip distinction the two-nails picture above relies on. Because gradient magnitudes scale with contrast and window size, \(R\) thresholds must be tuned per camera, just as \(\tau\) is tuned per scene in §5.4.2.</p>
+</div>
 <div class="key-concept">
   <p><strong>Scale-Space Extension:</strong> Harris pins a corner at one fixed resolution, but a walker approaching the camera changes apparent size between frames. <em>Scale-invariant keypoints</em> detect the same physical point across such changes. Build a Gaussian pyramid, taking each octave at \(\sigma, k\sigma, k^2\sigma, \ldots\) with \(k \approx 2^{1/3}\) and three sub-levels per octave, then subtract adjacent smoothings into a Difference-of-Gaussian volume:</p>
   <p>\[D(x, y, \sigma) = \big(G(x, y, k\sigma) - G(x, y, \sigma)\big) * I(x, y)\]</p>
