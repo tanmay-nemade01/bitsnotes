@@ -555,6 +555,62 @@ SELECT SUM(DISTINCT revenue_domestic) FROM movies_revenues;</code></pre>
   <p><strong>Recap:</strong> SUM DISTINCT adds each different value once — \(5708.40\) versus \(5719.50\), with the \(11.10\) duplicate explaining the gap. The bridge forward: SUM totals numbers only, while MIN and MAX next bracket <em>any</em> ordered column — numbers, dates, even text.</p>
 </div>
 
+<h3 id="14.2.6-collecting-values-into-text" class="subsection-title">14.2.6 Collecting Values Into Text: STRING_AGG and GROUP_CONCAT</h3>
+<div class="important-note">
+  <p><strong>Beyond counting and totalling — collecting.</strong> Every aggregate so far collapses a column to a single <em>number</em>. A second branch of the family collapses a column to a single <em>string</em>: it concatenates the non-NULL values with a separator between them. That answers questions the numeric aggregates cannot — "list the distinct languages present", "show the titles joined into one catalogue line" — without returning one row per value.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Order inside the aggregate is not free.</strong> SQL tables are unordered sets, so a concatenation has no built-in sequence: the order of values inside the resulting string is <em>unspecified</em> unless you impose one. PostgreSQL and MySQL accept an <code>ORDER BY</code> <em>inside</em> the aggregate call; Snowflake and Databricks spell the same idea as a <code>WITHIN GROUP (ORDER BY …)</code> clause attached to the call. An <code>ORDER BY</code> at the end of the whole query orders the output rows instead — it does not order elements inside the string.</p>
+  <pre><code>SELECT string_agg(mc.title, ', ' ORDER BY mc.title)
+  FROM (VALUES ('Watchmen'), ('Alien'), ('Heat')) AS mc(title);</code></pre>
+  <p>Result: <code>Alien, Heat, Watchmen</code> — alphabetical, because the inner <code>ORDER BY</code> fixes the concatenation sequence before the delimiter is inserted. Drop the inner ordering and the same three titles may come back in any order the scan happened to visit them.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Engine</th>
+      <th>Spelling</th>
+      <th>Ordering Mechanism</th>
+      <th>Empty / All-NULL Behaviour</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>PostgreSQL</strong></td>
+      <td><code>STRING_AGG(value, delimiter)</code></td>
+      <td><code>ORDER BY</code> inside the call, after the delimiter argument</td>
+      <td>NULL — like every aggregate except COUNT, no rows means no result value</td>
+    </tr>
+    <tr>
+      <td><strong>MySQL</strong></td>
+      <td><code>GROUP_CONCAT(expr [SEPARATOR str])</code></td>
+      <td><code>ORDER BY … DESC</code> inside the call; default separator is a comma</td>
+      <td>NULL when there are no non-NULL values; silently truncated at <code>group_concat_max_len</code> bytes (default 1024)</td>
+    </tr>
+    <tr>
+      <td><strong>Snowflake</strong></td>
+      <td><code>LISTAGG(expr, delimiter)</code></td>
+      <td><code>WITHIN GROUP (ORDER BY …)</code> after the call</td>
+      <td>Empty string <code>''</code> for empty or all-NULL input — a genuine dialect divergence from PostgreSQL</td>
+    </tr>
+    <tr>
+      <td><strong>Databricks</strong></td>
+      <td><code>STRING_AGG(expr, delimiter)</code></td>
+      <td><code>WITHIN GROUP (ORDER BY …)</code> after the call</td>
+      <td>NULL inputs are ignored; distinct values available via <code>STRING_AGG(DISTINCT …)</code></td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — distinct languages as one line.</strong> The DISTINCT form mirrors the 14.1.2 lesson: instead of counting the 8 language kinds, collect them:</p>
+  <pre><code>SELECT string_agg(DISTINCT movie_lang, ', ' ORDER BY movie_lang)
+  FROM movies;</code></pre>
+  <p>Each different language enters the string exactly once, in sorted order. Sense-check: the number of comma-separated entries in the result must equal the <code>COUNT(DISTINCT movie_lang)</code> answer of \(8\) — if the two disagree, a separator occurring inside a value is the first suspect.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls:</strong> First, expecting a stable order without an inner ordering clause — the database owes you none. Second, on MySQL, trusting a long concatenation: past 1024 bytes the result is cut without error unless <code>group_concat_max_len</code> is raised. Third, assuming the collection-aggregate name transfers between engines: the same job is spelled <code>STRING_AGG</code>, <code>GROUP_CONCAT</code>, and <code>LISTAGG</code> above.</p>
+</div>
+
 <h2 id="14.3-minimum-and-maximum-with-min-and-max">14.3 Minimum and Maximum with MIN and MAX</h2>
 <h3 id="14.3.1-what-min-and-max-do">14.3.1 What MIN and MAX Do</h3>
 <div class="important-note">
@@ -715,6 +771,16 @@ WHERE movie_lang = 'English';</code></pre>
   <p><strong>Worked example — English 126.94, Chinese 121.</strong> English result: about <strong>\(126.947\)</strong>. Chinese result: <strong>\(121\)</strong>. So in this table the Chinese average sits below the English average — the lesson's small business read is "what is a typical English movie length in this data". The combined form for English returns AVG about \(126.94\) and SUM about <strong>\(4826\)</strong> — the total hours across English titles. Swap the filter to Chinese and both answers shrink because only 5 rows feed the math. Sense-check: \(4826 / 38 \approx 127\), which reproduces the AVG — the two aggregates corroborate each other, and any pair that fails this division check has a wrong filter or a NULL surprise.</p>
 </div>
 <p>The function is framed as part of SQL analytics: the aggregate set used for business analysis — compare one slice with another through a single typical value. Same two functions, different slices, and the gap tells a story about the data.</p>
+<div class="key-concept">
+  <p><strong>Pooling slice averages — the weighted derivation.</strong> The warning above (“do not average the averages”) becomes a formula once each slice average is unpacked. For slice \(j\) with non-NULL count \(n_j\) and average \(\bar{x}_j\), the slice sum is \(n_j \bar{x}_j\) by the definition \(\bar{x}_j = (\text{sum}_j)/n_j\). Pooling slices adds their sums and divides by their combined count:</p>
+  <p>\[ \bar{x}_{\text{pooled}} = \frac{\sum_j n_j \bar{x}_j}{\sum_j n_j} \]</p>
+  <p>Each slice therefore pulls the pooled average with weight proportional to its row count — the simple mean of slice averages is the special case where every \(n_j\) is equal, and only then.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — English plus Chinese only.</strong> English: \(n_1 = 38\), \(\bar{x}_1 \approx 126.94\), sum \(\approx 4826\). Chinese: \(n_2 = 5\), \(\bar{x}_2 = 121\), sum \(= 5 \times 121 = 605\). Pooling just these two slices:</p>
+  <p>\[ \bar{x}_{\text{pooled}} \approx \frac{4826 + 605}{38 + 5} = \frac{5431}{43} \approx 126.30 \]</p>
+  <p>The unweighted shortcut gives \((126.94 + 121)/2 = 123.97\) — nearly 2.4 minutes too low, because it hands the 5-row slice the same vote as the 38-row slice. Sense-check: \(126.30\) sits very close to the English average, exactly as a 38-to-5 weighting predicts. Note the pooled-pair value is <em>not</em> the overall table average \(126.13\): the remaining \(53 - 43 = 10\) rows in other languages are excluded from this two-slice pool.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Averages over slices of very different sizes (38 English versus 5 Chinese) carry very different weight — the 5-row average swings wildly with a single unusual title. Compare the numbers, but report the slice sizes beside them.</p>
 </div>
@@ -772,6 +838,54 @@ SELECT * FROM demo_avg;</code></pre>
 <div class="example-box">
   <p><strong>Worked example — the NULL that does not drag.</strong> Values in: 1, 2, 3, NULL. Sum of survivors: \(1 + 2 + 3 = 6\). Divisor: 3, not 4. Result: <strong>\(2\)</strong>. The wrong version — treating NULL as zero — would give \((1 + 2 + 3 + 0)/4 = 1.5\), a smaller wrong mean and the classic trap. Sense-check: removing a missing entry should never move the average, and 2 is exactly the average of \(\{1, 2, 3\}\) alone.</p>
 </div>
+<div class="important-note">
+  <p><strong>The empty-input contract, in one place.</strong> The per-function scope boxes scattered through this lecture each state a piece of one rule: when a filter leaves no rows, or every input value is NULL, COUNT answers \(0\) and every other aggregate answers NULL — never \(0\). The distinction is semantic: “we counted, and there were none” is a true zero, whereas “add/divide these values” with no values has no answer, so it is unknown, hence NULL. Summary for the five core aggregates (PostgreSQL behaviour; return types in the last column):</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Aggregate</th>
+      <th>No rows, or every input NULL</th>
+      <th>Return Type (PostgreSQL)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>COUNT(*)</code></td>
+      <td>\(0\)</td>
+      <td><code>bigint</code></td>
+    </tr>
+    <tr>
+      <td><code>COUNT(column)</code></td>
+      <td>\(0\) — counts non-NULL values, and there are none</td>
+      <td><code>bigint</code></td>
+    </tr>
+    <tr>
+      <td><code>SUM(column)</code></td>
+      <td>NULL, not \(0\)</td>
+      <td><code>bigint</code> for <code>smallint</code>/<code>integer</code> input; <code>numeric</code> for <code>bigint</code>/<code>numeric</code> input</td>
+    </tr>
+    <tr>
+      <td><code>AVG(column)</code></td>
+      <td>NULL, not \(0\)</td>
+      <td><code>numeric</code> for integer/<code>bigint</code>/<code>numeric</code> input; <code>double precision</code> for approximate input</td>
+    </tr>
+    <tr>
+      <td><code>MIN(column)</code> / <code>MAX(column)</code></td>
+      <td>NULL</td>
+      <td>Same type as the input column</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — empty versus all-NULL.</strong> One query over an empty slice:</p>
+  <pre><code>SELECT COUNT(*) AS rows_total, COUNT(movie_length) AS lengths_counted,
+       SUM(movie_length) AS total_length, AVG(movie_length) AS avg_length,
+       MIN(movie_length) AS lo, MAX(movie_length) AS hi
+FROM movies WHERE FALSE;</code></pre>
+  <p>Result row: \(0 \mid 0 \mid \text{NULL} \mid \text{NULL} \mid \text{NULL} \mid \text{NULL}\). Now change the input to a two-row table holding only NULLs: <code>COUNT(*)</code> rises to \(2\) (rows exist), <code>COUNT(movie_length)</code> stays \(0\), and SUM/AVG/MIN/MAX stay NULL. Sense-check: the two traces differ in exactly one cell — the row count — which is precisely the COUNT(\(\ast\)) versus COUNT(column) distinction from 14.1.1.</p>
+  <p><strong>Type promotion note:</strong> SUM does not return the input type — summing <code>integer</code> money/length columns already returns <code>bigint</code> in PostgreSQL, and summing <code>bigint</code> returns <code>numeric</code>, so totals widen instead of wrapping inside the input type's range. (MySQL makes the analogous widening differently: SUM and AVG return <code>DECIMAL</code> for exact-value arguments such as integers, and <code>DOUBLE</code> for approximate ones.) AVG of integers likewise already returns <code>numeric</code> — the reason 14.4.1's \(126.13\) carries a fractional part at all.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Every aggregate except \(\text{COUNT}(\ast)\) ignores NULLs: SUM, AVG, MIN, MAX, and \(\text{COUNT}(\text{column})\) all skip missing entries. The NULL rule keeps missing data from dragging the mean down — but it also means an average over mostly-missing data describes only the survivors.</p>
 </div>
@@ -817,6 +931,71 @@ FROM (VALUES (1), (2), (3), (4), (5), (6)) AS t(n);</code></pre>
   <p><strong>Scope and portability.</strong> Percentiles are whole-table aggregates: they collapse the input to one value, unlike the ranking functions taught later, which attach a position to every row. <code>percentile_cont</code> and <code>percentile_disc</code> are available in PostgreSQL, SQL Server and Snowflake; MySQL 8 has no ordered-set percentile, so the median is reproduced with a windowed row-number expression or a subquery that averages the two middle rows. Keep the interpolated and discrete forms distinct in reporting — 3.5 and 3 answer different questions even on the same six values.</p>
 </div>
 
+<h3 id="14.4.7-mode-and-hypothetical-set-aggregates" class="subsection-title">14.4.7 Mode and Hypothetical-Set Aggregates</h3>
+<div class="key-concept">
+  <p><strong>The rest of the WITHIN GROUP family.</strong> Section 14.4.6 used two ordered-set aggregates. The same syntax family has two further members the percentile pair does not provide. First, <code>mode()</code> returns the <em>most frequent</em> value — neither the centre (AVG, median) nor an end (MIN/MAX), but the value with the highest multiplicity:</p>
+  <pre><code>SELECT mode() WITHIN GROUP (ORDER BY movie_length) FROM movies;</code></pre>
+  <p>Second, the <em>hypothetical-set</em> aggregates ask where a value that is <em>not in the table</em> would rank if it were inserted into the sorted set. They return one scalar for the hypothetical row — unlike the per-row ranking window functions of a later lecture, which attach a rank to every existing row and never invent a row.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — mode of a constructed set.</strong> Take lengths \(\{87, 117, 117, 119, 117, 168\}\): 117 occurs three times, 119 twice, everything else once.</p>
+  <pre><code>SELECT mode() WITHIN GROUP (ORDER BY n) AS most_frequent
+FROM (VALUES (87), (117), (117), (119), (117), (168)) AS t(n);</code></pre>
+  <p>Result: <strong>\(117\)</strong>. Sense-check by sorting: sorted ascending the set reads \(87, 117, 117, 117, 119, 168\) — the longest run of equal neighbours is the three 117s, which is exactly the mode. NULL inputs are ignored by ordered-set aggregates, so a NULL length neither wins nor blocks the mode.</p>
+  <p><strong>Worked trace — rank versus dense_rank for an absent value.</strong> Existing set \(\{100, 110, 110, 130\}\); ask where \(120\) would sit:</p>
+  <pre><code>SELECT rank(120) WITHIN GROUP (ORDER BY n) AS rnk,
+       dense_rank(120) WITHIN GROUP (ORDER BY n) AS drnk
+FROM (VALUES (100), (110), (110), (130)) AS t(n);</code></pre>
+  <p>Results: <strong>\(\text{rank} = 4\)</strong> and <strong>\(\text{dense\_rank} = 3\)</strong>. Inserting \(120\) gives the augmented ordering \(100, 110, 110, 120, 130\): its peer group starts at row \(4\), so rank — which counts <em>rows</em>, leaving a gap after the tied 110s — is \(4\). Dense rank counts <em>peer groups</em> (\(100\), \(110\), \(120\)), so it is \(3\) with no gap. The sibling functions <code>percent_rank</code> and <code>cume_dist</code> express the same hypothetical position as normalised fractions in \([0, 1]\) instead of counts.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Function</th>
+      <th>Question Answered</th>
+      <th>Tie Behaviour</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>mode() WITHIN GROUP (ORDER BY x)</code></td>
+      <td>Which value occurs most often?</td>
+      <td>PostgreSQL picks one of the equally frequent values arbitrarily (the first) — a tie makes the answer non-deterministic</td>
+    </tr>
+    <tr>
+      <td><code>rank(v) WITHIN GROUP (ORDER BY x)</code></td>
+      <td>At which row would value \(v\) start in the sorted set?</td>
+      <td>Gaps: a peer group of size \(k\) pushes the next rank \(k\) rows ahead</td>
+    </tr>
+    <tr>
+      <td><code>dense_rank(v) WITHIN GROUP (ORDER BY x)</code></td>
+      <td>Which distinct-value group would \(v\) occupy?</td>
+      <td>No gaps: consecutive groups get consecutive integers</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Scope and portability.</strong> The hypothetical direct arguments must match the number and types of the sorted arguments — <code>rank(120)</code> pairs with a one-column <code>ORDER BY n</code>, and a type mismatch is an error, not a silent NULL. Spelling also fragments by engine: Snowflake and Databricks write the mode as a plain call, <code>MODE(expr)</code> / <code>mode(expr)</code> (Databricks additionally offers a deterministic tie-break flag), while MySQL's aggregate list contains no MODE function at all, so a most-frequent value there is reproduced with the grouping machinery of a later lecture. Report a mode only alongside its frequency check — on tied data the returned value can change between runs and engines.</p>
+</div>
+
+<h3 id="14.4.8-boolean-aggregates-bool-and-and-bool-or" class="subsection-title">14.4.8 Boolean Aggregates: BOOL_AND and BOOL_OR</h3>
+<div class="key-concept">
+  <p><strong>The missing input class.</strong> The type taxonomy so far — SUM/AVG need numbers, MIN/MAX accept numbers, dates, and text — omits booleans entirely. Two aggregates collapse a boolean <em>expression</em> evaluated per row into one verdict: <code>bool_and</code> (SQL-standard spelling <code>every</code>) returns true only when every non-NULL value is true, and false as soon as any non-NULL value is false; <code>bool_or</code> is the dual, true as soon as any non-NULL value is true. NULLs are ignored in both:</p>
+  <p>\[ \text{bool\_and}: \text{any false} \Rightarrow \text{false};\ \text{else any true} \Rightarrow \text{true};\ \text{no non-NULL} \Rightarrow \text{NULL} \]</p>
+  <p>\[ \text{bool\_or}: \text{any true} \Rightarrow \text{true};\ \text{else any false} \Rightarrow \text{false};\ \text{no non-NULL} \Rightarrow \text{NULL} \]</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — verdicts from the known length bracket.</strong> Section 14.3 established \(\text{MIN}(\text{movie\_length}) = 87\) and \(\text{MAX}(\text{movie\_length}) = 168\), so three verdicts over all 53 movies are already determined:</p>
+  <pre><code>SELECT bool_and(movie_length &gt;= 87) AS all_at_least_87,
+       bool_or(movie_length &gt;= 168) AS any_at_168,
+       bool_and(movie_length &gt; 100) AS all_over_100
+FROM movies;</code></pre>
+  <p>Results: <strong>true, true, false</strong>. Every length is at least the minimum \(87\), so <code>bool_and</code> finds no false. At least one length reaches the maximum \(168\), so <code>bool_or</code> finds a true. But the \(87\)-minute movie falsifies <code>movie_length &gt; 100</code>, and a single false decides <code>bool_and</code> — the verdict is false even though most rows pass. Sense-check: each verdict is a MIN/MAX fact restated as a universal/existential claim — <code>bool_and(p)</code> is true exactly when no row makes \(p\) false, and <code>bool_or(p)</code> is true exactly when at least one row makes \(p\) true.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Scope and portability.</strong> These are aggregates, so they belong in the SELECT list after the per-row expression is evaluated — they cannot be used inside <code>WHERE</code>, which filters rows <em>before</em> collapsing. Spelling fragments by engine: PostgreSQL offers <code>bool_and</code>/<code>bool_or</code> plus the standard alias <code>every</code>; Snowflake spells them <code>BOOLAND_AGG</code>/<code>BOOLOR_AGG</code> (its BOOLAND_AGG page states the empty/all-NULL case returns NULL explicitly); Databricks provides <code>bool_and</code> as a synonym of <code>every</code>. MySQL's aggregate list contains no boolean aggregate — its <code>BIT_AND</code>/<code>BIT_OR</code> are <em>bitwise</em> operations over integer bits, a different contract that must not be substituted blindly when values beyond 0 and 1 are involved. And per the empty-input contract above, an all-NULL slice yields NULL (“no verdict”), never a default false.</p>
+</div>
+
 <h2 id="14.5-combining-columns-with-mathematical-operators">14.5 Combining Columns with Mathematical Operators</h2>
 <h3 id="14.5.1-the-five-operators">14.5.1 The Five Operators</h3>
 <div class="important-note">
@@ -847,6 +1026,20 @@ SELECT 15 % 2;</code></pre>
   <p>So division answers "how many times", modulus answers "what is left over".</p>
 </div>
 <p>Dialect extras, kept tight since the lesson engine is PostgreSQL-flavored: the double-colon cast (<code>11::numeric</code>) is PostgreSQL's shorthand — the portable equivalent is \(\text{CAST}(11 \text{ AS NUMERIC})\), which works in MySQL, Snowflake, and Databricks too. For remainders, MySQL and Oracle Database provide a \(\text{MOD}(10, 4)\) function form (yielding 2), and MySQL even accepts real numbers (\(\text{MOD}(22.75, 5) = 2.75\)); SQL Server has no \(\text{MOD}\) function and, like PostgreSQL, uses the <code>%</code> operator instead (\(10 \% 4 = 2\)). Same remainder, three spellings: <code>%</code> in PostgreSQL and SQL Server, \(\text{MOD}(\cdot)\) in MySQL and Oracle, \(\text{MOD}(\cdot)\) also in Snowflake and Databricks.</p>
+<div class="key-concept">
+  <p><strong>The identity tying division to modulus.</strong> The examples above show <code>/</code> and <code>%</code> separately, but they are two halves of one decomposition. For integers \(a\) and \(b\) with \(b \ne 0\), truncating division and remainder satisfy:</p>
+  <p>\[ a = bq + r, \qquad q = \text{trunc}(a / b), \qquad |r| &lt; |b| \]</p>
+  <p>Here \(q\) is the quotient <code>/</code> returns after truncating <em>toward zero</em>, and \(r\) is exactly the remainder <code>%</code> returns: \(r = a - bq\). Two consequences follow immediately: \(|r| &lt; |b|\) always, and the sign of \(r\) is the sign of the dividend \(a\) (or \(r = 0\)) — because truncation toward zero leaves a remainder that has not yet crossed zero.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — negative operands.</strong> Take \(a = -15\), \(b = 2\). Truncation toward zero gives \(q = \text{trunc}(-7.5) = -7\), so in PostgreSQL <code>-15 / 2</code> returns \(-7\) (compare the documented \((-5)/2 \to -2\)). The remainder is then forced by the identity: \(r = -15 - 2 \times (-7) = -1\), and <code>-15 % 2</code> returns \(-1\). Check: \(2 \times (-7) + (-1) = -15\). A flooring convention would instead split the same numbers as \(q = -8\), \(r = +1\) — also summing to \(-15\), but with the opposite remainder sign. That is why remainder sign must be read from your engine's truncation rule, never assumed from positive examples alone. MySQL's integer division truncates the same way (<code>-5 DIV 2</code> returns \(-2\)).</p>
+  <p><strong>The zero divisor.</strong> The identity has a precondition — \(b \ne 0\) — and violating it is engine-defined behaviour, not a number: in PostgreSQL <code>SELECT 1/0</code> raises <code>ERROR: division by zero</code>; in MySQL <code>SELECT 102/(1-1)</code> returns NULL and <code>MOD(N, 0)</code> likewise returns NULL; in Snowflake <code>1/0</code> reports a division-by-zero error while its guarded form <code>DIV0NULL(1, 0)</code> returns \(0\). The portable defence is to guard before dividing, letting the ELSE branch produce NULL:</p>
+  <pre><code>SELECT CASE WHEN divisor &lt;&gt; 0 THEN dividend / divisor END AS quotient
+FROM t;</code></pre>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls:</strong> First, reading <code>%</code> as a mathematical “modulo” with a guaranteed non-negative result — under truncation toward zero the remainder takes the dividend's sign, so \(-15 \% 2 = -1\), not \(1\). Second, forgetting the \(b \ne 0\) precondition: the same zero divisor is an error in PostgreSQL and Snowflake but a quiet NULL in MySQL, so a query ported between engines changes from failing loudly to silently nulling a whole column.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Integer division truncation applies when <em>both</em> operands are whole numbers — one numeric operand is enough to keep the point part. Modulus needs integer-like operands for the classroom meaning; on floats its behavior varies by engine, so keep it to whole numbers unless the docs for your engine say otherwise.</p>
 </div>

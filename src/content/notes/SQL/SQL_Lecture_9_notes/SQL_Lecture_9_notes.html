@@ -325,6 +325,24 @@
   <li><code>SS</code>: Second within the minute, ranging from 00 to 59.</li>
 </ul>
 <div class="key-concept">
+  <p><strong>Literal Text, Quoted Strings, and Pass-Through Characters:</strong> Not every character in a format template is a pattern. The template engine divides each mask into <em>patterns</em> (replaced from the value) and <em>ordinary text</em> (copied or skipped), and the two directions treat ordinary text in opposite ways:</p>
+  <ul>
+    <li><strong>Output (<code>TO_CHAR</code>):</strong> Any text that is not a template pattern is copied verbatim into the result string. Separators such as <code>-</code>, <code>/</code>, and <code>:</code> in the worked examples above work this way, as does any wording placed between patterns.</li>
+    <li><strong>Quoted literals:</strong> Double quotes force their contents to be treated as literal text even when the contents look like patterns. In <code>'"Hello Year "YYYY'</code>, the <code>YYYY</code> is replaced by the year, but the single <code>Y</code> inside <code>Year</code> is not. This is how ISO-style separators such as <code>T</code> and <code>Z</code> are emitted safely.</li>
+    <li><strong>Input (<code>TO_NUMBER</code>, <code>TO_DATE</code>, <code>TO_TIMESTAMP</code>):</strong> Template patterns identify the values to be read from the input string. Characters in the template that are not patterns — and literal or double-quoted strings — simply cause the corresponding number of input characters to be skipped, whether or not they equal the template characters. A quoted <code>"XX"</code> therefore skips two input characters regardless of what those characters are.</li>
+    <li><strong>Escaping:</strong> Inside a double-quoted literal, a backslash makes the next character literal. This matters mainly for embedding a double quote itself in the output; backslashes outside quoted strings are not otherwise special.</li>
+  </ul>
+  <pre><code>SELECT TO_CHAR(485, '"Good number:"999');
+-- 'Good number: 485'
+
+SELECT TO_CHAR(timestamp '2022-12-06 05:39:18', 'YYYY-MM-DD"T"HH24:MI:SS"Z"');
+-- '2022-12-06T05:39:18Z'  (the quoted T and Z pass through literally)
+
+SELECT TO_NUMBER('1234kg', '9999"kg"');
+-- 1234  (the quoted literal consumes and skips the two characters k, g)</code></pre>
+  <p><strong>Diagnostic consequence:</strong> Because input-side literals are skipped by character count rather than compared character-by-character, a mask can silently glide over unexpected text placed where a literal was expected. Shape validation therefore cannot rely on literals alone — this is why the strict <code>FX</code> mode (Section 9.3.2) and the guarded-parsing pattern (Section 9.3.3) exist.</p>
+</div>
+<div class="key-concept">
   <p><strong>Extended Numeric Template Patterns:</strong> The numeric specifiers introduced above (<code>9</code>, <code>0</code>, <code>.</code>, <code>,</code>, <code>D</code>, <code>G</code>, <code>\$</code>, <code>FM</code>) are only a subset of PostgreSQL's full numeric template pattern set. The additional patterns below extend sign placement, notation, and decimal scaling:</p>
   <table>
     <thead>
@@ -398,6 +416,39 @@ FROM movies;</code></pre>
   <p><em>Sense check:</em> The date portion is completely excluded from the resulting string.</p>
 </div>
 <div class="example-box">
+  <p><strong>Worked Example: Formatting an <code>interval</code> value — hour fields are not clock hours.</strong></p>
+  <p><code>interval</code> was listed among the supported <code>TO_CHAR</code> input types in Section 9.1.1, but interval fields behave differently from timestamp fields: an interval stores separate month, day, and time components, and its time component is a <em>duration</em>, not a time of day. Hour patterns therefore report the stored duration directly instead of wrapping at midnight:</p>
+  <pre><code>SELECT TO_CHAR(interval '15h 2m 12s', 'HH24:MI:SS');
+-- '15:02:12'
+
+SELECT TO_CHAR(interval '36 hours', 'HH24');
+-- '36'   (full hour value — may exceed 23)
+
+SELECT TO_CHAR(interval '36 hours', 'HH12');
+-- '12'   (12-hour clock mapping)
+
+SELECT TO_CHAR(interval '0 hours', 'HH12');
+-- '12'   (zero also maps to 12 on a 12-hour clock)
+
+SELECT TO_CHAR(interval '2 days 15 hours', 'DD HH24:MI:SS');
+-- '02 15:00:00'</code></pre>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern on an <code>interval</code></th>
+        <th>Behaviour</th>
+        <th>Contrast with a timestamp</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><code>HH24</code></td><td>Prints the full stored hour value; it can exceed 23 (for example <code>36</code>)</td><td>On a timestamp, <code>HH24</code> is a clock hour and never exceeds 23</td></tr>
+      <tr><td><code>HH</code> / <code>HH12</code></td><td>Maps the duration onto a 12-hour clock: 0 hours and 36 hours both output <code>12</code></td><td>On a timestamp, <code>HH12</code> identifies morning/afternoon position within one day</td></tr>
+      <tr><td><code>DD</code></td><td>Prints the interval's own days field (in the last example, <code>02</code>), leaving the time fields at <code>15:00:00</code></td><td>On a timestamp, <code>DD</code> is the day of the calendar month</td></tr>
+    </tbody>
+  </table>
+  <p><em>Sense check:</em> Reading <code>'36'</code> from an interval is correct, not an overflow — durations have no midnight to wrap around, so only the 12-hour patterns fold the value back onto a clock face.</p>
+</div>
+<div class="example-box">
   <p><strong>Example 4: Formatting financial currency with dollar prefix, locale decimal, and null handling.</strong></p>
   <p>In the movie database, the <code>revenues_domestic</code> column holds numeric earnings. We want to format these earnings as currency strings with a leading dollar sign and two decimal places.</p>
   <pre><code>SELECT 
@@ -416,6 +467,21 @@ FROM movies;</code></pre>
   <p>Digit padding starts from right to left with excess place&#104;olders creating leading spaces. When the number has fewer than five digits, spaces appear between <code>\$</code> and the first digit. Removing an unneeded <code>9</code> place&#104;older shifts the digits closer to the currency symbol.</p>
   <p>If the revenue number exceeds five integer digits, the output displays as hash marks (<code>#</code>). If we need four decimal places, we extend the format mask to <code>'\$99999D9999'</code>.</p>
   <p><em>Sense check:</em> NULL values safely evaluate to NULL; insufficient integer slots produce hash marks.</p>
+</div>
+<div class="example-box">
+  <p><strong>Example 5: Fractional digits are rounded on output — the opposite of input parsing.</strong></p>
+  <p>When a numeric mask provides fewer fractional digit positions than the value carries, <code>TO_CHAR</code> <em>rounds</em> the value to the number of fractional digits in the mask; it does not truncate. Rounding is applied to the value before it is placed into the digit slots:</p>
+  <pre><code>SELECT TO_CHAR(123.456, '999.99');
+-- ' 123.46'   (third decimal 6 rounds the second decimal up: 5 → 6)
+
+SELECT TO_CHAR(123.454, '999.99');
+-- ' 123.45'   (third decimal 4 rounds down: digit dropped after rounding)
+
+SELECT TO_CHAR(148.5, '999.999');
+-- ' 148.500'  (extra fractional slots are zero-padded to the mask width)</code></pre>
+  <p>Trace the first query slot by slot: the mask allocates two fractional positions (<code>.99</code>), the value supplies three (<code>456</code>). The engine first rounds \(123.456\) to two fractional digits, giving \(123.46\), and only then renders it — hence <code>' 123.46'</code> with the usual leading sign space.</p>
+  <p><strong>Directional asymmetry worth memorising:</strong> formatting <em>rounds</em> (this section), whereas parsing with <code>TO_NUMBER</code> only consumes the fractional digits its mask names and drops the rest (Section 9.2.3, Example 1: mask <code>'9999.9'</code> on <code>'1420.89'</code> returns \(1420.8\), not \(1420.9\)). A format → parse round trip through a narrower mask is therefore lossy in the direction of the narrower mask, never silently re-rounded on the way back in.</p>
+  <p><em>Sense check:</em> If a displayed amount differs in its final digit from the stored value, check whether the mask's fractional width is doing the rounding before assuming the stored data changed.</p>
 </div>
 <div class="warning-box">
   <p><strong>Assumptions & Scope:</strong></p>
@@ -562,6 +628,30 @@ FROM movies;</code></pre>
   <li><code>S</code>: Matches a sign anchored to the number using the active locale, handling leading or trailing plus or minus signs.</li>
   <li><code>L</code>: Matches a currency symbol that uses the active locale (such as <code>\$</code>).</li>
 </ul>
+<div class="key-concept">
+  <p><strong>Remaining Input Patterns — the Parsing Direction of the Section 9.1.2 Table:</strong> The output-side meanings of <code>MI</code>, <code>PL</code>, <code>SG</code>, <code>PR</code>, <code>TH</code>, <code>V</code>, and <code>EEEE</code> were tabulated in Section 9.1.2. Those same patterns also work inside a <code>TO_NUMBER</code> mask, but on input they <em>consume</em> characters from the string — and two of them change arithmetic meaning:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Input behaviour</th>
+        <th>Worked input → result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><code>MI</code></td><td>Consumes a minus sign at the exact mask position when the value is negative</td><td><code>TO_NUMBER('1234-', '9999MI')</code> → <code>-1234</code></td></tr>
+      <tr><td><code>PL</code></td><td>Consumes a plus sign at the exact mask position when the value is positive</td><td><code>TO_NUMBER('+1234', 'PL9999')</code> → <code>1234</code></td></tr>
+      <tr><td><code>SG</code></td><td>Consumes a plus or minus sign at the exact mask position</td><td><code>TO_NUMBER('-1234', 'SG9999')</code> → <code>-1234</code></td></tr>
+      <tr><td><code>PR</code></td><td>Consumes angle brackets and negates the value (accounting notation)</td><td><code>TO_NUMBER('&lt;1234&gt;', '9999PR')</code> → <code>-1234</code></td></tr>
+      <tr><td><code>TH</code> / <code>th</code></td><td>Non-data pattern: the ordinal suffix characters (<code>st</code>, <code>nd</code>, <code>rd</code>, <code>th</code>) are skipped and do not affect the value</td><td><code>TO_NUMBER('123rd', '999TH')</code> → <code>123</code></td></tr>
+      <tr><td><code>V</code></td><td>Marks an implicit decimal point: the result is <em>divided</em> by \(10^n\), where \(n\) is the number of digit positions after <code>V</code> (the mirror image of output-side scaling)</td><td><code>TO_NUMBER('12345', '999V99')</code> → <code>123.45</code></td></tr>
+      <tr><td><code>EEEE</code></td><td>Consumes a scientific-notation exponent; must be last in the mask and combinable only with digit and decimal-point patterns</td><td><code>TO_NUMBER('1.23e3', '9.99EEEE')</code> → <code>1230</code></td></tr>
+      <tr><td><code>RN</code> / <code>rn</code></td><td>Converts a Roman numeral (standard form, values 1–3999) to a number; input is case-insensitive, so <code>RN</code> and <code>rn</code> are equivalent</td><td><code>TO_NUMBER('MCMXCIV', 'RN')</code> → <code>1994</code></td></tr>
+    </tbody>
+  </table>
+  <p><strong>Two input-only rules with no output counterpart:</strong> (1) For <code>TO_NUMBER</code>, the digit patterns <code>9</code> and <code>0</code> are equivalent — both simply consume a digit position, so the leading-zero distinction taught for output formatting does not apply when parsing. (2) <code>RN</code> cannot be combined with any other pattern or modifier except <code>FM</code>, and <code>FM</code> is ignored in <code>TO_NUMBER</code> (fill mode is an output-only concept). A mask such as <code>'RN999'</code> is therefore invalid, while <code>'FMRN'</code> parses a bare Roman numeral.</p>
+  <p><strong>Non-data patterns generally:</strong> When a non-data pattern such as <code>L</code> or <code>TH</code> appears in an input mask, the corresponding number of input characters are skipped — unless those characters are data characters (digits, sign, decimal point, or comma), which are consumed as data instead. This is the same skip-by-count rule stated for literals in Section 9.1.2.</p>
+</div>
 <h3 id="9.2.3-worked-examples">9.2.3 Worked Examples</h3>
 <div class="example-box">
   <p><strong>Example 1: Basic decimal string parsing and mask truncation.</strong></p>
@@ -779,6 +869,22 @@ SELECT TO_NUMBER('1,234,567.89', '9G999G999D99');</code></pre>
   <li><code>Day</code>: Full capitalized day name (such as <code>Monday</code>).</li>
   <li><code>DY</code>: Abbreviated day name (such as <code>Mon</code>).</li>
 </ul>
+<div class="important-note">
+  <p><strong><code>FX</code> — Exact Format Matching Versus the Lenient Default:</strong> By default, <code>TO_DATE</code> and <code>TO_TIMESTAMP</code> parse leniently: they skip multiple blank spaces at the start of the input and around date/time values, and a separator (a space or any non-letter, non-digit character) in the template matches <em>any single separator</em> in the input or is skipped. The <code>FX</code> prefix switches the parser to exact matching. <code>FX</code> is a global option for the whole template and must be specified as the <em>first</em> item in the mask:</p>
+  <ul>
+    <li><strong>Spaces:</strong> Without <code>FX</code>, <code>TO_TIMESTAMP('2000    JUN', 'YYYY MON')</code> succeeds — the extra blanks are skipped. With <code>'FXYYYY MON'</code> the same input fails, because only a single space is expected where the template has one space.</li>
+    <li><strong>Separators, lenient side:</strong> <code>TO_TIMESTAMP('2000JUN', 'YYYY///MON')</code> and <code>TO_TIMESTAMP('2000/JUN', 'YYYY MON')</code> both succeed — template separators need not exist in, or equal, the input. But the count still matters: <code>TO_TIMESTAMP('2000//JUN', 'YYYY/MON')</code> fails, since the input supplies more separators than the template accounts for.</li>
+    <li><strong>Separators, exact side:</strong> Under <code>FX</code>, a separator in the template matches <em>exactly one</em> character in the input — but that character is <em>not</em> required to equal the template separator. So <code>TO_TIMESTAMP('2000/JUN', 'FXYYYY MON')</code> succeeds (the template space consumes the input slash), whereas <code>'FXYYYY  MON'</code> (two template spaces) fails on the same input, because the second template space consumes the letter <code>J</code>.</li>
+  </ul>
+  <pre><code>-- Lenient default: extra spaces and separator substitutions are tolerated
+SELECT TO_TIMESTAMP('2000    JUN', 'YYYY MON');   -- succeeds
+SELECT TO_TIMESTAMP('2000/JUN', 'YYYY MON');      -- succeeds
+
+-- Exact matching: every template character position must be honoured
+SELECT TO_TIMESTAMP('2000 JUN', 'FXYYYY MON');    -- succeeds
+SELECT TO_TIMESTAMP('2000  JUN', 'FXYYYY MON');   -- ERROR: expected single space</code></pre>
+  <p><strong>When to use each mode:</strong> The lenient default suits human-entered or semi-structured feeds where spacing varies. <code>FX</code> suits fixed-format machine feeds (log lines, bank files) where a shifted column is itself evidence of corruption — exact matching turns silent misparsing into a loud error at the boundary. Note that the whitespace-skipping behaviour described for <code>TO_TIMESTAMP</code> in Section 9.4.2 is precisely this lenient default; adding <code>FX</code> at the front of the mask is what disables it.</p>
+</div>
 <h3 id="9.3.3-worked-examples">9.3.3 Worked Examples</h3>
 <div class="example-box">
   <p><strong>Example 1: Parsing date strings with slashes.</strong></p>
@@ -818,6 +924,26 @@ SELECT TO_NUMBER('1,234,567.89', '9G999G999D99');</code></pre>
   <pre><code>SELECT TO_DATE('March 07 2019', 'Month DD YYYY');</code></pre>
   <p>In a database query, the mask maps <code>'March'</code> to <code>Month</code>, <code>'07'</code> to <code>DD</code>, and <code>'2019'</code> to <code>YYYY</code>. The query returns <code>2019-03-07</code>. The output is in standard database date format, not the input string format.</p>
   <p><em>Sense check:</em> The result is a standard date value, not a formatted string.</p>
+</div>
+<div class="example-box">
+  <p><strong>Example 5: Error-tolerant parsing in PostgreSQL — there is no <code>TRY_TO_DATE</code>, so guard the conversion.</strong></p>
+  <p>The dialect tables in this lecture record that PostgreSQL has no built-in try-variant: a malformed string passed to <code>TO_DATE</code> or <code>TO_NUMBER</code> aborts the query. (Snowflake's <code>TRY_TO_DATE</code> and Databricks' <code>try_to_date</code> return <code>NULL</code> instead — PostgreSQL requires the guard to be written explicitly.) The production pattern has two layers, applied in a <code>CASE</code> so the conversion is only evaluated for rows that pass:</p>
+  <pre><code>SELECT
+    raw_date,
+    CASE
+      WHEN raw_date ~ '^\d{4}-\d{2}-\d{2}$'                 -- layer 1: shape
+           AND pg_input_is_valid(raw_date, 'date')          -- layer 2: calendar/type validity
+        THEN TO_DATE(raw_date, 'YYYY-MM-DD')
+      -- otherwise: NULL, quarantining the row for inspection
+    END AS parsed_date
+FROM staging_dates;</code></pre>
+  <ul>
+    <li><strong>Layer 1 — shape (regular expression):</strong> The pattern enforces the digit/separator layout of the mask before any parsing is attempted. This is the only layer that understands a <em>custom</em> format such as <code>'DD/MM/YYYY'</code>, because <code>pg_input_is_valid</code> takes a data-type name, not a format template.</li>
+    <li><strong>Layer 2 — value validity (<code>pg_input_is_valid</code>, PostgreSQL 16+):</strong> Tests whether a string is valid input for a data type without raising an error — for example <code>pg_input_is_valid('42000000000', 'integer')</code> is <code>false</code> and <code>pg_input_is_valid('1234.567', 'numeric(7,4)')</code> is <code>false</code>. For a date column it rejects shape-valid but calendar-impossible values such as <code>'2024-02-30'</code> that a digit-only regex would pass. Its companion <code>pg_input_error_info(value, type_name)</code> returns the error message, detail, hint, and SQLSTATE that <em>would</em> have been thrown (all <code>NULL</code> when the input is valid), which makes quarantined-row reporting precise.</li>
+    <li><strong>Caveat — soft errors only:</strong> Both functions work as intended only when the data type's input function reports invalid input as a "soft" error. For a type whose input function has not been converted, invalid input still aborts the statement exactly as a direct cast would. Check the guard against your target type before relying on it in a bulk load.</li>
+  </ul>
+  <p><strong>Why the <code>CASE</code> placement matters:</strong> Inside a <code>CASE</code> result expression, the conversion branch is evaluated only for rows satisfying the <code>WHEN</code> condition, so guarded rows yield <code>NULL</code> instead of raising <code>date/time field value out of range</code> and rolling back the entire batch. Rows that fail either layer are quarantined with their raw text intact — the staging-table workflow described in Section 9.3.5 — rather than aborting the load of every valid row behind them.</p>
+  <p><em>Sense check:</em> If a bulk <code>TO_DATE</code> load dies on one bad row, the fix is not a try-function (PostgreSQL has none) but a guard: shape first, type validity second, conversion last.</p>
 </div>
 <div class="warning-box">
   <p><strong>Assumptions & Scope:</strong></p>

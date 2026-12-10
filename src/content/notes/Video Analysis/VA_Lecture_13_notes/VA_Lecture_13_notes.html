@@ -852,6 +852,17 @@ flowchart LR
 </div>
 <p>Work it with numbers. Suppose normal walking speed in a corridor is \(\mu = 1.2\) m/s with \(\sigma = 0.2\) m/s. The band is \([1.2 - 0.6, 1.2 + 0.6] = [0.6, 1.8]\) m/s. A pedestrian at 1.3 m/s passes. A sprint at 3.5 m/s lands far outside and flags. A second feature works the same way: each axis gets its own band, and breaching any of them raises the score.</p>
 <p>A Gaussian mixture model, or GMM, serves as the baseline in this family: it fits one bell curve per foreground pattern, such as a halted vehicle, a vehicle moving against the flow, or a vehicle crawling far below normal speed, all learned from traffic footage. Each component has its own \(\mu_k\) and \(\sigma_k\) plus a mixing weight, so multi-modal normal behavior, fast lane plus slow lane, gets one hump per mode instead of one stretched bell.</p>
+<div class="key-concept">
+  <p><strong>How the GMM is actually fitted — EM and the likelihood score:</strong> in several features at once each component is a multivariate Gaussian \(\mathcal{N}(x \mid \mu_k, \Sigma_k)\) with mean vector \(\mu_k\) and covariance matrix \(\Sigma_k\), weighted by \(\pi_k\) with \(\sum_k \pi_k = 1\). The normal-video density is the mixture</p>
+  <p>\[ p(x) = \sum_{k=1}^{K} \pi_k \, \mathcal{N}(x \mid \mu_k, \Sigma_k) \]</p>
+  <p>and the anomaly score is the negative log-likelihood \(s(x) = -\log p(x)\): clips the mixture explains well score low, clips from no component score high, and \(\tau\) is applied to \(s(x)\) exactly as in 13.1. Fitting uses expectation–maximization (EM). The E-step computes soft responsibilities \(z_{ik}\), the posterior probability that normal clip \(x_i\) came from component \(k\):</p>
+  <p>\[ z_{ik} = \frac{\pi_k \, \mathcal{N}(x_i \mid \mu_k, \Sigma_k)}{\sum_{j=1}^{K} \pi_j \, \mathcal{N}(x_i \mid \mu_j, \Sigma_j)} \]</p>
+  <p>The M-step then re-estimates every parameter from responsibility-weighted statistics, with \(N_k = \sum_i z_{ik}\): \(\pi_k = N_k / N\), \(\mu_k = \frac{1}{N_k}\sum_i z_{ik} x_i\), and \(\Sigma_k = \frac{1}{N_k}\sum_i z_{ik}(x_i - \mu_k)(x_i - \mu_k)^{T}\). E and M steps alternate until the training likelihood stops improving.</p>
+  <p><strong>Responsibility trace:</strong> two lane components with equal weights \(\pi_1 = \pi_2 = 0.5\) give a test speed feature \(x\) densities \(\mathcal{N}(x \mid \mu_1, \Sigma_1) = 0.02\) (slow lane) and \(\mathcal{N}(x \mid \mu_2, \Sigma_2) = 0.35\) (fast lane). The responsibilities are \(z_2 = 0.5 \times 0.35 / (0.5 \times 0.35 + 0.5 \times 0.02) = 0.175 / 0.185 \approx 0.95\) and \(z_1 \approx 0.05\), so the clip is softly assigned to the fast lane and \(s(x) = -\log(0.185)\) stays moderate. A speed matching neither lane gives both densities near zero, \(p(x)\) collapses, and \(s(x)\) jumps past \(\tau\).</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — singular components:</strong> if a component collapses onto a handful of clips, its covariance \(\Sigma_k\) shrinks toward zero, its density spikes, and EM wastes a component memorizing duplicates while real normal variety goes unmodeled. Regularize \(\Sigma_k\) (a small diagonal floor such as \(\Sigma_k + \varepsilon I\)) or drop near-empty components, and choose \(K\) on held-out normal footage rather than training likelihood, which only improves as components are added.</p>
+</div>
 <p>Think of it like grading on a curve where the teacher first finds the class average and typical spread, then questions any score three spreads away. The analogy breaks where video features are high-dimensional and correlated: one-dimensional bands per axis miss diagonal structure that a full mixture captures.</p>
 <div class="diagram-container my-6 text-center">
   <svg viewBox="0 0 520 230" class="diagram-svg" role="img" aria-label="Bell curve of normal feature values with a centre tick at mu and the tails beyond mu minus three sigma and mu plus three sigma shaded red as the flag zone">
@@ -889,6 +900,11 @@ flowchart LR
 <div class="example-box">
   <p>Read an ROC choice with numbers. Suppose sweeping \(\tau\) gives operating points \((\text{false-alarm}, \text{true-alarm})\) of \((0.30, 0.98)\) at \(\tau = 0.3\), \((0.08, 0.90)\) at \(\tau = 0.6\), and \((0.01, 0.55)\) at \(\tau = 0.9\). The middle point keeps 90 percent of true catches while cutting false alarms from 30 to 8 percent. <strong>The knee near \(\tau = 0.6\) is the practical pick.</strong> Sense-check: pushing to \(\tau = 0.9\) nearly silences false alarms but loses almost half the real events.</p>
 </div>
+<div class="important-note">
+  <p><strong>Calibrating \(\tau\) with no anomaly labels — the percentile route:</strong> the ROC knee needs labeled anomalies, which 13.3.4 says video rarely has. The label-free alternative scores a held-out set of normal validation clips \(s_1, \dots, s_n\) from the frozen model and sets \(\tau\) at a high percentile of those scores, \(\tau = Q_q(s_1, \dots, s_n)\). By construction only a fraction \(\approx 1 - q\) of similar normal clips will exceed it, so the designer buys a known false-flag budget instead of a true-alarm rate.</p>
+  <p><strong>Worked calibration:</strong> 1,000 held-out normal corridor clips give sorted scores whose 99th percentile is \(0.42\). Setting \(q = 0.99\) yields \(\tau = 0.42\) and an expected \(\approx 10\) false flags per 1,000 routine clips — a queue a guard team can actually clear. Dropping to \(q = 0.95\) lowers \(\tau\), flags \(\approx 50\) per 1,000, and catches weaker anomalies sooner; raising \(q\) does the reverse. <strong>The percentile trades review load directly, with no anomaly labels spent.</strong></p>
+  <p><strong>Contamination caveat:</strong> the guarantee holds only if the validation clips are genuinely normal. If 2 percent of them are secretly anomalous, the 99th percentile can land inside the anomaly scores themselves, inflating \(\tau\) and silently converting real events into passes. Clean or audited validation footage is therefore part of the threshold, not a preprocessing nicety. Per-stream scores also flicker around \(\tau\) frame to frame; an exponentially smoothed score \(\bar{s}_t = \alpha s_t + (1 - \alpha)\bar{s}_{t-1}\) with \(\alpha \in (0, 1]\), ideally with separate on/off levels (flag above a high \(\tau\), clear only below a lower one), stops single-frame noise from toggling the alarm while sustained departures still cross.</p>
+</div>
 <p>Each route brings its own chore. Clustering needs the number of groups \(k\) fixed in advance, the dendrogram cut chosen for hierarchical grouping, and the distance \(d\) defined. Pick \(k\) too small and two behaviors blur into one blob; too large and one behavior shatters into slivers that flag each other. The cutoff itself needs its own study on held-out data, because a \(\tau\) tuned on training scores is optimistic.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> ROC-based cutoffs need labeled anomaly examples to compute the true-alarm axis; without them only the sigma band or a percentile of normal scores is available. <strong>Assumption:</strong> the validation footage matches deployment conditions. When seasons, cameras, or layouts change, a frozen \(\tau\) drifts out of calibration and must be re-picked.</p>
@@ -906,6 +922,44 @@ flowchart LR
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> a linear subspace models only straight-line correlation; a curved normal manifold needs the nonlinear decoder of 13.8 or a kernel variant. Choose \(M\) from retained variance on held-out normal clips: too few directions underfit normal variety and raise false alarms, too many let an anomaly be represented and hide it. Because the basis is fitted from normal footage, it goes stale when normal drifts as in 13.3.2 and must be re-fitted periodically.</p>
+</div>
+<h3 id="13.7.5-beyond-distance-isolation-boundary-and-local-density-scorers" class="subsection-title">13.7.5 Beyond distance: isolation, boundary, and local-density scorers</h3>
+<p>The scorers above — bands, mixture likelihoods, nearest-neighbor distance, subspace residual — are not the whole classical one-class toolbox. Three further canonical families answer a different question each about what "normal" means, and each fixes a weakness of the distance rule in 13.7.2, which flags every clip far from all stored normals even when that region of feature space is legitimately sparse.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Scorer</th>
+      <th>What normal means</th>
+      <th>Score idea</th>
+      <th>Strength / cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Isolation Forest</strong></td>
+      <td>Normal is hard to isolate; anomalies sit alone in empty feature regions</td>
+      <td>Random feature + random split value, recursively; short average path length \(E[h(x)]\) over the forest means anomalous</td>
+      <td>Scales near-linearly, subsamples to a few hundred clips per tree; axis-aligned splits can miss rotated structure</td>
+    </tr>
+    <tr>
+      <td><strong>One-Class SVM</strong></td>
+      <td>Normal is the inside of a tight boundary fitted around the normal support</td>
+      <td>Kernel boundary \(f(x) = \sum_i \alpha_i K(x_i, x) - \rho\); \(\nu \in (0, 1]\) bounds the fraction of training clips allowed outside</td>
+      <td>Flexible nonlinear fence in high dimensions; kernel cost grows steeply with training size, and \(\nu\) / kernel width need care</td>
+    </tr>
+    <tr>
+      <td><strong>Local Outlier Factor (LOF)</strong></td>
+      <td>Normal is having local density similar to neighboring clips</td>
+      <td>Ratio of a clip's local reachability density to its \(k\) neighbors' densities; \(\text{LOF} \approx 1\) normal, \(\text{LOF} \gg 1\) locally isolated</td>
+      <td>Handles multi-density normal (dense platform, sparse concourse) where one global distance fails; needs \(k\) and stored exemplars</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Isolation score:</strong> with \(c(m)\) the average path length of an unsuccessful search in a binary tree of \(m\) samples, the forest normalizes path length to</p>
+  <p>\[ s(x) = 2^{-E[h(x)] \,/\, c(m)} \]</p>
+  <p>Scores near \(1\) mean isolations finish almost immediately (anomalous), near \(0.5\) mean random depth (no signal), and well below \(0.5\) mean the clip needed many splits (normal). With a subsample of \(m = 256\), \(c(m) \approx 10\): an anomalous clip isolated in \(E[h(x)] = 4\) splits scores \(s(x) = 2^{-0.4} \approx 0.76\) and flags, while a routine clip needing \(12\) splits scores \(2^{-1.2} \approx 0.44\). <strong>Short path, not far distance, is the evidence.</strong></p>
+  <p><strong>LOF trace:</strong> a clip in a legitimately sparse concourse can be far from its nearest stored normal yet surrounded by equally sparse neighbors, giving \(\text{LOF} \approx 1\) and a pass that the raw distance of 13.7.2 would deny. The same absolute distance beside dense platform crowds gives \(\text{LOF} \gg 1\) and a flag. Density is judged locally, which is exactly the multi-mode normal behavior the GMM of 13.7.1 models probabilistically.</p>
 </div>
 
 <h2 id="13.8-autoencoders-for-anomaly-detection" class="section-title">13.8 Autoencoders for Anomaly Detection</h2>
@@ -983,6 +1037,14 @@ flowchart LR
 <div class="example-box">
   <p>Read a heatmap with numbers. A normal corridor frame rebuilds with per-pixel squared errors near \(0.0005\), so the whole map stays blue and the frame score is \(s(x) = 0.0005\) under \(\tau = 0.01\). An intruder frame rebuilds the corridor fine but smears the person, giving squared errors near \(0.09\) over the 5 percent of pixels covering the figure and \(0.0005\) elsewhere, for a frame score near \(0.005 + 0.0005 \approx 0.0055\)... and a larger figure or worse smear pushes past \(\tau\). <strong>Blue everywhere passes; a red-yellow blob flags and localizes.</strong> Sense-check: the score is dominated by the strange region even when most pixels rebuild well, which is exactly the desired behavior.</p>
 </div>
+<div class="warning-box">
+  <p><strong>Pitfall — global-MSE dilution:</strong> averaging over all \(N\) pixels divides the anomaly's evidence by the whole frame. If the anomalous region covers a fraction \(f\) of pixels with mean squared error \(e_a\) and the rest rebuild at \(e_n\), the frame score is only \(s(x) = f\, e_a + (1 - f)\, e_n\). A small intruder with \(f = 0.02\), \(e_a = 0.30\), and \(e_n = 0.001\) gives \(s(x) \approx 0.007\), below \(\tau = 0.01\) — a miss even though the region's error is thirty times the threshold. Shrink the intruder and the miss gets worse, however badly it rebuilds.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Patch-pooled score:</strong> split the frame into patches \(p\) and pool the per-patch mean squared errors \(e_p\) by maximum instead of by global mean:</p>
+  <p>\[ s_{\text{patch}}(x) = \max_{p} \; \frac{1}{|p|} \sum_{j \in p} (\hat{x}_j - x_j)^2 \]</p>
+  <p>The same intruder now scores \(s_{\text{patch}}(x) \approx 0.30\) from its own patch and flags at once, with the argmax patch giving the heatmap location for free. A softer variant averages only the \(k\) largest pixel errors (top-\(k\) mean), trading some sensitivity for noise tolerance. <strong>Scope:</strong> max-pooling also amplifies a single corrupted patch, so keep the 13.4 outlier gate in front of it and calibrate global and patch thresholds separately; flag when either calibrated score crosses its own \(\tau\). Patch-mean (not patch-max pixel) pooling keeps one hot pixel from firing the alarm alone.</p>
+</div>
 <p>One design question from the floor is answered here: the network runs frame by frame. Single-frame scoring catches point anomalies directly. Contextual anomalies need one more layer: score each of the \(T\) frames, pool the scores across the chunk, for example by taking the mean or the maximum, and flag the chunk when the pooled value passes the threshold. A chunk score of the max catches brief intrusions; a mean catches sustained drift. The choice follows the anomaly flavor from 13.5.</p>
 <p>Think of the heatmap like a thermal camera for strangeness: blue is room temperature, red is hot. Operators scan a wall of blue frames and only open the ones with red blooms. The analogy breaks where heat is physical and error is learned: a red bloom means unfamiliar to this model, not hot in the world, so a new but harmless scene also blooms until retrained.</p>
 <h3 id="13.8.5-overfitting-and-the-memory-fix" class="subsection-title">13.8.5 Overfitting and the memory fix</h3>
@@ -991,6 +1053,12 @@ flowchart LR
   <p>A memory-augmented autoencoder, or MEM-AE, inserts a memory bank between the two halves. The encoder still produces its code \(z\), but the decoder never sees that raw code. Instead it receives a weighted mix of stored prototypes of normal behavior, call them \(m_1, \dots, m_K\), combined by addressing weights \(w_k\) computed from \(z\), and it must rebuild from that mix \(\hat{z} = \sum_{k=1}^{K} w_k m_k\). Familiar clips match the stored prototypes well and rebuild cleanly. Strange clips match poorly, so their rebuilds fail and their errors stay large.</p>
 </div>
 <p>Trace it step by step. First the encoder emits \(z\) for the incoming clip. Next the memory computes similarity of \(z\) to each prototype \(m_k\) and normalizes to weights \(w_k\) summing to one. Then the mixed code \(\hat{z}\) goes to the decoder in place of \(z\). Finally the decoder rebuilds from \(\hat{z}\) only. A normal smile lands near a smile prototype, weight concentrates, rebuild succeeds. A cracked board or a fall pattern lands far from every prototype, weights spread thin, rebuild smears, error stays high.</p>
+<div class="key-concept">
+  <p><strong>Addressing weights, formalized:</strong> score each prototype by a similarity \(a_k = \text{sim}(z, m_k)\), for instance cosine similarity \(a_k = \frac{z \cdot m_k}{\|z\|\,\|m_k\|}\), and normalize with the softmax (normalized exponential) so the weights are positive and sum to one:</p>
+  <p>\[ w_k = \frac{\exp(a_k)}{\sum_{j=1}^{K} \exp(a_j)}, \qquad \hat{z} = \sum_{k=1}^{K} w_k m_k \]</p>
+  <p><strong>Worked trace:</strong> similarities \([2.0, 0.5, -1.0]\) exponentiate to \([7.39, 1.65, 0.37]\), summing to \(9.41\), giving \(w \approx [0.79, 0.18, 0.04]\) — weight concentrated on the best-matching normal prototype, so \(\hat{z} \approx z\) and the rebuild succeeds. An anomalous clip with flat similarities \([0.1, 0.0, -0.1]\) gives \(w \approx [0.35, 0.31, 0.29]\): no prototype claims it, \(\hat{z}\) is a timid average of normals, and the rebuild smears. Weight concentration (for example \(\max_k w_k\), or the entropy of \(w\)) is therefore a useful secondary diagnostic alongside reconstruction error.</p>
+  <p><strong>Caveat — relative is not absolute:</strong> softmax is shift-invariant, so similarities \([2.0, 0.5, -1.0]\) and \([-2.0, -3.5, -5.0]\) yield identical weights even though the second clip matches every prototype badly in absolute terms. Addressing alone cannot tell "close to one prototype" from "equally far from all, one merely least far"; that absolute evidence lives in the reconstruction error \(s(x)\), which must remain the primary score. The prototypes \(m_k\) are fitted on normal training clips only, like everything else in the two-phase recipe of 13.6.2.</p>
+</div>
 <p>Industrial inspection systems use memory-style bottlenecks so that novel defects cannot be painted over by an over-eager decoder: the decoder is only allowed to speak in sentences from the normal phrasebook, so anything unphraseable comes out garbled and gets flagged. The extra cost is the memory size \(K\) and the addressing computation, modest beside the encoder-decoder bulk.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> the memory fix helps exactly the over-powerful-decoder failure; it does not fix bad features or mislabeled normal data. <strong>Assumption:</strong> the prototype bank genuinely spans normal variety. When \(K\) is too small or training missed a normal mode, such as night footage, legitimate clips match nothing and false-alarm.</p>

@@ -559,10 +559,70 @@
 <div class="key-concept">
   <p>The two-level table design works like a shared textbook. The system-wide table is the book itself — one copy of the file's facts (disk location, size, access dates) that everyone can point at. Each per-process table entry is a bookmark — it records <em>where that particular process</em> is in the book and <em>what that process may do</em> (read only, read/write, append). Ten processes can each hold a bookmark into the same book; when the last bookmark is removed, the book is returned to the shelf.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — File Descriptors versus Open File Descriptions:</strong> POSIX and Linux split the two tables above into two distinct objects. A <em>file descriptor</em> is a small integer index into one process's own table. An <em>open file description</em> (OFD) is the system-wide entry — a kernel <code>struct file</code> — and it is the OFD, not the descriptor, that records the current file offset and the file status flags such as <code>O_APPEND</code> and <code>O_NONBLOCK</code>. The per-descriptor flag <code>FD_CLOEXEC</code> belongs to the descriptor alone. Whether two descriptors share an offset therefore depends entirely on whether they point at the same OFD:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Cause</th>
+        <th>Same OFD?</th>
+        <th>Effect on the file offset</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Second <code>open()</code> of the same file</td>
+        <td>No — a new OFD is created</td>
+        <td>Independent offset, initially 0; neither opener moves the other's pointer</td>
+      </tr>
+      <tr>
+        <td><code>dup()</code> of a descriptor, or <code>fork()</code> inheriting it</td>
+        <td>Yes — both descriptors refer to one OFD</td>
+        <td>Shared offset and shared status flags; a read by either advances the position for both</td>
+      </tr>
+      <tr>
+        <td>Closing one duplicated descriptor</td>
+        <td>OFD survives</td>
+        <td>Only the descriptor disappears; the OFD (and its offset) lives until its last descriptor closes, which is when the open count in the earlier discussion reaches zero</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> a parent opens a file and reads 100 bytes, so the OFD offset is now 100. It then forks, and the child reads through the inherited descriptor: the child continues at offset 100, not 0, and the parent's next read starts wherever the child stopped — the two processes are sharing one bookmark, not two. If the child instead calls <code>open()</code> itself, it gets a fresh OFD at offset 0 and the two advance independently. The classic pitfall is assuming <em>fork</em> always means independent positions: inheritance shares the OFD, a new <code>open()</code> does not.</p>
+</div>
 <h3 id="14.2.5-file-locking">14.2.5 File Locking</h3>
 <p>Not everyone can access a particular file at the same time. Access can be <em>shared</em> or <em>exclusive</em>. When a file is locked, sometimes the access is denied — that case is <em>mandatory</em> locking: the request stays denied until the holder is forced to release the lock, and a request for the locks to be released has to be made. In <em>advisory</em> locking, the file system does not force anything: the requester can see the status of the lock and proceed anyway. So mandatory locking denies access outright; advisory locking just informs.</p>
 <div class="warning-box">
   <p>The real-world rule of thumb: Windows operating systems use mandatory locking — once a process holds an exclusive lock, the OS physically prevents other processes from opening the file, whether or not they asked about locks. Unix/Linux systems use advisory locks — the OS shows the lock status, but a program that ignores the lock can still access the file. A developer writing for a mandatory-locking system must release locks quickly, or they can freeze other processes out of the file for no good reason.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Formal mechanism — POSIX byte-range (record) locking:</strong> a lock need not cover the whole file. An <code>fcntl()</code> record lock describes a <em>segment</em> of a regular file by a starting offset and a length — bytes \([s,\ s+\ell)\) — where a length of 0 means "from the start offset to the maximum file offset". Two lock types exist: a <em>read (shared)</em> lock, taken with <code>F_RDLCK</code>, and a <em>write (exclusive)</em> lock, taken with <code>F_WRLCK</code>. Requesting a write lock requires the descriptor to have been opened for writing. Compatibility is exactly that of reader–writer locks, applied per segment:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Lock held on the segment</th>
+        <th>Read lock requested</th>
+        <th>Write lock requested</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Read (shared) lock</td>
+        <td>Granted — readers coexist</td>
+        <td>Conflicts — must fail (<code>F_SETLK</code>) or wait (<code>F_SETLKW</code>)</td>
+      </tr>
+      <tr>
+        <td>Write (exclusive) lock</td>
+        <td>Conflicts — must fail or wait</td>
+        <td>Conflicts — must fail or wait</td>
+      </tr>
+      <tr>
+        <td>No lock</td>
+        <td>Granted</td>
+        <td>Granted</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Association decides the lifetime — two further mechanisms:</strong> (1) Traditional POSIX record locks are associated with the <em>process</em>, not the descriptor: they are not inherited across <code>fork()</code>, and <em>all</em> of a process's locks on a file are released when that process closes <em>any</em> descriptor for the file — even a separately opened one that never took a lock. This "closing one descriptor drops every lock" rule is a notorious source of bugs (a library that opens and closes the file silently destroys the application's locks). (2) <code>flock()</code> locks a whole file and is associated with the <em>open file description</em>: duplicate descriptors from <code>dup()</code>/<code>fork()</code> refer to the same lock, separate <code>open()</code> calls are treated independently (and can conflict with each other), and the lock is released only when the last descriptor for that description closes. On Linux, <code>flock()</code> and <code>fcntl()</code> locks do not interact, and <code>flock()</code> performs no deadlock detection, whereas a waiting <code>F_SETLKW</code> request that would deadlock fails with <code>EDEADLK</code>. (3) Linux <em>open-file-description locks</em> (<code>F_OFD_SETLK</code> and friends) combine byte ranges with OFD association: they are inherited across <code>fork()</code>, released only on the last close of the description, and a conflicting OFD lock conflicts even against a traditional lock taken by the same process — which removes the accidental-release trap of traditional locks.</p>
 </div>
 <h3 id="14.2.6-worked-example-from-touch-to-a-real-file">14.2.6 Worked Example: From <code>touch</code> to a Real File</h3>
 <div class="example-box">
@@ -662,6 +722,10 @@
 </div>
 <div class="warning-box">
   <p>Do not confuse the two kinds of fragmentation. <em>Internal</em> fragmentation is wasted space inside an allocated block (small files in big blocks). <em>External</em> fragmentation is free space broken into many small chunks scattered across the disk, none big enough for a large file — we meet it again with contiguous allocation. Both live in block-based systems, but they are different problems with different cures.</p>
+</div>
+<div class="example-box">
+  <p><strong>Beyond the Lecture — Sparse Files and Holes:</strong> the logical size of a file and the space actually allocated to it need not match. A process may seek beyond the current end of file and write there; the gap between the old end and the new data is a <em>hole</em> — a region that has never been allocated on disk. Reading a hole does not return end-of-file: it returns zero bytes, exactly as if zeros had been written, because the file system synthesises them instead of reading a block. NTFS documents the same technique: clusters that contain only zeros because they have never been written are not allocated, gaps are left in the file's run list, and a read that finds a gap zero-fills the caller's buffer. Written zeros are different — once a block is allocated to store them, the region occupies real space even though its contents are zeros.</p>
+  <p><strong>Worked trace:</strong> with 4,096-byte blocks, a program writes one byte at offset 0, seeks to offset 10,000,000, and writes one more byte. The file's logical size becomes \(10{,}000{,}001\) bytes and reading offsets 1 through 9,999,999 returns zeros — but only two blocks are allocated: the block containing offset 0 and the block containing offset 10,000,000 (the block that also covers offsets 9,998,336 to 10,002,431). Tools therefore report two different sizes: the <em>apparent size</em> (10,000,001 bytes, from <code>ls</code>) and the <em>allocated size</em> (about 8 KiB, from <code>du</code>). Applications such as backup and copy tools discover holes with <code>lseek(fd, offset, SEEK_DATA)</code> and <code>SEEK_HOLE</code>, which jump to the next allocated or unallocated region so copies stay sparse instead of materialising megabytes of zeros — with one caveat: a file system is not obliged to report holes precisely, and a region of written zeros may still be reported as data.</p>
 </div>
 <div class="key-takeaway">
   <p>File types are identified by extension (with the magic number as the historical content-based alternative), and Unix treats every file as an uninterpreted string of bytes stored in fixed-size blocks. The block-based storage guarantees internal fragmentation: some space in the last block of every file is always wasted.</p>
@@ -1008,6 +1072,40 @@
   </ol>
   <p>Sense-check: every step is a pointer chase — per-process table → system-wide table → FCB → data blocks — which is why an open file costs so little to use after the first open.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Caching Means <code>close()</code> Is Not Durability:</strong> most writes are <em>asynchronous</em>. A <code>write()</code> copies data into dirty pages of the kernel's page/buffer cache and returns immediately; the storage device receives the bytes later, when write-back flushes them (synchronous writes, by contrast, wait until the data reach the device before returning). The process therefore sees "fast writes", but a crash or power loss between the <code>write()</code> and the flush discards everything still cached — <code>close()</code> only releases the descriptor, it does not promise that any byte reached the disk. That is precisely why this lecture's non-volatility claim about secondary storage needs a synchronisation step to become a durability guarantee:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Operation</th>
+        <th>What reaches stable storage before it returns</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>write()</code> / <code>close()</code></td>
+        <td>Nothing guaranteed — data may sit only in the cache as dirty pages</td>
+      </tr>
+      <tr>
+        <td><code>fsync(fd)</code></td>
+        <td>All modified data <em>and</em> associated metadata for that file, including flushing any disk cache; the call blocks until the device reports completion, so the data survive a crash</td>
+      </tr>
+      <tr>
+        <td><code>fdatasync(fd)</code></td>
+        <td>The data, plus only the metadata needed to read them back (e.g. file size) — cheaper, because timestamps that no read depends on are not flushed</td>
+      </tr>
+      <tr>
+        <td><code>fsync()</code> on the containing directory</td>
+        <td>The directory entry itself — needed after creating a file, since syncing the file does not guarantee its <em>name</em> reached the disk</td>
+      </tr>
+      <tr>
+        <td><code>O_SYNC</code> / <code>O_DSYNC</code> at open</td>
+        <td>Every subsequent write is performed with <code>fsync()</code>- / <code>fdatasync()</code>-style completion before returning — the per-write form of the same guarantee, used by databases for transactions</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked crash trace:</strong> a program creates <code>db.log</code>, writes a record, and closes it cleanly. The directory entry and the data block are both merely dirty in cache. Power fails before write-back: on reboot the file system is structurally consistent (each on-disk structure is intact), yet the new file may be entirely absent — loss without corruption. Repeating the sequence with <code>fsync()</code> on the file and then on its directory before close makes the record survive: the ordering write-data-then-sync-then-sync-directory is what turns "written" into "durable".</p>
+</div>
 <div class="warning-box">
   <p>Common confusions about the FCB and the tables:</p>
   <ul>
@@ -1051,6 +1149,17 @@
 </div>
 <div class="important-note">
   <p><strong>System Detail:</strong> Linux ext4 implements this with the jbd2 journal: a transaction in the log ends with a commit block, and a transaction is discarded during replay if its commit record is missing or its checksums do not match. ext4 offers three modes — <code>data=journal</code> (all data and metadata through the journal, safest), <code>data=ordered</code> (metadata only, the default), and <code>data=writeback</code> (data may follow metadata). The side benefit is speed: synchronous <em>random</em> metadata writes become synchronous <em>sequential</em> log writes, later replayed asynchronously as random writes — which is why metadata-heavy operations such as file creation and deletion get faster.</p>
+</div>
+<h3 id="14.11.4-copy-on-write-file-systems">14.11.4 Copy-on-Write File Systems</h3>
+<div class="key-concept">
+  <p><strong>The second crash-consistency strategy — never overwrite live blocks:</strong> journaling (14.11.3) still overwrites metadata in place after logging it. <em>Copy-on-write</em> (COW) file systems — Network Appliance's WAFL and Sun's ZFS are the canonical examples — take the opposite approach: a transaction writes <em>all</em> of its new data and metadata to brand-new blocks, and only when the transaction is complete does it swing the pointers ( ultimately the root block) from the old versions to the new ones in a single atomic update. The old blocks stay untouched until the swing, so a crash before the swing leaves the previous consistent state fully intact and a crash after it leaves the new state — either way every reachable pointer names a complete, consistent tree, and no consistency checker or log replay is needed for the swing itself. ZFS additionally checksums every metadata and data block, so corruption is detected on read rather than repaired by a scan.</p>
+  <p><strong>Why snapshots fall out for free:</strong> if the old pointers and old blocks are simply <em>kept</em> instead of freed, the kept tree is a <em>snapshot</em> — a frozen view of the file system before the last update — obtained without copying any data. A later write to a block shared with a snapshot cannot overwrite it (that would mutate the snapshot), so the writer allocates a fresh block and swings that file's pointer: the copy happens on write, hence the name. The costs are the mirror image of the benefits:</p>
+  <ul>
+    <li><strong>Write amplification and fragmentation:</strong> randomly updating one block forces rewriting the whole pointer path from that block up to the root, and freshly written blocks land wherever space is free, so files scatter over the disk instead of staying contiguous.</li>
+    <li><strong>Space retention:</strong> blocks referenced by snapshots cannot be reused, so deleting the "current" version of a file may free almost nothing while snapshots live.</li>
+    <li><strong>Atomicity is concentrated, not eliminated:</strong> correctness now rests entirely on the single root-pointer swing being atomic — the one update that must never tear.</li>
+  </ul>
+  <p><strong>Contrast with journaling:</strong> a journaling system keeps files contiguous and updates in place, paying with a log and replay at recovery; a COW system pays with scattered writes and retained old blocks, and recovers by doing nothing — the surviving root already points at a consistent tree. Most deployed systems choose one or the other per file system (ext4 journals; ZFS and btrfs copy on write), which is why "log-structured" in the heading above and "copy-on-write" here are alternative answers to the same crash-consistency question, not two names for one mechanism.</p>
 </div>
 
 <h2 id="14.12-contiguous-allocation">14.12 Contiguous Allocation</h2>
@@ -1215,6 +1324,35 @@
   <p>The Unix inode <em>combines</em> the schemes: a fixed set of pointers in the inode, some direct and some indirect. With 1,024-byte blocks and 4-byte pointers (256 pointers per index block), the classic numbers are:</p>
   <p>\[ \begin{aligned} \text{10 direct blocks} &: 10 \times 1\text{ KB} = 10\text{ KB}\\ \text{1 single indirect} &: 256 \times 1\text{ KB} = 256\text{ KB}\\ \text{1 double indirect} &: 256 \times 256\text{ KB} = 64\text{ MB}\\ \text{1 triple indirect} &: 256 \times 64\text{ MB} = 16\text{ GB} \end{aligned} \]</p>
   <p>The design insight: <em>most files are small</em>, and for them the 10 direct blocks give instant access with zero table visits. Indirection kicks in only as the file grows, each level multiplying capacity by 256 at the cost of one extra table read per access. Small files are fast; huge files are merely possible. (Some systems use 12 direct pointers — for example FreeBSD — but the principle is identical.)</p>
+</div>
+<h3 id="14.14.5-extent-based-allocation-the-modern-fourth-method">14.14.5 Extent-Based Allocation: The Modern Fourth Method</h3>
+<div class="key-concept">
+  <p><strong>The missing fourth allocation method:</strong> contiguous allocation in its pure form demanded the final size up front, so real systems use a <em>modified contiguous</em> scheme: when a file outgrows its first chunk, another contiguous chunk — an <em>extent</em> — is added, and the file's location is recorded as a list of (starting block, block count) pairs rather than one start-plus-length or one pointer per block. A file is then a short list of extents, each internally contiguous, making extent allocation a hybrid: contiguous within an extent (so sequential reads barely move the head) and indexed across extents (so the file may grow anywhere free space exists, with no compaction of the whole file).</p>
+  <p><strong>How ext4 implements it:</strong> the inode's block-pointer area instead holds the root of an <em>extent tree</em>. Leaf entries are 12-byte records holding the first logical block (<code>ee_block</code>), the extent length in blocks (<code>ee_len</code>), and the first physical block (<code>ee_start</code>); interior nodes hold index entries pointing to further tree blocks. Because the root sits inside the inode, a file's first four extents need no extra metadata block at all, and the tree deepens only for heavily fragmented files. Translating a logical block \(L\) needs exactly one extent lookup plus arithmetic:</p>
+  <p>\[ \text{physical} = ee\_start + \bigl(L - ee\_block\bigr), \qquad ee\_block \le L < ee\_block + ee\_len \]</p>
+  <p><strong>Worked comparison — one 1,000-block contiguous run:</strong> under the old direct/indirect scheme, mapping 1,000 blocks requires an indirect block holding 1,000 pointers. Under extents, the same run is a <em>single</em> 12-byte leaf entry with <code>ee_len = 1000</code> — the kernel documentation's headline example — stored in the inode root with zero additional metadata blocks. The overhead therefore scales with the number of <em>fragments</em>, not with the number of blocks: a freshly written sequential file costs one extent, while a file written in small appends across a busy disk accumulates one extent per run and deepens its tree. Extents can also be <em>uninitialized</em> (preallocated by <code>fallocate()</code> and flagged so reads return zeros until written), which reserves space — preventing later <code>ENOSPC</code> surprises — without exposing stale disk contents.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Scheme</th>
+        <th>Metadata for a 1,000-block contiguous file</th>
+        <th>Growth cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Indexed (per-block pointers)</td>
+        <td>1,000 pointers spread over several index blocks</td>
+        <td>One pointer per new block; may need new index levels</td>
+      </tr>
+      <tr>
+        <td>Extent-based</td>
+        <td>One 12-byte entry in the inode, no extra block</td>
+        <td>Extend the last extent if adjacent space is free; otherwise append one new extent entry</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The price is the one contiguous allocation always charged: external fragmentation returns between extents (varying-size extents leave holes no single extent fits), and extreme fragmentation degrades the scheme back toward per-run bookkeeping. That is why modern file systems pair extents with allocation policies that hunt for large runs first — the mechanism above is what makes those policies worth having.</p>
 </div>
 <div class="key-takeaway">
   <p>Indexed allocation stores all of a file's block pointers in an index block: no external fragmentation, direct access in at most two accesses, at the cost of index-block overhead. Multi-level indexing removes the size limit but adds an access per level. The Unix inode combines 10 direct blocks with single-, double-, and triple-indirect blocks, giving instant access to small files and a theoretical ceiling around 16 GB with 1 KB blocks — with free-space management up next.</p>

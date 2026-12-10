@@ -616,6 +616,54 @@
 <div class="key-takeaway">
   <p><strong>Recap — the creation toolkit:</strong> Thread offers four constructors, two fields (name, priority with default 5), and methods <code>getName</code>, <code>setName</code>, <code>getPriority</code>, <code>setPriority</code>, <code>isAlive</code>, <code>currentThread</code>, <code>activeCount</code>; Runnable requires exactly <code>public void run</code>; Thread itself implements Runnable, so both paths converge on <code>run</code>; priority nudges scheduling but does not guarantee order; and thread operations that may block must be handled with try and catch.</p>
 </div>
+<h3 id="23.5.7-virtual-threads-platform-threads-carriers-and-pinning">23.5.7 Virtual Threads — Platform Threads, Carriers and Pinning</h3>
+<p>Every thread created so far in this lecture is a <em>platform thread</em>: a thin wrapper around an operating-system thread that captures that OS thread for its entire lifetime. Modern Java (standard since Java 21) adds a second kind, the <em>virtual thread</em>, also an instance of <code>java.lang.Thread</code>, so the same <code>start()</code>, <code>join()</code> and <code>sleep()</code> skills apply — but the kind taxonomy from 23.5.1 is now incomplete without it.</p>
+<div class="key-concept">
+  <p><strong>Formal contrast — who schedules whom:</strong> The operating system schedules a platform thread. The Java runtime schedules a virtual thread: it <em>mounts</em> the virtual thread on a platform thread, called its <em>carrier</em>, and the OS then schedules that carrier as usual. When the mounted virtual thread performs a blocking I/O operation, the runtime <em>unmounts</em> and suspends it, freeing the carrier to run a different virtual thread. Like virtual memory maps a large address space onto limited RAM, the runtime maps a very large number of virtual threads onto a small number of OS threads.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Dimension</th>
+      <th>Platform thread (all 23.5–23.7 examples)</th>
+      <th>Virtual thread (Java 21+)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Backing resource</td>
+      <td>One OS thread per Java thread, held for life</td>
+      <td>Mounted on a carrier OS thread only while running; many virtual threads share few carriers</td>
+    </tr>
+    <tr>
+      <td>Schedulable count</td>
+      <td>Limited by OS threads and large per-thread stacks</td>
+      <td>Very large — potentially millions per JVM, with shallow stacks</td>
+    </tr>
+    <tr>
+      <td>Blocking behaviour</td>
+      <td>Blocking parks the OS thread; carrier-equivalent work stalls</td>
+      <td>Blocking I/O suspends the virtual thread and frees its carrier for others</td>
+    </tr>
+    <tr>
+      <td>Best fit</td>
+      <td>CPU-intensive work; a bounded worker pool</td>
+      <td>High-throughput tasks that mostly wait: thread-per-request servers doing blocking I/O</td>
+    </tr>
+    <tr>
+      <td>Creation</td>
+      <td><code>new Thread(runnable)</code>, then <code>start()</code></td>
+      <td><code>Thread.ofVirtual().start(runnable)</code> or <code>Executors.newVirtualThreadPerTaskExecutor()</code></td>
+    </tr>
+  </tbody>
+</table>
+<p>Virtual threads give <em>scale, not speed</em>: they do not run code faster or lower latency; they let a server handle many more concurrent waiting tasks without creating that many OS threads. They are not intended for long-running CPU-bound work, which still saturates a fixed number of cores. A virtual-thread executor is deliberately <em>not</em> a pool: it creates a new virtual thread per submitted task, so virtual threads must never be pooled and reused — each one represents a task, not a scarce worker. To limit concurrency with virtual threads, use a construct built for that purpose such as a <code>Semaphore</code>, not a fixed-size pool.</p>
+<div class="example-box">
+  <p><strong>Worked creation — one line each way:</strong> <code>Thread t = Thread.ofVirtual().name("worker-0").start(() -&gt; System.out.println("Hello"));</code> then <code>t.join();</code> waits for it. The executor form is <code>try (ExecutorService es = Executors.newVirtualThreadPerTaskExecutor()) { Future&lt;?&gt; f = es.submit(() -&gt; System.out.println("Running thread")); f.get(); }</code> — closing the executor waits for its virtual threads to terminate. Contrast 23.6.2: a plain platform <code>new Thread()</code> with no <code>run</code> work still consumed an OS thread; a virtual thread carries no OS thread while suspended.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — pinning:</strong> A virtual thread cannot unmount while <em>pinned</em> to its carrier: (1) while running code inside a <code>synchronized</code> block or method, or (2) inside a native/foreign call. Pinning is not incorrect, but a long or frequent blocking operation performed under <code>synchronized</code> keeps the carrier occupied and defeats the scaling benefit. Guard short, in-memory critical sections with <code>synchronized</code> as in 23.8, but replace frequent long I/O under a monitor with an explicit <code>ReentrantLock</code> (23.8.9) so the virtual thread can unmount.</p>
+</div>
 
 <h2 id="23.6-worked-examples-of-single-thread-creation">23.6 Worked Examples of Single Thread Creation</h2>
 <div class="important-note">
@@ -817,6 +865,91 @@ public class Driver2 {
 </div>
 <h3 id="23.7.7-observations-on-thread-ids-and-nondeterministic-ordering">23.7.7 Observations on Thread IDs and Nondeterministic Ordering</h3>
 <p>Both five-thread examples yielded ids 14, 15, 16, 17, 18 but in order <code>14, 18, 17, 16, 15</code>. The lecture stresses that this sequence is not fixed and may be different on the next execution or on another machine due to JVM policies and underlying resources. Thread id allocation is up to the JVM, not the specification. Context switching decisions depend on which thread is in Blocked or Running, and the operating system performs switching at high speed invisible to the user. Only the final printed order is seen. Students are advised to run the programs themselves to see their own sequences and ids.</p>
+<h3 id="23.7.8-interruption-yielding-and-daemon-threads">23.7.8 Interruption, Yielding and Daemon Threads — Completing Thread Control</h3>
+<p><code>sleep</code> (23.7.4) and <code>join</code> (23.7.5) let a thread pause itself or wait for another. They do not let one thread ask another to <em>stop</em>. The control methods omitted from the 23.5.2 list fill that gap: <code>interrupt()</code> requests cooperative termination, <code>yield()</code> offers the CPU voluntarily, and <code>setDaemon(...)</code> decides whether a thread can hold the JVM open.</p>
+<div class="important-note">
+  <p><strong>Interrupt protocol — a flag, not a kill:</strong> Calling <code>t.interrupt()</code> does not terminate <code>t</code> and does not release its monitors. It sets the target thread's interrupt status; if the target is blocked in <code>sleep</code>, <code>wait</code> or <code>join</code>, that method clears the status and throws <code>InterruptedException</code>. The interrupted thread must cooperate: return from <code>run()</code> after cleaning up, or periodically poll <code>Thread.currentThread().isInterrupted()</code> between units of work. Note the asymmetry: static <code>Thread.interrupted()</code> <em>clears</em> the current thread's flag when it returns <code>true</code>, while instance <code>isInterrupted()</code> only reads it.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — interrupt a sleeping worker:</strong> Worker loops <code>doWork(); Thread.sleep(500);</code> inside <code>try</code>. Step 1: main calls <code>worker.interrupt()</code> — only the flag is set, the worker is still TIMED_WAITING. Step 2: <code>sleep</code> wakes immediately, clears the flag, and throws <code>InterruptedException</code>. Step 3: the catch block cleans up and returns from <code>run()</code>; the thread moves to TERMINATED (23.4.4) and <code>join()</code> in main now returns. If instead the catch block were empty, the request would be silently lost and the worker would keep looping — the textbook's "Bad!" pattern. When a method cannot propagate the checked exception, catch it and restore the signal with <code>Thread.currentThread().interrupt()</code>, then check for it elsewhere.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Control mechanism</th>
+      <th>What it actually does</th>
+      <th>Key limitation</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>interrupt()</code></td>
+      <td>Sets interrupt status; blocked <code>sleep</code>/<code>wait</code>/<code>join</code> throw <code>InterruptedException</code></td>
+      <td>Cooperative only — a thread that never checks the flag and never blocks keeps running</td>
+    </tr>
+    <tr>
+      <td><code>yield()</code> (static)</td>
+      <td>Hint that the current thread is willing to give up its processor</td>
+      <td>Scheduler may ignore it; rarely appropriate outside debugging or testing schedulers — not a substitute for <code>sleep</code>/<code>wait</code></td>
+    </tr>
+    <tr>
+      <td><code>setDaemon(true)</code> (before <code>start()</code>)</td>
+      <td>Marks a daemon thread; the JVM exits when only daemon threads remain</td>
+      <td>Must be called before <code>start()</code> (else <code>IllegalThreadStateException</code>); daemons can be cut off mid-work at JVM exit, so they must not own critical cleanup</td>
+    </tr>
+  </tbody>
+</table>
+<p>User versus daemon in one rule: the JVM stays alive while at least one non-daemon (user) thread is alive, and exits — abandoning all daemons wherever they are — when the last user thread dies. The <code>main</code> thread is a user thread; a freshly created thread inherits daemon status from its creator. Typical daemons are background helpers such as garbage-collection or periodic housekeeping threads; work whose completion matters must run on a user thread and be awaited with <code>join()</code>.</p>
+<div class="warning-box">
+  <p><strong>Pitfall — never reach for <code>stop()</code>, <code>suspend()</code> or <code>resume()</code>:</strong> These legacy methods are deprecated because they are inherently unsafe: <code>stop()</code> forcibly unwinds the target and releases every monitor it holds, exposing possibly inconsistent objects to other threads, and <code>suspend()</code> can freeze a thread while it holds a lock another thread needs. The safe replacement is exactly the protocol above: set a flag or call <code>interrupt()</code>, and let the target check it and return from <code>run()</code> in an orderly way.</p>
+</div>
+<h3 id="23.7.9-executorservice-thread-pools-and-callable-future">23.7.9 ExecutorService, Thread Pools and Callable/Future</h3>
+<p>Sections 23.6–23.7 couple each task tightly to a hand-made <code>Thread</code> object: create, <code>start()</code>, <code>join()</code>. That works for five demonstration threads but wastes the high cost of constructing a new platform thread for every short task. Production code separates <em>what</em> to run from <em>which thread runs it</em> using an <code>ExecutorService</code> from <code>java.util.concurrent</code>.</p>
+<div class="key-concept">
+  <p><strong>Mechanism — task queue plus reusable workers:</strong> A thread pool holds a fixed set of already-constructed worker threads. Submitted tasks wait in an internal queue; an idle worker takes the next task and runs it. This amortizes thread-construction cost and bounds concurrency: if tasks arrive faster than workers can finish, extra tasks queue instead of spawning unbounded threads, so the application degrades gracefully — slower, but still responsive — rather than collapsing under millions of OS threads.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Factory (missing variant)</th>
+      <th>Pool behaviour</th>
+      <th>Use when</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>Executors.newFixedThreadPool(n)</code></td>
+      <td>Exactly <code>n</code> workers; terminated worker replaced; surplus tasks queue</td>
+      <td>Bounded concurrency for sustained workloads, e.g. a web server</td>
+    </tr>
+    <tr>
+      <td><code>Executors.newCachedThreadPool()</code></td>
+      <td>Expandable pool; reuses idle threads, creates more when all are busy</td>
+      <td>Many short-lived tasks</td>
+    </tr>
+    <tr>
+      <td><code>Executors.newSingleThreadExecutor()</code></td>
+      <td>One worker; tasks run one at a time, in queue order</td>
+      <td>Serializing work without tying it to the calling thread</td>
+    </tr>
+    <tr>
+      <td><code>newScheduledThreadPool(...)</code></td>
+      <td>Scheduled variants of the above with delay/periodic execution</td>
+      <td>Delayed or repeated execution instead of <code>sleep</code> loops</td>
+    </tr>
+    <tr>
+      <td><code>Executors.newVirtualThreadPerTaskExecutor()</code></td>
+      <td>No pool: one new virtual thread per task (23.5.7)</td>
+      <td>Many blocking I/O tasks; never pool virtual threads</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — Callable returns a value through Future:</strong> Unlike <code>Runnable.run()</code>, which returns <code>void</code>, a <code>Callable&lt;V&gt;</code> computes and returns a <code>V</code> and may throw. <code>ExecutorService.submit(callable)</code> immediately returns a <code>Future&lt;V&gt;</code> handle. Step 1: <code>Future&lt;Integer&gt; f = pool.submit(() -&gt; sumOfSquares(n));</code> — the pool worker starts computing; main continues. Step 2: <code>int result = f.get();</code> blocks main until the task finishes, then yields its return value (or rethrows its failure wrapped in <code>ExecutionException</code>). Step 3: after submission ends call <code>pool.shutdown()</code>; omitting it leaves non-daemon pool workers alive and the JVM will not exit. <strong>Result:</strong> one bounded pool replaces the five hand-started threads of 23.7.2, and <code>get()</code> retrieves results that <code>Runnable</code> could only communicate through shared fields.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — forgetting which threads you own:</strong> With manual <code>new Thread(...).start()</code> the caller creates and joins each thread. With a pool the executor owns worker lifecycle: tasks submitted after <code>shutdown()</code> are rejected, and an un-shutdown fixed pool keeps the JVM alive indefinitely. Choose pool size by workload — CPU-bound tasks gain nothing beyond roughly the core count, while I/O-bound tasks may justify more workers because they spend time waiting (23.4.3) — and never submit an unbounded task stream to a cached pool without a bound.</p>
+</div>
 
 <h2 id="23.8-thread-synchronization-monitors-synchronized-methods-and-blocks">23.8 Thread Synchronization — Monitors, Synchronized Methods and Blocks</h2>
 <div class="important-note">
@@ -953,6 +1086,99 @@ class Synch {
   <p><strong>Failure mode — deadlock:</strong> Deadlock arises when two or more threads become blocked forever, each waiting for a monitor the other holds. The textbook's scenario uses two objects <code>A</code> and <code>B</code> whose methods are synchronized. Step 1: <code>MainThread</code> enters <code>A.foo(b)</code>, acquiring <code>A</code>'s monitor, sleeps 1000 ms, then tries <code>b.last()</code>. Step 2: meanwhile <code>RacingThread</code> enters <code>B.bar(a)</code>, acquiring <code>B</code>'s monitor, sleeps 1000 ms, then tries <code>a.last()</code>. Step 3: <code>MainThread</code> now needs <code>B</code> but <code>RacingThread</code> will not release it before obtaining <code>A</code>; <code>RacingThread</code> needs <code>A</code> but <code>MainThread</code> will not release it before obtaining <code>B</code>. Neither can proceed — a circular wait.</p>
   <p><strong>Observed trace:</strong> <code>MainThread entered A.foo</code>, <code>RacingThread entered B.bar</code>, <code>MainThread trying to call B.last()</code>, <code>RacingThread trying to call A.last()</code> — then the program hangs and must be terminated. A thread dump (CTRL-BREAK on a PC, or <code>jstack</code>) shows <code>RacingThread</code> owning <code>B</code> while waiting for <code>A</code>, and <code>MainThread</code> owning <code>A</code> while waiting for <code>B</code>.</p>
   <p><strong>Mitigation:</strong> Deadlock is rare because it needs the two threads to interleave at just the right moment, and it can involve more than two threads, which makes it hard to reproduce and debug. Avoid it by acquiring multiple monitors in one consistent global order and by holding each lock for the shortest possible critical section. If a multithreaded program occasionally locks up, inspect a thread dump for a circular monitor dependency before suspecting anything else.</p>
+</div>
+<h3 id="23.8.9-explicit-locks-reentrantlock-and-condition">23.8.9 Explicit Locks — ReentrantLock and Condition Beyond synchronized</h3>
+<p>Sections 23.8.4–23.8.5 present the two implicit-lock forms: <code>synchronized</code> method and <code>synchronized(target)</code> block. The companion textbook adds the second kind of lock available since Java 5: an explicit <code>Lock</code> object such as <code>ReentrantLock</code> from <code>java.util.concurrent.locks</code>, acquired and released by method calls rather than by entering a block.</p>
+<div class="key-concept">
+  <p><strong>Lock idiom — unlock in finally, always:</strong> <code>lock.lock(); try { /* protected code */ } finally { lock.unlock(); }</code>. The <code>finally</code> clause guarantees release even when the protected code throws. Forgetting the <code>finally</code> leaks the lock forever — every later acquirer blocks, exactly like a thread that never returns from a synchronized method. Each shared object needs its own lock instance, shared only by the threads that must exclude each other on that object.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — the queue under an explicit lock:</strong> <code>add()</code> begins with <code>queueLock.lock()</code>, then <code>elements[tail] = newValue; tail++;</code> inside <code>try</code>, then <code>queueLock.unlock()</code> in <code>finally</code>. Step 1: producer P1 acquires the lock and writes slot <code>tail</code>. Step 2: producer P2 calls <code>add()</code>, tries to acquire the same lock, and blocks — it cannot overwrite P1's slot. Step 3: P1 increments <code>tail</code>, returns, and <code>finally</code> releases the lock. Step 4: P2 unblocks, acquires the lock, and writes the <em>next</em> slot. The remove path must use the same lock object; guarding only <code>add</code> leaves the race open.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Capability</th>
+      <th>Implicit lock (<code>synchronized</code>)</th>
+      <th>Explicit <code>Lock</code> (<code>ReentrantLock</code>)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Release guarantee</td>
+      <td>Automatic on block/method exit</td>
+      <td>Manual; requires <code>try/finally</code> discipline</td>
+    </tr>
+    <tr>
+      <td>Waiting conditions</td>
+      <td>One wait set per object (<code>Object.wait/notify</code>)</td>
+      <td>Multiple <code>Condition</code> objects per lock — separate queues for "not full" vs "not empty"</td>
+    </tr>
+    <tr>
+      <td>Timed acquisition</td>
+      <td>Impossible — acquisition blocks indefinitely</td>
+      <td><code>tryLock(timeout, unit)</code> backs out after the timeout</td>
+    </tr>
+    <tr>
+      <td>Interruptible acquisition</td>
+      <td>Impossible — a thread waiting for a monitor ignores interrupts</td>
+      <td><code>lockInterruptibly()</code> backs out on interrupt (23.7.8)</td>
+    </tr>
+    <tr>
+      <td>Pinning (23.5.7)</td>
+      <td>Blocking inside <code>synchronized</code> pins a virtual thread</td>
+      <td>Blocking under <code>ReentrantLock</code> lets a virtual thread unmount</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfall — implicit locks are "half-baked" for coordination problems:</strong> With one shared wait set, <code>notify()</code> in 23.8.7 may wake a thread whose condition is still false (producers and consumers mixed), and barging threads can starve waiters. Reserve <code>synchronized</code> methods for protecting a data structure's integrity, and reach for explicit locks with separate <code>Condition</code>s, <code>tryLock</code> timeouts, or interruptible acquisition when the coordination problem needs them — for example, backing out of a two-lock acquisition instead of deadlocking as in 23.8.8.</p>
+</div>
+<h3 id="23.8.10-visibility-happens-before-volatile-and-atomic-variables">23.8.10 Visibility, Happens-Before, volatile and Atomic Variables</h3>
+<p>Everything so far explains <em>atomicity</em>: <code>synchronized</code> keeps another thread out while a multi-step update runs (23.8.3). It does not yet explain <em>visibility</em> — whether a write by one thread is ever seen by another. On multicore hardware each processor caches frequently read memory, so an unsynchronized reader may keep seeing a stale cached value indefinitely, even though no two threads are ever inside the critical section at once.</p>
+<div class="key-concept">
+  <p><strong>Formal rule — happens-before:</strong> A <em>happens-before</em> relationship between statement A and statement B guarantees that A's writes are visible to B. It is created by, among others: an unlock of a monitor happens-before every subsequent lock of the same monitor; program order within one thread; <code>Thread.start()</code> (actions before it are visible in the new thread); and a thread's termination happens-before a successful <code>join()</code> return in another thread. Without such an edge, a reader is free to observe the initial value forever — a <em>memory consistency error</em>, distinct from the bracket-garbling race of 23.8.3.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked traces — two different failures, two different fixes:</strong> (1) <em>Stale read:</em> thread A loops <code>while (!ready) { }</code> waiting for thread B to set <code>ready = true</code>. With a plain <code>boolean ready</code>, A may spin forever on a cached <code>false</code>. Declaring <code>private volatile boolean ready;</code> makes each write visible to subsequent reads. (2) <em>Lost update:</em> two threads run <code>counter++;</code> — which is read, add one, write. Even with <code>volatile int counter</code>, both can read <code>0</code> and both write <code>1</code>: one increment vanishes, because <code>volatile</code> gives visibility, not atomicity. Fix (2) with synchronization (23.8.4) or an <code>AtomicInteger</code>: <code>c.incrementAndGet();</code> performs the whole read-modify-write atomically, and its <code>get</code>/<code>set</code> behave like <code>volatile</code> reads/writes.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — "it worked when I tested it":</strong> Unsynchronized publication often <em>appears</em> to work on a single-core or lightly loaded test machine, because caches happen to be flushed by other activity. The failure surfaces only under multicore load, which is why the textbook's advice is to program for safety with locks first and adopt <code>volatile</code> optimizations only after measurements demand it. A <code>volatile</code> flag is correct for one-way signals such as <code>ready</code> or a stop flag (23.7.8); it is never sufficient for compound actions such as increment, check-then-act, or queue tail updates.</p>
+</div>
+<h3 id="23.8.11-liveness-beyond-deadlock-starvation-and-livelock">23.8.11 Liveness Beyond Deadlock — Starvation and Livelock</h3>
+<p>Section 23.8.8 covers <em>deadlock</em>: threads blocked forever in a circular wait. Thread liveness has two further failure modes, and confusing them leads to the wrong fix — neither involves a thread dump showing a lock cycle.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Failure</th>
+      <th>Mechanism</th>
+      <th>Diagnostic signature</th>
+      <th>Typical fix</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Deadlock (23.8.8)</td>
+      <td>Circular wait: each thread holds one monitor and waits for another</td>
+      <td>All involved threads BLOCKED; dump shows the cycle</td>
+      <td>Consistent global lock order; shorter critical sections</td>
+    </tr>
+    <tr>
+      <td>Starvation</td>
+      <td>A thread cannot gain regular access to a shared resource because greedy threads hold it for long periods or reacquire it before the waiter runs</td>
+      <td>System progresses overall; one thread makes no progress, often despite being RUNNABLE</td>
+      <td>Shorten/bound critical sections; fair locks (<code>new ReentrantLock(true)</code>); reduce contention</td>
+    </tr>
+    <tr>
+      <td>Livelock</td>
+      <td>Threads continually react to each other and keep changing state to avoid each other, without any task completing — like two people sidestepping in a corridor in mirrored directions</td>
+      <td>Threads are RUNNABLE and busy (CPU consumed), yet no useful work finishes</td>
+      <td>Break symmetry: randomized backoff, priority, or a single coordinator so one side wins</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Diagnostic rule:</strong> If every suspect thread is BLOCKED on monitors in a cycle, treat deadlock (23.8.8). If the program as a whole still responds but one thread never progresses, suspect starvation — check who holds the contended <code>synchronized</code> method or lock and for how long. If CPUs are busy and thread states keep changing without completion, suspect livelock. Applying the deadlock fix (lock ordering) to starvation or livelock changes nothing, because no circular wait exists to break.</p>
 </div>
 
 

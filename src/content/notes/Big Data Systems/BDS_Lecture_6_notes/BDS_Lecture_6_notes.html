@@ -191,6 +191,10 @@
   <div class="warning-box">
     <p><strong>The four symptoms as a feature, not a bug:</strong> in a small window after any operation, a reader may see <em>stale</em> (old) data, find an object <em>missing</em> (just-uploaded objects invisible), or see <em>resurrected</em> objects (deleted ones still listed). All three vanish once replication catches up. If your application cannot tolerate even a second of this, you must read with stronger consistency settings — but then you pay with latency or availability. That is the trade the AP design buys.</p>
   </div>
+  <div class="important-note">
+    <p><strong>Currency update — strong read-after-write consistency:</strong> the four symptoms above describe the model S3 was built with, but Amazon changed the service level in December 2020. S3 now delivers <strong>strong read-after-write consistency</strong> automatically, at no extra cost: after a successful write of a new object, an overwrite, or a delete, any subsequent read immediately receives the latest version, and <code>LIST</code> operations are strongly consistent too — a listing taken right after a write already reflects the change. In other words, the invisible-object, stale-read, and resurrected-object windows of sections 6.2.3–6.2.4 are no longer observed for ordinary single-region operations; applications written against the old model no longer need polling loops or retries to work around them.</p>
+    <p>Two boundaries keep the picture honest. First, strong consistency is a <em>per-region</em> guarantee: cross-region replication to a second region is still asynchronous, so a reader in the destination region can lag the source until replication catches up — eventual consistency survives there. Second, this was a service-level change, not a redesign of the storage substrate: the replicated, multi-AZ placement of section 6.2.5 is unchanged, and AWS achieved the stronger guarantee without sacrificing the availability and performance characteristics the AP design was chosen for. When reasoning about S3 today, treat "eventual" as the historical default and "strong read-after-write" as the current contract — and reserve eventual-consistency reasoning for cross-region replication and multi-region designs.</p>
+  </div>
   <h3 id="6.2.5-s3-architecture-and-durability">6.2.5 S3 Architecture and Durability</h3>
   <p>The high-level architecture of S3 is built around regions and availability zones. The cloud has several regions, and within a region there are availability zones (AZs). The numbers given: 20+ regions, 60+ availability zones, and each availability zone can have up to 8 data centers. Data can be stored in <strong>at least three physically separated availability zones within a region</strong>, and those availability zones are connected by private network connections for low latency. That is the durability story: three physical copies, each in a separate failure-isolated location — a single data center, or even a whole availability zone, can fail without destroying the data.</p>
   <p>Inside the system there is a <strong>metadata storage</strong> — remember, object storage has a lot of metadata — and the <strong>blob objects</strong> themselves. Organizations often do not expose what the underlying architecture is; at a broad level, the flow works like this: the end user comes through the internet, hits an application load balancer, then goes to the API servers, and the servers access the blob storage as well as the metadata required for processing the request. How the data is mapped to the S3 cluster and all of that is sometimes not exposed — this is the high-level picture of how things happen. The important separation is that metadata (where things are, what they are) and blobs (the raw bytes) are managed by different internal components, which is why object storage scales the way it does.</p>
@@ -204,6 +208,58 @@
   <p>Based on your requirement — how much SLA you want — you choose that storage class. In between, you can use three tiers: frequently accessed data in the active tier, less frequently accessed data in the infrequent tier, and historical data in Glacier. Suppose there is now a requirement for some analysis on the historical data: you can bring that data to a more active state — there is syncing happening between the three tiers — and run certain analytics on top of it. That is the power of having storage classes.</p>
   <div class="example-box">
     <p><strong>Worked example — a bank's statement archive.</strong> A bank stores 10 years of monthly statements in S3. This month's statements are read constantly by customers, so they sit in <strong>S3 Standard</strong> with millisecond retrieval. Statements from 3–12 months ago are rarely opened, so they move to <strong>S3 Standard Infrequent Access</strong> — same synchronous access, lower price. Statements older than a year are legally kept but almost never read, so they move to <strong>Amazon Glacier</strong>, where storage is cheapest but retrieval takes minutes to hours. Now a fraud investigation needs five years of old statements: the bank requests them from Glacier, the data moves back to the more active tier, and the analysis runs on top of it. <strong>Final answer:</strong> same bucket, three cost tiers, and data can flow between tiers as demand changes.</p>
+  </div>
+  <div class="important-note">
+    <p><strong>Beyond the Lecture — the remaining S3 storage classes:</strong> the three classes above (Standard, Standard-IA, Glacier) are the teaching core, but the full S3 menu has six more entries, and the missing ones change real design decisions. Note also that the class named simply "Glacier" in the lecture is today <strong>S3 Glacier Flexible Retrieval</strong>: objects are archived, not directly readable, and must first be restored (retrieval in minutes to hours, tiers selectable from expedited to bulk).</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Missing class</th>
+          <th>Retrieval time</th>
+          <th>Scope and durability design</th>
+          <th>Minimum storage duration / caveat</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>S3 One Zone-IA</strong></td>
+          <td>Millisecond, synchronous</td>
+          <td>Stored in a <strong>single</strong> availability zone only; loses the zone, loses the object. Same 99.999999999% durability design as Standard-IA, but 99.5% availability.</td>
+          <td>30 days; 128 KB minimum billable object; per-GB retrieval fee. For recreatable data.</td>
+        </tr>
+        <tr>
+          <td><strong>S3 Intelligent-Tiering</strong></td>
+          <td>Millisecond in the frequent, infrequent, and Archive Instant tiers</td>
+          <td>Three or more AZs. S3 <em>automatically</em> moves an object untouched for 30 days to the Infrequent tier, and after 90 days to Archive Instant; optional Archive Access (minutes-to-hours after restore) and Deep Archive tiers can be activated.</td>
+          <td>None. Small monthly per-object monitoring fee; objects under 128 KB stay in the Frequent tier unmonitored.</td>
+        </tr>
+        <tr>
+          <td><strong>S3 Express One Zone</strong></td>
+          <td>Single-digit millisecond — the lowest-latency S3 class</td>
+          <td>Single AZ (multiple devices within it); purpose-built for latency-sensitive workloads such as ML training checkpoints.</td>
+          <td>None. Trades zone-loss resilience for speed, like One Zone-IA.</td>
+        </tr>
+        <tr>
+          <td><strong>S3 Glacier Instant Retrieval</strong></td>
+          <td>Millisecond, synchronous</td>
+          <td>Three or more AZs; archive-grade data read roughly once a quarter.</td>
+          <td>90 days; 128 KB minimum billable; retrieval fee applies.</td>
+        </tr>
+        <tr>
+          <td><strong>S3 Glacier Flexible Retrieval</strong> (the lecture's "Glacier")</td>
+          <td>Minutes to hours, after a restore request</td>
+          <td>Three or more AZs; objects remain in S3, archived until restored.</td>
+          <td>90 days; restore before reading is mandatory.</td>
+        </tr>
+        <tr>
+          <td><strong>S3 Glacier Deep Archive</strong></td>
+          <td>Hours, after a restore request</td>
+          <td>Three or more AZs; cheapest tier, for data read less than once a year (compliance, decade-old records).</td>
+          <td>180 days; restore before reading is mandatory.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p><strong>How to choose:</strong> access frequency and retrieval deadline pick the class, not habit: millisecond deadline plus recreatable data points to One Zone-IA or Express One Zone; unknown or shifting access patterns point to Intelligent-Tiering, which automates the lifecycle transitions the lecture describes doing manually; "keep forever, read almost never" points to Deep Archive. Every class above still carries the \(99.999999999\%\) durability design — what changes across classes is availability scope, retrieval latency, and price, not the expected-loss target.</p>
   </div>
   <h3 id="6.2.7-object-lambda">6.2.7 Object Lambda</h3>
   <p>S3 also offers an <strong>Object Lambda</strong> service. We saw function as a service in a previous module — the new, serverless kind of thing — and Object Lambda lets you attach a function to the storage itself. When we try to read the data, it is possible that we want to invoke a function. The scenario: data is stored in an S3 bucket; one application needs the data in a certain way, another application needs it in a different way. Say we want to filter the data before it goes to an application — we can write a function that filters the data, or applies a certain transformation, before presenting it to the end user.</p>
@@ -323,6 +379,46 @@
   <p>One defining constraint of EBS: it can only be accessed by <strong>one instance at a time</strong>. If an EC2 instance is accessing an EBS volume, no other EC2 instance can access it at the same time. That gives predictable performance for a single-instance use case. The performance parameters cited: on the order of <strong>4 Gbps</strong> of throughput, up to <strong>24 terabytes</strong> of volume size, up to <strong>60k IOPS</strong>, and <strong>sub-millisecond latency</strong> per volume — the figures describe the top-end provisioned-performance volume family, and the exact numbers in the session were garbled, but the order of magnitude is what matters: this is the fastest, lowest-latency storage interface of the three. Because of that profile, EBS is typically used for I/O-intensive applications such as relational databases, OLTP engines, and transactional databases — workloads where every query waits on a disk read, and a predictable, low-latency block device is the difference between a snappy and a sluggish application.</p>
   <div class="example-box">
     <p><strong>Worked example — a bank's transaction database.</strong> A bank runs its OLTP engine on an EC2 instance backed by an SSD EBS volume. Every withdrawal is a write to the volume, so the transaction's latency is the volume's latency — sub-millisecond, delivered consistently because exactly one instance owns the volume. At month end, the DBA takes a <strong>snapshot</strong> of the volume (a point-in-time image), ships it to a second region, and spins up a reporting instance from the snapshot — the only supported way to move EBS data across availability zones. <strong>Final answer:</strong> one owner, raw disk speed, snapshots for portability.</p>
+  </div>
+  <div class="important-note">
+    <p><strong>Beyond the Lecture — the EBS volume-type taxonomy:</strong> "SSD or HDD" is only the first cut. Current EBS volumes split into six selectable types, and the choice is made on whether the workload is IOPS-bound (many small random operations) or throughput-bound (large streaming transfers):</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Volume type</th>
+          <th>Bound by</th>
+          <th>Performance envelope (top end)</th>
+          <th>Right job</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>gp3</strong> — General Purpose SSD</td>
+          <td>Balanced baseline performance; IOPS and throughput scaled independently of size</td>
+          <td>Up to 80,000 IOPS and 2,000 MiB/s on Nitro-based instances</td>
+          <td>The default general-purpose choice: boot volumes, virtual desktops, low-latency interactive applications, single-instance databases</td>
+        </tr>
+        <tr>
+          <td><strong>io2</strong> (and its predecessor io1) — Provisioned IOPS SSD</td>
+          <td>Sustained IOPS with consistent sub-millisecond latency (\(500\ \mu s\) average for 16 KiB I/O on io2)</td>
+          <td>Up to 256,000 IOPS; 99.999% durability design</td>
+          <td>Workloads needing more than 80,000 IOPS or 2,000 MiB/s: I/O-intensive databases where every microsecond is budgeted</td>
+        </tr>
+        <tr>
+          <td><strong>st1</strong> — Throughput Optimized HDD</td>
+          <td>Throughput, not IOPS: 500 IOPS at 1 MiB I/O</td>
+          <td>Up to 500 MiB/s per volume</td>
+          <td>Big data, data warehouses, log processing — large sequential scans. Cannot be a boot volume</td>
+        </tr>
+        <tr>
+          <td><strong>sc1</strong> — Cold HDD</td>
+          <td>Throughput at the lowest cost: 250 IOPS at 1 MiB I/O</td>
+          <td>Up to 250 MiB/s per volume</td>
+          <td>Infrequently accessed data where storage price dominates. Cannot be a boot volume</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>Two refinements of the rules stated above matter in practice. First, <strong>instance store</strong> is the contrast case the taxonomy implies: storage physically attached to the host is the fastest option of all, but it is ephemeral — its contents are lost when the instance stops, terminates, or fails, which is exactly why persistent data belongs on EBS volumes (see the pitfalls below). Second, the "one instance at a time" rule has a narrow, explicit exception: <strong>io1 and io2 volumes support Multi-Attach</strong> — one volume attached to up to 16 instances <em>within the same availability zone</em> — but only for cluster-aware file systems that coordinate access themselves (shared-nothing clustering with guest-level locking) and only with NVMe reservations; it is not general-purpose sharing, and gp2/gp3 remain strictly single-attach. Durability across all types sits at 99.8–99.9% annual (99.999% for io2) within the availability zone, which is why cross-AZ portability still goes through snapshots.</p>
   </div>
   <h3 id="6.4.2-ebs-versus-efs">6.4.2 EBS versus EFS</h3>
   <p>The comparison is a design decision:</p>
@@ -545,6 +641,19 @@
     <p>The next node clockwise from position 3 is <strong>N5</strong>, so the query hops to N5, skipping the interior nodes in between. <strong>Final answer:</strong> two hops (N28 → N99 → N5) instead of a five-node walk — this is how the circular wrap is handled, because the address space holds 128 values, any value beyond 127 wraps modulo 128.</p>
   </div>
   <p>An implementation-strategy alternative was mentioned: before forwarding in the clockwise direction, look one step backward — check whether going backward first saves hops. The finger tables help us navigate to the next hop without looking into each and every node.</p>
+  <div class="key-concept">
+    <p><strong>Mechanism — whose finger tables are these?</strong> Finger tables come from <em>Chord</em>, a peer-to-peer lookup protocol, not from the Dynamo paper itself. Dynamo deliberately avoids multi-hop routing: every node keeps enough routing information to send a request directly to the key's coordinator, making it what the paper calls a <em>zero-hop</em> DHT — each extra hop would add latency variance exactly where the 99.9th-percentile SLA (section 6.7.5) can least afford it. The lecture's ring (§6.6.1–6.6.2) is Dynamo's partitioning; the finger-table machinery of §6.6.5 is Chord's answer to the same ring when direct routing is unavailable. Keep the two straight: <em>consistent hashing decides ownership; finger tables are one way to find the owner.</em></p>
+    <p>The lookup rule is the <strong>closest preceding finger</strong>: at node \(n\) searching for key \(k\), forward to the finger whose node lies closest to \(k\) without reaching or passing it (in clockwise interval terms, the largest finger in \((n, k)\)); if no finger falls in that interval, forward to the successor. Because finger offsets double (\(1, 2, 4, \dots\)), each hop at least halves the remaining distance around the ring, so a lookup resolves in \(O(\log N)\) hops for \(N\) nodes with \(m = \log_2(\text{address space})\) entries per table.</p>
+  </div>
+  <div class="example-box">
+    <p><strong>Worked trace — the promised full finger-table lookup.</strong> Teaching ring: \(m = 7\) (128 positions), nodes at \(0, 16, 32, 48, 64, 80, 96, 112\). Look up a key hashing to \(105\).</p>
+    <ol>
+      <li><strong>At \(N0\):</strong> fingers point to successors of \(1, 2, 4, 8, 16, 32, 64\), i.e. nodes \(16, 16, 16, 16, 16, 32, 64\). The closest preceding finger for \(105\) is \(N64\) — the largest finger strictly between \(0\) and \(105\). Forward to \(N64\), skipping five nodes in one hop.</li>
+      <li><strong>At \(N64\):</strong> fingers point to successors of \(65, 66, 68, 72, 80, 96, 0\) (since \(64 + 64 = 128 \equiv 0 \pmod{128}\)), i.e. nodes \(80, 80, 80, 80, 80, 96, 0\). The closest preceding finger for \(105\) is \(N96\) — \(N0\) would wrap past the key. Forward to \(N96\).</li>
+      <li><strong>At \(N96\):</strong> fingers point to successors of \(97, 98, 100, 104, 112, 0, 32\), i.e. \(112, 112, 112, 112, 112, 0, 32\). None falls strictly between \(96\) and \(105\), so forward to the successor: \(N112\).</li>
+      <li><strong>Answer:</strong> \(N112\) is the first node clockwise from \(105\), so it owns the key. The lookup took 3 hops (\(N0 \to N64 \to N96 \to N112\)) where the linear successor walk of §6.6.4 would visit all 8 nodes — and halving at each step is why the hop count grows logarithmically as the ring grows.</li>
+    </ol>
+  </div>
   <h3 id="6.6.6-finger-table-questions-and-the-promise-of-a-full-worked-example">6.6.6 Finger Table Questions and the Promise of a Full Worked Example</h3>
   <p>One question settles why the table has exactly the entries it has.</p>
   <div class="important-note">
@@ -560,6 +669,20 @@
   </div>
   <p><strong>Vector clocks</strong> are associated with every write; every read operation can understand the causal order and reconcile the multiple versions. In the diagram the reconciliation happens at a point whose context values were transcribed as "x = 3, y = 1" — the garbled annotation almost certainly reads as a vector-clock context of the form "node x has seen 3 writes, node y has seen 1": each entry of the clock counts the writes one node has witnessed, and comparing two such vectors tells you whether one write happened before the other (its vector is smaller in every entry) or whether they happened in parallel (each vector has entries the other lacks). Two properties were flagged: <strong>vector clocks can grow over time</strong> — each new node that writes adds an entry, so the clocks keep growing as the cluster changes — and the system maintains the time span when the item was last updated.</p>
   <p>Recall the context: we want high availability for writes. Writes keep happening; when we read, which particular value should we take — the latest update, or something in between? Two options, as in the paper: <strong>last write wins</strong>, or <strong>leave it up to the developer</strong> — expose all these writes to the developer and let the application decide which one to pick. <em>Vector clock</em>, one more time: a logical clock maintained to preserve the ordering of events in a distributed system — a comprehensive topic that normally lives in a distributed computing course. Logical clocks exist because wall-clock time on different machines is not trustworthy: two machines' clocks drift, so "2:01 on node A" and "2:01 on node B" cannot be compared. A vector clock replaces wall time with a count of events each node has observed, and "causal order" is the partial order that results — write X precedes write Y only when every node has seen X before Y.</p>
+  <div class="key-concept">
+    <p><strong>Formal rule:</strong> a vector clock is a list of (node, counter) pairs, one per version of an object; a missing node counts as \(0\). Version \(A\) is an <em>ancestor</em> of version \(B\) — and can be discarded in its favour — exactly when every counter of \(A\) is less than or equal to the corresponding counter of \(B\). If neither clock dominates the other (each has a counter the other lacks), the versions are <em>concurrent siblings</em>: causally unrelated, and both must be kept for reconciliation. Merging two contexts takes the element-wise maximum of the counters.</p>
+  </div>
+  <div class="example-box">
+    <p><strong>Worked trace — D1 to D5 with real clocks</strong> (the paper's own evolution diagram, decoded):</p>
+    <ol>
+      <li>\(D1\): node \(Sx\) handles the first write and increments its sequence number: \(\text{VC}(D1) = [(Sx,1)]\).</li>
+      <li>\(D2\): the same client updates through \(Sx\) again: \(\text{VC}(D2) = [(Sx,2)]\). \(D1\)'s counters are \(1 \le 2\), so \(D1\) is an ancestor — \(D2\) overwrites it wherever both are seen.</li>
+      <li>\(D3\): another node \(Sy\) now coordinates a write based on \(D2\): \(\text{VC}(D3) = [(Sx,2), (Sy,1)]\). Still a descendant of \(D2\).</li>
+      <li>\(D4\): in parallel, a second client reads \(D2\) and updates through node \(Sz\): \(\text{VC}(D4) = [(Sx,2), (Sz,1)]\). Compare \(D3\) and \(D4\): \(D3\) has \((Sy,1)\) that \(D4\) lacks, and \(D4\) has \((Sz,1)\) that \(D3\) lacks — neither dominates, so \(D3\) and \(D4\) are <strong>siblings</strong>. No node may discard either; a read must surface both.</li>
+      <li>\(D5\): a client reads both siblings; the read context merges by element-wise maximum: \([(Sx,2), (Sy,1), (Sz,1)]\). Reconciling and writing back through \(Sx\) increments \(Sx\) once more: \(\text{VC}(D5) = [(Sx,3), (Sy,1), (Sz,1)]\). \(D5\) dominates both parents, so the fork collapses into a single version — this collapse is <em>semantic reconciliation</em> when the application merges the values, versus <em>syntactic reconciliation</em> when \(D2 \to D3\)-style ancestry lets the system discard the ancestor itself.</li>
+    </ol>
+    <p><strong>Bounding the growth:</strong> the paper flags that clocks grow when many nodes coordinate writes (mostly during partitions, when stand-in coordinators outside the preference list take writes). Dynamo caps this by truncation: each (node, counter) pair carries a last-updated timestamp, and once a clock reaches a threshold (around 10 pairs) the oldest pair is dropped. The trade is explicit — truncation can make a true ancestor look concurrent, forcing extra sibling reconciliation — accepted because unbounded clocks would tax every read and write.</p>
+  </div>
   <h3 id="6.7.2-temporary-failures-hinted-handoff-and-sloppy-quorum">6.7.2 Temporary Failures: Hinted Handoff and Sloppy Quorum</h3>
   <p>The nodes are connected in a circular fashion and the data is stored on certain nodes. What happens if a node fails — not permanently, but temporarily? Suppose node A was supposed to receive a replica, along with B and C — the data and two replicas. But A is down. What do we do?</p>
   <div class="example-box">
@@ -701,6 +824,50 @@
   <div class="key-concept">
     <p><strong>Why secondary indexes exist:</strong> a primary key answers "give me the item with this key" — exactly the key-based retrieval the Dynamo paper found in production traffic. But an application also asks "give me all songs of genre jazz from 2020." Without an index, that is a full scan of every item; with an index on (genre, year), the query reads only the matching entries. The price is paid at write time — the index is updated with every table change — which is why the service maintains it automatically and why not every attribute deserves an index.</p>
   </div>
+  <div class="important-note">
+    <p><strong>Beyond the Lecture — global vs local secondary indexes:</strong> "secondary index" in DynamoDB is two different mechanisms sharing a name, and choosing between them is a primary-key design decision that cannot be undone casually:</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Dimension</th>
+          <th>Global secondary index (GSI)</th>
+          <th>Local secondary index (LSI)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Partition key</td>
+          <td>Any top-level scalar attribute — <em>different</em> from the base table's partition key; the index key may not overlap the table key at all</td>
+          <td><em>Same</em> partition key as the base table; only the sort key differs (exactly one alternate scalar sort key)</td>
+        </tr>
+        <tr>
+          <td>Query scope</td>
+          <td>Queries across all values of the new partition key — e.g. "all songs of genre jazz" with no artist specified</td>
+          <td>Queries only <em>within one</em> base-table partition-key value — e.g. "this forum's threads, sorted by last-post time"</td>
+        </tr>
+        <tr>
+          <td>Consistency</td>
+          <td>Eventually consistent reads only; updates propagate to the index asynchronously (typically within a fraction of a second); no <code>GetItem</code> against the index</td>
+          <td>Eventually <em>or strongly</em> consistent reads allowed, matching the base table</td>
+        </tr>
+        <tr>
+          <td>Lifecycle and limits</td>
+          <td>Can be created <strong>any time</strong> on an existing table; has its own separate provisioned throughput (under-provisioning the GSI throttles base-table writes)</td>
+          <td>Must be defined <strong>when the table is created</strong> (max 5 per table); table and LSIs together limited to 10 GB per partition-key value — the item-collection limit</td>
+        </tr>
+        <tr>
+          <td>Projections</td>
+          <td><code>KEYS_ONLY</code>, <code>INCLUDE</code> (named extra attributes), or <code>ALL</code>; table keys are always projected; a query can return <em>only</em> projected attributes — anything else needs a follow-up read of the base table</td>
+          <td>Same three projection options, but unprojected attributes are auto-<em>fetched</em> from the base table during the query — at extra latency and read-capacity cost</td>
+        </tr>
+        <tr>
+          <td>Sparseness</td>
+          <td colspan="2">An item missing the index key attributes simply does not appear in that index — indexes are sparse by construction, which is why one table can answer several access patterns with different indexes</td>
+        </tr>
+      </tbody>
+    </table>
+    <p><strong>Rule of thumb:</strong> need a new entry point that cuts <em>across</em> the base partition key (leaderboards by game title, songs by genre) → GSI, accepting eventual consistency and its own capacity bill. Need the same partition key re-sorted a different way (one forum's threads by recency instead of subject) → LSI, if the sort orders are known at table-creation time and the 10 GB per-value ceiling is safe. Projecting <code>ALL</code> duplicates the table inside the index — maximum query flexibility at roughly double storage and write cost — which is why <code>KEYS_ONLY</code> plus a base-table fetch is often the cheaper pattern for rarely-read attributes.</p>
+  </div>
   <h3 id="6.8.4-dynamodb-streams-and-lambda-triggers">6.8.4 DynamoDB Streams and Lambda Triggers</h3>
   <p>An optional but important feature: <strong>DynamoDB Streams</strong>, which captures modification events on a table. It is optional — it is not available by default with every table; we need to enable it. An <em>event</em> is something that happens to the data: a new item is added, an item is updated, an item is deleted. When any such event happens, DynamoDB captures it with the help of <strong>stream records</strong>:</p>
   <ul>
@@ -739,6 +906,11 @@
   </div>
   <div class="example-box">
     <p><strong>Worked example — a month of reads and writes.</strong> An app reads its 4 KB customer profile strongly 10,000 times a month and writes 1 KB updates 5,000 times a month. Strong read: 1 unit each → 10,000 read units. Eventual read of the same data would have cost half: 2 reads per unit → 5,000 units. Writes: 1 unit per 1 KB → 5,000 write units. Total: 15,000 read units + 5,000 write units against the account, and the bill follows whatever capacity mode is set. <strong>Final answer:</strong> unit math is plain multiplication — the knobs that change the bill are consistency (halves or doubles read units) and capacity mode (on-demand vs provisioned pricing).</p>
+  </div>
+  <div class="warning-box">
+    <p><strong>Pitfall — the hot partition ceiling that table capacity cannot raise:</strong> behind every table, items are hash-partitioned by partition-key value, and <em>each partition</em> is capped at <strong>3,000 read units and 1,000 write units per second</strong>, regardless of the table's provisioned or on-demand total. Item size eats the same budget: one strongly consistent read of a 20 KB item consumes 5 read units, so a single hot item tops out near 600 such reads per second on its partition — raising the table's capacity mode does nothing, because the bottleneck is one partition, not the table. Adaptive capacity helps by re-routing unused throughput toward busy partitions over time, but it cannot split a single partition key: all traffic for one key value still lands on one partition.</p>
+    <p><strong>How hot partitions form:</strong> a partition key with low cardinality or skewed popularity — status flags (<code>online</code>/<code>offline</code>), a celebrity user id, a country code, or a monotonically increasing timestamp — concentrates writes onto one hash range, the same imbalance the ring in §6.6 exists to avoid at the node level. The connection is direct: consistent hashing spreads <em>keys</em> evenly, but it cannot spread <em>popularity</em>; one popular key is still one partition.</p>
+    <p><strong>Standard mitigations:</strong> (1) choose high-cardinality partition keys so load is uniform by design; (2) <strong>write sharding</strong> for counters and other append-heavy values — store \(k\) partial values under key-suffixed variants (for example <code>item#0</code> … <code>item#k-1</code>, chosen round-robin or at random per write) and sum them on read, trading read fan-out for write headroom; (3) detect skew early with per-partition metrics (contributor insights / CloudWatch <code>ProvisionedThroughputExceededRequests</code> broken down by partition key) before throttling pages customers. The design lesson rhymes with §6.6.3: in this architecture, key choice <em>is</em> load balancing.</p>
   </div>
   <div class="warning-box">
     <p><strong>Pitfalls:</strong></p>

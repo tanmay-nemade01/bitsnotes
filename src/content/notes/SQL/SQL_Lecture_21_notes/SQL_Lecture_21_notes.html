@@ -711,6 +711,46 @@ WHERE book_info -&gt;&gt; 'author' = 'author one';</code></pre>
 <div class="warning-box">
   <p><strong>Scope:</strong> filters, <code>LIKE</code>, casts, and text compare need the <code>->></code> text form. Keep the <code>-></code> JSON form only when the result feeds further JSON work such as chaining another operator or indexing into an array.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Three different "nothing" outcomes — missing key, JSON null, and SQL NULL:</strong> PostgreSQL keeps these apart, and confusing them is what makes a guarded cast fail or a filter quietly drop rows. A JSON <code>null</code> is a real stored value inside the document; an SQL <code>NULL</code> is the absence of a value in the column itself. The extraction operators collapse some of these states, so the arrow alone cannot always tell them apart:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Candidate state</th>
+        <th><code>body -&gt; 'key'</code> (JSON form)</th>
+        <th><code>body -&gt;&gt; 'key'</code> (text form)</th>
+        <th><code>jsonb_typeof(body -&gt; 'key')</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Key is absent from the object</td>
+        <td>SQL <code>NULL</code></td>
+        <td>SQL <code>NULL</code></td>
+        <td>SQL <code>NULL</code></td>
+      </tr>
+      <tr>
+        <td>Key is present with JSON <code>null</code>: <code>"discount": null</code></td>
+        <td><code>'null'::jsonb</code></td>
+        <td>SQL <code>NULL</code></td>
+        <td><code>'null'</code> (text, not SQL NULL)</td>
+      </tr>
+      <tr>
+        <td>Key is present with a number: <code>"director_id": 1</code></td>
+        <td><code>'1'::jsonb</code></td>
+        <td><code>'1'</code> (text)</td>
+        <td><code>'number'</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Read the middle row carefully: the text form <code>-&gt;&gt;</code> returns SQL <code>NULL</code> both when the key is missing and when the stored value is JSON <code>null</code>, so a <code>WHERE body -&gt;&gt; 'discount' IS NULL</code> test cannot separate the two. The JSON form plus <code>jsonb_typeof</code> can: <code>jsonb_typeof</code> returns one of <code>object</code>, <code>array</code>, <code>string</code>, <code>number</code>, <code>boolean</code>, or <code>null</code> for a present value, and SQL <code>NULL</code> when there is no value at all. That distinction is also the guard the numeric casts in 21.13.2 need, because <code>(body -&gt;&gt; 'director_id')::INT</code> faults on a missing key or a non-numeric value instead of skipping the row. Guard the cast with the type test first:</p>
+  <pre><code>SELECT body -&gt;&gt; 'director_id' AS director_id_text
+FROM directors_docs
+WHERE jsonb_typeof(body -&gt; 'director_id') = 'number'
+  AND (body -&gt;&gt; 'director_id')::INT &gt; 2;</code></pre>
+  <p>Only rows whose <code>director_id</code> node is stored as a JSON number reach the cast, and for those rows the text read is guaranteed to parse as an integer. Rows with a missing key, a JSON <code>null</code>, or a quoted <code>"1"</code> text value are excluded by the <code>jsonb_typeof</code> test rather than crashing the query. The same guard pattern applies before any <code>::INT</code>, <code>::NUMERIC</code>, or <code>::DATE</code> cast on a <code>-&gt;&gt;</code> read anywhere in this lecture.</p>
+</div>
 <h3 id="21.6.3-student-questions-and-answers">21.6.3 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Why did my filter say column author does not exist? <strong>A:</strong> The key lives inside <code>book_info</code>, not as its own column, so point at the path with the double arrow in the <code>WHERE</code> clause: <code>book_info ->> 'author' = 'author one'</code>.</p>
@@ -827,6 +867,58 @@ RETURNING *;</code></pre>
   <p>The path names the <code>availability_locations</code> key, <code>#&gt;</code> fetches its current array, and <code>||</code> appends one more JSON string, so the stored list grows from New York to New York plus Newark. The replacement <code>'["Newark"]'</code> is a JSON array literal, and the fourth argument <code>true</code> is the default that creates the key if it is absent; pass <code>false</code> to refuse creation. Negative array indexes count from the end, so the same path syntax can target the last slot. Because the path array is the same one used by <code>#&gt;</code>, <code>#&gt;&gt;</code>, and <code>#-</code>, one path mental model now covers reading, rewriting, and deleting nested nodes.</p>
 </div>
 
+<h3 id="21.7.7-insert-and-delete-by-path" class="subsection-title">21.7.7 Insert by Function and Delete by Path: jsonb_insert and #-</h3>
+<p><code>jsonb_set</code> replaces a value at a path, creating the final key when asked. Two sibling tools cover the jobs it deliberately does not: the <code>jsonb_insert</code> function adds a new item without overwriting an existing object field, and the <code>#-</code> path-deletion operator — already met for array slots in 21.7.6 — is PostgreSQL's general "delete the node at this path" tool for nested keys as well. The plain <code>-</code> operator also has multi-key and array-index forms that the single-key drill in 21.7.5 does not show. Together these complete the PostgreSQL writer set:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Tool</th>
+      <th>Job and path rule</th>
+      <th>Behaviour at an existing slot</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>jsonb_set(target, path, replacement [, create_if_missing])</code></td>
+      <td>Replace the node at <code>path</code>; every earlier path step must already exist</td>
+      <td>Overwrites the old value; creates the final key or appends at the array end only when <code>create_if_missing</code> is <code>true</code> (the default)</td>
+    </tr>
+    <tr>
+      <td><code>jsonb_insert(target, path, replacement [, insert_after])</code></td>
+      <td>Insert a new item at <code>path</code>; every earlier path step must already exist</td>
+      <td>Object field: inserted only if the key is absent, so an existing key is never overwritten. Array element: inserted <em>before</em> that index by default, or after it when <code>insert_after</code> is <code>true</code>, shifting later elements one slot right</td>
+    </tr>
+    <tr>
+      <td><code>body #- '{a, b}'</code></td>
+      <td>Delete the node at a nested path: object keys and zero-based array indexes in one brace-delimited path</td>
+      <td>Removes the node outright; a missing final key leaves the document unchanged instead of raising an error</td>
+    </tr>
+    <tr>
+      <td><code>body - '{a, c}'::text[]</code> and <code>body - 1</code></td>
+      <td>Operator forms of the same idea at the top level: delete several named keys, or delete a zero-based array index (negative counts from the end)</td>
+      <td><code>- text[]</code> drops every matching key; <code>- integer</code> throws an error if the value is not an array</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked insert-then-delete on the Adnan row:</strong> add a <code>rating</code> key only because it is absent, insert a new first location so the list order changes, then delete a nested key by path:</p>
+  <pre><code>UPDATE books
+SET book_info = jsonb_insert(book_info, '{rating}', '"PG"')
+WHERE book_info -&gt;&gt; 'author' = 'Adnan'
+RETURNING *;
+
+UPDATE books
+SET book_info = jsonb_insert(book_info, '{availability_locations, 0}', '"Newark"')
+WHERE book_info -&gt;&gt; 'author' = 'Adnan'
+RETURNING *;
+
+UPDATE books
+SET book_info = book_info #- '{category}'
+WHERE book_info -&gt;&gt; 'author' = 'Adnan'
+RETURNING *;</code></pre>
+  <p>The first statement adds <code>"rating": "PG"</code> because the key does not exist yet; running it again changes nothing at that key, where <code>||</code> or <code>jsonb_set</code> would have overwritten the value. The second inserts <code>Newark</code> before index 0, so <code>New York</code> shifts to index 1 rather than being replaced — insert at an array path is a shift, not a set. The third removes the <code>category</code> node by its one-step path with <code>#-</code>; the same operator reaches arbitrarily deep targets such as <code>'{details, publisher}'</code> that a top-level <code>- 'category'</code> cannot touch, and <code>book_info - '{category, pages}'::text[]</code> drops several top-level keys in one pass. Choose <code>jsonb_insert</code> for "add only if absent" and ordered array insertion, <code>jsonb_set</code> for in-place replacement, and <code>#-</code> when the deletion target sits deeper than one key.</p>
+</div>
+
 <h2 id="21.8-creating-json-from-tables-with-row-to-json">21.8 Creating JSON from Tables with row_to_json</h2>
 <h3 id="21.8.1-whole-rows-to-json">21.8.1 Whole Rows to JSON</h3>
 <p>The <code>row_to_json</code> function turns a row into a key-value JSON object, which helps when table data must move to an API or app that speaks JSON.</p>
@@ -876,6 +968,26 @@ SELECT json_build_array(1, 2, 3, 4, 5, 6, 'hi');</code></pre>
 <pre><code>SELECT json_object('{name,email}', '{Adnan,abc@abc.com}');</code></pre>
 <p>The first brace group lists keys. The second lists matching values in the same order. The result pairs name with Adnan and email with the address, the same mapping as the prior call but built from two parallel lists. Pick <code>json_build_object</code> when keys and values arrive interleaved, and <code>json_object</code> when they arrive as two ready-made lists.</p>
 <p>MySQL users meet the same pair under the names <code>JSON_ARRAY</code> and <code>JSON_OBJECT</code>, while Snowflake spells them <code>ARRAY_CONSTRUCT</code> and <code>OBJECT_CONSTRUCT</code>. Same alternating-or-parallel choice, different labels.</p>
+<h3 id="21.9.4-jsonb-twins-and-object-aggregates" class="subsection-title">21.9.4 jsonb Twins and Object Aggregates: jsonb_build_object, jsonb_agg, jsonb_object_agg</h3>
+<p>Every <code>json_*</code> constructor in 21.9.1–21.9.3 has a <code>jsonb_*</code> twin with the same arguments and the same alternating or parallel shape: <code>jsonb_build_array</code>, <code>jsonb_build_object</code>, and <code>jsonb_object</code>. The twin matters because of the return type. A <code>json_build_object</code> call returns <code>json</code> text, which then needs an explicit <code>::jsonb</code> cast before it can feed containment search, GIN indexing, or the <code>jsonb_*</code> readers — exactly the cast the document build in 21.10.1 applies with <code>row_to_json(a)::jsonb</code>. A <code>jsonb_build_object</code> call returns packed <code>jsonb</code> directly, so no cast is needed and the value is immediately searchable. When the target column is <code>JSONB</code>, prefer the twin and drop the cast.</p>
+<div class="key-concept">
+  <p><strong>Aggregate builders complete the pair:</strong> <code>jsonb_agg(value ORDER BY …)</code> collects rows into a <code>jsonb</code> array and <code>jsonb_object_agg(key, value ORDER BY …)</code> collects key/value rows into one <code>jsonb</code> object, just as <code>json_agg</code> in 21.10 collects an array. Two rules follow from how these aggregates work. First, the order of collected items is <em>unspecified by default</em>: without an <code>ORDER BY</code> inside the aggregate call, <code>jsonb_agg</code> may emit the movies in whatever order rows arrive, so reproducible arrays need the explicit clause. Second, duplicate keys behave differently across the families — a <code>jsonb</code> object keeps only the <em>last</em> value for a repeated key, while a <code>json</code> object keeps every pair — and a <code>jsonb_object_agg</code> key can never be SQL <code>NULL</code>, because an object key must be text. Values may be null; keys may not.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked object aggregate with deterministic order:</strong> build a nationality-to-director-count object, and rebuild a director's movie list in a guaranteed order:</p>
+  <pre><code>SELECT jsonb_object_agg(nationality, director_count)
+FROM (
+  SELECT nationality, COUNT(*) AS director_count
+  FROM directors
+  GROUP BY nationality
+) AS counts;
+
+SELECT director_id,
+       jsonb_agg(movie_name ORDER BY movie_name) AS movies_sorted
+FROM movies
+GROUP BY director_id;</code></pre>
+  <p>The first call folds one row per nationality into a single object such as <code>{"American": 12, "British": 5}</code>, with each nationality appearing once as a key. The second returns each director's movies alphabetically every run, because <code>ORDER BY movie_name</code> sits <em>inside</em> the aggregate rather than on the outer query — an outer <code>ORDER BY</code> would only sort the finished director rows and leave each array's internal order to chance. Compare the builders by job: <code>jsonb_build_object</code> for a fixed, hand-listed set of pairs in one row; <code>jsonb_object_agg</code> when the pairs themselves come from rows; <code>jsonb_agg</code> when rows must become an ordered array.</p>
+</div>
 
 <h2 id="21.10-building-documents-with-aggregates-and-handling-nulls">21.10 Building Documents with Aggregates and Handling Nulls</h2>
 <h3 id="21.10.1-document-table-and-director-plus-movie-shape">21.10.1 Document Table and Director Plus Movie Shape</h3>
@@ -956,6 +1068,56 @@ FROM directors_docs, jsonb_each(directors_docs.body) AS j;</code></pre>
 FROM directors_docs, jsonb_to_record(directors_docs.body)
   AS j(director_id INT, first_name VARCHAR(255), nationality VARCHAR(100));</code></pre>
 <p>Without that list the call faults with column definition list required for function returning record. With the list, output returns in normal table shape with typed columns for id, first name, and nationality. More columns join the list the same way when wider table output is needed. The record return needs named columns with types before the document maps into the table, since a record has no fixed shape until columns and types are named.</p>
+<h3 id="21.11.5-set-returning-readers-and-path-extraction-functions" class="subsection-title">21.11.5 Set-Returning Readers and Path-Extraction Functions</h3>
+<p>The four readers above count, list, split, and retable a document. The full PostgreSQL reader set adds a <em>set-returning</em> family that explodes arrays and objects into one row per element — the operation 21.10.2 already relied on with <code>jsonb_array_elements</code> — plus function forms of the path operators. Each exploder comes in a pair: one twin returns <code>jsonb</code> values, the other returns plain <code>text</code>, mirroring the <code>-&gt;</code> / <code>-&gt;&gt;</code> split:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Reader</th>
+      <th>Expands</th>
+      <th>Row type and use</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>jsonb_array_elements(arr)</code> / <code>jsonb_array_elements_text(arr)</code></td>
+      <td>Top-level array, one row per element</td>
+      <td><code>jsonb</code> rows keep quotes and nesting for further JSON work; <code>text</code> rows are bare values ready for <code>WHERE</code>, grouping, and joins</td>
+    </tr>
+    <tr>
+      <td><code>jsonb_each(obj)</code> / <code>jsonb_each_text(obj)</code></td>
+      <td>Top-level object, one row per key</td>
+      <td><code>jsonb_each</code> is the 21.11.3 reader (<code>key</code>, <code>value</code> as jsonb); <code>jsonb_each_text</code> returns the same keys with <code>value</code> already unwrapped to text</td>
+    </tr>
+    <tr>
+      <td><code>jsonb_extract_path(doc, 'a', 'b')</code> / <code>jsonb_extract_path_text(doc, 'a', 'b')</code></td>
+      <td>One nested node at a variadic path</td>
+      <td>Function twins of <code>#&gt;</code> and <code>#&gt;&gt;</code>; convenient when the path is built dynamically, because each step is a separate argument instead of one brace-delimited array</td>
+    </tr>
+    <tr>
+      <td><code>jsonb_typeof(value)</code></td>
+      <td>Nothing — classifies one value</td>
+      <td>Returns <code>object</code>, <code>array</code>, <code>string</code>, <code>number</code>, <code>boolean</code>, or <code>null</code> as text; the guard used before casts in 21.6.2</td>
+    </tr>
+    <tr>
+      <td><code>jsonb_populate_record(base, doc)</code></td>
+      <td>Top-level object into a typed composite row</td>
+      <td>Needs a named composite type, not a column list; object fields matching column names fill those columns, unmatched columns take the base value (or SQL NULL from a NULL base), and extra JSON keys are ignored — the opposite default from <code>jsonb_to_record</code> in 21.11.4, where unmatched declared columns are always NULL</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked explode of the director papers:</strong> unpack each <code>all_movies</code> array into one row per film, first as JSON objects and then as genre text:</p>
+  <pre><code>SELECT d.id,
+       elem -&gt;&gt; 'movie_name' AS movie_name
+FROM directors_docs AS d,
+     jsonb_array_elements(d.body -&gt; 'all_movies') AS elem;
+
+SELECT elem AS genre
+FROM books,
+     jsonb_array_elements_text(book_info -&gt; 'genre') AS elem;</code></pre>
+  <p>The first query turns each director's nested array into film rows that can be counted, grouped, or joined back to the <code>movies</code> table — the reverse direction of the <code>json_agg</code> build in 21.10. Because the rebuild in 21.10.2 stores <code>[]</code> for a director with no films, that row explodes to <em>zero</em> rows and the query completes; had <code>all_movies</code> stayed the scalar SQL NULL, the same call would fault with the cannot-extract-elements-from-a-scalar error, which is why the empty-array fix had to happen at build time. The second query shows why the <code>_text</code> twin exists: genre values arrive as bare text, ready to group by, where the <code>jsonb</code> twin would hand back quoted <code>"action"</code> values needing another <code>-&gt;&gt;</code> step. Pick the twin by what consumes the rows next — JSON processing keeps <code>jsonb</code>, SQL processing asks for <code>text</code>.</p>
+</div>
 
 <h2 id="21.12-existence-and-containment-search-operators">21.12 Existence and Containment Search Operators</h2>
 <h3 id="21.12.1-existence-operator-question-mark">21.12.1 Existence Operator Question Mark</h3>
@@ -1028,6 +1190,42 @@ WHERE body ?| '{first_name, rating}';</code></pre>
   <p><strong>Scope:</strong> because these variants share the top-level search of <code>?</code>, a key buried inside <code>all_movies</code> is invisible to them; use the containment form for nested objects.</p>
 </div>
 
+<h3 id="21.12.5-sql-json-path-operators" class="subsection-title">21.12.5 SQL/JSON Path Operators @? and @@</h3>
+<p>Every operator so far matches either a top-level key (<code>?</code> family) or an exact stored shape (<code>@&gt;</code>). Neither can express a <em>predicate over nested values</em> — "some movie in this array has a price above 10", or "the id at this path is greater than 2" — without extracting the node first. PostgreSQL's SQL/JSON path language fills that gap with two Boolean operators over a <code>jsonpath</code> expression, where <code>$</code> names the whole document, <code>@</code> names the item currently being tested inside a filter, <code>[*]</code> selects every array element, and <code>?(…)</code> is a filter that keeps only items satisfying its condition:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Operator</th>
+      <th>Question it answers</th>
+      <th>Path form and example</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>body @? jsonpath</code></td>
+      <td>Does the path return <em>any</em> item? (existence of a match)</td>
+      <td>Standard path with filters: <code>body @? '$.all_movies[*] ? (@.movie_name == "Toy Story")'</code> — note the double quotes around the string literal inside the path, per jsonpath syntax</td>
+    </tr>
+    <tr>
+      <td><code>body @@ jsonpath</code></td>
+      <td>Does this predicate <em>evaluate to true</em>? (a Boolean check expression)</td>
+      <td>Predicate-check path without <code>?()</code>: <code>body @@ '$.director_id &gt; 2'</code>; also accepts <code>exists(…)</code> wrapped filters, e.g. <code>'$.all_movies[*].movie_name == "Toy Story"'</code> style equality chains</td>
+    </tr>
+  </tbody>
+</table>
+<p>Three mechanism rules decide which form to write. First, <code>@?</code> takes a standard path and answers whether it selects anything, while <code>@@</code> takes a predicate check expression and answers its three-valued result — true, false, or SQL NULL when the path does not reduce to a single Boolean — so swapping the two forms either errors or silently returns NULL. Second, paths run in <em>lax</em> mode by default: missing keys, wrong types, and out-of-range elements are suppressed and simply produce no match, which is what makes jsonpath safe over heterogeneous documents. Prefixing <code>strict</code> (for example <code>'strict $.all_movies[*].movie_name'</code>) reverses that default and raises an error on any structural mismatch, useful while developing a query against a known shape but brittle over drifting data. Third, both operators suppress the same structural errors as the <code>jsonb_path_exists</code>, <code>jsonb_path_match</code>, <code>jsonb_path_query</code>, and <code>jsonb_path_query_first</code> functions, which are their function forms for use in the select list — <code>jsonb_path_query_first(body, '$.all_movies[0].movie_name')</code>, for instance, returns the first matching item or SQL NULL.</p>
+<div class="example-box">
+  <p><strong>Worked predicate search:</strong> find directors who have a Toy Story entry anywhere inside the nested array, and directors whose stored id exceeds 2, without extracting either node by hand:</p>
+  <pre><code>SELECT body -&gt;&gt; 'first_name' AS first_name
+FROM directors_docs
+WHERE body @? '$.all_movies[*] ? (@.movie_name == "Toy Story")';
+
+SELECT body -&gt;&gt; 'first_name' AS first_name
+FROM directors_docs
+WHERE body @@ '$.director_id &gt; 2';</code></pre>
+  <p>The first query walks <code>$</code> into <code>all_movies</code>, steps over every element with <code>[*]</code>, and keeps elements whose <code>movie_name</code> equals <code>"Toy Story"</code>; <code>@?</code> is true when at least one element survives the filter, so nested keys that <code>?</code> cannot see become searchable. The second uses <code>@@</code> because <code>$.director_id &gt; 2</code> is already a Boolean predicate — no <code>?()</code> wrapper is wanted, and the comparison happens on the stored number rather than on <code>-&gt;&gt;</code> text, so no cast is needed. A document missing <code>director_id</code> makes the predicate unknown under lax mode and the row is filtered out instead of faulting the query. Choose <code>@?</code> when the question is "does a matching item exist anywhere along this path", <code>@@</code> when the question is "does this condition on the document hold", and plain <code>@&gt;</code> containment when the required shape is exact and known in advance.</p>
+</div>
+
 <h2 id="21.13-combined-sql-search-and-jsonb-indexing-with-gin">21.13 Combined SQL Search and JSONB Indexing with GIN</h2>
 <h3 id="21.13.1-text-search-with-like-needs-text-output">21.13.1 Text Search with LIKE Needs Text Output</h3>
 <p>SQL verbs such as <code>LIKE</code> work on text, so the JSON read must use the double arrow that strips JSON quotes. To find first names starting with capital J:</p>
@@ -1070,6 +1268,47 @@ EXPLAIN ANALYZE SELECT * FROM contacts_docs WHERE body @&gt; '{"first_name": "Jo
 <p>Narrowing further to one key cuts size hard. An index on first name alone:</p>
 <pre><code>CREATE INDEX id_gin_firstname ON contacts_docs USING GIN ((body -&gt; 'first_name') jsonb_path_ops);</code></pre>
 <p>reports about 288 KB, well under one megabyte. Search scoped to that key then runs against a far smaller index. The lesson scales: index the whole body when search spans many keys, add <code>jsonb_path_ops</code> for leaner containment, and index hot keys alone when one field draws most reads. Worth it for repeated key search over large sets, trading build size for reads: build time and index size buy much faster repeated lookups, and path ops plus key-scoped forms trim that size cost.</p>
+<h3 id="21.13.5-choosing-the-gin-operator-class" class="subsection-title">21.13.5 Choosing the GIN Operator Class: What jsonb_path_ops Gives Up</h3>
+<p>The size ladder in 21.13.4 can mislead if read as "path ops is always better": the default GIN operator class <code>jsonb_ops</code> and <code>jsonb_path_ops</code> support <em>different operator sets</em>, and the leaner class loses the entire key-existence family. The difference comes from what each class stores. <code>jsonb_ops</code> creates an independent index item for every key and every value in the document, so it can answer "does this key exist at all" directly. <code>jsonb_path_ops</code> instead hashes each value together with the full key path leading to it into a single composite item — for <code>{"foo": {"bar": "baz"}}</code>, one item incorporating <code>foo</code>, <code>bar</code>, and <code>baz</code> — which makes containment lookups extremely specific but makes a bare key-existence question unanswerable from the index:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Capability</th>
+      <th>Default <code>jsonb_ops</code> — <code>USING GIN (body)</code></th>
+      <th><code>jsonb_path_ops</code> — <code>USING GIN (body jsonb_path_ops)</code></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Containment <code>@&gt;</code> / <code>&lt;@</code></td>
+      <td>Supported</td>
+      <td>Supported, usually faster and far smaller (3664 KB → 2512 KB in 21.13.4)</td>
+    </tr>
+    <tr>
+      <td>Existence <code>?</code>, <code>?|</code>, <code>?&amp;</code></td>
+      <td>Supported</td>
+      <td>Not supported — these queries cannot use this index at all</td>
+    </tr>
+    <tr>
+      <td>JSONPath <code>@?</code> / <code>@@</code> (21.12.5)</td>
+      <td>Supported, including <code>.*</code> and <code>.**</code> recursive accessors</td>
+      <td>Supported for <code>.key</code>, <code>[*]</code>, and <code>[index]</code> accessor chains only; <code>.*</code> and <code>.**</code> are not supported</td>
+    </tr>
+    <tr>
+      <td>Index items per document</td>
+      <td>One per key and per value</td>
+      <td>One hashed item per value-with-its-path</td>
+    </tr>
+    <tr>
+      <td>Documents with no values, e.g. <code>{"a": {}}</code></td>
+      <td>Indexed normally</td>
+      <td>Produces no index entry, so searching for such a structure forces a slow full-index scan</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked choice for the contacts and books tables:</strong> the 21.13.3 search <code>body @&gt; '{"first_name": "John"}'</code> is pure containment, so <code>jsonb_path_ops</code> is the right build and the 2512 KB index serves it. But a workload that also asks the 21.12.4 questions — <code>body ?&amp; '{first_name, last_name}'</code> or <code>body ?| '{first_name, rating}'</code> — would silently fall back to sequential scans on a <code>jsonb_path_ops</code> index, because those operators are not in its supported set; for that mixed workload the larger default <code>jsonb_ops</code> index is the correct purchase despite its size. The same mechanism decides nested existence: <code>book_info -&gt; 'availability_locations' ? 'New York'</code> applies <code>?</code> to the extracted array, not to the indexed column, so no whole-column GIN index can serve it — the indexed expression must match the queried expression, as in <code>CREATE INDEX … USING GIN ((book_info -&gt; 'availability_locations'))</code>, after which the planner recognizes the operator applied to the indexed expression. Rule of thumb: containment-only workloads take <code>jsonb_path_ops</code>; any workload using <code>?</code>, <code>?|</code>, or <code>?&amp;</code> — on the whole document or on a named sub-node — keeps the default class (whole-column or expression-matched) and pays the size for the wider operator support.</p>
+</div>
 
 <h2 id="key-industry-applications">Key Industry Applications</h2>
 <ul>

@@ -389,6 +389,12 @@
           <li><strong>Micro-Batch Memory Tradeoff:</strong> Scaling the micro-batch count \(m\) lowers the bubble ratio, but it forces GPUs to retain intermediate activations for all in-flight micro-batches, creating a direct conflict between compute utilization and device memory capacity.</li>
         </ul>
       </div>
+      <div class="key-concept">
+        <p><strong>Beyond Equal Stage Times — Bottleneck and Communication-Aware Bubbles:</strong> The fraction \(\frac{p-1}{m+p-1}\) assumes every stage costs the same \(t_{\text{step}}\). With unequal stages, let \(t_j^{F}\) and \(t_j^{B}\) be the forward and backward time of stage \(j\) for one micro-batch, and define its steady per-micro-batch work as \(\tau_j = t_j^{F} + t_j^{B}\). The slowest stage governs throughput:</p>
+        <p>\[ \tau^{\star} = \max_j \tau_j, \qquad \bar{\tau} = \frac{1}{p}\sum_{j=0}^{p-1} \tau_j, \qquad T_{\text{iter}} \ge m\,\tau^{\star} \]</p>
+        <p>so the cross-device utilization is bounded by \(U \le \bar{\tau}/\tau^{\star}\), and an <em>imbalance idle fraction</em> of at least \(1 - \bar{\tau}/\tau^{\star}\) survives even as \(m \to \infty\) — unlike the warmup bubble, which vanishes. Communication adds a second term the equal-time model hides: each stage-to-stage handover carries a message of size \(L\) costing \(\alpha + \beta L\) (\(\alpha\) latency, \(\beta\) per-unit transfer time) on the dependency chain. An unvirtualised pipeline performs \(2(p-1)\) such point-to-point transfers per micro-batch (forward plus backward), roughly multiplied by \(v\) under interleaving; frequent small transfers may not saturate link bandwidth, and any transfer not overlapped with compute directly extends the critical path.</p>
+        <p><strong>Worked Trace:</strong> Let \(p = 4\) with forward times \(t^{F} = [1, 2, 1, 1]\) and backward twice forward, \(t^{B} = 2t^{F}\). Then \(\tau = [3, 6, 3, 3]\), \(\bar{\tau} = 3.75\), and \(U \le 3.75/6 = 62.5\%\): at least \(37.5\%\) idle capacity remains no matter how large \(m\) grows, because stage 1 is a straggler on every micro-batch. The diagnostic response is to profile \(t_j^{F}, t_j^{B}\) per stage, move layers (or split a heavy MoE/attention block) off the bottleneck stage, and only then re-tune \(m\) — increasing \(m\) cannot fix a bottleneck-stage bubble.</p>
+      </div>
       <div class="diagram-container my-6 text-center">
         <svg viewBox="0 0 560 300" class="diagram-svg" role="img" aria-label="Spacetime execution grid for p GPUs and T time steps showing an ascending warmup staircase, diagonal steady-state wavefronts, a descending cooldown staircase, and idle bubble triangles">
           <rect x="80" y="50" width="440" height="180" fill="none" stroke="#94a3b8"/>
@@ -761,6 +767,11 @@
         <p><strong>1F1B Activation Memory Bound:</strong> In 1F1B, because backward pass \(B_k\) executes shortly after forward pass \(F_k\), intermediate activations are consumed and discarded rapidly. On any physical GPU, the maximum number of in-flight forward micro-batches awaiting backpropagation never exceeds the number of pipeline stages \(p\).</p>
         <p>The peak activation memory consumption per GPU stage is bounded by: \[ M_{\text{activations}}^{\text{1F1B}} = p \times S_{\text{act}} \] The peak activation memory complexity is therefore: \[ M_{\text{peak}}^{\text{1F1B}} = \mathcal{O}(p) \]</p>
         <p><em>Comparative Advantage:</em> When the micro-batch count \(m\) is much larger than the stage count \(p\) (\(m \gg p\)), 1F1B yields dramatic memory reductions: \[ \frac{M_{\text{peak}}^{\text{1F1B}}}{M_{\text{peak}}^{\text{GPipe}}} = \frac{p}{m} \] For example, with \(m = 32\) micro-batches and \(p = 4\) GPUs, 1F1B consumes only \(\frac{4}{32} = \frac{1}{8}\) (12.5%) of the activation memory required by GPipe.</p>
+      </div>
+      <div class="key-concept">
+        <p><strong>Per-Stage 1F1B Profile — the \(\mathcal{O}(p)\) Bound Is Not Uniform:</strong> During warmup each stage issues one more forward pass than the stage after it, so early stages accumulate more live activations before their first backward pass returns. For stage \(j\) (0-indexed from the input):</p>
+        <p>\[ M_{\text{act}}(j) = (p - j)\, S_{\text{act}}, \qquad j = 0, \dots, p-1 \]</p>
+        <p>For \(p = 4\) the peak live activation sets per GPU are therefore \(4, 3, 2, 1\) times \(S_{\text{act}}\) on GPUs \(0\)–\(3\), even though every GPU performs the same total work. Two consequences follow. First, GPU 0 alone sizes the activation-memory budget (and hence the largest safe micro-batch size); the last stage's memory is mostly idle under plain 1F1B. Second, this triangular profile is exactly what later schedules rebalance — Chimera's opposing pipelines (Section 4.4.6) and ZB-V's V-shaped chunk assignment both flatten the per-device activation profile while keeping the same \(\mathcal{O}(p)\) peak.</p>
       </div>
       <h3 id="4.3.3-worked-example-1f1b-execution-trace-on-4-gpus">4.3.3 Worked Example: 1F1B Execution Trace on 4 GPUs</h3>
       <div class="example-box">
@@ -1140,6 +1151,28 @@
         <li><em>Memory Footprint:</em> Holding parameters for \(v\) distinct chunks increases static model state memory per GPU.</li>
       </ul>
       <p>The decision to adopt interleaved 1F1B ultimately depends on whether the system is compute-bound or communication-bound.</p>
+      <h3 id="4.4.6-two-additional-synchronous-schedules-chimera-and-zero-bubble">4.4.6 Two Additional Synchronous Schedules: Chimera and Zero Bubble</h3>
+      <p>Two further synchronous schedules complete the landscape between interleaved 1F1B (Section 4.4) and DualPipe (Section 4.5). They attack the bubble from opposite directions: Chimera adds a second, opposite pipeline, while Zero Bubble keeps one pipeline but splits the backward pass itself.</p>
+      <div class="key-concept">
+        <p><strong>Zero Bubble — Splitting Backward into \(B\) and \(W\):</strong> For a layer \(y = f(x; W)\), the backward pass \(d\ell/dy\) must produce two different gradients: the <em>input gradient</em> \(\nabla_x f^{\top} \frac{d\ell}{dy}\), needed immediately by the upstream stage, and the <em>weight gradient</em> \(\nabla_W f^{\top} \frac{d\ell}{dy}\), needed only on this stage before its optimizer step. Traditional schedules fuse them into one backward task, forcing upstream stages to wait for weight-gradient work they do not need. Zero Bubble schedules them separately — call the input-gradient task \(B\) and the weight-gradient task \(W\) — because \(W\) for a micro-batch can run <em>anywhere after its own \(B\)</em>, including inside otherwise-idle bubble slots. For a Transformer layer's matrix multiplications, each forward multiply becomes two backward multiplies (one in \(B\), one in \(W\)), giving \(T_B + T_W = 2T_F\) with typically \(T_W &lt; T_F &lt; T_B\), and \(W\) also retains fewer activations than \(B\).</p>
+        <p>Handcrafted schedules under equal task times \(T_F, T_B, T_W\) give (bubble <em>duration</em>, not ratio; \(M_B\) = activation memory held for one \(B\) task):</p>
+        <table>
+          <thead>
+            <tr><th>Schedule</th><th>Bubble Duration</th><th>Peak Activation Memory</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>1F1B (baseline)</td><td>\((p-1)(T_F + T_B + T_W)\)</td><td>\(p\,M_B\)</td></tr>
+            <tr><td>ZB-H1 (memory-efficient)</td><td>\((p-1)(T_F + T_B - T_W)\)</td><td>\(p\,M_B\)</td></tr>
+            <tr><td>ZB-H2 (zero-bubble)</td><td>\((p-1)(T_F + T_B - 2T_W)\)</td><td>\((2p-1)\,M_B\)</td></tr>
+          </tbody>
+        </table>
+        <p><strong>Worked Numbers:</strong> With \(p = 4\) and \(T_F = T_B = T_W = 1\) time unit, the bubble durations are \(3 \times 3 = 9\), \(3 \times 1 = 3\), and \(3 \times 0 = 0\) units respectively: ZB-H1 cuts the bubble to one third at <em>no extra memory</em>, while ZB-H2 eliminates it by spending roughly double the activation memory. Under realistic unequal profiled times, an automatic scheduler searches schedules given \(T_F, T_B, T_W, T_{\text{comm}}\) and a memory limit — typically reaching a steady 1F-1B-1W pattern with \(W\) tasks inserted into gaps larger than \(T_W\) — and typically needs only about \(3p\) micro-batches to approach zero bubble. One caveat: ZB-H2's parallelogram schedule is destroyed by a global optimizer-step synchronisation (global gradient norm, NaN checks), so true zero bubble bypasses that barrier with a post-step validation-and-rollback instead.</p>
+      </div>
+      <div class="important-note">
+        <p><strong>Chimera — Two Merged Opposite Pipelines:</strong> Chimera runs two ordinary 1F1B pipelines in opposite directions over the same workers and merges their schedules so each worker executes stages from both. The micro-batches are split evenly between the two pipelines, every worker keeps <strong>two model replicas</strong> (\(2M_{\theta}\) parameter memory), and replica gradients are all-reduced before the next iteration — so training stays synchronous with no weight staleness. Bubble slots fall from \(2(p-1)\) (forward plus backward) to \(p - 2\), and the bubble <em>ratio</em> on \(p\) stages with \(m\) micro-batches per worker becomes:</p>
+        <p>\[ F_{\text{bubble}}^{\text{Chimera}} = \frac{p - 2}{2m + p - 2} \qquad \text{vs.} \qquad F_{\text{bubble}}^{\text{GPipe}} = \frac{p - 1}{m + p - 1} \]</p>
+        <p>For \(p = 4, m = 4\) this is \(\frac{2}{10} = 20\%\) against GPipe's \(\frac{3}{7} \approx 42.86\%\). Activation memory also rebalances: plain 1F1B spans \([M_a, pM_a]\) across workers (Section 4.3.2), whereas Chimera spans \([(p/2 + 1)M_a, pM_a]\) — the first device is no longer the unique memory bottleneck. The price is the second parameter replica, an even stage count, and gradient synchronisation between replicas; DualPipe (Section 4.5) can be read as the later refinement that keeps this bidirectional idea but relaxes Chimera's divisibility constraints.</p>
+      </div>
       <div class="key-takeaway">
         <p><strong>Recap & Bridge:</strong> Interleaved 1F1B shrinks the pipeline bubble by a factor of \(\frac{1}{v}\) through virtual stage looping, but communication volume doubles and warmup/cooldown bubbles still persist. Section 4.5 explores DualPipe, a revolutionary bidirectional scheduling architecture that runs two opposing execution streams to achieve near-zero bubble overhead.</p>
       </div>
@@ -1175,6 +1208,20 @@
           <li>\(B_{B, k'}\) is the backward pass for micro-batch \(k'\) on Stream B.</li>
         </ul>
         <p><em>Asymptotic Bubble Minimization:</em> By overlapping the forward execution of one stream with the backward execution of the opposing stream, GPU compute cores remain continuously saturated throughout steady state. In the asymptotic limit as total micro-batch count \(m\) grows large, the theoretical bubble fraction approaches near zero: \[ \lim_{m \to \infty} F_{\text{bubble}}^{\text{DualPipe}} \approx 0 \]</p>
+      </div>
+      <div class="important-note">
+        <p><strong>Finite-\(p\) Cost Accounting — What the Limit Hides:</strong> The \(m \to \infty\) limit above says nothing about the remaining bubble at a fixed stage count, nor about memory. DeepSeek-V3's own accounting (with \(PP = p\), \(F\) = forward-chunk time, \(B\) = full backward-chunk time, \(W\) = backward-for-weights time, and \(F\&amp;B\) = time of a mutually overlapped forward/backward chunk pair) is:</p>
+        <table>
+          <thead>
+            <tr><th>Method</th><th>Bubble Duration</th><th>Parameter Copies</th><th>Peak Activation</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>1F1B</td><td>\((p-1)(F + B)\)</td><td>\(1\times\)</td><td>\(p\) units</td></tr>
+            <tr><td>ZB-1p</td><td>\((p-1)(F + B - 2W)\)</td><td>\(1\times\)</td><td>\(p\) units</td></tr>
+            <tr><td>DualPipe</td><td>\((\frac{p}{2} - 1)(F\&amp;B + B - 3W)\)</td><td>\(2\times\)</td><td>\(p + 1\) units</td></tr>
+          </tbody>
+        </table>
+        <p>Read this table as the engineering contract behind Section 4.5.1's streams: DualPipe's bubble <em>duration</em> still scales with \(p/2 - 1\), it costs <strong>two parameter copies</strong> per device, and its peak activation memory is \(p + 1\) units — only \(\frac{1}{p}\) more than 1F1B — and, crucially, neither bubble nor activation memory grows with \(m\). Two mechanisms from Section 4.4.6 are also built in: each backward chunk is split into backward-for-input and backward-for-weights (as in Zero Bubble), and forward/backward chunk pairs are rearranged so pipeline and expert-parallel communication run concurrently with compute — overlap that only holds while the computation-to-communication ratio is sustained. Finally, DualPipe needs only \(p\) and \(m\) divisible by 2, where Chimera's balanced split imposes stricter divisibility on \(m\).</p>
       </div>
       <h3 id="4.5.3-worked-example-bidirectional-trace-of-streams-a-and-b">4.5.3 Worked Example: Bidirectional Trace of Streams A and B</h3>
       <div class="example-box">
@@ -1279,6 +1326,23 @@
         <p><strong>Recap & Bridge:</strong> DualPipe represents the frontier of pipeline parallelism, moving from unidirectional fill to bidirectional simultaneous saturation. Together, GPipe, 1F1B, Interleaved 1F1B, and DualPipe demonstrate a clear evolutionary progression: from basic pipeline execution to strict memory bounding, virtual stage reduction, and finally full bidirectional cluster overlap.</p>
       </div>
       <p>#### Real-World & Domain Placement In December 2024, DeepSeek released DeepSeek-V3, a 671-billion-parameter MoE model trained with unprecedented compute efficiency using DualPipe. DualPipe's ability to overlap communication and computation across bidirectional streams allowed DeepSeek to train a world-class frontier model at a fraction of traditional supercomputer training costs, establishing bidirectional pipelining as a cornerstone of next-generation distributed systems.</p>
+      <h3 id="4.5.6-complete-pipeline-schedule-synthesis">4.5.6 Complete Pipeline Schedule Synthesis: No Free Lunch</h3>
+      <p>The six schedules of this lecture (plus the asynchronous strand they displaced) differ less in what they compute than in <em>what they spend</em> to hide the bubble — activation memory, parameter replicas, communication handovers, or synchronisation semantics:</p>
+      <table>
+        <thead>
+          <tr><th>Schedule</th><th>Direction / Replicas</th><th>Bubble Scaling</th><th>Peak Activation / Parameters</th><th>Price Paid</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><strong>GPipe</strong></td><td>One direction, 1 replica</td><td>\(\frac{p-1}{m+p-1}\)</td><td>\(m\,S_{\text{act}}\) / \(1\times\)</td><td>Memory explodes with \(m\)</td></tr>
+          <tr><td><strong>1F1B</strong></td><td>One direction, 1 replica</td><td>Fill+drain, \(\propto (p-1)\)</td><td>\((p-j)S_{\text{act}}\) per stage, peak \(pS_{\text{act}}\) / \(1\times\)</td><td>Warmup/cooldown bubbles remain</td></tr>
+          <tr><td><strong>Interleaved 1F1B</strong></td><td>One direction looped, \(v\) chunks/device</td><td>\(\approx \frac{1}{v}\cdot\frac{p-1}{m}\)</td><td>Rises with \(v\) / \(1\times\) (all chunks resident)</td><td>\(\approx v\times\) handovers; balanced-split assumption</td></tr>
+          <tr><td><strong>Chimera</strong></td><td>Two opposite pipelines, \(2\times\) replicas</td><td>\(\frac{p-2}{2m+p-2}\)</td><td>\([(p/2+1)M_a, pM_a]\) / \(2\times\)</td><td>Second replica + gradient sync; divisibility</td></tr>
+          <tr><td><strong>Zero Bubble</strong></td><td>One direction, \(B/W\) split, 1 replica</td><td>\((p-1)(T_F+T_B-T_W)\) to \((p-1)(T_F+T_B-2T_W)\)</td><td>\(pM_B\) (ZB-H1) to \((2p-1)M_B\) (ZB-H2) / \(1\times\)</td><td>Memory for ZB-H2; profiler-based scheduling</td></tr>
+          <tr><td><strong>DualPipe</strong></td><td>Bidirectional paired streams, \(2\times\) replicas</td><td>\((\frac{p}{2}-1)(F\&amp;B+B-3W)\) duration</td><td>\(p+1\) units / \(2\times\)</td><td>Second replica; needs sustained compute/comm overlap</td></tr>
+          <tr><td><strong>PipeDream (async strand)</strong></td><td>One direction, no flush, weight-version stashing</td><td>\(\approx 0\) (no periodic flush)</td><td>\([M_a, pM_a]\) / up to \(p\) stashed versions (\(2\) in PipeDream-2BW)</td><td>Stale weights — semantics differ from synchronous SGD</td></tr>
+        </tbody>
+      </table>
+      <p>The pattern to retain: every reduction in bubble duration is purchased with one of four currencies — in-flight activations (GPipe, ZB-H2), extra handovers (interleaving), extra parameter replicas (Chimera, DualPipe), or exact synchronous semantics itself (PipeDream). A schedule choice is therefore a budgeting decision under a memory limit, a communication fabric, and a convergence requirement, not a search for a universally best algorithm.</p>
 
       <h2 id="key-industry-applications">Key Industry Applications</h2>
       <h3 id="4.7.1-frontier-model-training-deepseek-v3-and-dualpipe">4.7.1 Frontier Model Training: DeepSeek-V3 and DualPipe</h3>

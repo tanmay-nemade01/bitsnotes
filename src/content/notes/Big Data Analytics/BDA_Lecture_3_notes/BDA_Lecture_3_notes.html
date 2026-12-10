@@ -592,6 +592,46 @@
   </ul>
 </div>
 
+<div class="important-note">
+  <p><strong>Mitigating Small Files — Sizing Rule and Packaging Strategies:</strong> The two cases above are instances of a general sizing rule. Using this lecture's \(\approx 150\) bytes per metadata object, NameNode RAM consumption is governed by object count, not by data volume:</p>
+  \[
+  M_{\mathrm{NN}} \approx 150\ \mathrm{bytes} \times \left( N_{\mathrm{files}} + N_{\mathrm{blocks}} + N_{\mathrm{directories}} \right)
+  \]
+  <p><strong>Worked trace:</strong> A sensor archive holding \(10{,}000{,}000\) files averaging 2 blocks each (20,000,000 blocks) needs \((10^7 + 2\times10^7) \times 150\) bytes \(= 4.5\times10^9\) bytes \(\approx 4.2\) GiB of NameNode RAM — before directories and replication bookkeeping — to store what may be only a few hundred GB of actual data. Doubling replication does not change this number; reducing object count does. The standard mitigations, in order of preference:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>Mechanism</th>
+        <th>Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Container files</strong> (SequenceFile / Avro / Parquet)</td>
+        <td>Many records are written into one splittable container at ingest time, so the NameNode tracks one large file instead of millions of small ones (named in §3.2.4, restated here as the general rule)</td>
+        <td>Readers must unpack the container; best when ingest is under your control</td>
+      </tr>
+      <tr>
+        <td><strong>Hadoop Archives (HAR)</strong></td>
+        <td>The <code>hadoop archive</code> command packs many existing files into a single archive file plus an index, cutting NameNode memory from one entry per file to the archive's own entries</td>
+        <td>Archive is read-only after creation and random access is slower; suited to rarely-read back catalogs</td>
+      </tr>
+      <tr>
+        <td><strong>Compaction jobs</strong></td>
+        <td>A scheduled batch job merges accumulated small files into block-sized (\(\approx 128\) MB) files, ideally in a columnar format (§3.3.4 supplement)</td>
+        <td>Extra read/write pass during compaction; typically run nightly like the §3.5.4 batch path</td>
+      </tr>
+      <tr>
+        <td><strong>Ingest-time batching</strong></td>
+        <td>Buffer streaming records for a time/size window at the sink (e.g., Flume/HDFS sink rotation) so files are born large instead of being fixed later</td>
+        <td>Adds buffering latency equal to the batching window — unacceptable on the sub-second fraud path of §3.5.2, ideal for archival ingestion</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Boundary cases:</strong> Federation (§3.6.1) raises the ceiling by splitting the namespace across NameNodes, but each NameNode still pays \(\approx 150\) bytes per object in its own volume. If a workload's files are intrinsically small and must stay individually addressable and mutable, HDFS is the wrong store for them — that is precisely the workload HBase (§3.3.6) exists to absorb.</p>
+</div>
+
 <h3 class="subsection-title">3.2.4 Student Questions and Answers</h3>
 
 <div class="important-note">
@@ -655,6 +695,45 @@
   </tbody>
 </table>
 
+<div class="important-note">
+  <p><strong>Beyond HDFS Directories — Object Storage and Open Table Formats:</strong> The HDFS-versus-NFS contrast above is only the middle layer of the modern storage landscape. Two further layers now sit around and above HDFS-class storage:</p>
+  <ul>
+    <li><strong>Object storage</strong> (accessed in Hadoop through filesystem implementations such as <code>fs.s3a.S3AFileSystem</code> over Amazon S3, or the equivalents on Azure/Google cloud storage): a flat key namespace addressed over HTTP APIs rather than a POSIX directory tree. Buckets scale to billions of objects, but there are no true directories — a “rename” is a copy plus delete at the key level — so table semantics cannot be built from plain listings alone.</li>
+    <li><strong>Open table formats</strong> — Apache Iceberg, Delta Lake, and Apache Hudi — add a transactional <em>metadata layer</em> over ordinary data files (typically Parquet, §3.3.4 supplement below). Iceberg, for example, is an open table format for huge analytic datasets that “works just like a SQL table” across engines such as Spark, Trino, Flink, Hive, and Impala, even though the bytes live as files in object storage.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr>
+        <th>Layer</th>
+        <th>Unit of Organization</th>
+        <th>What It Adds Beyond Raw Files</th>
+        <th>Representative Systems</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Distributed filesystem</strong></td>
+        <td>Hierarchical directories of blocks</td>
+        <td>POSIX-like namespace, block replication/EC, data locality for co-located compute</td>
+        <td>HDFS (this lecture)</td>
+      </tr>
+      <tr>
+        <td><strong>Object storage</strong></td>
+        <td>Flat keys in buckets</td>
+        <td>Elastically scalable capacity decoupled from compute; no in-place file-update semantics</td>
+        <td>Amazon S3 (via S3A), Azure Blob / ADLS, Google Cloud Storage</td>
+      </tr>
+      <tr>
+        <td><strong>Open table format</strong></td>
+        <td>Versioned table snapshots over data files</td>
+        <td>Schema evolution without rewriting data (add/drop/rename columns), hidden partitioning (fast queries without users managing partition columns), partition-layout evolution as volumes grow, time-travel reads of an exact past snapshot, and rollback to a known-good table state</td>
+        <td>Apache Iceberg, Delta Lake, Apache Hudi</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why the metadata layer matters:</strong> A directory listing cannot tell two concurrent writers apart, evolve a schema, or reproduce yesterday’s exact table contents. A table format instead commits each write as a new snapshot referenced by a catalog, so readers see one consistent snapshot while writers append new files — warehouse-grade guarantees (the same motivation Hudi calls “transactional data lakes”) without a proprietary warehouse engine. This is the contemporary successor to the Hive-metastore-over-HDFS pattern taught later in the course: same schema-on-files idea, generalized to multiple engines and object stores.</p>
+</div>
+
 <h3 class="subsection-title">3.3.2 Compute Layer: MapReduce and Data Locality</h3>
 <p>MapReduce (MR) is a software framework and programming model designed for processing massive data stored in HDFS.</p>
 
@@ -701,6 +780,37 @@
     <li>Allows developers to write step-by-step procedural data transformation pipelines (<code>LOAD</code>, <code>FILTER</code>, <code>FOREACH</code>, <code>GROUP</code>, <code>DUMP</code>).</li>
     <li>Useful for complex nested data structures; automatically compiles scripts into MapReduce jobs.</li>
   </ul>
+</div>
+
+<div class="key-concept">
+  <p><strong>Columnar File Formats — What Hive and Spark Actually Scan:</strong> Sections 3.3.4 and 3.4.3 describe engines (Hive, Spark SQL) compiling queries to distributed execution, but the <em>file format</em> those engines read determines how much data must be touched. Analytic workloads over HDFS or object storage (§3.3.1 supplement) overwhelmingly use <strong>columnar formats</strong> such as Apache Parquet (and its sibling ORC), rather than row-oriented storage:</p>
+  <ul>
+    <li><strong>Layout:</strong> A Parquet file is divided into <strong>row groups</strong> (128 MB by default configuration — deliberately aligned with the HDFS block size of §3.7.1), each made up of <strong>column chunks</strong> written in pages. A footer metadata block records where every column chunk sits, so the file remains splittable: a reader locates row groups from the footer and processes them in parallel, exactly as MapReduce/Spark split HDFS blocks.</li>
+    <li><strong>Encodings:</strong> Because all values in a page come from one column, they tend to be similar and compress well. Parquet chooses encodings automatically by type — plain encoding as fallback, <strong>dictionary encoding</strong> (values replaced by small dictionary indices when the dictionary fits its page), delta encoding, and run-length encoding combined with bit-packing for booleans.</li>
+    <li><strong>Projection pushdown:</strong> A query reading 3 of 100 columns reads only those 3 column chunks, instead of every row — the single largest scan-reduction lever in files like the §3.5.4 transaction archive.</li>
+    <li><strong>Predicate pushdown:</strong> Footer statistics (per-chunk min/max and counts) let the reader skip entire row groups whose values cannot satisfy a filter, without opening them.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr>
+        <th>Format Family</th>
+        <th>Organization</th>
+        <th>Best Fit in This Lecture's Stack</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Parquet / ORC</strong></td>
+        <td>Column chunks grouped into row groups/stripes, with footer statistics</td>
+        <td>Hive/Spark analytic scans over the HDFS data lake (§3.5.4) — projection + predicate pushdown</td>
+      </tr>
+      <tr>
+        <td><strong>Avro / SequenceFile</strong></td>
+        <td>Row-oriented records carrying their schema</td>
+        <td>Ingestion and exchange (§3.2.3–3.2.4 small-file containers); every field of every record is read</td>
+      </tr>
+    </tbody>
+  </table>
 </div>
 
 <h3 class="subsection-title">3.3.5 Workflow Scheduling: Apache Oozie</h3>
@@ -817,6 +927,35 @@
     </tr>
   </tbody>
 </table>
+
+<div class="key-concept">
+  <p><strong>How RDDs Recover Without Replication — Lineage, Narrow/Wide Dependencies, and DAG Stages:</strong> Section 3.4.1 states that Spark “caches intermediate RDDs in RAM,” but caching is only half of the fault-tolerance mechanism. Spark transformations are <strong>lazy</strong>: calling <code>map()</code> or <code>filter()</code> builds a plan without computing data. Each RDD records its <strong>lineage</strong> — the transformation and parent RDD(s) it was derived from. The word <em>resilient</em> in RDD refers to this: a lost partition is reconstructed by <strong>recomputing it from its parents</strong>, with no replica copy required.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Dependency Type</th>
+        <th>Examples</th>
+        <th>Partition Mapping</th>
+        <th>Recovery and Execution Consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Narrow</strong></td>
+        <td><code>map()</code>, <code>filter()</code>, <code>flatMap()</code></td>
+        <td>One parent partition feeds exactly one child partition</td>
+        <td>Transformations pipeline inside a single stage with no shuffle; a lost child partition is recomputed by replaying the chain for that one partition only</td>
+      </tr>
+      <tr>
+        <td><strong>Wide</strong></td>
+        <td><code>reduceByKey()</code>, <code>groupByKey()</code>, <code>join()</code>, <code>sortByKey()</code></td>
+        <td>Every parent partition feeds many/all child partitions via a shuffle</td>
+        <td>Forces a stage boundary: upstream <em>shuffle-map</em> tasks write shuffle output, downstream tasks fetch it — the DAG scheduler splits the job into stages exactly at these shuffles</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked recovery trace:</strong> In a K-Means iteration, suppose executor \(E_2\) dies holding points-partition \(P_3\) of a <code>map()</code>-derived RDD. Because the dependency is narrow, Spark replays only the transformation chain that produced \(P_3\), starting from the nearest cached or source partition (e.g., the HDFS block or a <code>cache()</code>d ancestor) — a few seconds of recompute on one executor, not a copy of the partition from a replica. The cost grows with lineage length and with wide dependencies, whose shuffle outputs must be re-materialized; that is why long iterative lineages are periodically <code>checkpoint()</code>ed to stable storage, truncating the recompute chain. A single-stage job (no shuffle, like a map-only count) is one DAG stage of <em>result tasks</em>; every shuffle adds a stage of shuffle-map tasks feeding the next.</p>
+</div>
 
 <h3 class="subsection-title">3.4.2 Dual Workload Support and Backward Compatibility</h3>
 <p>Unlike Hadoop MapReduce, Spark supports both high-speed batch processing and real-time stream processing within a unified framework, eliminating the need for disjointed architectures.</p>
@@ -1116,6 +1255,57 @@ Transaction    EMI Email                                |
   </ul>
 </div>
 
+<div class="important-note">
+  <p><strong>Beyond Replication — Erasure Coding for Warm and Cold Data:</strong> Everything above treats replication as the only fault-tolerance family. Modern HDFS offers a second family, <strong>erasure coding (EC)</strong>, in which a file is split into a stripe of \(k\) data cells and \(m\) parity cells computed with a Reed–Solomon (or XOR) code. Any \(k\) of the \(k+m\) cells suffice to reconstruct the lost ones, so a stripe tolerates any \(m\) simultaneous cell losses. The storage overhead is:</p>
+  \[
+  O_{\mathrm{EC}} = \frac{k+m}{k} = 1 + \frac{m}{k}
+  \]
+  <p>Compare this with replication overhead \(O_{\mathrm{rep}} = R\). The built-in HDFS policies trade overhead, fault tolerance, and repair cost against each other:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Scheme</th>
+        <th>Storage Overhead</th>
+        <th>Cell Losses Tolerated</th>
+        <th>Repair Cost on Failure</th>
+        <th>Limits to Know</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>3× Replication (\(R=3\))</strong></td>
+        <td>\(3.0\times\)</td>
+        <td>2 of 3 replicas</td>
+        <td>Copy a surviving replica verbatim — cheapest repair, one stream</td>
+        <td>Full append / <code>hsync</code> support; minimum 3 DataNodes</td>
+      </tr>
+      <tr>
+        <td><strong>RS-6-3-1024k</strong> (HDFS default EC policy)</td>
+        <td>\(1.5\times\)</td>
+        <td>Any 3 of 9 cells</td>
+        <td>Read \(k\) surviving cells in parallel, decode with CPU + network, write replacements — needs at least 9 DataNodes and (for rack tolerance) \(\lceil 9/3 \rceil = 3\) racks</td>
+        <td><code>append()</code> / <code>truncate()</code> throw; <code>hsync()</code> is a no-op and cannot guarantee persistence</td>
+      </tr>
+      <tr>
+        <td><strong>RS-10-4-1024k</strong></td>
+        <td>\(1.4\times\)</td>
+        <td>Any 4 of 14 cells</td>
+        <td>Same decode repair, but reads 10 source blocks; needs at least 14 DataNodes</td>
+        <td>Most efficient, slowest and most network-heavy to repair; best for very cold archives</td>
+      </tr>
+      <tr>
+        <td><strong>XOR-2-1-1024k</strong></td>
+        <td>\(1.5\times\)</td>
+        <td>1 of 3 cells</td>
+        <td>Simple XOR parity — cheap encode, but only single-fault tolerance</td>
+        <td>Legacy/small-cluster option; no better overhead than RS-6-3 with far less protection</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — storage saved on a cold archive:</strong> A 1,000 TB compliance archive (read rarely, retained for years) costs \(1000 \times 3 = 3000\) TB under 3× replication. Under RS-6-3 it costs \(1000 \times 1.5 = 1500\) TB, freeing 1,500 TB of raw capacity; under RS-10-4 it costs \(1000 \times 1.4 = 1400\) TB. Replication is still the right choice for hot, append-heavy, latency-critical data — EC buys its saving with CPU decode work, off-rack repair traffic, and the loss of append semantics. EC policy is set per directory and inherited by new files, so hot and cold trees coexist in one namespace.</p>
+  <p><strong>Checking the \(p^R\) assumption:</strong> The model \(P(\text{data loss}) = p^R\) assumes replica failures are independent. A rack power or switch failure violates that assumption by failing co-located replicas together — exactly why §3.7.3 spreads replicas across racks, and why an EC stripe with fewer blocks per rack than parity blocks, \(\text{blocks per rack} \le m\), can still lose a stripe to a single rack outage in a poorly racked cluster.</p>
+</div>
+
 <h3 class="subsection-title">3.7.3 Rack Awareness and Replica Placement Policy</h3>
 <p>Hardware failures in a data center are not limited to individual server drives; entire physical server racks can go offline if a top-of-rack (ToR) network switch or power distribution unit (PDU) fails.</p>
 
@@ -1239,6 +1429,43 @@ Transaction    EMI Email                                |
     <li>It uploads the merged <code>fsimage.ckpt</code> back to the primary NameNode.</li>
     <li>The primary NameNode replaces its old <code>fsimage</code> with the new file and resets its <code>editlog</code>, keeping <code>editlog</code> size compact and ensuring fast boot recovery times.</li>
   </ol>
+</div>
+
+<div class="key-concept">
+  <p><strong>From Checkpointing to True Failover — NameNode High Availability:</strong> Checkpointing protects metadata from <em>loss</em>, but without HA the NameNode remains a single point of failure: a cold restart must load <code>fsimage</code>, replay the <code>editlog</code>, and wait for enough Block Reports to leave SafeMode, which on a large cluster can take 30 minutes or more. Hadoop 2 instead runs an <strong>Active/Standby pair</strong>:</p>
+  <ul>
+    <li><strong>Shared, quorum-based edits (QJM):</strong> The Active NameNode streams every <code>editlog</code> transaction to a group of JournalNodes (typically 3), and an edit is acknowledged only when a <strong>majority</strong> have stored it — so the edit log survives the loss of one JournalNode, and only the Active may write to it. The Standby continuously tails this shared log, keeping its in-memory namespace current.</li>
+    <li><strong>Both NameNodes track block locations:</strong> DataNodes send heartbeats and Block Reports to <em>both</em> NameNodes (locations live only in RAM, §3.8.1), so the Standby already holds the block map when failover happens. The Standby also performs the checkpointing role, subsuming the Secondary NameNode.</li>
+    <li><strong>Election and fencing:</strong> A lightweight failover controller per NameNode promotes the Standby when the Active stops heartbeating. Ungraceful failover carries a split-brain risk — a partitioned “dead” Active may still be alive and serving stale reads — so the old Active is <em>fenced</em> (e.g., an SSH command that kills its process, or powering off its host) before the Standby takes over writes.</li>
+    <li><strong>Transparent client failover:</strong> Clients address a logical nameservice mapped to both NameNodes and simply retry against the surviving one, so applications see a pause of tens of seconds rather than an outage.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Secondary NameNode (Checkpointing)</th>
+        <th>Standby NameNode with QJM (HA)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Purpose</strong></td>
+        <td>Merges <code>fsimage</code> + <code>editlog</code> into checkpoints; compresses edit log growth</td>
+        <td>Hot standby that takes over the namespace on Active failure</td>
+      </tr>
+      <tr>
+        <td><strong>State freshness</strong></td>
+        <td>Stale — holds only the last checkpoint, no live edits or block map</td>
+        <td>Current — tails the shared quorum edit log and receives DataNode block reports</td>
+      </tr>
+      <tr>
+        <td><strong>Failover time</strong></td>
+        <td>None — administrator must cold-start a new NameNode (minutes to 30+ minutes)</td>
+        <td>Tens of seconds once the failure is confidently detected</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><em>Takeaway:</em> Federation (§3.6.1) scales the namespace across NameNodes; checkpointing (§3.8.3 above) keeps restarts fast; only the QJM Active/Standby pair removes the NameNode as an availability bottleneck.</p>
 </div>
 
 <h2 class="section-title">Key Industry Applications</h2>

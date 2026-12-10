@@ -415,6 +415,24 @@
   <li><strong>Import/export tables</strong> — What functions the file uses from external libraries. The import table lists all external functions the program calls (e.g., __CreateFile<strong>, </strong>WriteFile<strong>, </strong>InternetOpenUrl__). If a simple calculator program imports cryptographic functions and network APIs, that is suspicious.</li>
   <li><strong>Section tables</strong> — How the file is organized. A PE file is divided into sections (like __.text<strong> for code, </strong>.data<strong> for initialized data, </strong>.rsrc__ for resources). The number, names, and sizes of sections can reveal tampering.</li>
 </ul>
+
+<div class="important-note">
+  <p><strong>Beyond the four headline PE features — the standard static feature groups:</strong> Production static detectors summarize a PE file with eight canonical feature groups (the EMBER / Saxe–Berlin lineage), of which the list above covers only parts. The missing groups are:</p>
+  <table>
+    <thead>
+      <tr><th>Feature group</th><th>What is computed</th><th>Signal it adds / limits</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Byte histogram</strong></td><td>256 counts, one per byte value, over the whole file, normalized to a distribution</td><td>Format-agnostic code/data/resource mix without parsing headers; loses all order and position</td></tr>
+      <tr><td><strong>Byte-entropy histogram</strong></td><td>Joint histogram of byte value and local entropy: slide a fixed window (EMBER uses 2048 bytes, step 1024) and bin each byte occurrence by its window entropy and value into a 16×16 grid</td><td>Separates “which bytes live in packed/encrypted regions” from overall entropy; window and bin choices are arbitrary hyperparameters</td></tr>
+      <tr><td><strong>String statistics</strong></td><td>For printable strings of 5+ characters: count, average length, character histogram, plus targeted counts (paths such as <code>C:\</code>, <code>http</code> URL prefixes, <code>HKEY_</code> registry keys, <code>MZ</code> headers)</td><td>Surfaces hardcoded C2 endpoints, paths and keys; encrypted or stack-built strings evade it entirely</td></tr>
+      <tr><td><strong>Header and general file info</strong></td><td>COFF timestamp, target machine and subsystem, DLL characteristics, linker/image versions, code/header/commit sizes, and presence flags for debug data, TLS, resources, relocations and a signature, plus import/export counts</td><td>Toolchain fingerprints and tamper anomalies; timestamps and version fields are trivially forgeable</td></tr>
+      <tr><td><strong>Section detail</strong></td><td>Per section: name, raw size, virtual size, entropy and characteristics, and which section holds the entry point — raw-vs-virtual size gaps are kept as separate features</td><td>An entry point outside code, or a large virtual size over a small raw size, is a packing/injection cue; no single field is a verdict</td></tr>
+      <tr><td><strong>Hashed imports and exports</strong></td><td>Imported libraries and fully qualified <code>library:FunctionName</code> pairs, and exported names, sketched with the hashing trick detailed in Section 8.4</td><td>Capability surface (crypto, network, process APIs) even when the vocabulary is unbounded; hashing collisions blur rare-function evidence</td></tr>
+    </tbody>
+  </table>
+  <p>None of these groups decides alone: byte histograms are position-blind, string counts are evadable by encryption, and header fields are forgeable. Their value is as a cheap, execution-free first-stage vector — exactly the fast static filter the pipeline in Section 8.4 assumes, before any sandbox run is paid for.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked example — Interpreting section entropy:</strong> Consider a Windows executable with three sections. Section __.text<strong> (code) has entropy 6.2 — normal for compiled code. Section </strong>.data<strong> (initialized data) has entropy 5.1 — normal for data. Section </strong>.rsrc__ (resources) has entropy 7.8 — this is suspiciously high. A benign resource section typically contains icons, dialogs, and version info with entropy around 4.0 to 5.0. An entropy of 7.8 in a resource section strongly suggests the malware author has packed or encrypted the malicious payload inside the resource section. This is a classic evasion technique: hide the real code in an unexpected location and unpack it at runtime.</p>
 </div>
@@ -477,6 +495,18 @@
 <div class="important-note">
   <p><strong>Real-world connection:</strong> Malware authors intentionally mutate their code to evade signature-based detection. They might insert NOP instructions, reorder independent operations, or change register assignments. These changes alter the file's signature but preserve most of its n-gram profile. This is why n-gram-based detection is more robust against polymorphic malware than exact signature matching.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Quantifying “overlap” — Jaccard for sets, cosine for count vectors:</strong> Statements such as “85% trigram overlap” are meaningless until the metric is fixed. For the <em>set</em> of distinct n-grams in two files \(A\) and \(B\), the standard metric is Jaccard similarity, the proportion of shared items out of all distinct items:</p>
+  \[
+  J(A, B) = \frac{|A \cap B|}{|A \cup B|}
+  \]
+  <p>When multiplicities matter, represent each file as a count vector over a shared n-gram vocabulary and use cosine similarity, the normalized dot product:</p>
+  \[
+  \cos(A, B) = \frac{\sum_i A_i B_i}{\sqrt{\sum_i A_i^2}\,\sqrt{\sum_i B_i^2}}
+  \]
+  <p><strong>Worked trace:</strong> File \(A\) has opcode trigrams \(\{push\!-\!mov,\; mov\!-\!sub,\; sub\!-\!mov,\; mov\!-\!call\}\) and file \(B\) has \(\{mov\!-\!sub,\; sub\!-\!mov,\; mov\!-\!call,\; call\!-\!ret\}\). The intersection has 3 items and the union has 5, so \(J(A,B) = 3/5 = 0.60\). As count vectors over those five trigrams, \(A = (1,1,1,1,0)\) and \(B = (0,1,1,1,1)\): the dot product is 3, each norm is 2, so \(\cos(A,B) = 3/(2 \cdot 2) = 0.75\). The same pair scores differently because Jaccard sees only presence in a set, while cosine sees vector direction and repetition.</p>
+  <p><strong>Scaling and a caveat:</strong> Exact pairwise Jaccard over a corpus is quadratic in the number of files, so large collections estimate it with MinHash sketches — short signatures whose agreement rate approximates \(J(A,B)\) — and use locality-sensitive hashing to bucket likely matches. Shared compiler boilerplate (standard prologue trigrams present in benign and malicious files alike) inflates both metrics, which is why discriminative weighting of rare versus common n-grams matters as much as the metric choice.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> N-gram analysis captures local patterns in binary code, making it robust against minor mutations that defeat signature-based detection. Byte n-grams are fast but lack semantic depth; opcode n-grams are richer but require disassembly. The technique is particularly effective for malware family identification, where variants share most of their code. This feeds into the ML pipeline as a key feature source alongside PE headers and API calls.</p>
 </div>
@@ -518,6 +548,16 @@
 <p>The key recommendation is to use static analysis as a fast filter. When 10,000 files arrive, static analysis quickly isolates suspicious ones for deeper dynamic analysis. Multi-layered approaches consistently outperform single-method solutions. This is a core principle in security engineering: defense in depth.</p>
 <div class="warning-box">
   <p><strong>Pitfall — The accuracy trap:</strong> An ML model that achieves 99% accuracy on a test set might seem excellent, but if only 1% of files are malicious, a model that always predicts "benign" would also achieve 99% accuracy. In malware detection, precision and recall matter more than raw accuracy. A false negative (missing malware) is far more costly than a false positive (flagging a clean file). Always evaluate using precision-recall curves and F1 scores, not just accuracy.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — Random splits leak the future and near-duplicates:</strong> The “85% to 95% accuracy” figures quoted for this pipeline are only trustworthy under a split that mimics deployment. Random k-fold cross-validation breaks that mimicry twice over for malware:</p>
+  <ul>
+    <li><strong>Time must run forward:</strong> every training sample must be dated strictly before every test sample, \(\text{time}(s_i) &lt; \text{time}(s_j)\) for all train \(s_i\) and test \(s_j\). A random split trains on future variants and then “predicts” the past — a configuration impossible in deployment.</li>
+    <li><strong>Classes must share time windows:</strong> if benign files come from one era and malware from another, the model can learn era artifacts (newer API versions, newer compilers) instead of maliciousness, and score well for the wrong reason.</li>
+    <li><strong>Families must not straddle the split:</strong> near-identical variants of one family are near-duplicates. Putting sibling variants on both sides lets the model memorize family texture rather than generalize; group all variants of a family (or similarity cluster) into a single side.</li>
+    <li><strong>Test prevalence must be realistic:</strong> the malware fraction in test should match deployment conditions. Training prevalence may be tuned separately (for instance to lift recall), but an inflated test prevalence mechanically inflates precision.</li>
+  </ul>
+  <p>Underneath all four rules sits <em>concept drift</em>: malware families, toolchains and APIs change over time, so performance decays as test windows move further from the training window. Report performance over successive future windows — not one pooled number — and treat retraining on newly labelled samples as part of the detector’s operating cost.</p>
 </div>
 <h3 id="8.4.1-api-call-sequence-analysis">8.4.1 API Call Sequence Analysis</h3>
 <p>API call sequences reveal what a program is attempting to do at runtime. Different malware types exhibit distinct call patterns:</p>
@@ -587,6 +627,19 @@
 <div class="warning-box">
   <p><strong>Pitfall — Assuming visual signatures are foolproof:</strong> Malware authors can potentially craft files that produce benign-looking images while still containing malicious code. Adversarial attacks on CNNs — adding carefully crafted noise to inputs — have been demonstrated in the image domain. The same techniques could be applied to malware visualization. This is why CNN-based detection should be used in ensemble with other methods, not as a standalone solution.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond 2-D images — raw-byte 1-D convolution (MalConv-style):</strong> The image route above forces an awkward choice: pick a width, then pad, truncate or resize every file to fit. Distorting a multi-megabyte binary into a fixed canvas moves bytes that were neighbours into distant pixels and can truncate a payload stored near the end of the file. The raw-byte alternative treats the file as what it is — a sequence of length \(T\) that can exceed two million steps:</p>
+  <table>
+    <thead>
+      <tr><th>Route</th><th>How it works</th><th>Gain / cost</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Grayscale image CNN</strong> (baseline above)</td><td>Bytes become pixel intensities in a fixed-width image; 2-D convolutions learn visual textures</td><td>Reuses mature vision architectures; pays for arbitrary width, resizing distortion and padding waste, and risks truncating tail payloads</td></tr>
+      <tr><td><strong>Raw-byte 1-D CNN</strong> (MalConv-style)</td><td>Each byte value is mapped through a <em>learned embedding</em> — byte values are categories, so 0x00 is not “near” 0x01 — then wide 1-D filters scan the sequence, a sigmoid branch <em>gates</em> the ReLU branch element-wise to suppress irrelevant patterns, and global max-pooling over time keeps the strongest activation wherever it occurs</td><td>Location invariance without reshaping: a malicious snippet fires at any offset, cost grows linearly in \(T\), and maximally activating sub-regions can be shown to an analyst; costs are heavy first-layer memory (hence very wide filters and strides) and a practical cap on \(T\) that can still hide a payload beyond the cap</td></tr>
+    </tbody>
+  </table>
+  <p>Both routes share the same blind spot: a purely local filter sees fragments, not long-range logic (for example, encryption-library bytes in one region are only damning if file-writing behaviour exists in another). That is precisely the gap the sequential model in the next subsection is meant to cover.</p>
+</div>
 <h3 id="8.5.2-lstm-for-api-sequence-analysis">8.5.2 LSTM for API Sequence Analysis</h3>
 <p>Long Short-Term Memory (LSTM) networks are a type of recurrent neural network (RNN) designed to process sequential data. For malware analysis, LSTMs are applied to API call sequences.</p>
 <p>The key insight is that <em>order matters</em> in API calls. Any program executes calls in a specific sequence — you cannot call one function before another without changing the program's behavior. LSTMs exploit this sequential nature to detect anomalous patterns. A simple count of API calls loses the ordering information; an LSTM preserves it.</p>
@@ -600,6 +653,20 @@
   <li><strong>The LSTM learns normal call patterns and flags deviations</strong> — sequences that do not match the learned distribution are flagged as anomalous</li>
 </ol>
 <p>If the LSTM detects a sequence that does not match known patterns, it signals that something suspicious is happening. The LSTM can be trained on sequences from known malware families (for classification) or on sequences from benign programs only (for anomaly detection).</p>
+<div class="key-concept">
+  <p><strong>Inside the “memory” — the LSTM gates:</strong> At each step \(t\) the cell consumes an embedding \(x_t\) of one token (a Win32 API call, a native syscall, or a syscall/opcode n-gram — the token level is a design choice, the gating machinery is identical) plus the previous hidden state \(h_{t-1}\), and updates a cell state \(c_t\) through three sigmoid gates and one candidate:</p>
+  \[
+  i_t = \sigma(W_i x_t + U_i h_{t-1} + b_i), \qquad f_t = \sigma(W_f x_t + U_f h_{t-1} + b_f)
+  \]
+  \[
+  \tilde{c}_t = \tanh(W_c x_t + U_c h_{t-1} + b_c), \qquad o_t = \sigma(W_o x_t + U_o h_{t-1} + b_o)
+  \]
+  \[
+  c_t = f_t \odot c_{t-1} + i_t \odot \tilde{c}_t, \qquad h_t = o_t \odot \tanh(c_t)
+  \]
+  <p>Here \(\sigma\) squashes to \((0,1)\), so each gate dimension acts as a soft valve, and \(\odot\) is element-wise multiplication. Reading the equations as malware logic: the <em>forget gate</em> \(f_t\) decides what prior evidence survives — dimensions encoding “a key was generated” can stay near 1 while dozens of benign filler calls stream past; the <em>input gate</em> \(i_t\) decides how strongly the new candidate \(\tilde{c}_t\) (say, a <code>CryptEncrypt</code> call) is written into the cell; the <em>output gate</em> \(o_t\) decides how much of the cell is exposed as \(h_t\) to the classifier. A dimension with \(f_t \approx 0\) is erased, which is how the cell drops stale context instead of accumulating the whole trace forever.</p>
+  <p>Two practical consequences follow. First, the model only ever sees token embeddings, never the API strings themselves — an API absent from the training vocabulary (new Windows versions add them constantly) is an unknown token, a quiet failure mode. Second, because \(h_t\) is exposed at every step, the classifier can score partial prefixes, enabling early-warning detection mid-execution rather than only at trace end.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfall — LSTM training data requirements:</strong> LSTMs require large amounts of sequential training data. For malware analysis, this means thousands of sandbox runs, each producing API call sequences. The quality of the training data directly determines the quality of the model — if the sandbox does not trigger the malware's true behavior, the LSTM learns incomplete patterns.</p>
 </div>
@@ -644,6 +711,23 @@
 <p><strong>Metamorphism</strong> — A more advanced technique where the code completely rewrites itself each time it runs. Unlike polymorphism (which just encrypts the payload), metamorphism changes the actual code — reordering instructions, substituting equivalent operations, inserting dead code, and changing control flow. Each generation of metamorphic malware is structurally different from the previous one, making signature-based detection nearly impossible. The only reliable detection method is behavioral analysis — watching what the malware <em>does</em>, not what it <em>looks like</em>.</p>
 <div class="key-concept">
   <p><strong>Key concept — Polymorphism vs metamorphism:</strong> Polymorphic malware changes its <em>appearance</em> (through encryption) but keeps the same <em>structure</em>. Metamorphic malware changes both its <em>appearance and structure</em> (through code rewriting). Polymorphism is like wearing a different disguise each time — the face changes but the body shape is the same. Metamorphism is like completely transforming into a different person — different face, body, voice, and mannerisms. Detection difficulty increases dramatically from polymorphism to metamorphism.</p>
+</div>
+<div class="important-note">
+  <p><strong>Completing the evasion taxonomy — mechanisms beyond packing, sleeping, polymorphism and metamorphism:</strong> The four techniques above each defeat one layer. Production malware stacks several more, which group into three families:</p>
+  <table>
+    <thead>
+      <tr><th>Mechanism family</th><th>What it does</th><th>Counter in this lecture’s framework</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>System-check sandbox evasion</strong></td><td>Probes CPU core count, RAM/disk size, network-adapter and manufacturer strings, hypervisor-specific interfaces, analysis-tool processes, and tell-tale paths or folder names such as <code>sample</code> or <code>malware</code>, then stays quiet if a virtual machine is inferred</td><td>Realistic hardware profiles and bare-metal or hypervisor-level introspection whose footprint differs from a guest-visible VM; a burst of discovery checks before any payload behaviour is itself a feature</td></tr>
+      <tr><td><strong>User-activity checks</strong></td><td>Waits for plausible human traces — mouse movement and click patterns, browser history or bookmarks, recent files on the desktop — or for a specific interaction such as a double-click or a document closing</td><td>Simulated user activity and longer dwell time in the sandbox; treat “payload gated on user-like activity” as a signal, not merely a trigger condition</td></tr>
+      <tr><td><strong>Time-based checks</strong></td><td>Sleeps past the analysis window, and additionally compares clock/tick samples taken before and after a sleep to detect sandboxes that accelerate time</td><td>Avoid naive time acceleration alone — cross-clock inconsistency betrays it; sleep-skipping instrumentation and multi-clock comparison turn the check itself into evidence</td></tr>
+      <tr><td><strong>Dynamic API resolution and API hashing</strong></td><td>Resolves functions at runtime by name lookup or by matching a hash of the name, so neither the import table (Section 8.2.1) nor plaintext strings reveal the capability</td><td>Runtime traces at the syscall level expose the final operations regardless of how names were encoded at rest</td></tr>
+      <tr><td><strong>Process injection and hollowing</strong></td><td>Allocates and writes code into a legitimate live process (a browser, <code>svchost</code>, <code>explorer</code>), or starts a legitimate process suspended and replaces its image — behaviour is then attributed to a trusted process name</td><td>Cross-process telemetry: remote memory writes, remote thread creation and parent–child anomalies, scored as a behavioural sequence attached to the injection, not to the file’s origin</td></tr>
+      <tr><td><strong>Control-flow and string obfuscation, junk code</strong></td><td>Flattens control flow, inserts opaque predicates and dead/junk instructions, and encrypts strings (for example XOR) so disassembly and string features describe decoys</td><td>Re-extract features from the <em>executed</em> artifact — unpacked memory, decrypted runtime strings — via dynamic analysis, rather than trusting the dormant file</td></tr>
+    </tbody>
+  </table>
+  <p>The pattern generalizes the arms race in this section: obfuscation hides the static representation, injection hides process attribution, and environment checks hide the trigger condition. No single layer sees all three, which is why the defense stack in Section 8.6.2 pairs behavioural detection with runtime-memory and cross-process telemetry instead of trusting any one view of the program.</p>
 </div>
 <h3 id="8.6.2-defense-strategies">8.6.2 Defense Strategies</h3>
 <div class="key-concept">

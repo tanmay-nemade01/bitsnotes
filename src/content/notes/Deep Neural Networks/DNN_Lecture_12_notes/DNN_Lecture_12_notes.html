@@ -454,6 +454,13 @@
 <p>2. <strong>Too high a dropout rate kills learning.</strong> If you drop 90% of neurons, the remaining few may not carry enough signal. The network may fail to learn anything. Start at 0.2–0.5 and tune.</p>
 <p>3. <strong>Dropout slows convergence.</strong> Since a different random subset is dropped each step, the effective capacity varies. More epochs may be needed.</p>
 </div>
+<div class="important-note">
+<p><strong>Modern implementation — inverted dropout:</strong> The first pitfall above describes the original (2012) convention: leave activations untouched during training, then scale by the keep probability \(q = 1 - p\) at test time. PyTorch, Keras, and TensorFlow instead use <strong>inverted dropout</strong>: scale <em>up</em> during training and do nothing at inference, so a single train/eval mode switch is the only difference between the two phases. Let \(m_i \sim \mathrm{Bernoulli}(1 - p)\) be the keep mask for unit \(i\). The training-time output is:</p>
+<p>\[ \tilde{x}_i = \frac{m_i \, x_i}{1 - p} \]</p>
+<p><strong>Why the expectation is preserved:</strong> \(\mathbb{E}[\tilde{x}_i] = (1 - p) \cdot \frac{x_i}{1 - p} + p \cdot 0 = x_i\). The average activation seen by the next layer during training therefore matches exactly what it sees at test time, when the module is the identity. The next layer never has to adapt to a train/test magnitude shift.</p>
+<p><strong>Worked check:</strong> Take \(p = 0.5\) and a single activation \(x = 4\). Under the classic convention, training outputs \(4\) (kept) or \(0\) (dropped) with equal probability, so \(\mathbb{E}[\tilde{x}] = 2\), and the test-time output is scaled to \(0.5 \times 4 = 2\). Under inverted dropout, training outputs \(4 / 0.5 = 8\) or \(0\), so \(\mathbb{E}[\tilde{x}] = 4\), and the test-time output is simply \(4\). Same expectation, same final value — the scaling has only moved from inference to training.</p>
+<p><strong>Pitfall — double scaling:</strong> If you use a framework layer that already applies inverted dropout and <em>also</em> multiply activations by \(1 - p\) at test time by hand, every downstream activation is shrunk by an extra factor of \(1 - p\) relative to what training produced. The network still runs, but its inputs are systematically too small. Pick exactly one convention — in current libraries, the inverted one — and let the train/eval flag handle it.</p>
+</div>
 <div class="key-takeaway">
 <p>Dropout is a simple but powerful regularizer. Randomly silencing neurons during training forces the network to build redundancy. Every feature must be learnable even when some neurons are missing. At test time, all neurons contribute, producing a stronger ensemble effect.</p>
 </div>
@@ -488,6 +495,22 @@
 <p>1. <strong>Freezing too few layers with small data.</strong> If you have only 500 images and you leave most layers trainable, the network overfits. Freeze more when data is scarce.</p>
 <p>2. <strong>Freezing too many layers when tasks are very different.</strong> Suppose your source task is ImageNet and your target is X-ray anomaly detection. Early-layer features (edges, textures) may transfer well. But mid-layer features (object parts) may not. Experiment with freezing different numbers of layers.</p>
 <p>3. <strong>Not matching input preprocessing.</strong> ImageNet models expect a specific normalization (subtract mean, divide by standard deviation per channel). If you skip this step, the pre-trained weights will not work properly on your data.</p>
+</div>
+<div class="important-note">
+<p><strong>Beyond "freeze the first 50 layers" — a taxonomy of adaptation strategies:</strong> The pipeline above freezes a fixed prefix of the base and trains only the new head. That is one point in a wider strategy space. Which point to use depends on two quantities: how large the target dataset is, and how similar it is to the source task. The four standard strategies, in increasing order of how much of the base is allowed to change:</p>
+<table>
+<thead>
+<tr><th>Strategy</th><th>What Is Trained</th><th>When It Fits</th><th>Main Risk</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Fixed feature extraction</strong></td><td>Only the new head (GAP + dense). The entire frozen base acts as a pre-trained feature extractor, and its features can even be precomputed once.</td><td>Very small target dataset, or a target task close to the source task</td><td>Cannot adapt source features that are mismatched to the target domain</td></tr>
+<tr><td><strong>Two-stage fine-tuning</strong></td><td>Stage 1: train the randomly initialized head with the base frozen, until it converges. Stage 2: unfreeze the top block(s) of the base and train them jointly with the head, usually at a learning rate about ten times smaller than the head's.</td><td>Moderate target dataset; the default choice in most practical tutorials</td><td>Unfreezing before the head is trained lets large random-head gradients destroy the pre-trained weights</td></tr>
+<tr><td><strong>Full fine-tuning</strong></td><td>The whole base plus the head, end to end.</td><td>Large target dataset that is still related to the source task</td><td>Catastrophic forgetting of generic features, and overfitting when target data turns out to be scarce</td></tr>
+<tr><td><strong>Gradual unfreezing with discriminative rates</strong></td><td>Train the head first, then unfreeze one layer group at a time from the top down, each group with its own learning rate — smaller for earlier (more generic) groups, larger for later (more task-specific) groups.</td><td>When different depths of the base need very different amounts of adaptation</td><td>More stages and hyperparameters to schedule; introduced for language-model transfer and applied by the same layer-group principle to CNN blocks</td></tr>
+</tbody>
+</table>
+<p><strong>Hidden trap — BatchNorm statistics when unfreezing:</strong> Freezing a layer also freezes its BatchNorm running mean and variance, because a frozen base is run in inference mode. When you later unfreeze for fine-tuning, keep those BatchNorm layers in inference mode (call the base model with training disabled) even while the surrounding convolution weights train. Otherwise the running statistics are re-estimated from small, non-representative fine-tuning batches and overwrite the well-estimated source statistics — a silent accuracy loss that looks like an optimization problem but is not one.</p>
+<p><strong>Decision summary:</strong> scarce or very similar target data \(\rightarrow\) frozen feature extraction; moderate data \(\rightarrow\) two-stage fine-tuning starting from the top blocks only; abundant, related data \(\rightarrow\) deeper unfreezing, block by block. Moving down this list trades safety for adaptability, one block at a time.</p>
 </div>
 <div class="key-takeaway">
 <p>Transfer learning is the industry standard. You rarely train a CNN from scratch. Load a pre-trained backbone (EfficientNet, ResNet), freeze early layers, replace the classification head, and fine-tune. Section 12.2 will now pivot from spatial patterns in images to temporal patterns in sequences. In this new setting, the IID assumption no longer holds.</p>
@@ -597,6 +620,24 @@
   <li>Alternatively, use count-based features: how many times does the word appear?</li>
   <li>Optionally, apply TF-IDF or other weighting schemes.</li>
 </ol>
+<div class="example-box">
+<p><strong>Worked calculation — what TF-IDF actually computes.</strong> Step 4 above names TF-IDF without defining it. TF-IDF reweights each count by how <em>informative</em> the term is across the whole corpus: a term that appears in nearly every document (such as "the") carries little information about any one document and is downweighted toward zero, while a term concentrated in a few documents keeps a large weight. For term \(t\) in document \(d\):</p>
+<p>\[ \mathrm{tf}(t, d) = \frac{n_{t,d}}{|d|}, \qquad \mathrm{idf}(t) = \log\frac{N}{\mathrm{df}(t)}, \qquad \mathrm{tfidf}(t, d) = \mathrm{tf}(t, d) \times \mathrm{idf}(t) \]</p>
+<p>Here \(n_{t,d}\) is the count of \(t\) in \(d\), \(|d|\) is the document length in tokens, \(N\) is the number of documents, and \(\mathrm{df}(t)\) is the number of documents containing \(t\) at least once. Take a three-document corpus (\(N = 3\)):</p>
+<table>
+<thead>
+<tr><th>Document</th><th>Terms</th></tr>
+</thead>
+<tbody>
+<tr><td>\(d_1\)</td><td>the, cat, sat</td></tr>
+<tr><td>\(d_2\)</td><td>the, dog, sat</td></tr>
+<tr><td>\(d_3\)</td><td>the, cat, ran</td></tr>
+</tbody>
+</table>
+<p>Document frequencies are \(\mathrm{df}(\text{the}) = 3\), \(\mathrm{df}(\text{cat}) = \mathrm{df}(\text{sat}) = 2\), and \(\mathrm{df}(\text{dog}) = \mathrm{df}(\text{ran}) = 1\). Using natural logarithms, \(\mathrm{idf}(\text{the}) = \log(3/3) = 0\), \(\mathrm{idf}(\text{cat}) = \mathrm{idf}(\text{sat}) = \log(3/2) \approx 0.405\), and \(\mathrm{idf}(\text{dog}) = \mathrm{idf}(\text{ran}) = \log 3 \approx 1.099\). Since every term occurs once in a 3-token document, \(\mathrm{tf} = 1/3\) throughout, giving:</p>
+<p>\[ \mathrm{tfidf}(\text{the}, d_1) = 0, \quad \mathrm{tfidf}(\text{cat}, d_1) = \mathrm{tfidf}(\text{sat}, d_1) \approx \tfrac{0.405}{3} \approx 0.135, \quad \mathrm{tfidf}(\text{ran}, d_3) \approx \tfrac{1.099}{3} \approx 0.366 \]</p>
+<p><strong>Reading the result:</strong> "the" contributes exactly nothing to any document vector, the shared content words "cat"/"sat" contribute a little, and the distinctive word "ran" contributes the most — precisely the ranking a classifier or search engine wants. Two variations complete the picture: production implementations such as scikit-learn <em>smooth</em> the idf (e.g. \(\mathrm{idf}(t) = \log\frac{1 + N}{1 + \mathrm{df}(t)} + 1\)) so weights stay strictly positive, and the "terms" being counted need not be single words — counting word <em>bigrams</em> ("not good") as features partly repairs the order loss listed in the pitfalls below, at the cost of a much larger vocabulary.</p>
+</div>
 <div class="warning-box">
 <p><strong>Problems with bag-of-words:</strong></p>
 <p>- <strong>Loss of word order.</strong> "Not good" and "good" produce identical feature vectors. But they mean opposite things.</p>
@@ -651,6 +692,25 @@
   </tbody>
 </table>
 <p>Both are the same softmax cross-entropy objective used in Section 12.6.1, applied over a local window instead of the entire preceding sequence. Maximizing these likelihoods is what turns the initially arbitrary embedding numbers into a geometry where semantically similar words end up close together — and why the famous analogy relation (king − male + female ≈ queen) falls out of the learned vectors.</p>
+</div>
+<div class="key-concept">
+<p><strong>The other two named embedding methods — GloVe and FastText.</strong> Section 12.3.2 named three pre-training methods (Word2Vec, GloVe, FastText) but only the word2vec objectives above were developed. The remaining two learn embeddings from the same distributional signal — words are known by the company they keep — through different objectives:</p>
+<p><strong>GloVe (Global Vectors)</strong> replaces skip-gram's streamed conditional-probability prediction with a single weighted least-squares fit to <em>global</em> corpus statistics. Let \(x_{ij}\) be the number of times word \(j\) occurs in the context window of word \(i\), precomputed over the whole corpus. GloVe fits the vectors so that their dot product predicts the <em>logarithm</em> of that count:</p>
+<p>\[ J = \sum_{i,j} f(x_{ij}) \left( \mathbf{u}_j^\top \mathbf{v}_i + b_i + c_j - \log x_{ij} \right)^2 \]</p>
+<p>Here \(b_i, c_j\) are per-word bias terms and \(f(x)\) is a weighting function that grows with \(x\) up to a cap and then saturates, with \(f(0) = 0\) — so the vast number of zero co-occurrences can be skipped entirely, making training sparse and efficient. Two consequences are worth noting. First, \(x_{ij} = x_{ji}\) (co-occurrence within a window is symmetric), so unlike skip-gram's asymmetric \(P(w_j \mid w_i)\), GloVe's center and context vectors are mathematically equivalent and are summed to form the final embedding. Second, because the objective is built from corpus-wide counts rather than sampled windows, ratios such as \(P(\text{solid} \mid \text{ice}) / P(\text{solid} \mid \text{steam}) \approx 8.9\) (large, because "solid" relates to "ice" but not "steam", versus \(\approx 0.085\) for "gas") are encoded directly in vector differences.</p>
+<p><strong>FastText</strong> keeps the skip-gram objective but changes what a "word vector" is made of. Instead of one vector per word type, a word is represented as the <strong>sum of its character \(n\)-gram (subword) vectors</strong>:</p>
+<p>\[ \mathbf{v}_w = \sum_{g \in G_w} \mathbf{z}_g \]</p>
+<p>where \(G_w\) is the set of subwords of \(w\). For example, padding "where" with boundary markers and taking character 3-grams gives \(\langle wh\), whe, her, ere, re\(\rangle\), plus the whole-word special token \(\langle where\rangle\). Subwords typically range over lengths 3 to 6. Because inflected forms ("help", "helped", "helping") share most of their subwords, they automatically receive similar vectors and share statistical strength — internal word structure that word2vec and GloVe ignore entirely.</p>
+<table>
+<thead>
+<tr><th>Method</th><th>Objective / Representation</th><th>What It Buys</th><th>Trade-Off</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>GloVe</strong></td><td>Weighted squared error on \(\log x_{ij}\) from global co-occurrence counts</td><td>Uses corpus-wide statistics; zero entries cost nothing; symmetric center/context vectors</td><td>Requires precomputing and storing the full co-occurrence matrix</td></tr>
+<tr><td><strong>FastText</strong></td><td>Skip-gram, but \(\mathbf{v}_w\) is a sum of subword vectors</td><td>Morphology is shared across inflections; unseen words still get a vector from their known subwords, directly addressing the out-of-vocabulary pitfall below</td><td>Subword vocabulary is much larger than the word vocabulary, and each word vector costs a sum over its subwords</td></tr>
+</tbody>
+</table>
+<p><strong>The OOV consequence:</strong> pitfalls below note that every fixed-vocabulary embedding maps unseen words to a content-free \(\langle\mathrm{UNK}\rangle\). FastText softens exactly this failure — a never-seen inflected or misspelled form still yields a meaningful vector by summing its character \(n\)-grams — while word-level word2vec and GloVe have no representation for it at all.</p>
 </div>
 <div class="warning-box">
 <p><strong>Pitfalls:</strong></p>
@@ -847,6 +907,20 @@ h_t = G(h_{t-1}, x_t)
 </div>
 <div class="key-takeaway">
 <p>An RNN is not multiple networks — it is one network, reused. Only the hidden state vector changes from step to step. This parameter sharing is what lets the RNN generalize to sequences of any length.</p>
+</div>
+<div class="important-note">
+<p><strong>The other RNN input/output shapes.</strong> Section 12.5.4 taught one wiring: an output \(\hat{y}_t\) at <em>every</em> time step, as in language modelling — the aligned many-to-many pattern. The same cell equations \(h_t = \tanh(W_{xh} x_t + W_{hh} h_{t-1} + b_h)\) support three further standard shapes; they differ only in where the output matrix \(W_{hy}\) is applied and where the loss is placed:</p>
+<table>
+<thead>
+<tr><th>Shape</th><th>How the Output Is Read Out</th><th>Canonical Example</th><th>Loss Placement</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Many-to-one</strong></td><td>Run the cell over the whole input \(x_1, \ldots, x_T\) and apply the output layer once, to the final state: \(\hat{y} = \mathrm{softmax}(W_{hy} h_T + b_y)\) (pooling the \(h_t\) is a variant).</td><td>Sentiment classification of a movie review; classifying a patient trajectory</td><td>One loss, at the end. Intermediate steps receive gradient only through the recurrent path — which is why final-step-only loss is legitimate here but not for language modelling (Section 12.6.1)</td></tr>
+<tr><td><strong>One-to-many</strong></td><td>A single fixed input (or a seed hidden state) starts generation: each emitted output is fed back as the next input, producing a sequence \(y_1, \ldots, y_{T'}\) whose length need not match any input.</td><td>Image captioning from one image's features; music generation from a seed</td><td>One loss per generated step, summed over the generated sequence</td></tr>
+<tr><td><strong>Many-to-many, unaligned</strong></td><td>A variable-length input sequence is converted to a variable-length output sequence of a different length, with no step-for-step correspondence.</td><td>Machine translation; video captioning</td><td>Deferred — this shape needs an encoder–decoder treatment, which is the dedicated subject of Lectures 13 and 14; it is marked here only to complete the taxonomy</td></tr>
+</tbody>
+</table>
+<p><strong>Choosing the shape:</strong> ask what the target <em>is</em> before choosing an architecture. A single label for a whole sequence \(\rightarrow\) many-to-one. A sequence to generate from a fixed starting point \(\rightarrow\) one-to-many. A prediction tied to every input step \(\rightarrow\) the aligned many-to-many of Section 12.5.4. The recurrent cell, its parameter sharing, and its training difficulty are identical in all four cases — only the readout and the loss move.</p>
 </div>
 <h3 class="subsection-title">12.5.2 Unfolding the RNN Through Time</h3>
 <div class="important-note">
@@ -1064,6 +1138,19 @@ Time step 3:    x₃ → [Hidden] → y₃</code></pre>
 <p>BPTT is the training algorithm for RNNs. It computes gradients by unrolling the network through time. Errors are propagated backward across both paths — through layers and through time steps. The resulting vanishing and exploding gradient problems are the central challenge of RNN training. Solutions (LSTM, GRU, gradient clipping) are covered in the next lecture modules.</p>
 </div>
 <p><strong>Real-World & Domain Connection.</strong> BPTT was formalized by Werbos (1990) and popularized by Rumelhart, Hinton, and Williams. The vanishing gradient problem was analyzed in detail by Hochreiter (1991) and Bengio et al. (1994) — work that directly motivated the invention of Long Short-Term Memory (LSTM) networks. Today, gradient clipping (limiting the norm of the gradient vector) is a standard line in every RNN training script.</p>
+<div class="important-note">
+<p><strong>Practical mechanism — truncated backpropagation through time (TBPTT):</strong> Full BPTT over a 1,000-step sequence means differentiating through a 1,000-layer graph every step: slow, memory-hungry, and exactly where gradients vanish or explode most severely. In practice, training almost always uses <em>truncated</em> BPTT: cut the sequence into consecutive chunks of length \(\tau\) (commonly tens of steps), run the forward pass carrying the hidden state across chunk boundaries, but backpropagate only <em>within</em> each chunk. Formally, the chunk starting at step \(s\) optimizes \(\mathcal{L}^{(s)} = \sum_{t=s}^{s+\tau-1} \mathcal{L}_t\) with its starting state \(h_{s-1}\) treated as a constant, not as a function of earlier inputs.</p>
+<pre><code>h = h0
+for chunk in chunks(x, tau):        # consecutive blocks of tau steps
+    h = h.detach()                  # carry the state VALUE forward,
+                                    # but cut the gradient graph here
+    loss, h_next = forward(chunk, h)
+    loss.backward()                 # gradients flow only within this chunk
+    optimizer.step(); optimizer.zero_grad()
+    h = h_next                      # next chunk starts from this state</code></pre>
+<p><strong>The crucial distinction:</strong> detaching is not resetting. The <em>forward</em> memory still flows across the whole sequence — step 900's hidden state genuinely summarizes steps 1–899 through the carried \(h\). What is truncated is only <em>credit assignment</em>: an error at step 900 no longer sends gradient to the inputs at steps 1–899. The truncated gradient is therefore a biased approximation of the full gradient, biased toward short-range influence — and that bias is often a benefit, not a cost, because it discourages the model from relying on extremely long, fragile dependency chains (a mild regularizing effect).</p>
+<p><strong>Choosing \(\tau\):</strong> small \(\tau\) gives a cheap, shallow, stable graph but cannot learn dependencies longer than \(\tau\) steps directly; large \(\tau\) approaches full BPTT and re-imports its cost and instability. A randomized variant (Tallec &amp; Ollivier, 2017) draws random chunk lengths so that long chunks occasionally occur with appropriately larger weight, keeping the gradient correct in expectation — but in practice it performs no better than regular truncation, because a modest fixed \(\tau\) already captures the dependencies that matter and the extra variance cancels the gain. A related practical point: because \(h\) is carried across chunks <em>and across training batches</em> of one long sequence, consecutive batches must be aligned slices of the same stream — shuffling time steps across batches would silently corrupt the carried state.</p>
+</div>
 
 <h2 class="section-title">12.7 Student Questions and Answers</h2>
 <h3 class="subsection-title">12.7.1 Key Clarifications</h3>

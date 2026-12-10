@@ -483,6 +483,62 @@ source = ColumnDataSource(data=df)  # column names come from the DataFrame colum
 <div class="warning-box">
   <p><strong>Stream and patch type rule.</strong> A common principle of database management applies to appending: whenever we append, the columns and their data types must stay consistent — we cannot append text into a field that is numeric, for example. If <code>x_value</code> holds numbers, <code>source.stream({"x_value": ["new"]})</code> breaks the column's type, and the browser-side table no longer knows how to plot it. The same discipline holds for patches: a patch that swaps a number for a string in a numeric column corrupts the column's consistency. Keep the data types stable and appending works cleanly, with only the appended portion shown on the webpage.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Views, Bounded Streams, and Source Subtypes:</strong> The five operations above mutate the one table every glyph reads. Production Bokeh adds a second idea on top of it: keep one full <em>source</em>, and let each plot read a filtered <em>view</em> of it — plus two bounded-stream refinements and two specialised source types that reuse the same column discipline.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Extension</th>
+        <th>Mechanism</th>
+        <th>What changes / what does not</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>CDSView</code> + filters</strong></td>
+        <td>Pass <code>view=CDSView(filter=…)</code> to a renderer. Filters: <code>IndexFilter([0, 2, 4])</code> (explicit row indices), <code>BooleanFilter([True, False, …])</code> (one boolean per row), <code>GroupFilter(column_name="species", group="Adelie")</code> (rows whose category matches), <code>CustomJSFilter</code> (JavaScript returning indices or booleans), combinable with <code>&amp;</code> intersection.</td>
+        <td>Only the view's rows are drawn by that renderer. The underlying source is <em>not</em> filtered, copied, or reordered — selection and hover indices still refer to the full table, so linked plots sharing the source stay in sync.</td>
+      </tr>
+      <tr>
+        <td><strong><code>stream(…, rollover=N)</code></strong></td>
+        <td><code>rollover</code> caps the retained length: once the table exceeds <code>N</code> rows, Bokeh discards rows from the <em>beginning</em> of every column. Default <code>None</code> means unbounded growth.</td>
+        <td>Turns an ever-growing live feed into a sliding window of the last <code>N</code> ticks, in both Python and the browser copy — the fix for a ticker chart that would otherwise slow down as history accumulates.</td>
+      </tr>
+      <tr>
+        <td><strong>Slice patching</strong></td>
+        <td>Patch tuples need not be single cells: <code>source.patch({"y_value": [(slice(2, 4), [50, 51])]})</code> replaces a contiguous run, just as <code>(2, 50)</code> replaces one cell.</td>
+        <td>Only the named cells/runs are transmitted, exactly as with single-cell patches — the efficient-update channel scales from one cell to a block.</td>
+      </tr>
+      <tr>
+        <td><strong><code>AjaxDataSource</code></strong></td>
+        <td>A CDS subclass configured with <code>data_url</code> and <code>polling_interval</code> (ms): the browser polls a REST endpoint itself and expects a JSON dict of column-name → array. <code>mode="replace"</code> (default) swaps the local table; <code>mode="append"</code> appends up to <code>max_size</code>; a <code>CustomJS</code> <em>adapter</em> converts non-standard JSON.</td>
+        <td>Streaming without any Bokeh server — the polling loop lives in BokehJS, so a static page can show live data. The price is one HTTP request per poll per viewer.</td>
+      </tr>
+      <tr>
+        <td><strong><code>GeoJSONDataSource</code></strong></td>
+        <td>A CDS subclass whose columns are parsed from a GeoJSON <code>FeatureCollection</code>: geometry coordinates become columns (e.g. <code>xs</code>/<code>ys</code> for lines and patches) and feature properties become ordinary columns.</td>
+        <td>Map glyphs (<code>multi_line</code>, <code>patches</code>) read it exactly like a CDS — geography enters through the same table contract, not a separate plotting path.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Linked selection is the payoff.</strong> Two renderers bound to the <em>same</em> source share selection automatically: box-select points in one plot and <code>source.selected.indices</code> lights the same rows in the other — even when the second plot reads through a <code>CDSView</code> that hides some of them. Filtering the view therefore never breaks cross-plot brushing; it only changes which rows each plot draws.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — one source, two views, one bounded stream.</strong> A five-row source split by a boolean view, then streamed with a rollover cap:</p>
+  <pre><code>from bokeh.models import BooleanFilter, CDSView, ColumnDataSource
+
+source = ColumnDataSource(data={"x": [1, 2, 3, 4, 5], "y": [5, 4, 3, 2, 1]})
+view = CDSView(filter=BooleanFilter([True, False, True, False, True]))
+
+p.scatter(x="x", y="y", source=source)            # all 5 rows drawn
+p.scatter(x="x", y="y", source=source, view=view) # only rows 0, 2, 4 drawn
+
+source.stream({"x": [6, 7], "y": [0, -1]}, rollover=5)
+# source now holds rows x = [3, 4, 5, 6, 7] — the two oldest rows are discarded
+# in Python and in the browser; only the two new rows crossed the wire</code></pre>
+  <p><strong>Sense-check.</strong> The view never touched the source: after streaming, both the full plot and the filtered plot see the new rows, and the boolean mask still refers to row positions in the (now windowed) table. That is the design pattern to remember — <em>the source owns the data, the view owns the subset, <code>rollover</code> owns the window size</em>.</p>
+</div>
 <h3 id="16.1.7-why-columndatasource-matters">16.1.7 Why ColumnDataSource Matters</h3>
 <p>The features above are just a subset of what CDS can do, and together they add up to real efficiency. With a column data source we can manage our data much better and control our visualization much better — we are in control: we can apply filters, show subsets of data, squeeze data, and add data at runtime, and that is exactly why Bokeh is interactive on runtime. A great deal of Bokeh's interactivity relies on ColumnDataSource features.</p>
 <p>CDS is also very flexible about data structure. It works with various data formats: it can take a list, a NumPy array, or a DataFrame directly. So it can draw on data from many structures without conversion fuss.</p>
@@ -591,6 +647,82 @@ p.triangle(x, y3, size=12, fill_color=np.array(["orange", "purple", "teal"]))</c
   <p>The same <code>fill_color</code> parameter carries a single string, a Python list, or a NumPy array — Bokeh matches the color list positionally to the data rows, so the first circle gets the first color, the second gets the second, and so on. A single-value color applies to the whole glyph; a per-row color vector colors each marker individually.</p>
 </div>
 <p>More broadly, the supported color forms are: named colors (like <code>red</code> or <code>firebrick</code>), RGBA values, RGB triples of integers, hex values, and 32-bit numbers. The whole idea of the demo: we can call colors in very different ways depending on the situation, and the glyphs accept them all.</p>
+
+<div class="key-concept">
+  <p><strong>Data-Driven Color Mapping — Color as an Encoding, Not a Literal:</strong> Everything above assigns colors <em>by hand</em>. Bokeh's second color system computes the color <em>from a data column, in the browser</em>, via a palette and a mapping range. The glyph receives a <em>transform specification</em> instead of a color, and BokehJS evaluates it per row — so one glyph call can encode a numeric or categorical column as color without any per-row Python color list.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mapper</th>
+        <th>Input it expects</th>
+        <th>How the color is chosen</th>
+        <th>Typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>linear_cmap(field, palette, low, high)</code></td>
+        <td>Numeric column</td>
+        <td>Linear interpolation across the palette between <code>low</code> and <code>high</code>; values outside are clamped to the end colors.</td>
+        <td>Heat maps, hexbins, choropleths over a continuous quantity</td>
+      </tr>
+      <tr>
+        <td><code>log_cmap(field, palette, low, high)</code></td>
+        <td>Numeric column spanning orders of magnitude</td>
+        <td>Same clamping, but the position in the palette is computed on a logarithmic scale.</td>
+        <td>Counts and intensities that grow exponentially</td>
+      </tr>
+      <tr>
+        <td><code>eqhist_cmap(field, palette, low, high)</code></td>
+        <td>Numeric column with skewed distribution</td>
+        <td>Equalized-histogram mapping: palette position follows the value's <em>rank</em> in the data, not its raw magnitude.</td>
+        <td>Skewed densities where equal data mass should get equal color mass</td>
+      </tr>
+      <tr>
+        <td><code>factor_cmap(field, palette, factors)</code></td>
+        <td>Categorical column + explicit factor list</td>
+        <td>Exact lookup: the <em>i</em>-th factor gets the <em>i</em>-th palette color; an unlisted factor falls back to the palette end / invalid color.</td>
+        <td>Species, regions, product lines — one stable color per category</td>
+      </tr>
+      <tr>
+        <td><code>factor_mark(field, markers, factors)</code></td>
+        <td>Categorical column (scatter glyphs)</td>
+        <td>Exact lookup into a marker-shape list instead of a color list — the categorical twin of <code>factor_cmap</code>.</td>
+        <td>Same categories distinguished by shape <em>and</em> color</td>
+      </tr>
+      <tr>
+        <td><code>CustomJSTransform(v_func=…)</code></td>
+        <td>Any column, via JavaScript</td>
+        <td>Your <code>v_func</code> receives the input array as <code>xs</code> and must return a transformed array — arbitrary client-side computation Bokeh does not ship.</td>
+        <td>Normalising, indexing, or domain formulas computed in the browser</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Palettes are imported sequences of hex strings from <code>bokeh.palettes</code> (for example <code>Viridis256</code>, <code>Spectral6</code>, <code>Category10</code>) or any custom list of colors. The mapping range (<code>low</code>/<code>high</code>, given as <code>min</code>/<code>max</code> in the helper functions) is part of the plot specification, not of the data — changing it re-colors the chart without touching the source.</p>
+  \[ t = \frac{\operatorname{clamp}(v,\ low,\ high) - low}{high - low}, \qquad \operatorname{clamp}(v,\ low,\ high) = \min\big(\max(v,\ low),\ high\big) \]
+  <p>Here \(v\) is a row's numeric value and \(t \in [0, 1]\) is its normalised position across the palette: \(t = 0\) at or below <code>low</code>, \(t = 1\) at or above <code>high</code>, linear in between (logarithmic for <code>log_cmap</code>, rank-based for <code>eqhist_cmap</code>). Clamping is what makes out-of-range values safe: they take the end colors instead of wrapping or erroring.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — a value becomes a color.</strong> With <code>linear_cmap('counts', 'Viridis256', low=0, high=10)</code> on counts \([0,\ 2.5,\ 5,\ 10,\ 12]\):</p>
+  <ul>
+    <li>\(v = 0 \Rightarrow t = 0\) — first (darkest purple) palette end.</li>
+    <li>\(v = 2.5 \Rightarrow t = 0.25\) — one quarter along the palette.</li>
+    <li>\(v = 5 \Rightarrow t = 0.5\) — palette midpoint.</li>
+    <li>\(v = 10 \Rightarrow t = 1\) — last (yellow) palette end.</li>
+    <li>\(v = 12 \Rightarrow t = 1\) after clamping — same end color, no error, no wrap-around to purple.</li>
+  </ul>
+  <pre><code>from bokeh.transform import factor_cmap, linear_cmap
+
+r = p.scatter(x="x", y="y", source=source,
+              fill_color=linear_cmap("counts", "Viridis256", 0, 10))
+color_bar = r.construct_color_bar(width=10)   # legend for the continuous scale
+p.add_layout(color_bar, "right")
+
+# categorical twin: one fixed color per listed factor
+p.scatter("flipper_length_mm", "body_mass_g", source=source,
+          color=factor_cmap("species", "Category10_3", ["Adelie", "Chinstrap", "Gentoo"]))</code></pre>
+  <p><strong>Sense-check.</strong> Stream a new row with <code>counts = 7</code> into the same source and the new marker instantly renders at \(t = 0.7\) — nobody recomputed a color list in Python. That is the architectural difference from §16.2.4's literal colors: <em>the specification travels with the glyph, the evaluation happens per row, per update, in the browser</em>.</p>
+</div>
 <h3 id="16.2.5-plot-level-styling-the-canvas">16.2.5 Plot-Level Styling: The Canvas</h3>
 <p>Going one level down from general properties, we reach the plot (figure) level. None of these controls touches the glyphs — no circle or triangle has been drawn yet. We are controlling the canvas itself: should there be a boundary on the canvas, what should its dimensions be, what does its background look like.</p>
 <div class="example-box">
@@ -632,6 +764,59 @@ r.glyph.line_width = 2                       # outline thickness</code></pre>
   <p>Because the glyph defaults to a circle, the chart shows circles of size 60 with a transparent fill, a firebrick dashed outline, and a border width of 2. This is the finer-grained twin of the general line properties from section 16.2.2: the same <code>line_color</code>-style knobs, now attached to one specific glyph.</p>
   <p><strong>The click-to-select demo.</strong> A second example shows how glyphs can respond to user action: selecting and unselecting. Clicking one glyph selects it and unselects the other; click again and the roles swap. One glyph gets selected while the other gets deselected, purely through runtime control of glyph properties — the code passes the parameters, tells Bokeh what to do on the selected state and on the non-selected state, and Bokeh brings the interactivity for us. The visual pattern: the selected glyph gets its highlight properties (for example, a thicker outline or a brighter fill), and the unselected glyph falls back to its normal properties — the swap is instant because only the property <em>states</em> change, not the data.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Interaction States Are Secondary Glyphs:</strong> That demo was described in prose, but Bokeh implements it literally. Every <code>GlyphRenderer</code> carries four glyphs over the same data: the primary <code>glyph</code>, plus <code>selection_glyph</code>, <code>nonselection_glyph</code>, and <code>hover_glyph</code> clones. Only the primary glyph is used for hit-testing; the secondaries are used purely for painting — which is why selection in §16.1's linked plots can recolor points without ever touching the source.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>State glyph</th>
+        <th>When it paints</th>
+        <th>How you set it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>selection_glyph</code></td>
+        <td>Rows whose indices are in <code>source.selected.indices</code> (tap, box-select, lasso)</td>
+        <td><code>r.selection_glyph = r.glyph.clone(fill_color="firebrick", fill_alpha=1)</code>, or prefixed call arguments: <code>selection_color=…</code>, <code>selection_fill_alpha=…</code></td>
+      </tr>
+      <tr>
+        <td><code>nonselection_glyph</code></td>
+        <td>Every row <em>not</em> selected, while a selection exists</td>
+        <td><code>r.nonselection_glyph = r.glyph.clone(fill_alpha=0.2)</code>, or <code>nonselection_fill_color=…</code> etc. — the dimming that makes the selection pop</td>
+      </tr>
+      <tr>
+        <td><code>hover_glyph</code></td>
+        <td>The single row under the cursor, for <code>HoverTool</code> inspection</td>
+        <td><code>hover_fill_color=…</code>, <code>hover_alpha=…</code>, or manual override — including non-visual properties such as <code>r.hover_glyph.radius = field("radii_big")</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The clone may even be an <em>unrelated glyph type</em> — a <code>Rect</code> highlighting selected <code>Circle</code> points — because only appearance, never hit-testing, comes from the secondary. Prefixed keyword arguments (<code>selection_*</code>, <code>nonselection_*</code>, <code>hover_*</code>) are the plotting-interface shortcut for the common color/alpha cases; <code>clone()</code> is the general mechanism when a property has no prefixed shortcut.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked example — selection states plus a real HoverTool tooltip.</strong> Section 16.1.7 noted that hover readouts "rely on the column data source"; here is the construction it omitted. Tooltip strings mix <em>special fields</em> prefixed <code>$</code> with <em>column fields</em> prefixed <code>@</code>:</p>
+  <pre><code>from bokeh.models import HoverTool
+
+hover = HoverTool(
+    tooltips=[("index", "$index"), ("(x, y)", "($x, $y)"),
+              ("value", "@y_value{0.00}"), ("region", "@region")],
+    mode="vline",           # "mouse" (default): only directly over a glyph
+                            # "vline" / "hline": aligned with the cursor line
+)
+p.add_tools(hover)
+
+r.selection_glyph = r.glyph.clone(fill_alpha=1, fill_color="firebrick", line_color=None)
+r.nonselection_glyph = r.glyph.clone(fill_alpha=0.2, fill_color="blue")</code></pre>
+  <ul>
+    <li><code>$index</code>, <code>$x</code>, <code>$y</code> — the hovered row's index and cursor coordinates in data space (<code>$sx</code>/<code>$sy</code> are screen space; <code>$color[hex]:field</code> renders a swatch).</li>
+    <li><code>@y_value{0.00}</code> — the hovered row's <code>y_value</code> column entry, formatted to two decimals; <code>@{adjusted close}</code> (braces) is required when a column name contains spaces. Per-field format schemes (<code>numeral</code>, <code>datetime</code>, <code>printf</code>) are chosen via the tool's <code>formatters</code> dict, and <code>filters</code>/<code>sort_by</code>/<code>limit</code> prune which hits are shown in dense regions.</li>
+    <li><code>mode</code> decides the hit-test: direct overlap, or any glyph sharing the cursor's vertical/horizontal line — the difference between inspecting one marker and reading a whole time slice.</li>
+  </ul>
+  <p><strong>The missing legend floor.</strong> The six-floor ladder also omits the legend, reached the same way as axes and grids: <code>p.legend.location</code> (nine inside positions or an <code>(x, y)</code> screen tuple; outside placement needs <code>add_layout</code> with a hand-built <code>Legend</code>), <code>p.legend.title</code> and <code>title_text_*</code>, <code>orientation="vertical"|"horizontal"</code> with <code>nrows</code>/<code>ncols</code> for wrapping, <code>label_text_*</code>, <code>border_line_*</code>, <code>background_fill_*</code>, and spacing geometry (<code>label_standoff</code>, <code>glyph_width</code>, <code>padding</code>, <code>margin</code>). Since <code>p.legend</code> is a splattable list like <code>p.xaxis</code>, one assignment styles every legend in the plot.</p>
+  <p><strong>Sense-check.</strong> Box-select three circles: they repaint from the selection clone in firebrick while the rest fade to the nonselection clone — and because both clones read the same source rows, a second plot sharing that source highlights the identical three rows. No data moved; only which clone paints each row changed.</p>
+</div>
 <h3 id="16.2.7-axis-styling">16.2.7 Axis Styling</h3>
 <p>The next layer is the axis. Here we style the attributes on the axis object itself — the x axis, the y axis, and the various attributes attached to each. The demo starts from a figure with dimensions set, then adds a scatter plot of the chosen variables. Then the axis styling begins: for this figure, the x-axis axis label should be <code>temp</code>, the x-axis line width should be 3, and the x-axis line color should be red; the y-axis label is <code>pressure</code>, its color orange, and its orientation vertical. When rendered, the x axis shows the temp label with a visibly thicker, red line (compare the thick axis against the thin default), and the y axis shows pressure in orange with vertical orientation. The same mechanism also configures the major and minor ticks, which the next sections tune further.</p>
 <div class="example-box">
@@ -668,6 +853,55 @@ p.yaxis.form&#97;tter = NumeralTickFormatter(format="0,0")    # dollar-style gro
     <li><strong>Formats</strong> — the x values render as percentages (for example, 0.25 shows as 25%) and the y values as dollar-style figures (a thousand five hundred shows as 1,500, with the dollar symbol added by the currency format string in the real demo). The underlying numbers never change — only the presentation.</li>
   </ul>
   <p><strong>Sense-check.</strong> A chart whose x axis reads like a proportion (35%, 40%, 45%) and whose y axis reads like a budget (1,200 then 1,500, shown as dollar values) — no reformatting of the data was needed, the form&#97;tter does it at render time.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>How an Axis Is Actually Composed — Range, Ticker, Formatter:</strong> The demos above style an axis that Bokeh had already assembled from three independent models. Confusing them is the root of most axis bugs (including the bounds-versus-filter pitfall in §16.2): the <em>range</em> decides the scale and its limits, the <em>ticker</em> decides <em>where</em> tick positions fall, and the <em>formatter</em> decides <em>how each position is rendered as text</em>. Changing one never changes the other two.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Component</th>
+        <th>Models</th>
+        <th>Owns</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Range</strong> (<code>p.x_range</code> / <code>p.y_range</code>)</td>
+        <td><code>DataRange1d</code> (default, auto-fits the data, with optional padding) · <code>Range1d(start, end, bounds=…)</code> (fixed limits; <code>bounds</code> caps pan/zoom) · <code>FactorRange</code> (categorical factors)</td>
+        <td>The coordinate scale. <code>window_axis="x"</code> re-fits the y-range to whatever x-window is currently visible — the mechanism behind pan-a-timeseries plots whose y-axis keeps rescaling. Extra named ranges (<code>extra_x_ranges</code>/<code>extra_y_ranges</code>) enable twin axes via <code>x_range_name</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Axis type</strong> (<code>x_axis_type</code> / <code>y_axis_type</code>)</td>
+        <td><code>"linear"</code> (default) · <code>"datetime"</code> · <code>"log"</code> · <code>"mercator"</code> · <code>"timedelta"</code> · categorical via <code>FactorRange</code></td>
+        <td>Which ticker/formatter pair Bokeh picks automatically. A log axis fits positive data only; a datetime axis needs real date values in the source.</td>
+      </tr>
+      <tr>
+        <td><strong>Ticker</strong> (<code>axis.ticker</code> / <code>grid.ticker</code>)</td>
+        <td>Auto-chosen per axis type · <code>FixedTicker(ticks=[…])</code> (or a raw list) · <code>CustomJSTicker(major_code=…, minor_code=…)</code> returning tick lists from the current range</td>
+        <td>Tick <em>positions</em> — majors and minors. Section 16.2.9's hand-placed ticks are the <code>FixedTicker</code> shortcut; a <code>CustomJSTicker</code> recomputes positions from <code>cb_data.range</code> on every pan/zoom.</td>
+      </tr>
+      <tr>
+        <td><strong>Formatter</strong> (<code>axis.formatter</code>)</td>
+        <td>Defaults: <code>BasicTickFormatter</code> (linear), <code>CategoricalTickFormatter</code>, <code>DatetimeTickFormatter</code>, <code>LogTickFormatter</code> · Configurable: <code>NumeralTickFormatter(format=…)</code>, <code>PrintfTickFormatter(format=…)</code> · <code>CustomJSTickFormatter(code=…)</code> with <code>tick</code> in scope</td>
+        <td>Tick <em>label text</em> only. <code>DatetimeTickFormatter.context</code> (via <code>RELATIVE_DATETIME_CONTEXT()</code>) adds a coarser-scale caption — helpful when zooming a datetime axis from years down to seconds.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two consequences worth locking in. First, <code>grid.ticker</code> is separate from <code>axis.ticker</code>: gridlines follow their own ticker unless you assign the axis's ticker to the grid, so deliberately mismatched ticks are possible — and deliberately matched ones must be wired explicitly. Second, to replace a formatter you must set it on an actual axis object (<code>p.yaxis[0].formatter</code>), because <code>p.yaxis</code> is a splattable list — a subtlety the plotting interface hides until a second axis appears.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked example — composing all three layers deliberately.</strong> A log-scaled, auto-ranged plot with a fixed major ticker and printf labels:</p>
+  <pre><code>from bokeh.models import PrintfTickFormatter, Range1d
+
+p = figure(y_axis_type="log")              # axis type: log scale on y
+p.y_range = Range1d(1, 100000)             # range: fixed limits, still auto-ticks
+p.yaxis.ticker = [1, 100, 10000]           # ticker: powers of 100 only
+p.yaxis[0].formatter = PrintfTickFormatter(format="%d")   # formatter: plain integers
+
+p.line(x, y)   # data outside [1, 100000] still lives in the source — it is
+               # merely outside the range, exactly like the bounds case in 16.2.9</code></pre>
+  <p><strong>Sense-check.</strong> Swap only the formatter for <code>NumeralTickFormatter(format="0.0%")</code> and the same three tick positions relabel as percentages — positions (ticker) and scale (range) untouched. If a chart's ticks are wrong, ask <em>which</em> of the three models is wrong before styling anything.</p>
 </div>
 <h3 id="16.2.9-bounds-and-tick-locations">16.2.9 Bounds and Tick Locations</h3>
 <p>The <em>bounds</em> control decides how much of a particular axis we want to show. The demo sets the x bounds between 2 and 4, and the chart only displays that range of x values — everything else is ignored, no matter what the data holds. It is a way of zooming the plot to the region of interest while keeping the data untouched.</p>
@@ -816,6 +1050,59 @@ app(curdoc())                              # run the application</code></pre>
   <p><strong>Sense-check.</strong> One slider, one plot, one line of attachment code — and the behavior matches the description: the chart refreshes exactly when the slider value changes, and only for the user who changed it.</p>
 </div>
 <p>That is the basic flow of the Bokeh server: the key parts are the server, the document, and the callback — how the document should behave whenever an action triggers a callback.</p>
+
+<div class="important-note">
+  <p><strong>Server Mechanics the Classroom Flow Omits — Serve, Embed, Lock:</strong> The six steps describe <em>writing</em> an app. Three further mechanisms decide how it is <em>run, published, and kept safe</em> — and each explains a failure mode the traps list in §16.3 only names.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Delivery mode</th>
+        <th>How it reaches the browser</th>
+        <th>Python still running?</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>show()</code> / <code>save()</code> / <code>file_html(plot, CDN, title)</code></td>
+        <td>A complete, portable HTML file with the data baked in; <code>json_item()</code>, <code>components()</code> (script + <code>&lt;div&gt;</code> pairs), and <code>autoload_static()</code> produce the same standalone document for embedding in an existing page or framework.</td>
+        <td>No — nothing after delivery. Tools and <code>CustomJS</code> callbacks work; Python callbacks cannot, because there is no server to run them.</td>
+      </tr>
+      <tr>
+        <td><code>bokeh serve myapp.py</code> / <code>bokeh serve --show myapp</code></td>
+        <td>The Tornado-based server executes the app for <em>every new connection</em>, creating a fresh document per session, served by default at <code>http://localhost:5006/myapp</code>. Single-module scripts and directory apps (<code>main.py</code> plus optional <code>static/</code>, <code>templates/</code>, <code>theme.yaml</code>, <code>app_hooks.py</code>) are both accepted.</td>
+        <td>Yes — permanently. This is the only mode where slider moves execute Python.</td>
+      </tr>
+      <tr>
+        <td><code>server_document(url)</code> / <code>server_session(…)</code></td>
+        <td>Embedding a <em>running</em> server app into another page: <code>server_document</code> starts a new session per page load; <code>server_session</code> pulls an existing session, customises it per user, and serves that specific document.</td>
+        <td>Yes — on the Bokeh server, even though the host page is plain HTML/Flask.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Document locking is the concurrency contract.</strong> A session's document stays <em>locked</em> for the duration of each callback, so callbacks within one session run serially while different sessions proceed in parallel. Synchronous periodic/timeout/next-tick callbacks run in a bounded worker executor; <code>async def</code> callbacks run on the event loop and hold the lock across <code>await</code>. The only safe ways to update a document from a background thread are <code>doc.locked_callback(policy="every"|"latest")</code> (schedules the decorated function under the lock; <code>"latest"</code> coalesces queued updates when the producer outruns the renderer) or <code>doc.add_next_tick_callback(...)</code>. Mutating model properties directly from another thread risks data and protocol corruption — the concrete mechanism behind the "global state leaks" trap: state outside the document is shared and unlocked, state inside it is per-session and locked.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked example — a self-driving server app (periodic callback + bounded stream).</strong> No user action needed: the server pushes one tick per second into a five-row sliding window (§16.1's new <code>rollover</code> extension), and cleans up when the session ends:</p>
+  <pre><code>import numpy as np
+from bokeh.models import ColumnDataSource
+from bokeh.plotting import curdoc, figure
+
+source = ColumnDataSource(data=dict(x=[0], y=[0]))
+doc = curdoc()
+p = figure(width=500, height=300)
+p.line(x="x", y="y", source=source)
+doc.add_root(p)
+
+tick = [0]
+def push():
+    tick[0] += 1
+    source.stream({"x": [tick[0]], "y": [float(np.sin(tick[0]))]}, rollover=50)
+
+doc.add_periodic_callback(push, 1000)   # every 1000 ms, under the document lock
+# on session close, Bokeh discards the document and its callbacks with it</code></pre>
+  <p><strong>Trace.</strong> Each second the callback fires under the lock, streams one row, and only that row crosses to <em>this</em> session's browser. At tick 51 the source holds rows 2–51 — row 1 was discarded by <code>rollover</code> in Python and in the browser alike, so memory stays flat forever. A second visitor gets an independent document starting at tick 0. Run it with <code>bokeh serve slider.py</code> — not <code>show(p)</code>, which would freeze the first frame into a static file with no callback running at all.</p>
+  <p><strong>Sense-check.</strong> Replace <code>push</code>'s body with a five-second blocking query and only <em>this</em> session's chart freezes (its lock is held), while other sessions keep updating — isolation by session is exactly what the lock buys, and exactly what a global-variable design would destroy.</p>
+</div>
 <p><strong>Complexity & cost.</strong> The flow is simple in concept but carries the cost of a running process: the server holds every session's document in memory, one per connected client, so heavy applications with many users multiply their memory use. Because each interaction round-trips through Python, the callback must be fast — a callback that does a five-second query freezes the chart's responsiveness for that user. When the workload is a live stream (sensor data, tickers), the stream method from section 16.1 becomes the pattern: the server pushes only the appended rows to each session.</p>
 <div class="diagram-container my-6 text-center">
 <pre class="mermaid">
@@ -843,6 +1130,37 @@ flowchart LR
 </div>
 <h3 id="16.3.4-future-trends-and-opportunities">16.3.4 Future Trends and Opportunities</h3>
 <p>The agenda for this final session promised one more item: the future opportunities and trends for Bokeh — which fields it is likely to move into further and what to expect from Bokeh in the near future. In the event, the class moved straight from the Bokeh server into the full course recap, and the course ended there, so no specific trend details were delivered in this session. The announced topic remains a useful one to follow on the project's own roadmap: interactivity and server-driven dashboards are the directions Bokeh keeps pushing, and the column data source + server combination is the engine behind them.</p>
+
+<div class="key-concept">
+  <p><strong>Filling the Gap — The Documented Scaling Direction: WebGL and Level of Detail:</strong> The trend the session never delivered is measurable, not speculative: Bokeh's rendering effort is concentrating on keeping <em>large</em> datasets interactive in the browser, because the canvas backend that draws every glyph in §16.2's demos does not scale past tens of thousands of marks. Two complementary mechanisms, both switchable per plot, define the current direction.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>How it works</th>
+        <th>When it applies</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>WebGL output backend</strong> (<code>output_backend="webgl"</code>)</td>
+        <td>Supported glyph families (scatter and other fixed shapes, <code>line</code>/<code>multi_line</code>/<code>step</code>, <code>patch</code>/<code>patches</code>, <code>image</code>/<code>image_rgba</code>/<code>image_stack</code>) render on the GPU via the browser's WebGL API; unsupported glyphs silently fall back to canvas, and browsers without WebGL fall back entirely. Dashed lines with round/square caps may differ slightly from canvas.</td>
+        <td>Rule of thumb from the Bokeh documentation: canvas is comfortable <em>below ~10,000</em> markers; beyond ~25,000, WebGL is usually noticeably faster. The crossover is hardware-dependent — measure on the target machine.</td>
+      </tr>
+      <tr>
+        <td><strong>Level of Detail (LOD)</strong></td>
+        <td>During interactive gestures (pan/zoom), only every <em>N</em>-th point is drawn: <code>lod_factor</code> (default 10) is the decimation step, gated by <code>lod_threshold</code> (default 2,000 points before LOD engages), <code>lod_interval</code> (300 ms window in which interaction enables LOD), and <code>lod_timeout</code> (500 ms quiet period before full redraw). Set <code>lod_threshold=None</code> to disable; LOD is automatically off under WebGL.</td>
+        <td>Canvas plots in the thousands-to-hundreds-of-thousands range where full-fidelity drawing during a drag would stutter. The full data returns as soon as the gesture ends.</td>
+      </tr>
+      <tr>
+        <td><strong>Server-side downsampling</strong></td>
+        <td>Aggregate, decimate, or rasterise <em>before</em> sending: the browser receives a reduced column set through the same CDS (§16.1), streamed or patched as usual.</td>
+        <td>Beyond the point where even WebGL/LOD cannot hold the full payload — the documentation's explicit advice for very large volumes (“unavoidable past a certain data size”).</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Read together with §16.3's server model, the direction is coherent: <em>the browser owns interaction, the server owns data volume</em>. <code>stream(..., rollover=N)</code> bounds how much history a live chart accumulates; LOD bounds what canvas draws mid-gesture; WebGL moves the drawing itself to the GPU; and when none of those suffice, the computation moves server-side and only the reduced result travels. That pipeline — not any single new chart type — is where Bokeh's roadmap effort is visible in the current documentation.</p>
+</div>
 <p><strong>Real-world & domain.</strong> The Bokeh server is the deployment layer of real analytics products: engineering teams serve live process dashboards over the web, finance teams build parameter-exploration tools where analysts drag sliders over model assumptions, and data-science consultancies ship interactive proof-of-concept apps to clients without any web-framework code. In the broader landscape, the server closes the gap this course traced from the start — data visualization as a <em>tool of collaboration and decision-making</em> (the session-1 framing) needs an audience to interact with it. Tableau-style tools showed that market exists; Bokeh server is the open, code-driven route into it, and the ColumnDataSource plus server combination is the engine behind the live-updating dashboards that run on it.</p>
 
 <h2 id="16.4-full-course-recap-sessions-1-15">16.4 Full Course Recap (Sessions 1–15)</h2>

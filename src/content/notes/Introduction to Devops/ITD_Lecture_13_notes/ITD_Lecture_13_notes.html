@@ -396,6 +396,43 @@
         </tbody>
       </table>
       <p>The takeaway constraint: an application should always be backward and forward compatible at the same time. Both directions protect the same thing — the moment in between deployments when two versions of the system coexist in the world.</p>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — making coexistence safe: expand, migrate, then contract.</strong> The design rule above ("add new fields, do not repurpose or drop existing ones") is the first step of a standard three-phase schema evolution, sometimes called <em>parallel change</em>: for a period of time, the database supports both the old access pattern and the new one simultaneously, so old and new application versions can run against the same database at the same time.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Phase</th>
+              <th>Schema change</th>
+              <th>Old version (still running)</th>
+              <th>New version</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>1. Expand</strong></td>
+              <td>Add the new column or table as <em>nullable</em> (or with a default). Nothing existing is altered or removed, so this step is backward compatible by construction and can be deployed first.</td>
+              <td>Ignores the new structure completely and keeps working.</td>
+              <td>Not yet deployed — or deployed reading the new column where present.</td>
+            </tr>
+            <tr>
+              <td><strong>2. Migrate</strong></td>
+              <td>Backfill: a migration script populates the new column from the old data. Where both shapes must stay in step, the new code writes to both (dual-write) until the backfill is complete.</td>
+              <td>Still reads the old column; unaffected by the backfill.</td>
+              <td>Reads the new column, falling back to the old one for rows not yet migrated.</td>
+            </tr>
+            <tr>
+              <td><strong>3. Contract</strong></td>
+              <td>Only now remove the old structure: drop the old column, or make the new column <code>NOT NULL</code>. Before anything is destroyed, copy the data that would be lost into a temporary table (keeping the primary keys) so it can be copied back if needed.</td>
+              <td>Must be fully decommissioned — it can no longer run against this schema.</td>
+              <td>The only writer and reader of the new structure.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Worked trace — splitting one field into three.</strong> Suppose a later version must replace a single concatenated inventory code with separate location, batch, and serial-number fields. Expand: add the three new columns as nullable; the running version never notices. Migrate: a script parses each existing code into the three columns, and the new version reads the new columns while writing both shapes for any old instance still serving traffic. Contract: once every old instance is retired, drop the old concatenated column and add the new unique constraint over the three fields.</p>
+        <div class="warning-box">
+          <p><strong>Pitfall — contracting too early destroys rollback.</strong> The contract step is the point of no return: if the old column is dropped while the previous version is still the rollback target, rolling the binaries back (13.2.5) leaves them running against a schema they cannot read. The release plan (13.10) must therefore treat "old version decommissioned everywhere" as a precondition of phase 3, not an afterthought — data changes are the hard constraint on rollback, harder than redeploying code.</p>
+        </div>
+      </div>
       <h3 id="13.2.4-canary-testing">13.2.4 Canary Testing</h3>
       <p>A deployment should also be well tested. The class mentioned this in the brainstorm, and the fuller name for it is <em>canary testing</em> — some people call it alpha or beta testing. The idea: end users perform the testing and access the features, then report whether the product or application is fit to use or not. The canary question came up again later in the session.</p>
       <div class="important-note">
@@ -439,6 +476,46 @@
       <h3 id="13.2.6-tools-and-platform-choice">13.2.6 Tools and Platform Choice</h3>
       <p>The fourth consideration is tools. When it comes to deployment, the big question is: on what platform are you deploying? Are you deploying on a local server inside the organization? Is the team deploying to a cloud platform, or onto a virtual machine? Based on the platform you choose, you need to know what kind of tools and technology your team will use to complete the deployment, and those tools must be clear to every team member, because they are the ones operating them during deployment.</p>
       <p>The platform decides the toolchain: a local server inside the organization may be deployed to with simple scripts over SSH; a cloud platform brings managed deployment services; a virtual machine (VM) setup may need image baking and hypervisor tooling. Whatever the choice, the tools must be known to every team member — the deployment button is useless if the person who must press it does not know which tool produces which artifact.</p>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — What the "security check" row actually contains:</strong> Section 13.2.1 lists a security check as one consideration, and the commit stage (13.5.3) already includes code analysis. Production pipelines decompose the remaining security work into gates placed where each defect is cheapest to catch:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Security gate</th>
+              <th>Where it sits</th>
+              <th>What it catches</th>
+              <th>On failure</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Secret scanning</strong></td>
+              <td>Commit / pre-merge, plus periodic repository sweeps</td>
+              <td>Hardcoded API keys, passwords, tokens, and private keys committed to source — detected automatically so the credential can be rotated before it is exploited</td>
+              <td>Block the merge; rotate the exposed credential immediately (deleting it from history alone does not revoke it)</td>
+            </tr>
+            <tr>
+              <td><strong>Dependency / composition scanning</strong></td>
+              <td>Build, against the resolved dependency list (an SBOM)</td>
+              <td>Third-party libraries with known vulnerabilities, and duplicate outdated versions pulled in transitively</td>
+              <td>Fail the build or require an explicit, recorded exception with an upgrade path</td>
+            </tr>
+            <tr>
+              <td><strong>Dynamic testing (DAST)</strong></td>
+              <td>Against the deployed application in staging, after deployment</td>
+              <td>Runtime flaws invisible in source — injection, broken access control, misconfiguration — by attacking the running app (for example with an OWASP ZAP-style proxy)</td>
+              <td>Do not promote the artifact; feed findings back to the delivery team like a failed acceptance test</td>
+            </tr>
+            <tr>
+              <td><strong>Artifact / image scanning</strong></td>
+              <td>When the artifact is stored and again before production promotion</td>
+              <td>Vulnerable or tampered contents inside the packaged binary or container image — including flaws introduced by the packaging step itself</td>
+              <td>Quarantine the artifact; only the scanned, unchanged digest may be promoted (see 13.8)</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>The pattern mirrors the rest of the pipeline: each gate is cheap relative to a production incident, runs automatically on the same artifact every stage uses, and stops promotion on failure rather than filing a report nobody reads. A "security check" performed once, by hand, before release is the manual equivalent this pipeline design exists to replace.</p>
+      </div>
       <div class="warning-box">
         <p><strong>Pitfalls:</strong></p>
         <ul>
@@ -466,6 +543,51 @@
         <li><strong>Discovering towards the end of the deployment process that the application architecture will not support the system's non-functional requirements.</strong> The discovery comes far too late to matter cheaply. A non-functional requirement (NFR) is a property of the whole system — performance, security, scalability, availability — and if the architecture cannot deliver it, the discovery at the end of the process means the fix is expensive or impossible.</li>
       </ul>
       <p>The common thread: every example is time spent not adding value — waiting, delayed feedback, or discovering problems too late to fix cheaply.</p>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — the full waste checklist behind those examples.</strong> The lean tradition that produced this section classifies waste into named types. Two of them — <em>waiting</em> and <em>defects</em> (the week-late bug report) — are already in the list above. The remaining canonical categories, translated from manufacturing into software delivery, are:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Waste category</th>
+              <th>Software-delivery form</th>
+              <th>Why it inflates lead time</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Partially done work (inventory)</strong></td>
+              <td>Unfinished features, unreviewed pull requests, and builds sitting in queues between stages</td>
+              <td>Started work decays — requirements drift, branches diverge — and every queued item lengthens the wait for the items behind it</td>
+            </tr>
+            <tr>
+              <td><strong>Extra features (overproduction)</strong></td>
+              <td>Building functionality ahead of need ("gold plating"), or producing reports and artifacts nobody downstream consumes</td>
+              <td>Effort is spent on things the customer did not ask for, and each extra feature adds testing and maintenance surface to every later stage</td>
+            </tr>
+            <tr>
+              <td><strong>Extra processes</strong></td>
+              <td>Approvals, sign-offs, and documentation steps that change nothing downstream</td>
+              <td>Each non-value step is a handoff, and every handoff is a waiting joint in the pipe of 13.3.4</td>
+            </tr>
+            <tr>
+              <td><strong>Task switching</strong></td>
+              <td>People spread across many projects and value streams at once, context-switching between them</td>
+              <td>Every switch costs re-orientation time, and partially attended work progresses at a fraction of its nominal speed</td>
+            </tr>
+            <tr>
+              <td><strong>Motion</strong></td>
+              <td>Effort spent moving information between people and teams — chasing status, re-explaining decisions, searching for the current build</td>
+              <td>Frequent collaborators separated by handoffs generate ambiguity that must be resolved before work can move again</td>
+            </tr>
+            <tr>
+              <td><strong>Nonstandard / manual work and heroics</strong></td>
+              <td>Hand-configured environments, manual deployment rituals, and routine 2 a.m. firefighting treated as normal operations</td>
+              <td>Manual steps are slow, error-prone, and locked inside individuals — the opposite of the self-service, scripted process in 13.3.3</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>The point of naming all of them: a value-stream exercise (13.4.4) can walk this checklist stage by stage and ask, for each handoff, <em>which</em> waste is being created here — waiting, queued inventory, an extra approval, a context switch — because each type has a different cure. Waiting is cured by pull and self-service; queued inventory by limiting work in progress; extra processes by deleting the step. Treating every delay as "waiting" sends the team to widen the wrong joint of the pipe.</p>
+      </div>
       <h3 id="13.3.2-what-waste-produces">13.3.2 What Waste Produces</h3>
       <p>This kind of waste leads to software that is undeployable — because it has taken so long to reach a production-like environment — and buggy, because the feedback cycle between the development, testing, and operation teams is so long.</p>
       <p>The key warning: even if you have a proper automation toolchain in place and everything is deployed, if you do not have a proper, value-added process, your organization will not see the actual results of DevOps. A team can call itself DevOps while the operation team still gets feedback way too late, while people do not follow the CI/CD pipeline, while the team is not aware of the tools and technology. Anything that adds waste, anything that adds no value to the product or the development cycle, is waste.</p>
@@ -564,10 +686,22 @@
         <p><strong>Sense-check:</strong> the answer to "did the value-added time come out about right?" is yes — a little over two and a half months of work inside a three-and-a-half-month total, with roughly one month of waiting in between.</p>
       </div>
       <p>The lecture stated the totals as 11 weeks 3 days 2 hours (cycle time) and five weeks (waste time). Those stated figures are kept here as the exam-relevant versions; the arithmetic above is the reference form. Where does the four-day gap between the stated 11 weeks 3 days 2 hours and the computed 10 weeks 6 days 2 hours come from? The likely source is a unit slip in one stage: if the 10-day planning and estimation stage is counted as two weeks (14 days) instead of 10 days, the total becomes \(3 + 7 + 14 + 49 + 7 = 80\) days, which is exactly 11 weeks 3 days — the stated cycle time. Similarly, the stated "five weeks" of waste does not match the 27 days the handoffs actually sum to. When you work such an example, always re-add the table yourself rather than trusting a spoken total.</p>
+      <div class="key-concept">
+        <p><strong>Beyond the Lecture — Little's Law: the arithmetic behind limiting work in progress.</strong> Section 13.4.3 adds the times along one product's path. Queueing theory adds the relation that governs <em>how many</em> changes are in flight at once. For any stable system, the average number of items in the system \(L\), the average completion (throughput) rate \(\lambda\), and the average time an item spends in the system \(W\) obey:</p>
+        <p>\[ L = \lambda W \qquad\Longleftrightarrow\qquad W = \frac{L}{\lambda} = \frac{\text{work in progress}}{\text{average completion rate}} \]</p>
+        <p>Read it in the second form, pipeline by pipeline: <em>cycle time equals the number of changes currently in flight divided by how fast the pipeline completes them</em>. Three consequences follow immediately. First, at a fixed throughput, lead time grows in direct proportion to work in progress — doubling the number of half-finished changes doubles the time each one waits to finish, even if nobody works any slower. Second, the only ways to cut lead time without speeding up any stage are to reduce work in progress or to raise throughput. Third, the relation inverts into a design rule: a target lead time \(W_{\text{target}}\) at throughput \(\lambda\) caps the allowable work in progress at \(\lambda \cdot W_{\text{target}}\) — a WIP limit is a lead-time promise written as a queue size.</p>
+        <p><strong>Worked trace.</strong> A team completes \(\lambda = 10\) changes per week and typically has \(L = 40\) changes somewhere between commit and production (in review, in acceptance queues, awaiting release). Then \(W = 40 / 10 = 4\) weeks: that is the average age of a change when it finally reaches users, whatever the sum of its stage times says. If the team limits work in progress to \(20\) — fewer parallel branches, smaller batches, the pull discipline of 13.3.3 — at the same completion rate the average wait becomes \(W = 20 / 10 = 2\) weeks. No stage got faster; the queue got shorter. Conversely, promising one-week lead time at this throughput means holding work in progress to \(\lambda W = 10 \times 1 = 10\) changes at any moment — start an eleventh only when one finishes.</p>
+        <p>Two cautions keep the law honest. It relates <em>long-run averages</em>: measured over a window so short that items present at the start or end are miscounted, the three quantities will not quite balance. And it assumes the system is stable — items actually complete at the rate they arrive; if arrivals permanently exceed completions, work in progress grows without bound and so does lead time, which is exactly the backlog failure mode intelligent scheduling (13.9) exists to prevent in the expensive stages.</p>
+      </div>
       <h3 id="13.4.4-the-value-stream-mapping-exercise">13.4.4 The Value Stream Mapping Exercise</h3>
       <p>In a value stream mapping exercise, the team or organization tries to minimize the waste time as much as possible while increasing the value-added time. The challenges can be anything — teams sitting in different locations, email notification delays — and those challenges are addressed in the brainstorming session of the exercise. The organization then works to shrink the waste time and grow the cycle time.</p>
       <p>The map is a measurement instrument, not a decoration: once the waiting times are written down, the team can see which handoff is the longest joint in the pipe (from section 13.3) and attack exactly that one. Every brainstorming session in the exercise is aimed at a specific handoff or delay — remote teams cause waiting, so fix the handoff protocol; email notifications delay decisions, so automate the notification.</p>
       <p>Real-world: value stream mapping is borrowed from lean manufacturing, where factories map the path of a physical product through machines and waiting areas. In software, the same exercise maps the path of a feature from opportunity assessment to release — the map in this section is the canonical textbook example, and running the exercise is how organizations decide where their DevOps effort should land first.</p>
+      <div class="key-concept">
+        <p><strong>The missing third metric — percent complete and accurate (\( \%C/A \)):</strong> Cycle, waste, and lead time (13.4.3) measure <em>how long</em> handoffs take, but not <em>how much rework</em> they create. The technology value-stream literature adds a quality metric to the time metrics: \( \%C/A \) is the percentage of the time a downstream team receives work that is usable as-is — no missing information to add, no errors to correct, nothing to clarify:</p>
+        <p>\[ \%C/A = \frac{\text{handoffs received usable as-is}}{\text{total handoffs received}} \times 100 \]</p>
+        <p><strong>Worked trace:</strong> over one month, the testing team receives 20 handoffs from development. Fourteen are usable as-is; six arrive with an incomplete specification, a missing test data set, or a build that will not deploy without correction. Then \( \%C/A = 14/20 \times 100 = 70\% \). The other 30% is hidden waste: every unusable handoff generates a return loop — clarification questions, fixes, and re-handoffs — whose time lands in the waste column of the same map. A handoff can therefore be <em>fast</em> (low waiting time) yet <em>expensive</em> (low \( \%C/A \)), which is why the mapping exercise records both: attack the longest wait to cut lead time, and attack the lowest-\( \%C/A \) handoff to cut rework. Teams usually discover that one stage's sloppy output is the real bottleneck behind another stage's inflated cycle time.</p>
+      </div>
       <div class="key-takeaway">
         <p><strong>Recap:</strong> The deployment pipeline automates the path from version control to production, and the value stream map makes that path measurable: cycle time is the sum of value-added times, waste time is the sum of the waiting handoffs, and lead time is the two added together.</p>
         <p><strong>Bridge:</strong> With the map and the pipeline defined, the next section looks at the structure of the pipeline itself — its expected steps, scenarios, and stages.</p>
@@ -623,6 +757,36 @@
         <p>The <em>commit stage</em> contains the compile, the unit tests, the code analysis, and the build process — it produces the artifact. The same artifact is then exercised in the <em>acceptance test stage</em>: user acceptance testing and capacity testing. Finally the same artifact moves to deployment in the production environment.</p>
       </div>
       <p>Because each environment is exercised by the pipeline, you get faster feedback and the environments become more production-like, which raises the assurance that the build is ready for production. There is a trade-off built into this structure: the deeper the build travels, the more resources the stages consume (acceptance testing is far costlier than compiling), but the more production-like the environment it is tested in, the stronger the guarantee it will work in production. The pipeline is designed so that cheap stages run early and every build, while expensive stages run late and only for the survivors.</p>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — the stage the broad overview leaves out: manual testing.</strong> The commit stage and the automated acceptance stage (13.5.3) are run by machines against pre-written tests. The canonical pipeline anatomy inserts one more fitness stage between automated acceptance and release: a <em>manual test stage</em>, typically exploratory testing, usability testing, and showcases to users. It is deliberately placed <em>after</em> the automated stages, for a sequencing reason: nobody's scarce human time is spent on a build that has not yet passed automated acceptance.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Manual-stage job</th>
+              <th>Why automation cannot do it</th>
+              <th>Failure it catches</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Prove the acceptance tests test the right thing</strong></td>
+              <td>An automated suite only checks the expectations someone encoded; a human must confirm those expectations genuinely match the acceptance criteria a user would state</td>
+              <td>A fully green suite certifying the wrong behaviour — the pipeline passes, the user rejects</td>
+            </tr>
+            <tr>
+              <td><strong>Exploratory testing</strong></td>
+              <td>Automated tests assert known cases; exploration probes the unknown ones — odd inputs, interrupted flows, combinations nobody specified</td>
+              <td>Defects in paths no test case was ever written for</td>
+            </tr>
+            <tr>
+              <td><strong>Usability, look-and-feel, worst-case probing</strong></td>
+              <td>Judging whether an interface is usable across platforms and devices, and deliberately driving the system into pathological corners, is human pattern work, not assertion checking</td>
+              <td>Software that is functionally correct and practically unusable</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>The economics run opposite to the automated stages: human testing is the most expensive per run, so the pipeline's job is to free it from regression-checking — work machines do better — and spend it only on survivors, on the classes of failure above. Automated acceptance is what <em>buys</em> that time; delete the manual stage to save money and the pipeline still ships, but it now ships with a blind spot exactly where specifications meet real users. Capacity testing and UAT (named in 13.5.3 and 13.6.2) continue after this stage, on the same single artifact.</p>
+      </div>
       <div class="diagram-container my-6 text-center">
         <pre class="mermaid">
 flowchart LR
@@ -804,6 +968,16 @@ flowchart LR
       <div class="example-box">
         <p><strong>Worked comparison — before and after a pipeline refactor.</strong> A team deploying weekly, with a 14-day change lead time, a 20% change fail rate, and a 4-hour mean recovery time, ships roughly 4 deployments a month. After adopting the deployment pipeline and build-once artifacts: daily deployment (~22/month), 1-day lead time, 5% fail rate, 30-minute recovery. Frequency rose ~5.5× and lead time fell by 93%; at the same time the failure rate dropped fourfold and recovery got eight times faster — throughput and stability improved together, not against each other. The metric family has since expanded to five (adding deployment rework rate) and MTTR has been refined to "failed deployment recovery time", but the original four keys above are the model used in the classic studies the course follows.</p>
       </div>
+      <div class="example-box">
+        <p><strong>Worked trace — computing the metrics from a raw 30-day deployment log:</strong> The table above defines the metrics; this trace shows where the numbers come from. One application, 30 days, with every production deployment and its outcome logged:</p>
+        <ul>
+          <li><strong>Deployment frequency:</strong> 60 deployments reached production in 30 days, so frequency \(= 60 / 30 = 2\) deployments per day. (The same count can be reported monthly; what matters is a fixed window compared against the team's own history.)</li>
+          <li><strong>Change lead time:</strong> take each change's commit timestamp and its production timestamp. For six sampled changes the commit-to-production spans, sorted, are 1 h, 2 h, 3 h, 6 h, 9 h, 15 h. The median — the middle of the sorted list, here midway between 3 h and 6 h — is \(4.5\) h. Reporting the median (and optionally a high percentile such as p95) prevents one change stuck in review for a week from dominating an average, while still exposing it in the tail.</li>
+          <li><strong>Change fail rate:</strong> 6 of the 60 deployments required immediate intervention — a rollback or hotfix. \[ \text{change fail rate} = \frac{\text{deployments needing immediate intervention}}{\text{total deployments}} = \frac{6}{60} = 10\% \]</li>
+          <li><strong>Failed deployment recovery time:</strong> the six failed deployments took 20, 40, 60, 90, 120, and 150 minutes to restore service, totalling 480 minutes. \[ \text{mean recovery time} = \frac{20 + 40 + 60 + 90 + 120 + 150}{6} = 80 \text{ minutes} \]</li>
+        </ul>
+        <p>Read together: this team ships twice a day with a typical commit reaching users in about \(4.5\) hours, but one deployment in ten needs intervention and each failure costs over an hour of degraded service. The throughput pair says "fast"; the stability pair says "brittle" — and it is exactly that joint reading, not any single number, that tells the team whether to invest in smaller batches, better rollback automation, or stronger acceptance tests next.</p>
+      </div>
       <div class="warning-box">
         <p><strong>Pitfall — treating a metric as a target.</strong> When a measure becomes a target it stops being a useful measure: mandating "multiple deploys a day" as a universal goal drives teams to game the count with trivial changes. Apply these metrics to one application at a time, compare a team against its own history rather than a different product, and use them to locate the bottleneck of section 13.3 — not to rank teams.</p>
       </div>
@@ -831,6 +1005,15 @@ flowchart LR
       <p>Recompiling at every stage violates two principles.</p>
       <p>First, the <strong>efficiency of the deployment pipeline</strong>: the whole point is fast deployment feedback, and recompiling takes time — on large systems the build process is slow, so feedback arrives late. Each stage that recompiles adds a full build duration to the critical path of every change.</p>
       <p>Second, the principle of <strong>always building upon the foundation</strong>: the binaries that get deployed to production should be exactly the same as those that went through the acceptance testing and all the other test stages. Recreating binaries breaks the link between what you tested and what you ship. The strongest implementations check this link mechanically: the hash of each binary is recorded when the binary is created, and later stages verify that the binary is identical at every step of the process.</p>
+      <div class="example-box">
+        <p><strong>Worked trace — the integrity protocol at each promotion:</strong> Section 13.8.2 states the principle ("hash recorded, verified at every step"); here is the mechanism a pipeline actually executes:</p>
+        <ol>
+          <li><strong>At build (commit stage, the only build):</strong> the artifact is assembled once, a cryptographic digest (for example SHA-256) is computed over the finished bytes, and the artifact is stored in the artifact repository under that digest together with its metadata: the source commit it was built from, the builder/toolchain identity and versions, and the resolved list of dependencies fetched during the build. Contemporary practice also signs this record and attaches a provenance attestation — verifiable information describing where, when, and how the artifact was produced, so a downstream verifier can confirm the artifact came from the expected builder running the expected build definition on the expected inputs.</li>
+          <li><strong>At every promotion boundary</strong> (commit → acceptance, acceptance → capacity, staging → production): the stage fetches the artifact <em>by digest</em>, recomputes the digest of the bytes it actually received, and compares. Equal: the stage tests exactly what upstream passed. Unequal: promotion stops — the line is halted (13.8.3), the mismatched artifact is quarantined, and nobody "fixes" it by rebuilding, because a rebuild is a new, untested artifact.</li>
+          <li><strong>At audit time:</strong> the recorded digest plus provenance answers, for any production incident, which source commit and which build produced the running binary — and proves no change, accidental or malicious, intervened between acceptance testing and deployment.</li>
+        </ol>
+        <p>Sense-check with the failure case: if the capacity stage's fetch returns bytes whose digest differs from the commit-stage record — a corrupted transfer, a tampered store, a wrong artifact picked up by name — the pipeline halts before spending an hour capacity-testing the wrong binary. The hash check costs seconds; it is what converts "we believe this is the same artifact" into a verified fact at every stage boundary.</p>
+      </div>
       <h3 id="13.8.3-the-remedies">13.8.3 The Remedies</h3>
       <p>The remedies form a short checklist of pipeline hygiene:</p>
       <ul>
@@ -879,6 +1062,10 @@ flowchart LR
       <p>That student's point deserves its own note: the team always has a backup for every member — if there are issues, they can perform a forced release. But the main answer stands: letting every check-in fire the acceptance test stage burns resources and delays feedback, which is exactly what the pipeline was built to avoid. Each acceptance test run takes minutes to hours of computing time; queueing five of them for five tiny changes delays the <em>last</em> result by four runs, which is the opposite of fast feedback.</p>
       <h3 id="13.9.3-the-outcome">13.9.3 The Outcome</h3>
       <p>Now finish the scenario. By the time developer 5's build passes, the first acceptance test has completed. The acceptance test triggered by the fifth check-in now covers all the changes from check-ins 2, 3, 4, and 5 together — one test run, four changes verified. This is the optimized use of resources and time: you are not executing every stage of the pipeline for every tiny change, and the feedback stays fast. That is the intelligent way of scheduling.</p>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — when even the cheap stage falls behind:</strong> The five-developer scenario assumes the build and unit test stage is fast enough to run on every check-in. If check-ins arrive faster than even that stage can finish, running each intermediate version in turn guarantees the pipeline falls permanently behind: by the time version 2 is built, versions 3, 4, and 5 are already waiting. The scheduling rule for this backlog case is <strong>coalescing to the latest</strong>: when a build slot frees up, the CI system builds the most recent available revision and skips the superseded intermediate ones — the same "run the expensive stage only when free, on the accumulated state" logic of this section, applied one stage earlier.</p>
+        <p>The trade-off is diagnostic precision. If the coalesced build of version 4 fails, the system cannot say whether commit 3 or commit 4 broke it, because version 3 was never built. The standard recovery is to rerun a specified revision out of order: build version 3 alone; if it passes, commit 4 is implicated, and if it fails, commit 3 is. Only then does development proceed — typically with version 5 fixing the identified commit, whose acceptance run then covers the accumulated state. Coalescing buys a pipeline that always tests current code instead of an ever-older queue; the out-of-order rerun buys back the attribution that skipping interim versions gave up.</p>
+      </div>
       <div class="example-box">
         <p><strong>Worked example — the schedule in a timeline.</strong> Track the state of the two stages as the five check-ins arrive:</p>
         <table>
@@ -963,6 +1150,41 @@ flowchart LR
         <li><strong>Back out safely.</strong> Have the ability to back out a release if things do not work out — the rollback must always be in the plan, with three decisions attached: <strong>when</strong> to roll back, <strong>how much time</strong> the rollback should take, and <strong>what deciding factor</strong> triggers it.</li>
         <li><strong>Migrate configuration and data.</strong> Have a strategy for migrating configuration and production data as part of both the upgrade and the rollback process. Upgrading the code is only half of a release; the configuration and the data must move with it, and they must move back if the release rolls back.</li>
       </ul>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — writing the three back-out decisions as measurable entries.</strong> The rollback bullet above attaches three decisions to the back-out step: <em>when</em> to roll back, <em>how much time</em> it should take, and <em>what trigger</em> decides it. A release plan only protects the release if all three are written as checkable numbers before the release, not as intentions. The canonical plan shape is:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Decision</th>
+              <th>Measurable form to write in the plan</th>
+              <th>Example entry</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Trigger</strong> — what deciding factor fires the back-out</td>
+              <td>A named, observable signal with a threshold and an observation window — the same style of pass/fail bound used for stage gates: "if X is red / exceeds Y for Z minutes after deployment"</td>
+              <td>Post-deployment smoke check on the payment path fails, or the deployment's own acceptance checks stay red for 10 minutes</td>
+            </tr>
+            <tr>
+              <td><strong>When</strong> — the decision deadline and owner</td>
+              <td>The latest moment the decision is taken, relative to deployment time, and the named role authorised to take it — so the decision is never waiting for a meeting</td>
+              <td>"Decision by T+20 minutes, release owner on duty"</td>
+            </tr>
+            <tr>
+              <td><strong>How long</strong> — the back-out duration budget</td>
+              <td>A timed budget verified in rehearsal: the plan's <em>practice the procedure</em> bullet includes actually executing the back-out — restoring the pre-release backup and migrating data back — and timing it, before every release</td>
+              <td>"Back-out rehearsed at 12 minutes; budget 15 minutes"</td>
+            </tr>
+            <tr>
+              <td><strong>Data precondition</strong></td>
+              <td>A verified snapshot of application and data state taken <em>before</em> the release, with restore rehearsed — because if the release changes data, restoring service means restoring that state, and a destructive schema change (see the contract warning in 13.2.3) can make back-out impossible until the old structure is no longer needed</td>
+              <td>"Pre-release snapshot taken at T−10 and restore-tested; contract phase deferred"</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>Read as one entry, the example says: <em>if the payment-path smoke check fails, the release owner decides by T+20 minutes, and a back-out known to take about 12 minutes restores the previous state well inside the 15-minute budget — provided the snapshot restore was rehearsed and no destructive data change has yet been contracted.</em> That sentence is the difference between a rollback <em>plan</em> and a rollback <em>hope</em>: every number in it was produced by rehearsal before the release, not estimated during the incident.</p>
+      </div>
       <h3 id="13.10.4-the-goal-a-completely-automated-release">13.10.4 The Goal: A Completely Automated Release</h3>
       <p>The goal is a completely automated release process. Releasing should be as simple as choosing a version of the application to release and pressing a button. And backing out — if something is not working properly, returning to the previous version — should be as simple as pushing the new one.</p>
       <div class="warning-box">
@@ -1040,6 +1262,46 @@ flowchart LR
         </tbody>
       </table>
       <p>Performance testing measures response — how quickly the system answers, like the time from clicking login to the next page loading. Smoke testing measures survivability — what breaks and how badly when something goes wrong. They are separate practices.</p>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — performance testing is a family, not one test:</strong> Section 13.11.3 defines performance testing by a single example (login response time). The capacity/performance discipline splits that one question into distinct test types, each exposing a different failure mode. First, the vocabulary: <em>performance</em> is the time to process a single transaction; <em>throughput</em> is transactions completed per unit time, always limited by some bottleneck; <em>capacity</em> is the maximum throughput the system can sustain for a given workload while keeping each request's response time acceptable.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Missing test type</th>
+              <th>Load profile</th>
+              <th>Failure mode it exposes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Average-load test</strong></td>
+              <td>Expected normal production load, sustained</td>
+              <td>Does the system meet its response-time goals under ordinary conditions at all — the baseline every other type compares against</td>
+            </tr>
+            <tr>
+              <td><strong>Stress test</strong></td>
+              <td>Load pushed beyond expected peak, toward and past saturation</td>
+              <td>How the system behaves at its limits: graceful degradation vs collapse, and where the bottleneck saturates first</td>
+            </tr>
+            <tr>
+              <td><strong>Soak / longevity test</strong></td>
+              <td>Average load held for hours or days</td>
+              <td>Slow leaks and decay invisible in short runs — memory leaks, connection-pool exhaustion, unbounded queues growing over time</td>
+            </tr>
+            <tr>
+              <td><strong>Spike test</strong></td>
+              <td>Sudden, short, massive surge (for example a sale-day login rush)</td>
+              <td>Survival of abrupt change: autoscaling lag, connection storms, and recovery after the surge passes</td>
+            </tr>
+            <tr>
+              <td><strong>Scalability / breakpoint test</strong></td>
+              <td>Load increased step by step (more users, servers, or threads) until the limit is found</td>
+              <td>The actual capacity ceiling, and how response time and throughput change as resources are added — the numbers capacity planning needs</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Worked threshold trace — why percentiles, not averages:</strong> a mean response time hides the tail users actually feel. Suppose a load test records 1,000 login response times; sorted slowest-last, the 950th value (the p95) is \(280\) ms while the maximum is \(900\) ms. An SLO-style threshold "p95 \(\lt 300\) ms and error rate \(\lt 1\%\)" therefore passes — 95% of users got a fast login — even though the single slowest request took nearly a second. Written as pass/fail thresholds on the percentile and error rate, the test becomes an automated gate in the capacity stage (13.5.3): it finishes red or green, with no engineer eyeballing an average. The discipline's first rule follows: never state a requirement as "as fast as possible" — state the workload, the percentile, and the bound, or the test cannot say pass or fail.</p>
+      </div>
       <div class="warning-box">
         <p><strong>Pitfalls:</strong></p>
         <ul>

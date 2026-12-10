@@ -875,6 +875,41 @@
   </ul>
   <p><strong>Practical form.</strong> Give each event a stable identifier (an event ID or idempotency key) and make the write idempotent — an upsert, or a check-and-set against a seen-ID store — so a duplicate collapses to a single effect. This is the same reason payment APIs hand clients an idempotency key: a retried request must not create a second charge, and a redelivered event must not create a second ledger row.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — watermarks, allowed lateness, and the late-data side path.</strong> Idempotency handles a duplicated event; it does not decide <em>when a time window is complete</em>. Streaming systems therefore track progress in <strong>event time</strong> (the timestamp carried by the event) separately from processing time (the wall clock), using a <strong>watermark</strong>. Stream-processing documentation defines a watermark as a marker flowing in the stream: \(\text{Watermark}(t)\) declares that event time has reached \(t\), so no further element with timestamp \(t' \le t\) is expected from that source. When the watermark passes the end of a window, the operator may fire the window's result instead of waiting forever for stragglers.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>What it decides</th>
+        <th>Failure it prevents</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Watermark</strong> \(\text{Watermark}(t)\)</td>
+        <td>“All events up to event time \(t\) should have arrived” — the operator advances its event-time clock to \(t\)</td>
+        <td>An unbounded stream never closing a window; or closing it on the first event and missing the rest</td>
+      </tr>
+      <tr>
+        <td><strong>Bounded out-of-orderness</strong></td>
+        <td>Delay the watermark by a chosen bound (e.g. 10 minutes of event time) so normally delayed devices can still land in-window</td>
+        <td>Treating ordinary network jitter as “late” and firing premature, incomplete aggregates</td>
+      </tr>
+      <tr>
+        <td><strong>Allowed lateness + trigger</strong></td>
+        <td>Keep the window state for a further lateness period; late elements update it and re-fire, instead of being dropped silently</td>
+        <td>Losing a legitimately delayed event (the train-ticket SMS arriving five minutes late) with no record that it arrived</td>
+      </tr>
+      <tr>
+        <td><strong>Side output for too-late data</strong></td>
+        <td>Elements arriving after watermark <em>and</em> allowed lateness are routed to a separate late-data output, not discarded</td>
+        <td>Silent data loss — the streaming twin of an unexplained \(X\) in the \(N-X\) investigation (section 8.9.2)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace.</strong> Hourly windows, watermark bound of 10 minutes. Events stamped 10:02 and 10:40 arrive; the source then emits \(\text{Watermark}(10{:}50)\), advancing event time past 10:50 — the 10:00–11:00 window has not yet closed (its end is 11:00), but any hour-<em>9</em> window fires now. An event stamped 09:57 arriving after \(\text{Watermark}(10{:}50)\) is <em>late</em>: within allowed lateness it updates the hour-9 aggregate and re-fires it; beyond allowed lateness it goes to the side output for reconciliation. In parallel sources an operator's event time is the <strong>minimum</strong> of its input watermarks — one silent partition holds the whole window open, which is why watermark idleness and per-partition progress belong in monitoring.</p>
+</div>
 <p>Real-world: CDC-based event systems using asynchronous queues can deliver events out of order; banks such as some Indian banks have been observed sending duplicated confirmation messages.</p>
 <h3 id="8.5.5-time-to-live-ttl">8.5.5 Time to Live (TTL)</h3>
 <p>Time to live is one of the very critical parameters. In networking, a network packet — a TCP/IP packet or a UDP datagram — carries a TTL that decides how long the packet may travel, often around 30, 40, or 38 seconds; the network routers decrement it. In streaming, TTL is how long you preserve the event record. An extremely short TTL, milliseconds or seconds, might cause most messages to disappear before processing. A very long TTL may create a backlog, and some intruder — a hacker — may come and mess with your data, and many unprocessed messages result in a long wait time.</p>
@@ -1284,6 +1319,15 @@
 <div class="key-takeaway">
   <p><strong>Recap + bridge.</strong> Pre-ingestion = the four checks at the door (presence, range, format, data type). Post-ingestion = consistency, business rules, and statistical checks after landing (with leakage checks and model integrity), because the first four are already done. The audit table (10,000-record story) is the concrete mechanism, and anomaly detection is where the \(X\) missing records get explained. Next, the retail case study puts both stages on one dataset.</p>
 </div>
+<div class="example-box">
+  <p><strong>Beyond the Lecture — two executable post-ingestion tests.</strong> The three post-ingestion categories become concrete as explicit test families. Each test reduces to one number compared with an expected value — pass, warn, or halt — so it can run unattended after every load.</p>
+  <p><strong>Test 1 — duplicate records after ingestion.</strong> First decide what “duplicate” means: a single key column, or a composite key. The trap is testing only <code>OrderId</code> when the real identity is \((\text{OrderId}, \text{LineNo})\) — or the reverse, declaring duplicates on a key the source legitimately repeats. The test then compares the count of repeated keys with zero:</p>
+  <p><code>SELECT COUNT(*) FROM (SELECT OrderId FROM Orders GROUP BY OrderId HAVING COUNT(*) &gt; 1) AS dups;</code> — expected result \(0\); any positive count names the duplicated keys for the \(X\)-investigation. A retried batch insert (section 8.5.4) is exactly the failure this catches when the load was not idempotent.</p>
+  <p><strong>Test 2 — unexpected change in row count (and in a metric).</strong> When daily volume is roughly stable, yesterday's count need not equal history exactly — it must lie inside a statistical band. With daily counts \(c_1,\dots,c_T\), compute the mean \(\bar{c}\) and standard deviation \(s_c\) over a chosen history window, then the two-sided \(z\)-score of the newest count:</p>
+  <p>\[ z = \frac{c_{\text{new}} - \bar{c}}{s_c}, \qquad \text{fail if } |z| &gt; 1.645 \]</p>
+  <p>The threshold \(1.645\) is the two-sided 90% value: up to 5% of legitimate days fall outside by chance, so a breach is “investigate”, not proof of corruption. The same test applies to a daily metric total (revenue, sum of sales) in place of the row count, and to weekly or monthly aggregates when daily volume is too noisy or sparse.</p>
+  <p><strong>Worked trace.</strong> Daily landed counts over history give \(\bar{c} = 10{,}000\), \(s_c = 300\). Today's load lands \(9{,}100\) rows: \(z = (9{,}100 - 10{,}000)/300 = -3.0\), and \(|{-3.0}| &gt; 1.645\) — halt and reconcile before serving, instead of discovering a short load from a dashboard. Had today landed \(9{,}700\), \(z = -1.0\) would sit inside the band. Two cautions from practice: choose the look-back deliberately (a year of history after a business change misleads), and re-run the same families on the final modelled output, not only on the raw landed table — a faulty join can duplicate or drop rows after ingestion passed.</p>
+</div>
 
 <h2 id="8.10-worked-case-study-retail-monthly-sales-data">8.10 Worked Case Study: Retail Monthly Sales Data</h2>
 <h3 id="8.10.1-the-scenario">8.10.1 The Scenario</h3>
@@ -1490,6 +1534,17 @@
   </ol>
   <p>The remedy list from the lecture: proper train-test split enforcement, proper auditing at the source level, proper target variables, and correct timestamps.</p>
 </div>
+<div class="warning-box">
+  <p><strong>Beyond the Lecture — entity/group-overlap leakage.</strong> The two classic causes above (target in the features, future timestamps) are not the whole taxonomy. A third, frequently missed variant leaks through the <em>split itself</em>: when several rows belong to the same entity — repeated scans of one patient, many transactions of one cardholder, monthly rows of one store — a purely random row split puts some of that entity's rows in training and others in test. The model then recognises the entity, not the pattern, and test performance is inflated exactly as with target leakage, even though no test row itself trained the model.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked detection — overlap audit, then a grouped split.</strong></p>
+  <p>Step 1 — <em>Name the group key.</em> Choose the entity identifier that must never straddle the split: <code>patient_id</code>, <code>customer_id</code>, <code>store_id</code>, or <code>device_id</code>, depending on the deployment question (“a new patient” vs “a new scan of a known patient”).</p>
+  <p>Step 2 — <em>Audit the overlap.</em> Intersect the group keys present in train and test. Any non-empty intersection under a random split is group leakage: report \(\lvert \text{groups}_{\text{train}} \cap \text{groups}_{\text{test}} \rvert\) and the share of test rows whose group was seen in training.</p>
+  <p>Step 3 — <em>Split by group, not by row.</em> Use a grouped splitter — scikit-learn's <code>GroupKFold</code> is defined as a “K-fold iterator variant with non-overlapping groups”, where each group appears exactly once in a test fold — so train and test groups are disjoint by construction. <code>StratifiedGroupKFold</code> additionally balances class proportions across group-disjoint folds.</p>
+  <p>Step 4 — <em>Read the honest score.</em> If performance collapses under the grouped split, the random-split score was measuring entity recognition. That collapse is the diagnostic working correctly, not a modelling failure.</p>
+  <p><strong>Sense-check:</strong> random split asks “can I score a new row?”; grouped split asks “can I score a new entity?” — deployment usually needs the second answer, and only the grouped audit distinguishes them.</p>
+</div>
 <h3 id="8.12.3-worked-example-predicting-gdp">8.12.3 Worked Example: Predicting GDP</h3>
 <p>The target being a function of features: predicting a country's GDP based on area, population, and geographic region. Gross domestic product, GDP, is the monetary measure of all finished goods. If you do not do a proper analysis of each attribute and relation, it may create a problem. If the population column is incorrect — maybe the population data was captured wrongly — then the derived feature, GDP, is wrong, and that error is carried forward as a leakage mark everywhere, creating problems down the line. The fact that GDP is wrong is exactly what is called data leakage:</p>
 <p>\[ \text{GDP} = f(\text{area}, \text{population}, \text{geographic region}) \]</p>
@@ -1568,6 +1623,47 @@
   <p>Step 2 — <em>The transformed set:</em> \(1.000, 1.079, 1.146, 1.176, 2.000\). Mean \(\approx 1.28\); the gap between the largest value (2.000) and the rest is now a fraction, not a factor of ten.</p>
   <p>Step 3 — <em>Compare the skew.</em> Before the transform \(\gamma_1 \approx 1.07\) (long right tail). After the log transform, the outlier 100 → 2 sits close to its neighbors, so the distribution is far more symmetric — a skewness that is now near zero.</p>
   <p><strong>Sense-check:</strong> the same five numbers, one monotone transform, and the tail stops dominating the mean — the reason log and Box-Cox transforms are the standard fixes for positive skew.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — the Box-Cox family, and Yeo–Johnson when values are not positive.</strong> “Log or Box-Cox” hides a one-parameter family. For a strictly positive variable \(x &gt; 0\), the Box–Cox transform with parameter \(\lambda\) is:</p>
+  <p>\[ x^{(\lambda)} = \begin{cases} \dfrac{x^{\lambda} - 1}{\lambda}, &amp; \lambda \ne 0 \\ \ln x, &amp; \lambda = 0 \end{cases} \]</p>
+  <table>
+    <thead>
+      <tr>
+        <th>\(\lambda\)</th>
+        <th>Transform</th>
+        <th>Reading</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>\(0\)</td>
+        <td>\(\ln x\) (log)</td>
+        <td>Strongest compression; the incomes example above</td>
+      </tr>
+      <tr>
+        <td>\(0.5\)</td>
+        <td>Square root (up to shift/scale)</td>
+        <td>Moderate compression of a mild right tail</td>
+      </tr>
+      <tr>
+        <td>\(1\)</td>
+        <td>Identity</td>
+        <td>No skew problem to fix — the data were already symmetric enough</td>
+      </tr>
+      <tr>
+        <td>\(2\)</td>
+        <td>Square</td>
+        <td>For a <em>left</em>-skewed positive variable, stretching the upper tail</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Choosing \(\lambda\).</strong> The optimal \(\lambda\) is the one that makes the transformed data most Gaussian-like; standard implementations (scikit-learn's <code>PowerTransformer</code>) estimate it per feature by maximum likelihood — the likelihood of the transformed sample under a normal model — rather than by eyeballing a histogram. Two domain limits decide between the two families:</p>
+  <ul>
+    <li><strong>Box–Cox requires \(x &gt; 0\) strictly.</strong> A single zero or negative value — a zero sale, a negative temperature anomaly — makes \(x^{\lambda}\) and \(\ln x\) undefined. Shifting \(x\) by a constant to force positivity changes the result and must be documented as part of the transform.</li>
+    <li><strong>Yeo–Johnson removes the positivity restriction.</strong> It applies the Box–Cox form \(\frac{(x+1)^{\lambda}-1}{\lambda}\) (with \(\ln(x+1)\) at \(\lambda=0\)) for \(x \ge 0\), and a mirrored power form \(-\frac{(-x+1)^{2-\lambda}-1}{2-\lambda}\) (with \(-\ln(-x+1)\) at \(\lambda=2\)) for \(x &lt; 0\), so zero and negative values are handled without shifting.</li>
+  </ul>
+  <p><strong>Fit discipline (link to section 8.12).</strong> \(\lambda\) — like a mean used for imputation — is a statistic <em>fitted on data</em>. It must be estimated on the training fold only and then applied unchanged to validation, test, and serving data; estimating it on the full dataset before splitting is preprocessing leakage. The transform itself is monotone, so it preserves ranks and order-based splits, while changing the distances and means that skew had distorted.</p>
 </div>
 <div class="important-note">
   <p><strong>Q:</strong> What is skewness?</p>
@@ -1732,6 +1828,47 @@
     </tr>
   </tbody>
 </table>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — which distribution moved? A formal decomposition.</strong> The three-way table above becomes precise when a model is written as a joint distribution over inputs \(X\) and target \(Y\), factored as \(P(X,Y) = P(Y \mid X)\,P(X)\). A served population can drift in different factors, and the factors need different detectors — some need no labels at all:</p>
+  <p>\[ P(X,Y) = P(Y \mid X) \cdot P(X) \]</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Drift type</th>
+        <th>What changes</th>
+        <th>Detectable without new labels?</th>
+        <th>First response</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Covariate / feature (data) drift</strong></td>
+        <td>\(P(X)\) changes, \(P(Y \mid X)\) unchanged — the input mix moved (distribution skew, section 8.15.3)</td>
+        <td>Yes — compare served \(X\) histograms with the training baseline (PSI, section 8.16)</td>
+        <td>Check coverage first: is the model extrapolating into regions it never trained on?</td>
+      </tr>
+      <tr>
+        <td><strong>Label shift</strong></td>
+        <td>\(P(Y)\) changes, \(P(X \mid Y)\) unchanged — e.g. the fraud base rate rises in a crisis</td>
+        <td>Partly — only once actuals arrive, or via prediction-rate monitoring as a proxy</td>
+        <td>Recalibrate thresholds/priors; a scoring cut-off tuned for the old base rate misfires</td>
+      </tr>
+      <tr>
+        <td><strong>Concept drift</strong></td>
+        <td>\(P(Y \mid X)\) changes — the same input now means a different target (section 8.15.3)</td>
+        <td>No — needs fresh labelled outcomes; input monitoring alone can look perfectly stable</td>
+        <td>Retrain on recent labelled data; more of the same old data cannot fix a changed meaning</td>
+      </tr>
+      <tr>
+        <td><strong>Prediction drift</strong></td>
+        <td>The distribution of model <em>outputs</em> \(\hat{Y}\) moves vs its baseline, whatever the cause</td>
+        <td>Yes — outputs are always available at serving time</td>
+        <td>Triage signal, not a diagnosis: then decompose into the three rows above to find which factor moved</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why the decomposition matters operationally.</strong> When labels are delayed (chargebacks, medical outcomes, repayments), concept drift is invisible to input monitoring, so teams monitor \(P(X)\) and the \(\hat{Y}\) distribution as early warnings and reserve judgement until actuals land. Conversely, a pure covariate shift with stable \(P(Y \mid X)\) may need only recalibration or more training coverage — not a new model. Naming the factor that moved prevents the generic remedy (“just retrain”) being applied to a schema, calibration, or labelling problem.</p>
+</div>
 <h3 id="8.15.4-training-serving-skew-and-how-to-avoid-it">8.15.4 Training-Serving Skew and How to Avoid It</h3>
 <p>Training-serving skew: there could be a discrepancy between how data is handled in the training pipeline and the serving pipeline. Whatever is deployed, when it goes for real time it may be different — maybe the queue parameter needs to be tuned, the model needs to be retrained. Avoid training-serving skew. Ideally, data engineers should reuse the same feature engineering code — whatever feature engineering code you used before, you need to retrain again and again, use the same feature vector during training and deployment serving. Same thing with the computation resources — sometimes the computation resources may have a problem, how we use randomness.</p>
 <p>The professor's mental model: this is the original data — this is how it has to be; but in the training and testing it is what it is. That gap between expectation and reality is the drift problem.</p>
@@ -1805,6 +1942,43 @@
     <li><strong>It is asymmetric:</strong> \(D_{KL}(P \parallel Q) \neq D_{KL}(Q \parallel P)\). The direction matters — asking "how wrong is my model's assumption about the world" differs from "how wrong is the world according to my model". That asymmetry is what lets KL detect <em>distribution order switching</em> where a symmetric metric could not.</li>
     <li><strong>Relation to PSI:</strong> both are weighted log-ratio sums over histogram bins — PSI is a symmetric variant of the same idea; KL is the information-theoretic parent, and entropy (next) is its building block.</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — completing the drift-distance family.</strong> PSI and KL are two members of a wider family of two-distribution distances. The three additions below cover the properties PSI/KL lack: symmetry with a bound, awareness of <em>how far</em> mass moved, and a distribution-free test for continuous variables.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Distance</th>
+        <th>Definition / idea</th>
+        <th>Key property</th>
+        <th>Prefer it when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Jensen–Shannon divergence</strong></td>
+        <td>\[ \text{JS}(P,Q) = \tfrac{1}{2} D_{KL}(P \parallel M) + \tfrac{1}{2} D_{KL}(Q \parallel M), \quad M = \tfrac{P+Q}{2} \]</td>
+        <td><strong>Symmetric and bounded</strong>: with \(\log_2\), \(0 \le \text{JS} \le 1\) (its square root, the JS <em>distance</em>, is a true metric); finite even where \(Q(x)=0 &lt; P(x)\), because \(M(x) &gt; 0\) wherever either distribution has mass</td>
+        <td>Categorical/native histogram shares where empty bins break KL, and a bounded 0–1 score is wanted for dashboards</td>
+      </tr>
+      <tr>
+        <td><strong>Wasserstein-1 / Earth mover's distance</strong></td>
+        <td>Minimum cost of transporting one distribution onto the other: mass \(\times\) distance moved; in 1-D, \(\int |F(x) - G(x)| \, dx\) over the CDFs \(F,G\)</td>
+        <td><strong>Shift-size aware</strong>: spilling mass one bin over costs far less than moving it across the whole range — PSI/KL treat both as mere share changes</td>
+        <td>Continuous scores/features where a 5-unit mean shift and a 50-unit shift must not score alike</td>
+      </tr>
+      <tr>
+        <td><strong>Two-sample Kolmogorov–Smirnov (KS)</strong></td>
+        <td>\[ D = \sup_x |F_n(x) - G_m(x)| \] — the largest gap between the two empirical CDFs, with a p-value under the null \(F=G\)</td>
+        <td>Distribution-free test for continuous data; the <strong>location</strong> where the CDFs separate most is itself diagnostic</td>
+        <td>Asking “is this <em>statistically</em> distinguishable?” rather than “how large is the effect?” — report \(D\) alongside the p-value</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading them together.</strong> JS answers “how different are the shares, on a bounded scale?”; Wasserstein answers “how much work to turn one population into the other?”; KS answers “where, and how confidently, do the CDFs part?”. PSI remains the banking-standard bucketed score with its 0.1/0.25 board (section 8.16.2) — the additions explain <em>why</em> a PSI alarm fires, which remediation it needs, and whether the alarm is a near or far shift.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — empty bins break PSI and KL.</strong> Every log-ratio term needs \(\ln(A_i/E_i)\); if a bin has \(E_i = 0\) (a value range absent from training) the term is undefined, and \(A_i = 0\) sends the log to \(-\infty\). Standard practice is \(\varepsilon\)-smoothing: replace zero shares with a small floor (e.g. \(0.0001\)) and renormalise, applied identically to both distributions — and state the floor, because the PSI value depends on it. The same edge case is exactly where Jensen–Shannon (above) stays finite by construction. A second, quieter pitfall is binning choice: quantile bins (equal training mass per bin) and fixed business bins can give different PSI for the same data, so bins must be frozen from the baseline before monitoring starts.</p>
 </div>
 <h3 id="8.16.5-entropy-information-gain-and-gini-index">8.16.5 Entropy, Information Gain, and Gini Index</h3>
 <p>What is entropy? The degree of disorder — a measure of impurity. A set with apples and oranges: if there is only one apple and many oranges, that is near-pure; a mixed set shows high entropy. In data science you studied entropy, information gain, and the Gini index. Information gain and Gini index both measure impurity — the exact measure of impurity.</p>

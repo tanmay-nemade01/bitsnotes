@@ -783,6 +783,48 @@
   <p><strong>Recap + bridge.</strong> Two-phase locking is the discipline layered on top of plain locks: growing phase (acquire only), lock point, shrinking phase (release only). Simple 2PL guarantees conflict serializability; strict 2PL adds recoverability by holding exclusive locks to commit; rigorous 2PL holds everything to commit. The enforcement machinery is the lock manager and lock table, and the remaining dangers are deadlock (handled by wait-die, wound-wait, or the wait-for graph — self-study) and the concurrency anomalies, which strict variants already begin to close. The next major mechanism attacks the same problem from a different angle: no locks at all, only timestamps.</p>
 </div>
 <p><em>Where this matters in the field:</em> every commercial engine implements one of these rungs — MySQL InnoDB's default uses strict-2PL-style holding of exclusive locks to commit, with next-key locks (a later topic) layered on top; PostgreSQL uses a variant of 2PL with lock modes matching the shared/exclusive matrix. When a deadlock error message appears ("deadlock detected, transaction rolled back"), it is this section's machinery doing its job.</p>
+<h3 id="16.3.9-tree-protocol-graph-based-locking-beyond-2pl">16.3.9 Tree Protocol: Graph-Based Locking Beyond 2PL</h3>
+<p>Every protocol so far (basic, strict, rigorous, conservative 2PL) imposes its discipline on <em>release timing</em>. The <strong>tree protocol</strong> is the canonical lock-based alternative that instead imposes a discipline on <em>access order</em>: if the system knows a fixed partial order over data items — a database graph, often a rooted tree — a transaction may lock items in an order consistent with that graph and unlock items at any time, without ever entering a shrinking phase. It is the textbook's named graph-based locking protocol (R1 §18.1, pp. 846–848).</p>
+<div class="key-concept">
+  <p><strong>The four rules (only lock-X is ever used).</strong> Each transaction \(T_i\) may lock any given item <em>at most once</em>, and must obey:</p>
+  <ol>
+    <li>The <strong>first</strong> lock by \(T_i\) may be on any data item.</li>
+    <li>Subsequently, an item \(Q\) may be locked by \(T_i\) only if the <strong>parent of \(Q\) in the tree is currently locked by \(T_i\)</strong>.</li>
+    <li>Data items may be <strong>unlocked at any time</strong>.</li>
+    <li>An item that \(T_i\) has locked and then unlocked <strong>cannot be relocked</strong> by \(T_i\).</li>
+  </ol>
+  <p><strong>Guarantees and costs.</strong> Every tree-protocol-legal schedule is conflict serializable, and the protocol is <strong>deadlock-free</strong> — no rollbacks for deadlock are ever required, because wait edges can only follow the tree order. Unlocking may happen earlier than 2PL permits, so waiting times can be shorter and concurrency higher. The price is prior knowledge: the transaction must follow the known access order, and it may be forced to lock items it never accesses — reaching a deep item \(J\) requires first locking every ancestor on the path from the first-locked node down to \(J\). That extra locking adds overhead and waiting, and if the access order is unknown the transaction must lock the root, which can sharply reduce concurrency. The basic protocol also does not by itself ensure recoverability or cascadelessness; holding exclusive locks to the end, or recording commit dependencies on uncommitted reads, restores those properties at some concurrency cost.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — legal and illegal sequences on a small tree.</strong> Tree: root \(R\) with children \(A\) and \(B\); \(A\) has child \(A_1\).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Sequence by \(T_i\)</th>
+        <th>Verdict</th>
+        <th>Reason</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>lock-X(\(R\)); lock-X(\(A\)); unlock(\(A\)); lock-X(\(B\)); unlock(\(R\)); unlock(\(B\))</td>
+        <td><strong>Legal</strong></td>
+        <td>\(B\) is locked while its parent \(R\) is still held; early unlock of \(A\) is permitted</td>
+      </tr>
+      <tr>
+        <td>lock-X(\(A_1\)); lock-X(\(A\))</td>
+        <td><strong>Illegal</strong></td>
+        <td>\(A_1\)'s parent \(A\) was not locked first (root-first entry aside, parent-before-child is mandatory)</td>
+      </tr>
+      <tr>
+        <td>lock-X(\(R\)); unlock(\(R\)); lock-X(\(A\))</td>
+        <td><strong>Illegal</strong></td>
+        <td>\(R\) was unlocked, so it cannot serve as the held parent — and it can never be relocked by \(T_i\)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Final answer: the tree protocol trades 2PL's release discipline for an order discipline — earlier unlocks and deadlock freedom, paid for with ancestor locks and a need to know the access order in advance.</strong> <em>Sense-check:</em> compare it with §16.3.1: 2PL forbids acquire-after-release anywhere; the tree protocol forbids that only along a tree path, which is why siblings can be visited after an early unlock while ancestors are still held.</p>
+</div>
 
 <h2 id="16.4-the-timestamp-based-protocol">16.4 The Timestamp-Based Protocol</h2>
 <h3 id="16.4.1-the-token-number-analogy">16.4.1 The Token Number Analogy</h3>
@@ -1146,6 +1188,69 @@
   <p><em>Basic TO (16.4.3):</em> \(3 < W(X) = 6\) → rejected, \(T_1\) rolls back. <em>MVCC:</em> the version with the largest \(write\_TS \le 3\) is an older committed version \(X_0\) (written by a transaction with timestamp 1); \(T_1\) reads \(X_0\) and raises \(read\_TS(X_0)\) to 3. Both transactions proceed.</p>
   <p><strong>Final answer: MVCC converts "reject the senior's read" into "serve the older version," trading extra storage for a rollback avoided.</strong> <em>Sense-check:</em> this is snapshot isolation in one line — each transaction reads the snapshot of the database as of its start, so the value it sees is always one it was entitled to under timestamp order.</p>
 </div>
+<h3 id="16.4.13-multiversion-two-phase-locking">16.4.13 Multiversion Two-Phase Locking</h3>
+<p>Section 16.4.12 gave multiversion <em>timestamp ordering</em>: reads never wait, writes may still roll back. <strong>Multiversion two-phase locking</strong> (R1 §18.7.2, pp. 871–872) combines the two families by splitting transactions into two classes with different rules: <strong>update transactions</strong> follow rigorous 2PL (§16.3.3) and are serialized in commit order, while <strong>read-only transactions</strong> take no locks at all and read from versions — so long readers never block writers and are never blocked by them.</p>
+<div class="key-concept">
+  <p><strong>The mechanism, step by step.</strong></p>
+  <ul>
+    <li>The system keeps a commit counter, \(ts\text{-}counter\), incremented by exactly 1 at each update transaction's commit. Before a read-only transaction \(T_i\) starts, it reads the current counter value as its timestamp \(TS(T_i)\).</li>
+    <li>When \(T_i\) reads item \(Q\), it returns the version of \(Q\) whose timestamp is the largest value \(\le TS(T_i)\) — the same version-selection rule as multiversion timestamp ordering in §16.4.12. Its reads therefore never wait and never abort.</li>
+    <li>When an <em>update</em> transaction reads \(Q\), it takes a shared lock and reads the latest version; when it writes \(Q\), it takes an exclusive lock and creates a <em>new</em> version, initially stamped \(\infty\) (larger than any read timestamp, hence invisible to read-only transactions).</li>
+    <li>At commit, exactly one update transaction commits at a time: it stamps every version it created with \(ts\text{-}counter + 1\), increments the counter, and commits. Read-only transactions that started earlier keep seeing the old versions; those starting later see the new ones.</li>
+  </ul>
+  <p><strong>Guarantees and housekeeping.</strong> Because update transactions hold all locks to commit (rigorous 2PL), schedules are conflict serializable, recoverable, and cascadeless — the read-only transactions see only committed versions, so nothing they read can vanish. Versions are reclaimed by the same rule as in §16.4.12: if two versions of \(Q\) both carry timestamps \(\le\) the oldest active read-only timestamp, the older one can never be read again and may be deleted.</p>
+</div>
+<p><em>Sense-check for the split:</em> the expensive case for plain rigorous 2PL is a long analytical reader holding shared locks against short updaters. Multiversion 2PL removes that reader from the lock manager entirely — its snapshot does the work that lock-holding used to do — while updaters keep the full 2PL discipline among themselves.</p>
+<h3 id="16.4.14-validation-based-optimistic-concurrency-control">16.4.14 Validation-Based (Optimistic) Concurrency Control</h3>
+<p>Locking (§16.2–16.3) and timestamp ordering (§16.4.2–16.4.11) are <em>pessimistic</em>: they wait or roll back the moment a conflict appears, even though the schedule might still have been serializable. <strong>Validation-based protocols</strong> — also called <strong>optimistic concurrency control</strong> (OCC) — invert the bet (R1 §18.6, pp. 866–868): where conflicts are rare (a read-mostly workload), let transactions run unsupervised against local copies, and check for conflicts only at the end. No transaction ever waits.</p>
+<div class="key-concept">
+  <p><strong>The three phases, in order.</strong></p>
+  <ol>
+    <li><strong>Read phase.</strong> \(T_i\) executes reading real database values into local variables, and performs all its writes on those local copies only — the database itself is untouched.</li>
+    <li><strong>Validation phase.</strong> The test below is applied to \(T_i\), comparing it against transactions serialized before it. Failure aborts \(T_i\); phases of concurrent transactions may interleave freely.</li>
+    <li><strong>Write phase.</strong> If validation succeeds, \(T_i\)'s buffered writes are copied to the database. Read-only transactions omit this phase.</li>
+  </ol>
+  <p>Each transaction carries three timestamps: \(StartTS(T_i)\) (started), \(ValidationTS(T_i)\) (read phase finished, validation began), and \(FinishTS(T_i)\) (write phase finished). For every transaction \(T_k\) with \(TS(T_k) < TS(T_i)\), validation succeeds if <strong>either</strong> condition holds:</p>
+  <ul>
+    <li><strong>(C1)</strong> \(FinishTS(T_k) < StartTS(T_i)\) — \(T_k\) finished before \(T_i\) started, so serial order is already respected; or</li>
+    <li><strong>(C2)</strong> the write set of \(T_k\) does not intersect the read set of \(T_i\), and \(T_k\) completed its write phase before \(T_i\)'s validation began (\(StartTS(T_i) < FinishTS(T_k) < ValidationTS(T_i)\)) — \(T_k\)'s writes cannot have affected anything \(T_i\) read.</li>
+  </ul>
+  <p>The serial order of the produced schedule is exactly the \(ValidationTS\) order. Because actual writes happen only after validation, the scheme is automatically cascadeless — no transaction ever reads another's uncommitted writes.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — validation catches the transfer race.</strong> \(A = 100\), \(B = 200\). \(T_1\) transfers 50 from \(B\) to \(A\); \(T_2\) displays \(A + B\). Both start and read optimistically: \(T_1\) reads \(B = 200\), \(A = 100\); \(T_2\) reads \(A = 100\), \(B = 200\).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Step</th>
+        <th>Event</th>
+        <th>Outcome</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>1</td>
+        <td>\(T_2\) validates first (smallest \(ValidationTS\)); no earlier transaction conflicts</td>
+        <td>\(T_2\) is read-only — commits, displaying \(100 + 200 = 300\)</td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td>\(T_1\) validates against \(T_2\): C1? \(FinishTS(T_2) < StartTS(T_1)\)? No — \(T_2\) finished after \(T_1\) started. C2? Write set of \(T_2\) is empty, so no intersection</td>
+        <td>Passes — \(T_1\) writes \(A = 150\), \(B = 150\) and commits</td>
+      </tr>
+      <tr>
+        <td>3</td>
+        <td>Now reverse the validation order: \(T_1\) validates and writes \((150, 150)\) first; then \(T_2\) validates</td>
+        <td>C1 fails (\(T_1\) finished mid-\(T_2\)); C2 fails — write set of \(T_1\), \(\{A, B\}\), intersects read set of \(T_2\), \(\{A, B\}\) → <strong>\(T_2\) aborts and retries</strong>, re-reads \((150, 150)\), displays 300</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Final answer: whichever transaction validates second is checked against the first — a genuine read/write-set overlap aborts the later validator instead of letting it act on stale copies.</strong> <em>Sense-check:</em> the ₹250 mixed display of §16.2.2 can never be produced, because \(T_2\)'s display is only committed after its read set is proven untouched by any earlier-validated writer.</p>
+</div>
+<div class="warning-box">
+  <p><strong>When optimism fails — starvation of long transactions.</strong> OCC's bet loses under high contention: a long transaction \(T_i\) can be aborted at validation again and again by a stream of short transactions that keep writing its read set — <em>starvation</em>. The standard cure is to temporarily block conflicting short transactions so the long one can finish. OCC therefore wins exactly where its assumption holds — majority read-only, low-conflict workloads — and locking or timestamp ordering wins elsewhere; it is a workload bet, not a universal replacement.</p>
+</div>
+<p><em>Sense-check vs. the §16.4.10 contrast table:</em> OCC joins timestamp ordering on the no-waiting side (allow or abort immediately, deadlock impossible because nobody waits), but moves the decision to commit time and works on private copies — the mode of failure is wasted read-phase work, discovered late instead of early.</p>
 
 <h2 id="16.5-concurrency-anomalies-dirty-read-unrepeatable-read-phantom">16.5 Concurrency Anomalies: Dirty Read, Unrepeatable Read, Phantom</h2>
 <p>Before the protocols, the syllabus asks for the three canonical ways concurrent execution can corrupt data — the anomalies that serializability testing and the protocols exist to prevent. Each one is a concrete, examinable failure story.</p>
@@ -1286,6 +1391,47 @@
   <p><strong>Scope — what each anomaly's fix requires.</strong> The dirty read is closed by holding exclusive locks to commit (strict/rigorous 2PL) or by never reading uncommitted values (recoverability). The unrepeatable read and incorrect summary are closed by holding <em>shared</em> locks on read items until the transaction ends — so no writer can change a value the transaction already read. The phantom needs range-level protection — predicate locks or index gap locks — because no row lock can cover a row that does not exist yet. Matching each anomaly to its fix (property failed → protocol rule) is a standard exam question.</p>
 </div>
 <p><em>Where this matters in the field:</em> the isolation-level list you choose in a real engine (<code>SET TRANSACTION ISOLATION LEVEL ...</code>) is a direct choice among these anomalies — PostgreSQL's REPEATABLE READ, for instance, prevents phantoms via its snapshot mechanism, while older engines without gap locking silently let phantoms through. When a financial reconciliation differs between two runs of the same query, an anomaly from this section — usually the unrepeatable read or the phantom — is almost always the culprit.</p>
+<h3 id="16.5.4-write-skew-serialization-anomaly-and-ssi">16.5.4 Write Skew, the Serialization Anomaly, and Serializable Snapshot Isolation</h3>
+<p>The three anomalies above (dirty read, unrepeatable read, phantom) are the SQL-standard phenomena. Snapshot isolation (§16.4.12) permits a fourth, subtler failure that none of them names: the <strong>serialization anomaly</strong> — a committed set of transactions whose result matches <em>no</em> serial ordering, even though nothing dirty, unrepeatable, or phantom-like was ever read. Its canonical shape is <strong>write skew</strong>: two transactions each read an item the other one writes, but their write sets are disjoint, so update-conflict checks see nothing to object to (R1 §18.8.3, pp. 876–877).</p>
+<div class="key-concept">
+  <p><strong>Snapshot-isolation validation (first-committer-wins).</strong> Each transaction \(T_i\) carries \(StartTS(T_i)\) and \(CommitTS(T_i)\); reads return the latest version with timestamp \(\le StartTS(T_i)\). At validation, \(T_i\) aborts if any item in its write set has a version whose timestamp lies in \((StartTS(T_i),\, CommitTS(T_i))\) — i.e., a concurrent transaction already updated that item. The first transaction to validate and write wins; later updaters of the <em>same</em> item abort. Note what this rule never checks: whether \(T_i\)'s <em>reads</em> were invalidated by a concurrent write. That unchecked read-write (antidependency) edge is exactly where write skew lives.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — banking write skew.</strong> A customer's checking account holds 100 and savings 200; the invariant is \(checking + savings \ge 0\). Two concurrent transactions each read <em>both</em> balances from their own snapshots, verify the invariant, and withdraw 200 from a different account:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Step</th>
+        <th>\(T_1\) (withdraws from checking)</th>
+        <th>\(T_2\) (withdraws from savings)</th>
+        <th>Snapshot check</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>1</td>
+        <td>reads checking \(= 100\), savings \(= 200\)</td>
+        <td>reads checking \(= 100\), savings \(= 200\)</td>
+        <td>both see sum \(= 300\)</td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td>checking \(:= 100 - 200 = -100\); own sum \(-100 + 200 = 100 \ge 0\) ✓</td>
+        <td>savings \(:= 200 - 200 = 0\); own sum \(100 + 0 = 100 \ge 0\) ✓</td>
+        <td>each <em>individually</em> legal in its snapshot</td>
+      </tr>
+      <tr>
+        <td>3</td>
+        <td colspan="2">both validate: write sets \(\{checking\}\) and \(\{savings\}\) are disjoint → no update conflict → <strong>both commit</strong></td>
+        <td>final state: \(-100 + 0 = -100\) ✗ invariant violated</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Final answer: each withdrawal was legal alone, but together they break the invariant — and no serial order of \(T_1, T_2\) can produce \(-100\), because whichever ran second would have read the other's result and refused.</strong> <em>Sense-check:</em> the precedence graph has a cycle — \(T_1 \to T_2\) because \(T_1\) read savings before \(T_2\) wrote it, and \(T_2 \to T_1\) symmetrically — yet first-committer-wins never looks at read sets, so the cycle sails through.</p>
+</div>
+<div class="important-note">
+  <p><strong>The fix — Serializable Snapshot Isolation (SSI).</strong> SSI keeps snapshot reads but additionally tracks read-write antidependencies between concurrent transactions (in PostgreSQL, via non-blocking predicate locks, mode <code>SIReadLock</code>). It is provable that every nonserializable snapshot-isolation execution contains a <strong>dangerous structure</strong>: a pivot transaction \(T_p\) carrying <em>both</em> an incoming read-write antidependency edge and an outgoing one. SSI watches for exactly that shape — a transaction with both kinds of RW edge — and aborts one of the transactions involved, converting a silent serialization anomaly into an explicit, retryable serialization failure. Checking for the dangerous structure is far cheaper than tracking every conflict and searching for cycles, at the price of occasional unnecessary aborts. PostgreSQL's SERIALIZABLE level is implemented this way: it builds on snapshot isolation, adds the anomaly monitoring, and raises <code>could not serialize access</code> (SQLSTATE 40001) when the check fires — applications must be prepared to retry the whole transaction.</p>
+</div>
 
 <h2 id="16.6-deadlock-prevention-wait-die-and-wound-wait">16.6 Deadlock Prevention: Wait-Die and Wound-Wait</h2>
 <p>Section 16.3.7 named wait-die and wound-wait as self-study; the syllabus requires them in detail, so this supplement gives the full treatment. Both are <em>prevention</em> schemes — they make deadlock structurally impossible, rather than detecting it after it happens — and both use the timestamp machinery of section 16.4. Every transaction gets a timestamp at birth; the older transaction (smaller timestamp) has higher priority.</p>
@@ -1351,6 +1497,73 @@
   <p><strong>Recap + bridge.</strong> Wait-die and wound-wait convert the timestamp protocol's seniority into a lock discipline: older-waits (wait-die) or younger-waits (wound-wait) makes every wait edge point one way in age, so circular wait — and with it deadlock — cannot exist. Prevention is one strategy; the next section covers the opposite strategy: allow deadlock to happen, then detect and break it with the wait-for graph.</p>
 </div>
 <p><em>Where this matters in the field:</em> prevention schemes appear where the cost of a detected-and-aborted transaction is unacceptable — specialized and distributed database systems, and lock managers with priority-based scheduling. Commercial engines default to detection (section 16.7) because deadlocks are rare in practice, but the same age-based priority logic powers wait queues in many schedulers.</p>
+<h3 id="16.6.5-ordered-locking-and-preclaiming">16.6.5 Ordered Locking and Preclaiming: The Non-Timestamp Prevention Routes</h3>
+<p>Wait-die and wound-wait (§16.6.1–16.6.2) prevent deadlock using transaction timestamps. The textbook taxonomy (R1 §18.2.1, pp. 849–850) has two further prevention routes that need no timestamps at all, and both are worth contrasting with the age-based schemes because commercial systems use them constantly in application code.</p>
+<div class="key-concept">
+  <p><strong>Route 1 — ordered locking.</strong> Fix a total order over all data items (for accounts, say, ascending account number). Every transaction must request locks <em>in that order</em>: once it holds item \(k\), it may never request an item earlier in the order. Circular wait then cannot form.</p>
+  <p><strong>Route 2 — preclaiming (all-or-none).</strong> A transaction locks <em>all</em> its items before it begins execution — either every lock is granted in one step, or none is (the conservative-2PL discipline previewed in §16.9.2, here with its mechanism spelled out). A transaction therefore never holds one lock while waiting for another, so hold-and-wait — a necessary deadlock condition — is eliminated.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — ordering breaks the §16.2.6 deadlock.</strong> Accounts \(A\) (lower id) and \(B\) (higher id); order \(A \prec B\).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Step</th>
+        <th>\(T_1\) holds \(A\), next needs \(B\)</th>
+        <th>\(T_2\) needs \(A\) and \(B\)</th>
+        <th>Outcome</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>1</td>
+        <td>lock-X(\(A\)) — granted (first in order)</td>
+        <td>lock-X(\(A\)) — <strong>denied, waits holding nothing</strong></td>
+        <td>\(T_2\) cannot yet hold \(B\): \(A\) precedes \(B\)</td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td>lock-X(\(B\)) — granted; finishes; releases both</td>
+        <td>still waiting (holds no locks)</td>
+        <td>no cycle possible: the waiter holds nothing</td>
+      </tr>
+      <tr>
+        <td>3</td>
+        <td>done</td>
+        <td>lock-X(\(A\)); lock-X(\(B\)) — both granted in order</td>
+        <td>\(T_2\) proceeds; deadlock never formed</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Final answer: because \(T_2\) must take \(A\) before \(B\), it can never hold \(B\) while waiting for \(A\) — the exact interleaving that deadlocked in §16.2.6 is now illegal.</strong> <em>Sense-check:</em> every wait edge points from a transaction holding only lower-ordered items toward the holder of a higher-ordered one, so following wait edges strictly increases in the order — monotone, hence acyclic, the same trick as §16.6.3 with item order replacing transaction age.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Prevention route</th>
+      <th>Deadlock condition broken</th>
+      <th>Cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Ordered locking</strong> (this section)</td>
+      <td>Circular wait</td>
+      <td>Needs the item set/order known up front; requests out of order must be rejected or reordered by the programmer</td>
+    </tr>
+    <tr>
+      <td><strong>Preclaiming / all-or-none</strong> (this section)</td>
+      <td>Hold-and-wait</td>
+      <td>Hard to predict needed items in advance; locked-but-unused items sit idle, so utilization is low</td>
+    </tr>
+    <tr>
+      <td><strong>Wait-die / wound-wait</strong> (§16.6.1–16.6.2)</td>
+      <td>Circular wait (by age)</td>
+      <td>Unnecessary rollbacks of younger transactions; no prior knowledge needed</td>
+    </tr>
+  </tbody>
+</table>
+<p><em>Sense-check:</em> ordered locking is why production transfer code always touches accounts in id order and why "lock rows in a consistent order" is standard deadlock advice — it is §16.2.6's circular wait made impossible by discipline, before any detection machinery is needed.</p>
 
 <h2 id="16.7-deadlock-detection-and-recovery-the-wait-for-graph">16.7 Deadlock Detection and Recovery: The Wait-For Graph</h2>
 <p>Prevention avoids deadlock by construction; detection takes the opposite strategy — <em>allow</em> deadlock, then find and break it. The mechanism is the wait-for graph, which section 16.3.7 correctly identified as the database twin of the operating systems resource-allocation graph.</p>

@@ -484,6 +484,18 @@
 <div class="warning-box">
   <p><strong>Assumptions & scope.</strong> The whole calculation rests on four assumptions. (1) <em>The rates are constant</em> — if ingestion or processing speed varies wildly inside the hour, the backlog can exceed \(4 \times 3600\) MB at its peak even if the averages look fine. (2) <em>Full retention is required</em> — the answer changes completely under sampling (Section 4.3) or when loss is acceptable. (3) <em>The decimal scale applies</em> — 1 GB = \(10^3\) MB, not \(2^{10}\) MB; a binary conversion would give 14.06 GB and would not match the course convention. (4) <em>The refresh window is the survival time</em> — the layer only needs to cover the hour of imbalance because the source then stops. If the refresh window changes to 30 minutes, the capacity halves; if it becomes 6 hours, it quadruples to 86.4 GB.</p>
 </div>
+<div class="example-box">
+  <p><strong>When the rates are not constant — size for the peak backlog, not the average.</strong> The formula \(C = (R_i - R_p) \times t\) assumes both rates hold steady for the whole window. Real ingestion arrives in bursts and pauses, so treat the backlog \(B\) as a running quantity that updates interval by interval:</p>
+  <p>\[
+  B_{k+1} = \max\bigl(0,\; B_k + (R_{i,k} - R_{p,k})\,\Delta t_k\bigr), \qquad C_{\text{required}} = \max_t B(t)
+  \]</p>
+  <p>The \(\max(0,\cdot)\) clamp is the whole lesson: when \(R_i < R_p\) and the queue is already empty, the spare processing capacity is <em>wasted, not banked</em>. You cannot save this hour's idle capacity to spend during next hour's surge, so a later burst starts from zero and piles up at its own full surplus rate. Capacity must cover the <strong>peak</strong> of \(B(t)\), and the average-rate formula can understate that peak.</p>
+  <p><strong>Worked trace — a quiet start, then a surge (one-hour window, \(R_p = 6\) MB/s throughout).</strong></p>
+  <p><em>Phase 1 (first 10 minutes, \(R_i = 4\) MB/s).</em> The processor is ahead of arrivals, so \(B\) stays at 0 — and \(2 \text{ MB/s} \times 600 \text{ s} = 1{,}200\) MB of processing capacity goes unused.</p>
+  <p><em>Phase 2 (next 50 minutes, \(R_i = 12\) MB/s).</em> Surplus rate \(= 12 - 6 = 6\) MB/s for \(3{,}000\) s, so the backlog climbs to \(6 \times 3{,}000 = 18{,}000\) MB. <strong>Peak backlog: 18,000 MB.</strong></p>
+  <p><em>What the average formula would have said.</em> Average ingestion \(= (4 \times 600 + 12 \times 3{,}000) / 3{,}600 = 10.67\) MB/s, so the constant-rate rule gives \((10.67 - 6) \times 3{,}600 = 16{,}800\) MB — exactly the 1,200 MB of idle capacity from Phase 1 too optimistic. Sizing the layer at 16,800 MB would overflow 1,200 MB before the hour ends.</p>
+  <p><strong>Sustained stability, restated.</strong> Over any long window the <em>average</em> processing rate must exceed the average ingestion rate, or \(B(t)\) grows without bound no matter how large the buffer is; the buffer only absorbs the <em>fluctuation</em> around that average. A related check is utilisation \(\rho = R_i / R_p\) computed on sustained (not instantaneous) rates: \(\rho \geq 1\) sustained means the queue never drains, however big it is.</p>
+</div>
 <h3 id="4.2.3-the-data-flow-layer">4.2.3 The Data Flow Layer</h3>
 <p>The data flow layer is introduced to handle the mismatch between the processing speed and the data ingestion speed. You cannot afford to keep a situation where messages silently vanish. The layer sits between injection and processing, accepting messages as they come and feeding them to the processor at the processor's pace. It acts as the buffer that absorbs the difference between the two rates.</p>
 <div class="important-note">
@@ -625,6 +637,19 @@
   <p><strong>Q:</strong> What happens when the process is ready but messages are not coming in? <strong>A:</strong> That is starvation. The process is ready, but no messages arrive. You go back and increase the sample size from 10 percent to 20 percent and check whether the analytics change. These studies are empirical: you inspect and adopt.</p>
 </div>
 <p>There is a name for the idle-processor situation: <strong>starvation</strong> — the process is ready, but messages are not coming. The fix is to go back and increase the sample size, from 10 percent to 20 percent, and see whether the analytics output changes. These studies are empirical in nature: empirical means you inspect and adopt. When you start you do not know the right mix, so you run experiments and fine-tune the strategy until it behaves. Sampling rates are not handed down; they are tuned.</p>
+<div class="key-concept">
+  <p><strong>Scaling a sample back up to the stream — and how wrong the answer can be.</strong> Sampling does not just reduce load; used correctly it still <em>estimates</em> quantities for the whole stream. Suppose each target event (say, one error type) occurs \(M\) times in a minute and is kept independently with probability \(p\) — Bernoulli sampling. The kept count \(X\) is binomial: \(E[X] = Mp\) and \(\mathrm{Var}(X) = Mp(1-p)\). Inverting the expectation gives an unbiased estimator of the true total:</p>
+  <p>\[
+  \hat{M} = \frac{X}{p}, \qquad E[\hat{M}] = M, \qquad \mathrm{SD}(\hat{M}) = \sqrt{\frac{M(1-p)}{p}}
+  \]</p>
+  <p>The standard deviation is the price tag of sampling: dividing by a small \(p\) inflates whatever randomness the sample happened to draw. The <em>relative</em> error is \(\mathrm{SD}(\hat{M})/M = \sqrt{(1-p)/(Mp)}\), so accuracy is governed by the <strong>expected sampled count</strong> \(Mp\), not by the sampling fraction alone. (If a fixed 10% quota is taken without replacement each minute rather than by independent coin flips, the variance is slightly smaller still; the Bernoulli figures below are the conservative version.)</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — a common event versus a rare one (\(p = 0.1\)).</strong></p>
+  <p><em>Common event, \(M = 300\) occurrences in the minute.</em> Expected sample \(E[X] = 30\), with \(\mathrm{SD}(\hat{M}) = \sqrt{300 \times 0.9 / 0.1} = \sqrt{2700} \approx 52\). So "sampled 30, scaled estimate 300" really means \(300 \pm 52\) (about \(\pm 17\%\); a rough 95% range is \(\pm 1.96 \times 52 \approx \pm 102\)). Usable for a dashboard, not for billing.</p>
+  <p><em>Rare event, \(M = 20\) occurrences.</em> Expected sample is only \(E[X] = 2\), and \(\mathrm{SD}(\hat{M}) = \sqrt{20 \times 0.9 / 0.1} = \sqrt{180} \approx 13.4\) — a 67% relative error. The sample might contain 0, 2, or 5 events, scaling to estimates of 0, 20, or 50 for a truth of 20. Sampling has essentially destroyed the signal.</p>
+  <p><strong>Final rule.</strong> Sampling estimates totals well when \(Mp\) is large and badly when the event of interest is rare — which is why the starvation fix of Section 4.3.6 (raise \(p\) from 0.1 to 0.2 and watch the analytics) is really a precision dial: at \(M = 300\), doubling \(p\) cuts the standard deviation from about 52 to about 35. And whenever the <em>proportion</em> of a type in the sample is the estimate instead of a scaled total, its standard error is \(\sqrt{\hat{\pi}(1-\hat{\pi})/n}\) for a sample of \(n\) kept messages — again, only as good as \(n\) is large.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls</strong></p>
   <ol>
@@ -684,6 +709,11 @@ flowchart LR
 <p>Processing can be done with different frameworks: Storm, Spark, Kafka, and others. But one framework cannot do everything in isolation, and you best stick to one of these things for the core pipeline. The same holds for databases: you can use a variety of them, but the architecture does not depend on a single one. The analysis tier performs filtering, aggregation, and insight generation on the messages as they move.</p>
 <div class="important-note">
   <p><strong>Why one core framework.</strong> Storm, Spark, and Kafka take different trade-offs: Storm moves tuples one at a time with very low latency; Spark Streaming cuts the stream into small batches (micro-batches) and processes each like a tiny batch job; Kafka is the log-based broker that holds and replays the stream. Mixing two engines in one pipeline forces duplicate plumbing — two systems to run, two failure modes, two sets of semantics — so the design rule is to pick one core engine for the pipeline and to change it only deliberately.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Stateless versus stateful operators — and how state survives a crash.</strong> Some analysis steps look at one event at a time (parse it, filter it, forward it) and remember nothing; these are <em>stateless</em> operators. Others must remember across events — a pending per-key aggregate, a half-recognised event pattern, the current parameters of an online model — and these are <em>stateful</em> operators. Keyed state is effectively a key/value store partitioned together with the stream, so the state for a key lives on the same node that processes that key's events. Two consequences follow: state grows with the number of distinct keys (so production jobs set eviction or time-to-live policies for old keys), and a node failure destroys state unless the framework has preserved it somehow.</p>
+  <p><strong>Checkpointing: a coordinated snapshot plus a stream position.</strong> Checkpointing solves this with <em>barriers</em>: a marker injected at the source that flows through the pipeline in order, never overtaking records. An operator snapshots its state only when the barrier for that checkpoint has arrived from <em>every</em> input, then forwards the barrier downstream; when all sinks acknowledge, the checkpoint is complete. A completed checkpoint therefore records two things that must agree — each operator's state <em>and</em> the source offset up to which that state has processed the input. Recovery is: restore the latest completed checkpoint's state, reset each source to its checkpointed offset, and replay forwards. This needs a source that can rewind to a stored offset, which is one reason analysis tiers sit behind replayable log-style brokers (Section 4.2.3) rather than one-shot feeds.</p>
+  <p><strong>Checkpoint versus savepoint, and the interval trade-off.</strong> A <em>checkpoint</em> is taken automatically at a configured interval purely to survive failures; a <em>savepoint</em> is a manually triggered, longer-lived snapshot taken for planned operations such as upgrading or migrating the job. The interval is a direct trade: frequent checkpoints cost snapshot overhead during normal running, while infrequent ones force a longer replay from the last completed snapshot after a failure. One boundary is worth keeping: a checkpoint makes the pipeline's <em>internal</em> progress consistent, but output already emitted to an external system before a crash cannot be unsent by restoring state — replay can repeat such external effects unless the receiving side tolerates repeats.</p>
 </div>
 <h3 id="4.4.4-delivery-tier">4.4.4 Delivery Tier</h3>
 <p>The <strong>delivery tier</strong> is nothing but the downstream. Once the data is processed, who captures it? Streaming clients — client applications sitting on the right-hand side of the entire flow. Those clients can be built with WebSockets, JavaScript, HTML, and similar technologies, or they can be documents being rendered somewhere. Each streaming client is itself an application with its own pace.</p>
@@ -759,6 +789,34 @@ flowchart LR
   </table>
   <p><strong>Worked trace.</strong> A producer writes <code>{"event_id": "e-1", "amount": 250}</code> under schema \(S_1\). A consumer on \(S_2\) adds <code>currency: string = "USD"</code>. Reading an \(S_1\)-encoded message with \(S_2\) succeeds — <code>amount</code> matches by name and the missing <code>currency</code> takes its default (backward). Reading an \(S_2\)-encoded message with \(S_1\) also succeeds because the extra <code>currency</code> field is ignored (forward). Change <code>amount</code> from <code>long</code> to <code>string</code> instead and resolution fails in both directions — exactly the coupling that independent deployment is meant to avoid.</p>
   <p><strong>Why this belongs in a stream.</strong> The long-term store of Section 4.4.5 may retain a topic's bytes for days, so one stream can hold records written under several schema versions at once. Avro's <em>single-object encoding</em> solves the identification problem: a two-byte marker followed by an 8-byte schema fingerprint precedes the bytes, letting a reader locate the writer's schema without shipping the whole schema in every message. Portability is therefore not merely "many languages parse JSON" — it is "many independently evolved versions still parse the same bytes."</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond JSON and Avro — Protobuf, and checking schemas before they are published.</strong> The lecture's two formats are not the whole landscape. <em>Protobuf</em> (developed at Google; Facebook's Thrift is analogous) is schema-first like Avro, but its schema is an interface definition file (`.proto`) from which typed code is generated in many languages, and the binary wire format identifies fields by <strong>number</strong>, not by name. That single choice dictates its evolution rules: field numbers cannot be changed or reused once in use (a deleted field's number must be <code>reserved</code>), adding a new field is safe because old readers treat it as an unknown field and preserve or ignore it, and removing a field is safe only if its number is reserved against reuse. Renaming a field is invisible on the binary wire but renumbering it silently corrupts data — the wire format has no field names with which to detect the mistake.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Candidate</th>
+        <th>How it works</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Protobuf</strong></td>
+        <td>`.proto` IDL compiled to generated classes; fields identified on the wire by number; compact binary encoding</td>
+        <td>Small, fast messages; generated types in many languages; adding fields is wire-safe and old readers ignore unknown fields</td>
+        <td>Numbers are permanent identity — never renumber or reuse; deleted numbers/names must be reserved; bare bytes are unreadable without the (evolved) schema</td>
+      </tr>
+      <tr>
+        <td><strong>Schema Registry</strong></td>
+        <td>A central service stores versioned schemas per subject; producers register a schema and receive a global ID carried in each message; the registry checks the configured compatibility mode <em>before accepting</em> a new version</td>
+        <td>Compatibility is enforced at publish time, not discovered by a failing consumer in production; one schema ID per message instead of shipping the schema or regenerating code everywhere</td>
+        <td>An extra service to run; the <em>transitive</em> modes check a new version against <em>all</em> previous versions (the default checks only the latest), so successive pairwise-safe changes can still be rejected</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace.</strong> A producer registers schema v2, which adds one <code>optional</code> field, and the registry verifies backward compatibility against v1 and returns schema ID 7; messages now carry ID 7 instead of a schema. A v2 reader decoding v1 bytes sees the new field unset (its default); a v1 reader decoding v2 bytes treats the added field as unknown and ignores it. Had v2 instead renumbered an existing field, registration alone would not save the design — the registry checks structural compatibility of declared schemas, while number reuse makes two different definitions claim the same wire identity. That is why Protobuf's reserved-number discipline (above) and the registry's publish-time check are complements, not substitutes.</p>
 </div>
 <h3 id="4.4.7-message-delivery-semantics">4.4.7 Message Delivery Semantics</h3>
 <p>One more concept belongs to the data flow tier: <strong>message delivery semantics</strong> — how you want to deliver the messages to the processing layer. Do you want every message delivered, or are samples enough?</p>
@@ -853,6 +911,13 @@ flowchart TB
 </div>
 <p>Sending the same messages to both layers raises the replication question. The tasks performed in batch and stream may be similar, but the accuracy of the information differs and the details of the inferences differ: batch processing gives a comprehensive view, while stream processing just enriches the event. The two layers are not copies of each other; they answer different questions from the same raw feed.</p>
 <p>The serving layer, in the upper arm, creates multiple batch views from the previous batch, and searching speed comes through an indexing mechanism on those views.</p>
+<div class="example-box">
+  <p><strong>Worked trace — merging batch and speed views without double-counting.</strong> The query layer's invariant is that the two views must cover <em>disjoint</em> ranges: the batch (serving) view covers everything up to its completion watermark \(T_b\), and the speed view covers only the delta since \(T_b\). The answer is then a plain merge of two non-overlapping pieces — and the speed view is designed to be discarded piece by piece as the batch watermark advances over it.</p>
+  <p><em>At 02:10 — query "pageviews, 00:00–03:00".</em> Batch views hold the complete hours 00 and 01: \(12{,}400 + 9{,}800 = 22{,}200\). The speed (real-time) view holds only current-period data since 02:00: \(3{,}150\) pageviews so far. Merged answer: \(22{,}200 + 3{,}150 = 25{,}350\).</p>
+  <p><em>The double-count trap.</em> If the speed layer instead maintained a running <em>total over all data</em> (\(22{,}200 + 3{,}150 = 25{,}350\)) and the query layer added that total to the batch view, the answer would be \(47{,}700\) — every pre-02:00 pageview counted twice. Speed views must therefore be structured as increments over the not-yet-batched range (per hour bucket, say), so that they can be summed with the batch view and later thrown away.</p>
+  <p><em>At 03:05 — the batch catches up.</em> The next batch recomputes the complete hours 00–02 as \(12{,}400 + 9{,}800 + 3{,}400 = 25{,}600\) (hour 02's final figure, 3,400, supersedes the speed layer's provisional 3,150) and overwrites the serving view; the speed delta resets to start at 03:00. A query now answers \(25{,}600 + (\text{speed since 03:00})\).</p>
+  <p><strong>Final rule.</strong> Batch view up to \(T_b\) plus speed delta from \(T_b\) to now, with \(T_b\) advancing as batches complete — views must be <em>mergeable</em> by construction (bucketed by time here), because the merge logic is query-specific: a non-time query such as probabilistic inference merges its views differently, but the disjoint-coverage discipline is the same.</p>
+</div>
 <h3 id="4.5.3-kappa-architecture-and-its-limitation">4.5.3 Kappa Architecture and Its Limitation</h3>
 <p>There are scenarios where you do not need the batch layer at all — that is called <strong>Kappa architecture</strong>. Kappa is nothing but Lambda with the entire batch layer arm removed: it keeps the serving layer and the speed layer, and stream processing alone drives the pipeline. Its advantage is simplicity: one pipeline, no dual bookkeeping. Its limitation follows directly: because it has no batch layer, you cannot get the comprehensive, accurate insights that batch produces; you only get real-time enrichment of events. Every architecture choice is a trade of these pros and cons, and you should be able to state both sides for each architecture.</p>
 <table>
@@ -928,6 +993,41 @@ flowchart TB
 <p>A concept that matters when filtering and analyzing such data is <strong>cardinality</strong> — the number of unique values a field takes. When you want to filter down and show analyses, the distribution of unique values shapes the work, and that is why the properties of the data drive the storage and processing choices made in Section 4.4.</p>
 <div class="important-note">
   <p><strong>Cardinality in practice.</strong> If the stream's "city" field takes 5 values, the analysis is trivial — one counter per city. If it takes millions of values (for example, user IDs on a large platform), exact unique counts become expensive to keep in memory, and systems turn to probabilistic structures that estimate cardinality in tiny space: HyperLogLog estimates the number of distinct values using about 1.5 KB of memory even for a billion distinct items, at roughly 2 percent error. <em>Cardinality, then, is the first question a designer asks about a stream field: how many unique values, and can my counters hold them?</em> It is also the pairing to remember: cardinality answers "how many <em>distinct</em> values?" while the frequency of Section 4.6.2 answers "how many <em>times</em> did each value appear?"</p>
+</div>
+<div class="key-concept">
+  <p><strong>Opening the HyperLogLog black box — registers, estimator, and error sizing.</strong> HyperLogLog keeps \(m = 2^b\) small registers \(M[0], \dots, M[m-1]\) instead of the values themselves. Each incoming value is hashed; the first \(b\) bits of the hash select a register \(j\), and the position \(\rho\) of the first \(1\)-bit in the remaining bits is recorded with \(M[j] \leftarrow \max(M[j], \rho)\). The intuition: for \(n\) distinct values, some register will typically see a hash whose remaining bits begin with about \(\log_2 n\) leading zeros, so the largest \(\rho\) values across registers encode \(\log_2 n\) — and \(\log_2 n\) is recoverable from a kilobyte of registers even for \(n\) in the billions. Duplicates are naturally harmless: re-inserting the same value recomputes the same \(\rho\) and \(\max\) leaves the register unchanged.</p>
+  <p>\[
+  E \;=\; \alpha_m \, m^2 \left( \sum_{j=0}^{m-1} 2^{-M[j]} \right)^{-1}, \qquad \text{relative standard error} \;\approx\; \frac{1.04}{\sqrt{m}}
+  \]</p>
+  <p>The estimator \(E\) is a harmonic-mean-style combination of the registers (\(\alpha_m\) is a correction constant, about \(0.72\) for large \(m\); production estimators add small-range and large-range bias corrections). The error law is the design knob: it shrinks only as \(1/\sqrt{m}\), so <em>quadrupling</em> the registers halves the error — accuracy is bought at a punishing exchange rate.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Registers \(m\)</th>
+        <th>Register memory (1 byte each)</th>
+        <th>Relative standard error \(1.04/\sqrt{m}\)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>\(2^{10} = 1{,}024\)</td>
+        <td>about 1 KB</td>
+        <td>about 3.25%</td>
+      </tr>
+      <tr>
+        <td>\(2^{14} = 16{,}384\)</td>
+        <td>about 16 KB</td>
+        <td>about 0.81%</td>
+      </tr>
+      <tr>
+        <td>\(2^{16} = 65{,}536\)</td>
+        <td>about 64 KB</td>
+        <td>about 0.41%</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace (\(m = 16\) registers).</strong> A value hashes to bits beginning \(0011\,0001\ldots\): the first \(b = 4\) bits \(0011\) select register \(3\), and in the remainder \(0001\ldots\) the first \(1\)-bit is at position \(\rho = 4\), so \(M[3] \leftarrow \max(0, 4) = 4\). A second distinct value hashing into register \(3\) with \(\rho = 2\) leaves \(M[3] = 4\) — the smaller observation is simply dominated, which is exactly the information the sketch discards to stay small. Re-inserting the first value again changes nothing.</p>
+  <p><strong>Merging cluster results.</strong> Two nodes' sketches merge register-by-register with \(M[j] = \max(M_1[j], M_2[j])\) — never by adding their two estimates, which would double-count values both nodes saw. This is the central merge that Section 4.2.5's cluster needs, and it is also how sketches for successive time buckets combine into a sketch for the whole period. The hard limit: HyperLogLog is insert-only — a deleted value cannot be removed from the registers, so a stream that must forget (for example, a sliding window) needs fresh per-bucket sketches rather than deletions from one sketch.</p>
 </div>
 <h3 id="4.6.2-real-time-systems-frequency-of-events">4.6.2 Real-Time Systems: Frequency of Events</h3>
 <p>One of the major challenges of real-time systems is computing the <strong>frequency of occurrence of events</strong>. As events stream in, how do you find accurately how many of this particular type have come and how many of that particular type have come? With a batch you can always recount; in motion, you have no provision to compute those numbers accurately while the stream keeps moving. Counting and histogramming in-flight data, without pausing the flow, is precisely the hard part that streaming analytics exists to solve.</p>

@@ -602,6 +602,55 @@
   </table>
   <p class="text-xs text-slate-500 mt-2"><strong>Figure:</strong> IOU grid with tracks as rows and detections as columns; the bold diagonal cells are the high-IOU pairs the solver keeps, one per row and column, while pale pairs are refused rather than forced.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Square Case — Rectangular Assignment and Refusal:</strong> The grid above is square (\(3 \times 3\)), but real frames rarely are. With \(m\) tracks and \(n\) detections, the cost matrix is rectangular, and a rectangular linear-assignment solver returns at most \(\min(m, n)\) pairs: if there are more tracks than detections, some tracks must stay unmatched; if there are more detections, some detections must stay unmatched. Implementations solve this directly — for example, the SciPy assignment solver handles rectangular cost matrices with a modified Jonker–Volgenant algorithm, noting that not every row (or column) needs to be assigned. The leftover sides are not errors: unmatched tracks age and coast (12.3.3), unmatched detections become tentative-track candidates (12.3.2), and neither side is forced into a bad pair just to fill the smaller side.</p>
+  <p>Refusal is a separate step after solving. The solver minimises total cost over the pairs it returns; it does not know your IOU cutoff \(\tau\). So the pipeline is solve, then refuse any returned pair with \(IOU < \tau\) (often 0.3), then send refused tracks to aging and refused detections to tentative seeding. Padding to a square matrix with dummy rows or columns is the equivalent manual trick: dummy assignments must cost exactly the refusal price, otherwise the solver will happily spend a real track on a dummy-priced slot and the refusal rule silently changes.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace (2 tracks × 3 detections):</strong> IOU matrix \(T_1\): 0.80, 0.10, 0.05 across \(D_1, D_2, D_3\); \(T_2\): 0.12, 0.72, 0.20. Costs \(C = 1 - IOU\) are therefore \(T_1\): 0.20, 0.90, 0.95 and \(T_2\): 0.88, 0.28, 0.80.</p>
+  <p>Step 1, solve rectangular: the best two-pair total is \(T_1 \leftrightarrow D_1\) plus \(T_2 \leftrightarrow D_2\) at \(0.20 + 0.28 = 0.48\), beating \(T_1 \leftrightarrow D_1\) plus \(T_2 \leftrightarrow D_3\) at \(1.00\). \(D_3\) is left unmatched automatically because the smaller side has only two rows.</p>
+  <p>Step 2, refuse: both kept pairs clear \(\tau = 0.3\), so both survive. Had \(T_2\)'s best IOU been 0.25 instead, the solver might still have paired it to minimise the total — then the post-solve refusal would drop that pair, age \(T_2\), and seed \(D_2\) as tentative.</p>
+  <p><strong>Result: solve for the best total, then refuse sub-cutoff pairs; the unmatched side is bookkeeping, not failure.</strong> Sense-check: a frame with 10 tracks and 12 detections can never return more than 10 links, however good the detections are.</p>
+</div>
+<div class="important-note">
+  <p><strong>When IOU Goes Blind — Distance-Aware Box Costs:</strong> IOU has a plateau: every non-overlapping pair scores exactly 0, so with cost \(1 - IOU\) all such pairs tie at cost 1 and the Hungarian solver gets no signal about which detection is nearer. That plateau bites fast motion, low frame rates, and small boxes, where the true match may not overlap the prediction at all. Three generalised box scores, originally developed for detection-box regression, break the tie by adding geometry that survives zero overlap. Used as association costs (prediction box \(A\), detection box \(B\)), they rank merely-near pairs above far pairs instead of treating all misses alike.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Missing Cost</th>
+      <th>Extra Signal Beyond IOU</th>
+      <th>Form</th>
+      <th>Association Caution</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>GIoU</strong></td>
+      <td>Empty area inside the smallest enclosing box \(C\): nearer boxes waste less enclosing area</td>
+      <td>\[GIoU = IOU - \frac{|C \setminus (A \cup B)|}{|C|}\]</td>
+      <td>Still overlap-first; a near stranger can beat a far true match, so keep a refusal gate</td>
+    </tr>
+    <tr>
+      <td><strong>DIoU</strong></td>
+      <td>Normalised centre distance \(\rho(b_A, b_B)\) relative to the enclosing-box diagonal \(c\)</td>
+      <td>\[DIoU = IOU - \frac{\rho^2(b_A, b_B)}{c^2}\]</td>
+      <td>Rewards centre alignment directly; ignores enclosing-area waste that GIoU penalises</td>
+    </tr>
+    <tr>
+      <td><strong>CIoU</strong></td>
+      <td>DIoU terms plus an aspect-ratio consistency term between the two boxes</td>
+      <td>DIoU distance plus width/height-ratio agreement</td>
+      <td>Most complete geometric signal, but aspect term can mislead when a box deforms (bending person, 12.1.3)</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked tie-break:</strong> predicted box \(A\) spans \((0,0)\) to \((10,10)\). Detection \(D_1\) spans \((20,0)\) to \((30,10)\) and \(D_2\) spans \((50,0)\) to \((60,10)\); both have IOU 0 with \(A\), so IOU cost ties them at 1.</p>
+  <p>Step 1, GIoU: enclosing boxes have areas 300 (\(D_1\)) and 600 (\(D_2\)), with empty areas 100 and 400, giving \(GIoU = -0.33\) versus \(-0.67\). Costs \(1 - GIoU\) are 1.33 versus 1.67, so \(D_1\) wins.</p>
+  <p>Step 2, DIoU: centres are \((5,5)\) versus \((25,5)\) and \((55,5)\); \(\rho^2/c^2\) is \(400/900 \approx 0.44\) versus \(2025/3600 \approx 0.56\), giving \(DIoU \approx -0.44\) versus \(-0.56\), so \(D_1\) wins again, this time on centre distance alone.</p>
+  <p><strong>Result: both generalised costs prefer the nearer detection where IOU is silent.</strong> Sense-check: the win is only a ranking among misses — if both pairs should be refused, the cutoff step from Addition 1 above still applies, now on the generalised cost.</p>
+</div>
 <h3 id="12.3.2-five-sort-steps-per-frame" class="subsection-title">12.3.2 Five SORT Steps Per Frame</h3>
 <p>SORT repeats five steps for every frame in order.</p>
 <ol>
@@ -917,6 +966,47 @@
   <p><strong>Recap:</strong> ByteTrack splits boxes at high and low score cutoffs, links trusted boxes with full cost, then rescues leftovers with IOU-only matching on weak boxes. <strong>Bridge:</strong> rescue handles short dips, but returns after long gaps need true look memory, so the next section builds the gallery matcher plus the triplet training that shapes its islands.</p>
 </div>
 <p>Night traffic cameras live on this rescue: headlight glare drags scores to 0.3 for two frames, IOU-only linking holds each lane ID, and looks rejoin when glare passes.</p>
+<h3 id="12.7.4-modern-sort-successors-oc-sort-and-bot-sort" class="subsection-title">12.7.4 Modern SORT Successors: OC-SORT and BoT-SORT</h3>
+<div class="important-note">
+  <p>The lineage so far fixes appearance (DeepSORT, FairMOT) and weak evidence (ByteTrack). Two later successors instead attack weaknesses this lecture already flagged: error accumulation while a track coasts through occlusion (12.2, 12.3.3), and camera motion shifting every predicted box at once (12.1.3, 12.2 scope). Neither needs a new detector; both keep the predict–match–update loop and change what is trusted inside it.</p>
+</div>
+<p><strong>OC-SORT — trust observations over the coasted estimate.</strong> During an occlusion, SORT performs a dummy update: the prior prediction simply becomes the posterior, frame after frame, so velocity noise compounds and the predicted direction can swing wildly (the covariance swelling of 12.2.2, now with a direction bill attached). OC-SORT, an observation-centric redesign of the same Kalman loop, instead builds a <em>virtual trajectory</em> between the last-seen observation \(\mathbf{z}_{t_1}\) before the gap and the re-activating observation \(\mathbf{z}_{t_2}\) after it:</p>
+<p>\[\tilde{\mathbf{z}}_t = \mathbf{z}_{t_1} + \frac{t - t_1}{t_2 - t_1}\left(\mathbf{z}_{t_2} - \mathbf{z}_{t_1}\right), \qquad t_1 < t < t_2\]</p>
+<p>On re-activation it runs an <em>observation-centric re-update</em> (ORU): predict–update steps replayed along those virtual observations, so the filter parameters are corrected by anchored observations rather than by their own coasted guesses. Association also gains an <em>observation-centric momentum</em> (OCM) term, \(C = C_{IOU} + \lambda C_v\), where \(C_v\) penalises disagreement between the direction linking two observations already on the track and the direction linking the track to the candidate detection; directions are measured from observations (their noise does not compound), spaced a few frames apart because one-frame displacements are noise-dominated. A final recovery heuristic re-tries unmatched tracks against unmatched detections using the track's last observation, covering short stops that IOU against a drifted prediction would miss.</p>
+<p><strong>BoT-SORT — move the whole prediction with the camera.</strong> BoT-SORT keeps ByteTrack's two-stage association and adds camera-motion compensation (CMC): estimate the rigid background motion between frames, warp every predicted state by it, and only then match. Background is isolated by keypoint extraction and sparse optical-flow tracking with outlier rejection, and the affine transform \(\mathbf{A}_{k-1}^{k} = [\mathbf{M} \mid \mathbf{T}]\) is solved robustly (RANSAC), so moving pedestrians do not vote on camera motion. The linear part \(\mathbf{M}\) (scale/rotation) and translation \(\mathbf{T}\) are lifted to state dimension as \(\tilde{\mathbf{M}}\) and \(\tilde{\mathbf{T}}\) and applied to both state and covariance before the Kalman update:</p>
+<p>\[\hat{\mathbf{x}}'_{k|k-1} = \tilde{\mathbf{M}}_{k-1}^{k}\,\hat{\mathbf{x}}_{k|k-1} + \tilde{\mathbf{T}}_{k-1}^{k}, \qquad \mathbf{P}'_{k|k-1} = \tilde{\mathbf{M}}_{k-1}^{k}\,\mathbf{P}_{k|k-1}\,\tilde{\mathbf{M}}_{k-1}^{k\top}\]</p>
+<p>Two companion changes ride along: the Kalman state estimates centre plus width and height directly instead of area plus aspect ratio, with scale-dependent noise covariances whose entries grow with box size (large near boxes tolerate larger pixel noise than small far ones); and, in the ReID variant, appearance is fused by an exponential moving average over high-confidence embeddings, \(e_i^k = 0.9\,e_i^{k-1} + 0.1\,f_i^k\), combined with IOU distance by a gated minimum rather than DeepSORT's weighted sum (12.4.4) — gated appearance halves its cosine distance, then the cheaper of the IOU and appearance costs is charged.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Successor</th>
+      <th>Weakness Targeted</th>
+      <th>Core Mechanism</th>
+      <th>Cost / Caution</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>OC-SORT</strong></td>
+      <td>Velocity-direction drift after occlusion; non-linear motion</td>
+      <td>ORU re-update on a virtual observation trajectory; OCM direction-consistency cost; last-observation recovery</td>
+      <td>No appearance memory: look-alike crossings still rest on motion alone; virtual trajectory assumes roughly steady progress across the gap</td>
+    </tr>
+    <tr>
+      <td><strong>BoT-SORT / BoT-SORT-ReID</strong></td>
+      <td>Camera pan, tilt, vibration shifting all predictions; box-shape drift</td>
+      <td>Affine CMC warp of state and covariance; width/height Kalman state with scale-dependent \(Q, R\); EMA appearance with gated min-fusion</td>
+      <td>CMC fails when background keypoints are scarce (dense dynamic crowds); wrong warp confidently misplaces every track</td>
+    </tr>
+    <tr>
+      <td><strong>StrongSORT++</strong></td>
+      <td>DeepSORT-lineage appearance staleness and over-trusted weak detections</td>
+      <td>EMA appearance updates and a score-adaptive NSA Kalman variant that scales trust by detection confidence</td>
+      <td>Appearance machinery costs more compute than motion-only successors; still needs CMC-free scenes handled by gating</td>
+    </tr>
+  </tbody>
+</table>
+<p>Both successors also use short-gap linear interpolation as output post-processing: when one track's detections bracket a brief gap, missing boxes are filled along the straight path between neighbours. This repairs jittery output boxes, never identities — interpolating across a true exit fabricates boxes for an object that has left, so the fill window must stay short. A related scope note closes the motion-model taxonomy: extended and unscented Kalman filters handle non-linearity by linearising around the estimate, and particle filters (12.2.4) by sampling, but the OC-SORT analysis observes these are rarely adopted in visual MOT because of their Gaussian-approximation and compute costs; fixing the observations the filter trusts proved cheaper than complicating the filter itself.</p>
 
 <h2 id="12.8-re-identification-as-gallery-matching-and-triplet-loss" class="section-title">12.8 Re-Identification as Gallery Matching and Triplet Loss</h2>
 <h3 id="12.8.1-gallery-matching-task-and-building-example" class="subsection-title">12.8.1 Gallery Matching Task and Building Example</h3>
@@ -1034,6 +1124,60 @@
   <p><strong>Recap:</strong> pairs pull mates to zero and push strangers past fence \(m\), hard negatives pick the lesson, and the ResNet portrait chain stamps the 128 tag. <strong>Bridge:</strong> islands now exist, so the last step judges whole trackers, the MOTA plus MOTP plus IDF1 plus HOTA metric set that scores boxes, IDs, and their balance.</p>
 </div>
 <p>Warehouse person-following robots train this pair loop first (fast to converge), then switch to triplet fine-tuning once islands exist, keeping the same 128 tags throughout.</p>
+<h3 id="12.9.4-additional-re-id-losses-angular-margin-circle-and-supervised-contrastive" class="subsection-title">12.9.4 Additional Re-ID Losses: Angular Margin, Circle, and Supervised Contrastive</h3>
+<div class="important-note">
+  <p>Sections 12.8–12.9 present triplets, pairs, and identity classification as the island-shaping tools. Production Re-ID heads usually add one of the following three losses — or the placement trick in the last row — because each attacks a different weakness of the pair rules above: a fixed Euclidean margin ignores angles on the unit sphere, a single pair wastes the other positives in the batch, and classification and metric gradients can fight over the same feature.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Missing Loss / Trick</th>
+      <th>How It Works</th>
+      <th>Strength Over 12.8–12.9 Rules</th>
+      <th>Trade-Off / Cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>ArcFace (additive angular margin)</strong></td>
+      <td>With L2-normalised features and class weights, add margin \(m\) to the true-class angle \(\theta_y\) inside softmax: logit \(s\cos(\theta_y + m)\)</td>
+      <td>Margin lives in angle, matching the cosine geometry of gallery search (12.4.3); islands separate by direction, not vector length</td>
+      <td>Needs a classifier over training IDs and scale \(s\) tuning; sensitive to heavy label noise (sub-center variants relax one centre per class)</td>
+    </tr>
+    <tr>
+      <td><strong>Circle Loss</strong></td>
+      <td>Reweights every positive/negative similarity by how far it sits from its optimum, so under-optimised pairs dominate the gradient</td>
+      <td>One formula covers pair-label and class-label learning; per-pair penalty strength adapts instead of being fixed</td>
+      <td>Extra optimum and weighting hyperparameters; circular decision boundary must be re-validated per dataset</td>
+    </tr>
+    <tr>
+      <td><strong>Supervised Contrastive (SupCon)</strong></td>
+      <td>Each anchor contrasts against <em>all</em> same-ID positives in the batch at once, with temperature \(\tau\), instead of one sampled pair or triplet</td>
+      <td>Uses every positive the \(P \times K\) batch already paid to load; no single-hardest mining gamble</td>
+      <td>Needs several shots per ID in every batch and \(O(B^2)\) pairwise similarities; temperature-sensitive</td>
+    </tr>
+    <tr>
+      <td><strong>BNNeck placement (strong-baseline trick)</strong></td>
+      <td>A batch-norm layer in the neck separates the feature space the metric loss shapes from the space the ID classifier reads</td>
+      <td>Reduces the gradient conflict between the metric and classification terms tuned as a mixer in 12.6.3</td>
+      <td>Placement is a training decision, not a loss: inference must read the same neck output the recipe specifies</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Formulas for the two margin/contrastive forms.</strong> ArcFace over classes \(j\) with true class \(y\):</p>
+  <p>\[L_{arc} = -\log \frac{e^{s\cos(\theta_y + m)}}{e^{s\cos(\theta_y + m)} + \sum_{j \ne y} e^{s\cos\theta_j}}\]</p>
+  <p>SupCon for anchor \(i\) with same-ID positive set \(P(i)\) in the batch and unit embeddings \(z\):</p>
+  <p>\[L_i = -\frac{1}{|P(i)|} \sum_{p \in P(i)} \log \frac{e^{z_i^\top z_p / \tau}}{\sum_{a \ne i} e^{z_i^\top z_a / \tau}}\]</p>
+  <p>Read the SupCon denominator as the whole batch voting: every stranger in the batch is a negative at once, which is exactly the hard-negative pool of 12.9.2 with no sampling step. Circle Loss keeps the pair view but weights each similarity \(s_p\) (positive) or \(s_n\) (negative) by its remaining gap to a chosen optimum, emphasising whichever pair is currently least satisfied.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked contrast (one anchor, three positives):</strong> suppose an anchor has same-ID batch mates with cosine similarities 0.9, 0.7, 0.3 — two easy views and one hard side view.</p>
+  <p>Step 1, triplet reading (12.8): batch-hard picks the 0.3 positive as the lesson; the other two positives contribute nothing this step.</p>
+  <p>Step 2, SupCon reading: the loss averages log-probabilities over all three positives, so the 0.3 view still dominates the gradient that needs repair, while the 0.9 view anchors the cluster against drift.</p>
+  <p>Step 3, ArcFace reading: there is no per-positive choice at all — the true-ID class weight is pushed one angular margin \(m\) farther from the anchor than every other class weight, and gallery-time cosine search inherits that angular gap.</p>
+  <p><strong>Same batch, three lessons: hardest pair, all positives, or class-angle margin.</strong> Sense-check: with one shot per ID, \(P(i)\) is empty for SupCon and no triplet exists either — all three readings collapse, which is the single-shot scope limit already noted in 12.8.5.</p>
+</div>
 
 <h2 id="12.10-tracking-accuracy-metrics-mota-motp-idf1-hota" class="section-title">12.10 Tracking Accuracy Metrics MOTA MOTP IDF1 HOTA</h2>
 <h3 id="12.10.1-mota-over-frames" class="subsection-title">12.10.1 MOTA Over Frames</h3>
@@ -1103,6 +1247,27 @@
   <p><strong>Recap:</strong> MOTA budgets frame errors, MOTP averages box tightness, IDF1 grades ID paths, HOTA roots detection times association. Together they stop any single strength from masking a weak half.</p>
 </div>
 <p>Autonomous driving leaderboards publish MOTA for safety misses, IDF1 for ID holds through occlusions, and HOTA for the balanced rank, since a car tracker must both see every pedestrian and keep each name steady.</p>
+<h3 id="12.10.5-formal-idf1-and-hota-computation" class="subsection-title">12.10.5 Formal IDF1 and HOTA Computation</h3>
+<p>The formulas in 12.10.1–12.10.4 describe what each metric rewards; this subsection states how the counts behind IDF1 and HOTA are actually produced, because both hinge on a matching choice the simplified formulas hide. IDF1 matches at <em>trajectory</em> level: a single bijective (one-to-one) assignment between ground-truth trajectories and predicted trajectories, over the whole sequence, chosen by the Hungarian algorithm to minimise \(IDFP + IDFN\) — equivalently, to maximise the overlapping \(IDTP\) mass where boxes match at similarity \(S \ge \alpha\). Non-overlapping sections of matched trajectories, and every box of unmatched trajectories, count as \(IDFP\) or \(IDFN\). The score then splits into precision and recall over identity paths:</p>
+<p>\[IDPrec = \frac{|IDTP|}{|IDTP| + |IDFP|}, \qquad IDRec = \frac{|IDTP|}{|IDTP| + |IDFN|}, \qquad IDF1 = \frac{2 \cdot IDPrec \cdot IDRec}{IDPrec + IDRec}\]</p>
+<p>Because the matching is global and optimised for IDF1 itself, the round-number path example in 12.10.3 (\(IDTP = 8\) of 10) is the <em>chosen</em> assignment's count, not a per-frame tally: a different global pairing of the same boxes would score lower and is discarded by the optimiser.</p>
+<p>HOTA matches at detection level like MOTA, but then scores association <em>per true-positive pair</em>. For a matched pair \(c\), define three counts over the rest of the sequence: \(TPA(c)\), the true positives sharing <em>both</em> the same ground-truth ID and the same predicted ID as \(c\) (correctly associated); \(FNA(c)\), ground-truth boxes with \(c\)'s ground-truth ID that carry a different predicted ID or none (fragmentation, merger-by-miss); and \(FPA(c)\), predicted boxes with \(c\)'s predicted ID that belong to a different ground-truth ID or to none (merger, ghost). The per-pair association score is a second Jaccard index over these counts:</p>
+<p>\[\mathcal{A}(c) = \frac{|TPA(c)|}{|TPA(c)| + |FNA(c)| + |FPA(c)|}, \qquad HOTA_{\alpha} = \sqrt{\frac{\sum_{c \in TP} \mathcal{A}(c)}{|TP| + |FN| + |FP|}}\]</p>
+<div class="key-concept">
+  <p>Where localisation enters: \(HOTA_{\alpha}\) is computed at one match threshold \(\alpha\), so the reported score averages it over thresholds, \(\alpha = 0.05, 0.10, \dots, 0.95\), re-matching predictions to truth at each \(\alpha\):</p>
+  <p>\[HOTA = \int_{0}^{1} HOTA_{\alpha}\,d\alpha \approx \frac{1}{19} \sum_{\alpha \in \{0.05, 0.10, \dots, 0.95\}} HOTA_{\alpha}\]</p>
+  <p>Loose boxes survive a low \(\alpha\) but fail a high one, so the average is the localisation accuracy (LocA) component that the \(\sqrt{DetA \times AssA}\) shorthand in 12.10.4 folds away. \(DetA\) is the detection Jaccard \(|TP| / (|TP| + |FN| + |FP|)\) of 12.10.4; per-pair \(\mathcal{A}(c)\) averaged over true positives is \(AssA\).</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked per-pair trace:</strong> take one true-positive pair \(c\) whose ground-truth walker is covered by the same predicted ID in 4 frames, by a second predicted ID in 1 frame, while that predicted ID also covers a different walker once.</p>
+  <p>Step 1, counts: \(|TPA(c)| = 4\) (same truth ID, same predicted ID), \(|FNA(c)| = 1\) (same truth ID, different predicted ID), \(|FPA(c)| = 1\) (same predicted ID, different truth ID).</p>
+  <p>Step 2, association score: \(\mathcal{A}(c) = 4 / (4 + 1 + 1) = 4/6 \approx 0.667\). The single ID switch costs this pair a third of its association score, even though every box was detected.</p>
+  <p>Step 3, threshold sensitivity: if the boxes are loose enough that this pair matches only up to \(\alpha = 0.5\), it contributes to \(HOTA_{\alpha}\) for \(\alpha \le 0.5\) and vanishes above it — the integral, not any single \(\alpha\), is what punishes loose localisation.</p>
+  <p><strong>Result: \(\mathcal{A}(c) \approx 0.667\), computed per pair and then averaged inside the root.</strong></p>
+</div>
+<div class="warning-box">
+  <p><strong>Diagnostic reading:</strong> low \(DetA\) with healthy \(AssA\) points at the detector (misses and false alarms), not the linker. Healthy \(DetA\) with low \(AssA\) points at association — fragmented or merged identities. Healthy-detA/AssA with \(HOTA_{\alpha}\) decaying quickly as \(\alpha\) rises points at localisation. Read the three components separately before changing thresholds: raising the IOU gate (12.3) trades the first against the third, and appearance weighting (12.4.4) trades the second against compute.</p>
+</div>
 
 
 <h2 id="key-industry-applications" class="section-title">Key Industry Applications</h2>

@@ -454,6 +454,49 @@
         </table>
         <p><strong>Relevance to anomaly detection:</strong> A frame that falls outside the learned codebook either reconstructs poorly or selects rarely visited codes, supplying a complementary discrete anomaly signal to the continuous reconstruction-plus-KL score derived above.</p>
       </div>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — Multi-Modal Priors and Decomposed Anomaly Scores:</strong> The scope warning in §14.1.2 notes that a unimodal prior \(\mathcal{N}(0, I)\) forces distinct normal behaviors such as walking, running, and standing to crowd together. A direct remedy is a <em>mixture prior</em>, in which the single Gaussian is replaced by a mixture of \(K\) Gaussians. The VampPrior construction builds each mixture component from the encoder itself: \(K\) learnable pseudo-inputs \(u_1, \dots, u_K\) are trained alongside the networks, and each component is the variational posterior conditioned on one pseudo-input:</p>
+        <p>\[ p(z) = \frac{1}{K}\sum_{k=1}^{K} q_\theta(z \mid u_k) \]</p>
+        <p>Because each component already looks like a plausible code distribution for real data, the mixture can place separate modes on separate normal behaviors instead of squeezing them into one bell. The price is computational: the KL term \(D_{\text{KL}}(q_\theta(z \mid x) \parallel p(z))\) no longer has the per-dimension closed form derived above, so it must be estimated by sampling from \(q_\theta(z \mid x)\) or bounded during training.</p>
+        <p>The same decomposition also clarifies <em>which</em> quantity should be used as the anomaly score at test time. The training loss \(\mathcal{L} = \mathcal{L}_{\text{rec}} + \beta\,\mathcal{L}_{\text{KL}}\) bundles two different signals, and they fail on different anomalies:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Score variant</th>
+              <th>Signal</th>
+              <th>Catches</th>
+              <th>Misses</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Reconstruction only \(\mathcal{L}_{\text{rec}}\)</td>
+              <td>Pixel rebuild error \(\hat{x}\) vs. \(x\)</td>
+              <td>Novel textures the decoder cannot rebuild</td>
+              <td>Codes far from the prior that the decoder still renders plausibly</td>
+            </tr>
+            <tr>
+              <td>KL only \(\mathcal{L}_{\text{KL}}\)</td>
+              <td>Distance of \(q_\theta(z \mid x)\) from \(p(z)\)</td>
+              <td>Frames the encoder maps into low-density latent regions</td>
+              <td>Anomalies near the prior center whose pixels still rebuild badly</td>
+            </tr>
+            <tr>
+              <td>ELBO total \(\mathcal{L}_{\text{rec}} + \beta\,\mathcal{L}_{\text{KL}}\) (this section)</td>
+              <td>Both terms with the training weight \(\beta\)</td>
+              <td>Either failure type, weighted as in training</td>
+              <td>Can be dominated by whichever term has the larger scale on a given clip</td>
+            </tr>
+            <tr>
+              <td>Latent density \(-\log p(z)\)</td>
+              <td>Prior density at the encoded code (e.g., under a mixture prior)</td>
+              <td>Rare latent regions even when reconstruction succeeds</td>
+              <td>Pixel-level defects that encode to common codes</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Design rule:</strong> report the terms separately on validation data before collapsing them into one score. If normal clips show wide KL spread but tight reconstruction spread, a KL-heavy total drowns the informative term; standardizing each term by its held-out normal mean and spread (as developed for multi-stream scores in §14.3) makes the blend auditable.</p>
+      </div>
       <h3 id="14.1.2" class="subsection-title">14.1.2 Worked Examples</h3>
       <div class="example-box">
         <p><strong>Worked Example — Smile Manifold Anomaly Scoring:</strong> Consider a video anomaly detector trained exclusively on videos of people displaying normal smiles. The latent dimension is \(d = 2\), the balancing weight is \(\beta = 1.0\), and the decision threshold is \(\tau = 0.10\).</p>
@@ -585,6 +628,23 @@
       <p>The pixel-level Mean Squared Error (MSE) across all \(N = H \times W \times C\) pixel slots is given by: \[ \mathcal{L}_{\text{MSE}} = \frac{1}{N}\sum_{i=1}^{N}\left(x_{t+1, i} - \hat{x}_{t+1, i}\right)^2 \] Here \(x_{t+1, i}\) is the true intensity of pixel slot \(i\) at time \(t+1\), and \(\hat{x}_{t+1, i}\) is the predicted intensity for the same slot. While MSE ensures pixel sharpness and radiometric accuracy, it suffers from a well-known flaw: a slight spatial displacement of an object causes a massive pixel error even if the scene content is completely normal.</p>
       <p>To address this limitation, the MSE-only view is corrected by the content embedding term. The perceptual loss maps both the true frame and the predicted frame into the feature space of a fixed, pre-trained image classification network \(F\) (such as VGG-16, VGG-19, or ResNet trained on ImageNet): \[ \mathcal{L}_{\text{perc}} = \|F(x_{t+1}) - F(\hat{x}_{t+1})\|_2^2 \] Here \(F(x) \in \mathbb{R}^m\) represents the activation feature map at a selected deep layer of the network, and \(m\) is the dimensionality of that feature representation. Because \(F\) encodes high-level visual concepts rather than exact pixel coordinates, it is invariant to harmless spatial translations.</p>
       <p>Consider a person gesturing with their hand: if the hand moves slightly faster than predicted, individual pixel values shift, causing \(\mathcal{L}_{\text{MSE}}\) to rise. However, the perceptual feature network still recognizes the presence of a hand in the same scene context, keeping \(\mathcal{L}_{\text{perc}}\) low. Conversely, if a foreign object abruptly enters the scene, both \(\mathcal{L}_{\text{MSE}}\) and \(\mathcal{L}_{\text{perc}}\) spike simultaneously, confirming a true anomaly.</p>
+      <div class="key-concept">
+        <p><strong>Inside the ConvLSTM Cell — Gate Equations:</strong> The summary \(h_t = \operatorname{ConvLSTM}(x_t, h_{t-1})\) hides the mechanism that decides what motion memory to keep. Expanding the cell, every gate is a full spatial tensor, and the matrix products of a plain LSTM are replaced by convolutions \(*\) with the Hadamard product \(\odot\) reserved for gate-wise multiplication:</p>
+        <p>\[
+        \begin{aligned}
+        i_t &= \sigma(W_{xi} * x_t + W_{hi} * h_{t-1} + W_{ci} \odot c_{t-1} + b_i) \\
+        f_t &= \sigma(W_{xf} * x_t + W_{hf} * h_{t-1} + W_{cf} \odot c_{t-1} + b_f) \\
+        c_t &= f_t \odot c_{t-1} + i_t \odot \tanh(W_{xc} * x_t + W_{hc} * h_{t-1} + b_c) \\
+        o_t &= \sigma(W_{xo} * x_t + W_{ho} * h_{t-1} + W_{co} \odot c_t + b_o) \\
+        h_t &= o_t \odot \tanh(c_t)
+        \end{aligned}
+        \]</p>
+        <p>where \(c_t\) is the cell (memory) tensor, so each quantity is a spatial map rather than a vector, and \(\sigma\) is the logistic sigmoid. Read in anomaly-detection terms: the <em>forget gate</em> \(f_t\) erases stale motion state when the scene resets (a cut, a departing object); the <em>input gate</em> \(i_t\) controls how strongly the newest frame is written into memory; the <em>output gate</em> \(o_t\) decides which stored motion evidence the decoder is allowed to use for rendering \(\hat{x}_{t+1}\). The peephole terms \(W_{ci} \odot c_{t-1}\), \(W_{cf} \odot c_{t-1}\), and \(W_{co} \odot c_t\) let the gates inspect the memory directly instead of only through \(h_{t-1}\) and \(x_t\).</p>
+        <p><strong>Kernel size is a motion-speed dial:</strong> because the state-to-state transition is convolutional, a cell only sees its spatial neighbors within the kernel footprint each step, and that footprint grows as time advances. A larger transitional kernel therefore tracks faster motions, while a small kernel specializes in slow drift — which is why kernel size, not just depth, must be tuned to the expected object speeds in the scene.</p>
+        <p><strong>Patch-pooled scoring (avoiding dilution):</strong> A frame-wide mean error can hide a small anomaly: if anomalous pixels covering only a fraction \(\alpha\) of the frame have error \(e_a\) and the rest have background error \(e_b\), the frame mean is \(\alpha e_a + (1-\alpha)e_b\), which stays near \(e_b\) for small \(\alpha\). Splitting the error map into patches \(\mathcal{P}\) and pooling by the worst patch instead preserves the local signal:</p>
+        <p>\[ s_{\text{frame}} = \max_{p \in \mathcal{P}} \frac{1}{|p|} \sum_{i \in p} \left(x_{t+1,i} - \hat{x}_{t+1,i}\right)^2 \]</p>
+        <p><strong>Dilution check:</strong> with \(\alpha = 0.02\), \(e_a = 9.0\), and \(e_b = 0.1\), the frame mean is \(0.02 \times 9.0 + 0.98 \times 0.1 = 0.278\) — plausibly under threshold — while the worst-patch score remains \(9.0\). Patch pooling trades robustness for sensitivity: a percentile (e.g., 99th) over patch errors is the usual compromise against single noisy patches.</p>
+      </div>
       <h3 id="14.2.2" class="subsection-title">14.2.2 Worked Examples</h3>
       <div class="example-box">
         <p><strong>Worked Example 1 — Three-Pixel Toy Verification:</strong> To verify the exact algebraic mechanics of the pixel loss, consider a toy one-dimensional frame containing \(N = 3\) pixel slots:</p>
@@ -773,6 +833,39 @@
         </tbody>
       </table>
       <p>Weight allocation depends entirely on the surveillance domain. For facial deepfake detection, the temporal stream receives the largest weight (\(w_t \approx 0.60\)) because modern generative models render photorealistic stills but struggle with temporal coherence. For elderly slip-and-fall detection, motion and appearance carry the highest weights (\(w_m \approx 0.50, w_a \approx 0.30\)) because rapid downward acceleration and body orientation changes define the event. For traffic no-stopping zones, appearance dominates (\(w_a \approx 0.70\)) because a vehicle occupying the same pixel slots across multiple frames indicates an illegal halt regardless of velocity.</p>
+      <div class="important-note">
+        <p><strong>Before Fusing — Calibrating Each Stream to a Common Probability Scale:</strong> The weighted sum \(s = w_a s_a + w_m s_m + w_t s_t\) is only meaningful if every \(s\) lives on the same scale. Raw stream outputs do not: reconstruction MSE is unbounded above, flow error has different units entirely, and each stream's baseline on normal video differs. Calibration maps each raw error \(e\) to an estimated anomaly probability using held-out validation data — never the data used to fit the stream itself, since a calibrator fit on training outputs is optimistically biased toward \(0\) and \(1\).</p>
+        <p>\[ \tilde{e} = \frac{e - \mu_e}{\sigma_e} \]</p>
+        <p>where \(\mu_e\) and \(\sigma_e\) are the mean and standard deviation of that stream's raw error on held-out <em>normal</em> clips. Standardization alone puts streams on comparable units but does not produce probabilities; the two standard probability calibrators go further:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Calibrator</th>
+              <th>Mapping</th>
+              <th>Needs</th>
+              <th>Risk</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Platt (sigmoid) scaling</td>
+              <td>\(s = \dfrac{1}{1 + \exp(Ae + B)}\), with \(A, B\) fit by maximum likelihood</td>
+              <td>Modest validation set; works best with roughly symmetric score distributions</td>
+              <td>Underfits when the true calibration curve is not sigmoid-shaped</td>
+            </tr>
+            <tr>
+              <td>Isotonic regression</td>
+              <td>Non-parametric monotone step mapping fitted to validation pairs \((e_i, y_i)\)</td>
+              <td>Large validation set (on the order of a thousand samples or more)</td>
+              <td>Overfits small samples and introduces tied scores, which perturbs ranking metrics such as AUC</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Completing the fusion rules named above:</strong> the maximum rule and the learned gating network were listed without formulas. They are, respectively,</p>
+        <p>\[ s_{\max} = \max(s_a, s_m, s_t), \qquad s_{\text{prod}} = \prod_{i \in \{a,m,t\}} s_i^{w_i} \]</p>
+        <p>\[ w_i(x) = \frac{\exp(g_i(x))}{\sum_{j \in \{a,m,t\}} \exp(g_j(x))} \]</p>
+        <p>where the product rule shown is the weighted geometric-mean form, which avoids the collapse-to-zero of a plain product when any single stream is confident the scene is normal. The gating weights \(w_i(x)\) are a softmax over per-stream gate outputs \(g_i(x)\), so the fusion adapts per clip instead of relying on one fixed \((w_a, w_m, w_t)\). Both rules carry an independence caveat the weighted sum does not: product fusion double-counts evidence when two streams are correlated, and the maximum rule inherits the false-alarm rate of its noisiest stream.</p>
+      </div>
       <h3 id="14.3.2" class="subsection-title">14.3.2 Worked Examples</h3>
       <div class="example-box">
         <p><strong>Worked Example 1 — Halted Car in an Active Highway Lane:</strong> A surveillance camera monitors a three-lane expressway where the operating threshold is \(\tau = 0.50\). A disabled vehicle comes to a complete standstill in the middle lane across 12 consecutive frames.</p>
@@ -903,6 +996,42 @@
         <li>If the abnormal peak fails to exceed the normal peak by 1.0, the hinge loss increases linearly, penalizing the network and driving gradient updates to separate the representations.</li>
       </ul>
       <p>In practical implementations, two regularizers are added to the MIL ranking loss to ensure temporal coherence: \[ \mathcal{L} = \mathcal{L}_{\text{MIL}} + \lambda_1 \sum_{i=1}^{m-1} (f(v_{i+1}) - f(v_i))^2 + \lambda_2 \sum_{i=1}^m f(v_i) \] The first regularizer enforces <em>temporal smoothness</em> (adjacent snippets should not exhibit wild, erratic score jumps), while the second enforces <em>sparsity</em> (anomalies are rare, so the vast majority of snippets should receive scores near zero).</p>
+      <div class="important-note">
+        <p><strong>Beyond Max-Pooling — Alternative MIL Aggregators:</strong> The ranking loss above aggregates each bag by its single highest snippet score, \(\max_i f(v_i)\). That choice has two structural weaknesses: the gradient reaches only the argmax snippet in each bag, and one noisy high-scoring snippet in a normal bag can satisfy or sabotage the margin by itself. Two standard aggregators soften both problems:</p>
+        <p>\[ \text{Top-}k:\quad B = \frac{1}{k} \sum_{i \in \text{TopK}} f(v_i), \qquad \text{Attention:}\quad a_i = \frac{\exp\!\left(w^{\top} \tanh(V v_i)\right)}{\sum_{j=1}^{m} \exp\!\left(w^{\top} \tanh(V v_j)\right)}, \quad B = \sum_{i=1}^{m} a_i f(v_i) \]</p>
+        <p>where \(\text{TopK}\) is the set of the \(k\) highest-scoring snippets in the bag, and \(w, V\) are learned attention parameters producing weights \(a_i \geq 0\) with \(\sum_i a_i = 1\). Attention pooling can be applied to snippet scores as written here, or to snippet features before the scorer \(f\) is applied; either way the weights are permutation-invariant (the bag decision does not depend on snippet order) yet learned per snippet.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Aggregator</th>
+              <th>Bag score</th>
+              <th>Strength</th>
+              <th>Trade-off</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Top-\(k\) mean (new)</td>
+              <td>Mean of the \(k\) largest \(f(v_i)\)</td>
+              <td>Gradient flows to \(k\) snippets; a single false spike cannot dominate the bag</td>
+              <td>Needs \(k\) tuned to expected anomaly duration; \(k=1\) recovers max-pooling</td>
+            </tr>
+            <tr>
+              <td>Attention-weighted (new)</td>
+              <td>\(\sum_i a_i f(v_i)\) with learned \(a_i\)</td>
+              <td>Every snippet contributes proportionally to learned relevance; the weights expose which snippets drove the bag decision, which is directly auditable in surveillance review</td>
+              <td>Extra parameters can latch onto background cues correlated with the coarse label; weights need the same smoothness discipline as scores</td>
+            </tr>
+            <tr>
+              <td>Mean pooling (contrast)</td>
+              <td>\(\frac{1}{m}\sum_i f(v_i)\)</td>
+              <td>Stable gradients to all snippets; no tuning constant</td>
+              <td>Dilutes a brief anomaly across the whole bag — the same failure the max rule was chosen to avoid</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Practical guidance:</strong> keep max-pooling when anomalies can be a single short burst and the backbone features are reliable; prefer top-\(k\) when incidents span several snippets or normal bags contain occasional score spikes; prefer attention when reviewers must be shown <em>why</em> a bag was flagged, accepting the extra parameters as the price of that audit trail.</p>
+      </div>
       <p>Beyond weakly supervised ranking, modern vision systems utilize zero-shot <em>vision-language models</em> such as CLIP (Contrastive Language-Image Pre-training). CLIP projects visual embeddings and text prompt embeddings into a shared, normalized metric space.</p>
       <div class="key-concept">
         <p><strong>Vision-Language Anomaly Scoring (CLIP Cosine Gap):</strong> For a video clip with visual embedding \(c\) and pre-defined text prompt embeddings for normal and abnormal states, the anomaly score is computed as the cosine similarity gap: \[ s = \cos(c, t_a) - \cos(c, t_n) \] where:</p>
@@ -1025,6 +1154,19 @@
         </ul>
       </div>
       <p>For frame-level and pixel-level scoring where decisions depend on an adjustable threshold \(\tau\), the primary metric is the <em>Area Under the Receiver Operating Characteristic Curve</em> (AUC-ROC). As the operating threshold \(\tau\) sweeps from its maximum to its minimum value, the True Positive Rate (TPR, or recall) is plotted against the False Positive Rate (FPR): \[ \text{TPR}(\tau) = \frac{\text{TP}(\tau)}{\text{TP}(\tau) + \text{FN}(\tau)}, \quad \text{FPR}(\tau) = \frac{\text{FP}(\tau)}{\text{FP}(\tau) + \text{TN}(\tau)} \] The AUC summarizes discrimination capability across all possible operating thresholds into a single scalar in \([0, 1]\): \[ \text{AUC} = \int_0^1 \text{TPR}(\text{FPR}) \, d(\text{FPR}) \] A random guessing model achieves \(\text{AUC} = 0.5\), while a flawless detector achieves \(\text{AUC} = 1.0\).</p>
+      <div class="key-concept">
+        <p><strong>Precision–Recall Analysis and Setting the Operating Threshold:</strong> ROC quantities depend only on within-class rates, so a ROC curve is unchanged when the anomaly prevalence changes — which is precisely why it can flatter a detector on rare-event data. The precision–recall view exposes the cost: precision counts how many alerts are real,</p>
+        <p>\[ \text{Prec}(\tau) = \frac{\text{TP}(\tau)}{\text{TP}(\tau) + \text{FP}(\tau)}, \qquad \text{Rec}(\tau) = \text{TPR}(\tau) \]</p>
+        <p>Sweeping \(\tau\) traces the PR curve, summarized by Average Precision,</p>
+        <p>\[ \mathrm{AP} = \sum_{n} \left(R_n - R_{n-1}\right) \text{Prec}_n \]</p>
+        <p>where \((R_n, \text{Prec}_n)\) are successive (recall, precision) points as \(\tau\) decreases. Unlike ROC-AUC, the random-classifier baseline of a PR curve is not fixed at \(0.5\): it equals the anomaly prevalence \(\pi = P/(P+N)\). On this lecture's own rare-event example (\(50\) anomalous frames in \(10{,}000\)), that baseline is \(\pi = 0.005\) — a random scorer earns \(\mathrm{AP} \approx 0.005\) against \(\text{AUC} = 0.5\), so AP improvements are visible exactly where ROC-AUC saturates.</p>
+        <p><strong>Choosing \(\tau\) for deployment:</strong> every detector in this lecture thresholds a score, yet scores are unbounded errors, so \(\tau\) must be fitted like any other parameter. Two standard rules cover the two supervision regimes:</p>
+        <ul>
+          <li><strong>Normal-only percentile rule (unsupervised detectors):</strong> score held-out normal clips that the model never trained on, and set \(\tau\) to a high quantile of those scores, e.g. \(\tau = Q_{0.99}(\{s(x_i)\})\), which targets roughly a \(1\%\) false-alarm rate by construction. Fitting the quantile on <em>training</em> normals instead would be optimistically biased, because the model has already minimized exactly those errors.</li>
+          <li><strong>Best-F1 rule (labeled validation clips available):</strong> sweep \(\tau\) on validation data and keep the value maximizing \(F_1 = \dfrac{2 \cdot \text{Prec} \cdot \text{Rec}}{\text{Prec} + \text{Rec}}\), which balances missed anomalies against false alarms at a single operating point rather than summarizing all thresholds.</li>
+        </ul>
+        <p>Report the chosen rule and its fitted \(\tau\) alongside any AUC or AP figure: two detectors with identical AUC can deploy very differently once a threshold, a prevalence, and a lag budget are imposed.</p>
+      </div>
       <div class="warning-box">
         <p><strong>Assumptions & Scope:</strong></p>
         <ul>
@@ -1113,6 +1255,40 @@
         <li><strong>Physiological Signals (Remote Photoplethysmography — rPPG):</strong></li>
       </ul>
       <p>When the human heart pumps oxygenated blood, the blood volume pulse alters the subtle absorption of green and blue light in facial skin tissue. These periodic, imperceptible micro-color variations across facial regions of interest define a biological pulse signal. Taking the temporal FFT of the extracted skin intensity signal \(c(t)\) reveals a sharp spectral peak corresponding to the cardiac pulse (typically 1.0 to 1.8 Hz, representing 60 to 110 beats per minute). Deepfakes synthesized frame by frame destroy this biological heartbeat or produce spatially disconnected color noise.</p>
+      <div class="important-note">
+        <p><strong>Detector Families Beyond Handcrafted Cues:</strong> The cues above (blinks, landmark smoothness, spectra, texture, rPPG, lip-sync) are <em>signals</em>; production detectors package them into learned families that differ in what they assume a forgery must leave behind. Three families cover most deployed systems, and they fail in different places, which is why ensembles combine them:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Detector family</th>
+              <th>Signal it learns</th>
+              <th>Generalizes when</th>
+              <th>Breaks when</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Blending-boundary detection (Face X-ray)</td>
+              <td>A grey-scale map that reveals the blending boundary where a manipulated face was composited into a background image — present for forgeries, absent for real images</td>
+              <td>The forgery involved a compositing/blending step, even from an unseen manipulation method, because training uses self-blended pairs rather than artifacts of any specific generator</td>
+              <td>The face was synthesized outright with no blending step, or heavy compression blurs the boundary away</td>
+            </tr>
+            <tr>
+              <td>Diffusion reconstruction error (DIRE)</td>
+              <td>The error between the input and its reconstruction by a pre-trained diffusion model: diffusion-generated images reconstruct accurately, real images do not</td>
+              <td>The suspect content came from a diffusion model (including unseen ones), since the test is reconstruction compatibility rather than memorized generator artifacts</td>
+              <td>At inference cost — a diffusion reconstruction pass per frame is expensive — and when no suitable reconstruction model matches the content type</td>
+            </tr>
+            <tr>
+              <td>Cryptographic provenance (C2PA Content Credentials)</td>
+              <td>A digitally signed manifest binding the asset to its creation/edit history: a hard cryptographic-hash binding detects any later modification of the covered bytes, while soft bindings (fingerprints, watermarks) survive re-encoding</td>
+              <td>Capture and editing happened inside provenance-aware tools, making authenticity a verification problem instead of a statistical guessing problem</td>
+              <td>Content originated outside the provenance pipeline: absence of a manifest is <em>not</em> evidence of forgery, only of missing provenance</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Selection rule:</strong> statistical families (boundary, reconstruction, and the handcrafted cues above) estimate forgery likelihood and degrade under compression and novel generators; provenance verifies <em>origin</em> and is exact where present but silent where absent. Robust pipelines report both: a provenance verdict when a valid manifest exists, and a statistical forgery score otherwise, never treating "no manifest" as a positive detection.</p>
+      </div>
       <div class="warning-box">
         <p><strong>Assumptions & Scope:</strong></p>
         <ul>
@@ -1329,6 +1505,18 @@
       </div>
       <p>The importance term aggregates frame-level quality scores derived from multi-modal features: \[ I(S) = \sum_{i \in S} w_i \cdot \phi_{\text{imp}}(v_i) \] where \(\phi_{\text{imp}}(v_i)\) combines visual contrast, face presence, motion intensity, audio volume spikes, and speech-caption importance. In sports videos, importance weights motion bursts and crowd cheering; in academic lectures, importance weights slide transitions and speaker speech clarity. This adaptive tuning is known as <em>context-aware weighting</em>.</p>
       <p>The redundancy term penalizes pairwise visual and semantic similarity: \[ R(S) = \sum_{i \in S}\sum_{\substack{j \in S \\ j \ne i}} \cos(f(v_i), f(v_j)) = \sum_{i \in S}\sum_{\substack{j \in S \\ j \ne i}} \frac{f(v_i) \cdot f(v_j)}{\|f(v_i)\|_2 \|f(v_j)\|_2} \] where \(f(v) \in \mathbb{R}^d\) is a deep feature embedding extracted from a convolutional or transformer backbone.</p>
+      <div class="key-concept">
+        <p><strong>Computing \(S^*\) — Greedy Submodular Maximization:</strong> The argmax over subsets cannot be evaluated exhaustively: choosing \(K = 4\) keyframes from the \(T = 216{,}000\) frames of §14.8.2 already means \(\binom{T}{K}\) candidate subsets, an astronomically infeasible search. Summarization objectives escape this because they exhibit <em>diminishing returns</em>: a frame that adds much to a small summary adds little to a large one. Formally, a set function \(F\) is <em>submodular</em> when adding any element \(v \notin T\) helps a smaller set at least as much as a larger superset \(S \subseteq T\):</p>
+        <p>\[ F(S \cup \{v\}) - F(S) \;\geq\; F(T \cup \{v\}) - F(T) \]</p>
+        <p>Under diminishing returns, the greedy algorithm — repeatedly add the element with the largest marginal gain \(\Delta(v \mid S) = J(S \cup \{v\}) - J(S)\) until the budget \(K\) is spent — is not merely a heuristic. For a monotone nondecreasing submodular \(F\) with \(F(\emptyset) = 0\), greedy is guaranteed to reach at least \(1 - \left[\frac{K-1}{K}\right]^K\) of the optimal value, a bound tight in the worst case whose limit as \(K\) grows is \(1 - 1/e \approx 0.632\) of optimal.</p>
+        <p><strong>Greedy trace shape:</strong></p>
+        <ol>
+          <li>Start from \(S = \emptyset\) and evaluate \(\Delta(v \mid \emptyset)\) for every candidate — this first pick is simply the highest-importance frame.</li>
+          <li>For each subsequent pick, re-evaluate marginal gains against the <em>current</em> \(S\): a near-duplicate of an already-selected frame now shows a small or negative gain through the redundancy term \(R(S)\), so diverse frames win later picks even if their standalone importance was lower.</li>
+          <li>Stop when \(|S| = K\) or when no remaining candidate has positive marginal gain.</li>
+        </ol>
+        <p><strong>Monotonicity caveat:</strong> the \((1 - 1/e)\) guarantee requires \(F\) to be monotone — adding frames never hurts. The coverage objective \(C(S)\) of §14.9 has this property, but \(J(S) = I(S) - \lambda R(S)\) need not: once the redundancy penalty dominates, one more frame can <em>lower</em> \(J\). For such non-monotone objectives greedy remains the standard practical algorithm and its diminishing-gain trace still diagnoses when to stop, but the worst-case optimality bound no longer applies directly and must not be quoted for \(J\) itself.</p>
+      </div>
       <div class="warning-box">
         <p><strong>Assumptions & Scope:</strong></p>
         <ul>

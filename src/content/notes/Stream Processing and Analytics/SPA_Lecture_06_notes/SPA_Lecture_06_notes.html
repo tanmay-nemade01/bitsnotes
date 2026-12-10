@@ -459,6 +459,40 @@
   <p><strong>Assumptions & scope.</strong> The auxiliary-queue fix assumes the mismatch between \(R_I\) and \(R_P\) is small and momentary — a burst that the queue can absorb and then drain. It also assumes the queue's storage is large enough to hold the backlog that actually forms. When the mismatch is a sustained 30:1, both assumptions fail: the queue neither drains nor fits, and messages spill. The back-pressure condition is the boundary case where the queue stops being a buffer and starts being a casualty.</p>
 </div>
 <p>Where does this leave a designer who is told to "just add a bigger queue"? The answer is nowhere: back pressure is a flow problem, not a storage problem. The mismatch compounds minute after minute, so a few minutes of 30:1 traffic is enough to exhaust any realistic queue. The fix has to come from the rates themselves — fewer messages accepted, or more messages processed.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the three possible responses when producers outrun consumers.</strong> Section 6.1.2 used <em>back pressure</em> for the flooding condition itself: \(R_I/R_P \approx 30\), the queue fills, and messages spill. In messaging-system terminology the same phrase also names one specific <em>response</em> to that condition — propagating the pressure upstream so the producer slows or blocks. When producers send faster than consumers can process, a messaging system has exactly three architectural options for the excess:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Response</th>
+        <th>What happens to the excess</th>
+        <th>Failure it creates / cost</th>
+        <th>Fits when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Drop</strong></td>
+        <td>Excess messages are discarded at intake; the producer is never slowed</td>
+        <td>Loss is immediate and permanent, but bounded and visible — the queue never grows</td>
+        <td>Loss-tolerant periodic data: the next report arrives moments later (boiler, weather)</td>
+      </tr>
+      <tr>
+        <td><strong>Buffer</strong></td>
+        <td>Excess accumulates in a queue between producer and consumer, decoupling their rates</td>
+        <td>Growth must go somewhere: an in-memory queue crashes when it no longer fits, a disk queue trades latency for capacity; a slow or offline consumer can later catch up</td>
+        <td>Consumers that read slowly or intermittently must not lose data — durable messaging</td>
+      </tr>
+      <tr>
+        <td><strong>Block (apply backpressure)</strong></td>
+        <td>A fixed, small buffer fills and the sender is blocked until the recipient drains it — the Unix pipe / TCP model</td>
+        <td>No loss and no growth, but producer and consumer are coupled: a stalled consumer stalls everything upstream of it</td>
+        <td>Loss is unacceptable and the producer <em>can</em> be slowed without harming its source</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The lecture's two levers from section 6.1.3 map onto this taxonomy: horizontal scaling raises \(R_P\) so the buffer or the block is relieved, while choosing a lighter semantics is a deliberate decision to <strong>drop</strong>. The third option — blocking the producer — was not among them, and it is the one real-time sources often cannot accept: a sensor that must emit now cannot wait for a full buffer, which is why stream sources are typically buffered or dropped-from rather than blocked.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls.</strong></p>
   <ul>
@@ -508,6 +542,51 @@
 <h3 id="6.2.3-at-least-once">6.2.3 At Least Once</h3>
 <p>At least once guarantees that every message reaches the processing layer at least one time. If the processing layer does not acknowledge a message, the producer sends it again. The guarantee covers loss, but not duplication: the same message can be delivered more than once, so the analysis layer may receive duplicates and must apply a filter to remove them. It is slightly heavier than at most once, yet far cheaper than exactly once.</p>
 <p>The duplicate arises from a timing problem, not carelessness: the producer sends the message, the processing layer receives it and does the work, but the acknowledgement travelling back is lost. The producer cannot tell "your work is done" from "you never received it," so it sends the message again — and the consumer has now seen it twice. The price of never losing anything is occasionally processing the same thing twice; the filter that removes duplicates is the buyer's insurance.</p>
+<div class="key-concept">
+  <p><strong>Systematizing the duplicate — six failure points on the producer → broker → consumer path.</strong> The lost-acknowledgement story above is one instance of a general pattern. A message crosses several independently-failing components, and each can lose the message, or make it arrive twice:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Failure point</th>
+        <th>How loss happens</th>
+        <th>How duplication happens</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Producer</strong></td>
+        <td>Crashes after generating a message but before sending it</td>
+        <td>Crashes while awaiting the broker's acknowledgement; after recovery it resends</td>
+      </tr>
+      <tr>
+        <td><strong>2. Producer–broker network</strong></td>
+        <td>Producer sends, broker never receives</td>
+        <td>Broker receives, but the acknowledgement is lost on the way back — producer resends</td>
+      </tr>
+      <tr>
+        <td><strong>3. Broker</strong></td>
+        <td>Crashes holding messages only in memory, not yet committed to a persistent store</td>
+        <td>Crashes before acknowledging a stored write (producer resends), or before committing which messages a consumer already read (consumer re-reads)</td>
+      </tr>
+      <tr>
+        <td><strong>4. Message queue / store</strong></td>
+        <td>Fails while writing to disk</td>
+        <td>— (the write either persists or is lost)</td>
+      </tr>
+      <tr>
+        <td><strong>5. Broker–consumer network</strong></td>
+        <td>Broker records a message as sent, but the consumer never receives it</td>
+        <td>Consumer's receipt acknowledgement is lost, so the broker sends the message again</td>
+      </tr>
+      <tr>
+        <td><strong>6. Consumer</strong></td>
+        <td>Crashes before recording that it processed a message, so the work is silently absent</td>
+        <td>Crashes before recording processing (acknowledgement or persistent store), then requests the same message again; with several consumers, more than one may also read the same message</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The composition rule.</strong> An acknowledgement only ever confirms one hop — "the broker has buffered this," not "the analysis is done." End-to-end behaviour is whatever the weakest hop allows: a single lossy hop anywhere on the path makes the whole pipeline lossy, and a single retrying hop whose duplicates are not deduplicated downstream makes the whole pipeline duplicate-prone. That is why the bookkeeping in section 6.2.4 must cover <em>both</em> ends of the connection — and why a claim of exactly-once delivery should always be checked against all six points, not just the producer's retry loop.</p>
+</div>
 <h3 id="6.2.4-exactly-once">6.2.4 Exactly Once</h3>
 <p>Exactly once means the message is delivered and processed exactly one time: you lose nothing in delivery and nothing in processing, and you never process the same message twice. It is the strongest of the three guarantees — and the most expensive and hardest to implement, because you must check both ends of the connection to make sure each message was delivered, acknowledged, and processed just once.</p>
 <p>Where at least once is a one-sided guarantee (the producer keeps trying until it hears back), exactly once is two-sided: the producer must confirm delivery, and the processing layer must confirm that the work happened exactly once — which in practice means tracking which messages have already been processed so that a retried delivery cannot double-count.</p>
@@ -568,6 +647,15 @@
   </tbody>
 </table>
 <p><strong>When to pick which:</strong> if you can tolerate loss, choose at most once and save the money. If you cannot tolerate loss but can tolerate duplicates, choose at least once and clean up at the consumer. If neither loss nor duplicates are acceptable, you have no choice but exactly once — and you pay for it.</p>
+<div class="warning-box">
+  <p><strong>Pitfall — "retry until acknowledged" is not unconditionally safe. Retry discipline has three rules the headline semantics hide:</strong></p>
+  <ul>
+    <li><strong>Retry only transient errors.</strong> A lost acknowledgement, a temporary network interruption, or a failover is worth retrying. A permanent error — a malformed message, a constraint violation, a payload the processor can never accept — fails identically on every attempt. Redelivering such a <em>poison message</em> without limit either blocks the messages behind it or re-executes a guaranteed failure forever; retrying it is pointless, and the message must leave the redelivery loop instead.</li>
+    <li><strong>Bound the attempts, and back off under overload.</strong> If the error is overload, immediate retries make the problem worse — a feedback cycle in which every retry adds load to an already saturated processor. Limiting the number of retries and spacing them with growing waits (exponential backoff), and treating overload errors differently from ordinary transient ones, breaks that cycle. Unbounded, instant retries convert a brief slowdown into a self-inflicted denial of service.</li>
+    <li><strong>The retryer itself can die.</strong> If the client process fails while it is retrying, the data it was holding is lost — unless the pending messages and their attempt state live in durable storage rather than in-memory buffers. "At least once" is therefore always conditional: it holds only as long as the retry state survives the failures it is meant to mask.</li>
+  </ul>
+  <p><strong>The escape hatch — dead-lettering.</strong> Production brokers give unprocessable messages somewhere else to go: after a configured delivery limit (the message has been returned more times than allowed), or on explicit rejection without requeue, the message is routed to a <em>dead-letter</em> destination instead of being redelivered again. There it can be inspected, repaired, and replayed under control — or discarded by an explicit decision. This is also how deliberate delayed retries are built: reject into a holding queue with a time-to-live, from which the message dead-letters back for another attempt, rather than hot-looping in place. Dead-lettering is the correct tool precisely for messages that cannot be processed at all; it converts an invisible, infinite failure loop into a visible, countable queue.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked example — three messages, one failure.</strong></p>
   <p>Three messages \(m_1, m_2, m_3\) are sent in order. During the first send, \(m_2\) is lost on the network; the producer detects this because it never receives an acknowledgement. What does the consumer see under each semantic?</p>
@@ -700,6 +788,36 @@
   <p><strong>The deduplication token.</strong> In a log-based broker every record carries a monotonically increasing offset. Writing that offset alongside the value lets the consumer detect an already-applied update and skip it, avoiding a second application of the same effect. Production exactly-once configurations build on this: producers are set to write idempotently so a retried send cannot create a duplicate, and the records of one read–process–write are grouped into a single transaction that either commits in full or aborts — with the consumer's offset committed together with the output, so a crash cannot leave the two out of sync.</p>
   <p><strong>Three assumptions idempotence depends on.</strong> A failed task must replay the <em>same messages in the same order</em>, which a replayable log provides; processing must be <em>deterministic</em>, so a replay computes the same value; and no other node may concurrently update the same value, otherwise <em>fencing</em> is needed to stop a node that is thought dead but is still alive. Break any one and the "same effect as once" property quietly fails; satisfy all three and idempotence delivers exactly-once processing with only modest overhead — which is how <em>at-least-once delivery plus an idempotent consumer</em> becomes effectively-once end to end.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Where processor-internal exactly-once ends — state, checkpoints, and external effects.</strong> The idempotence route above is one of three mechanisms a stream processor can use to make failures invisible, and they protect different things. Confusing their scopes is a standard way to lose exactly-once in production:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>What it protects</th>
+        <th>Where it stops working</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Checkpointing / microbatching</strong></td>
+        <td>Internal operator state. The processor periodically snapshots state (and the input position it corresponds to) to durable storage; after a crash it restores the snapshot and discards any output produced since. Treating a small block of the stream as a miniature batch achieves the same effect.</td>
+        <td>Only output that has <em>not yet left</em> the processor can be discarded. The moment a result is written to a database, published to a broker, or sent as an email, no checkpoint can take it back.</td>
+      </tr>
+      <tr>
+        <td><strong>Atomic commit</strong></td>
+        <td>All effects of processing one record together: downstream messages, database writes, state changes, notifications, <em>and</em> advancing the consumer offset on the input. Either everything commits or nothing does, so the effects never go out of sync with each other.</td>
+        <td>Requires every participating system to support a common atomic-commit protocol; an effect outside that protocol (a plain email send, a legacy write) cannot join the transaction.</td>
+      </tr>
+      <tr>
+        <td><strong>Idempotent sink</strong> (previous note)</td>
+        <td>The external write itself: repeating it has the same effect as doing it once, so a replayed record is harmless even though the framework cannot undo the first attempt.</td>
+        <td>Only works where the sink's operation can be made idempotent; a genuinely irreversible side effect needs the atomic-commit route instead.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The boundary rule.</strong> Checkpointing alone gives exactly-once behaviour <em>inside</em> the stream processor. The instant output leaves the processor, restarting a failed task re-executes the external side effect — the duplicate appears downstream even though the processor's own state recovered perfectly. End-to-end exactly-once therefore requires one of the other two mechanisms at exactly that boundary: commit the output, the state change, and the input-offset advance atomically, or make the external write idempotent. Enumerating every effect of processing a record — and assigning each one to a mechanism — is the design step the semantics label alone does not do for you.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls.</strong></p>
   <ul>
@@ -734,6 +852,14 @@
   <p>\[ e_1,\ e_2,\ e_3 \]</p>
   <p>The recommendation that follows — "shoppers who viewed a phone also view cases" — is identical to the one the system would have made from the clean stream. <strong>The duplicate cost about one line of filter logic; losing \(e_2\) instead would have silently weakened every pattern built from this session.</strong></p>
   <p><em>Sense-check:</em> with a duplicate, the set of distinct events is unchanged — the filter restores exactly the original three. With a loss, one event is missing from the set and no filter can bring it back. That asymmetry — duplicates are restorable, losses are not — is the whole reason the verdict prefers at least once over at most once.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked sizing — deduplication state is a bounded window, and the window is a design parameter.</strong> The filter above works only while it still remembers every message ID it has accepted. A duplicate is caught only if it arrives while its ID is still retained, so the deduplication store must cover the longest plausible redelivery horizon \(W\) — retry timeouts, consumer restarts, broker redelivery delays. At an arrival rate \(R\), the number of IDs to retain is:</p>
+  <p>\[ N = R \times W \]</p>
+  <p>Take the recommendation stream at \(R = 2{,}000\) events per second, and suppose a duplicate can legitimately arrive up to \(W = 10\) minutes (600 seconds) after the original — an acknowledgement lost during a slow consumer restart, for instance:</p>
+  <p>\[ N = 2{,}000 \times 600 = 1{,}200{,}000 \text{ retained IDs} \]</p>
+  <p>Under an illustrative assumption of 64 bytes per entry (message ID, timestamp, and store overhead), that is roughly \(1{,}200{,}000 \times 64 \approx 77\) MB of deduplication state. Shrinking the window to 1 minute cuts the state tenfold, to about 120,000 IDs (\(\approx\) 7.7 MB) — but any duplicate redelivered after 60 seconds now slips through the filter and is processed a second time.</p>
+  <p>Two consequences follow. First, the metadata must live in a <em>persistent</em> store — a message ID or log offset recorded per processed message — because a filter whose memory dies with the consumer reprocesses everything after a restart, exactly when redelivery is most likely. (Storing that metadata is itself a failure point: if the write of "already processed" fails, one duplicate survives.) Second, retention is a trade-off with a hard edge, not a smooth dial: inside the window, duplicates are removed exactly; outside it, they are admitted exactly. Sizing \(W\) from the system's actual timeout and restart behaviour — not from what memory happens to be free — is what makes "at least once <em>plus</em> deduplication" an engineered guarantee rather than a hope.</p>
 </div>
 <div class="warning-box">
   <p><strong>Pitfalls.</strong></p>

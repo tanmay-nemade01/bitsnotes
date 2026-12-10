@@ -412,6 +412,34 @@
   </ul>
   <p>The counter guarantees each name is unique — no two servers can ever collide. And because the sequence is monotonic, sorting the children (<code>n_0000000008</code> < <code>n_0000000009</code> < <code>n_0000000010</code>) yields a total order: the smallest sequence number identifies the first comer. This single trick implements leader election — the node with the smallest sequence is the leader, and when it disappears the next smallest takes over. That is the actual mechanism behind the election described in Section 5.4.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the lecture's three types: container and TTL variants (added in ZooKeeper 3.5.3).</strong> The persistent/ephemeral × sequential matrix above is complete for the 3.4-era API, but modern ZooKeeper adds two special-purpose persistent variants. Neither changes the lifetime rules already taught; each adds an automatic deletion condition of its own:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Candidate variant</th>
+        <th>How it works</th>
+        <th>Deletion condition</th>
+        <th>Caution</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Container node</strong></td>
+        <td>A persistent parent created to hold recipe children (leader-election and lock entries). It exists only to be the directory those children live under.</td>
+        <td>When its <em>last child is deleted</em>, the container becomes a candidate for server-side deletion at some point in the future — no explicit cleanup call is needed.</td>
+        <td>Because the server may delete it while a client is working, creating a child inside a container can fail with a no-node error; robust clients catch that error and recreate the container first.</td>
+      </tr>
+      <tr>
+        <td><strong>Persistent node with TTL</strong> (and its sequential form)</td>
+        <td>A persistent (optionally sequential) node created with a time-to-live in milliseconds. It behaves like an ordinary persistent node <em>while it keeps being used</em>.</td>
+        <td>If the node is <em>not modified within its TTL and has no children</em>, it becomes a candidate for deletion by the server — TTL expiry plus emptiness, not session death, ends its life.</td>
+        <td>TTL nodes must be enabled server-side via a system property (they are disabled by default); creating one on a server without the property is rejected. A node with children is never TTL-deleted.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The pattern to notice: persistent, ephemeral, container, and TTL nodes are four answers to one question — <em>what event ends this node's life?</em> Explicit delete, session expiry, last-child removal, and TTL expiry respectively. Sequential is orthogonal to all four: it only controls naming.</p>
+</div>
 
 <h2 id="5.8-sessions-and-heartbeats">5.8 Sessions and Heartbeats</h2>
 <h3 id="5.8.1-session-ids-and-fifo-execution">5.8.1 Session IDs and FIFO Execution</h3>
@@ -424,6 +452,17 @@
 <p>All of this is configurable: you specify the <strong>threshold time</strong> — how much time is allowed before ZooKeeper really checks whether the client is alive or not. Thresholds are the tuning knobs of liveness detection, and they come back in Section 5.14 when failed nodes are handled.</p>
 <div class="warning-box">
   <p><strong>How the threshold behaves in the real system.</strong> The client keeps a long-lived session with the ZooKeeper servers and exchanges heartbeats periodically. A temporary interruption does not kill the session — it stays active while heartbeats keep arriving. But if the heartbeats cease for longer than the session timeout (the threshold time from the lecture), ZooKeeper declares the session dead. That is the moment everything tied to session lifetime kicks in: ephemeral nodes created by that session are deleted automatically (Section 5.7.2), and locks held by the session are released. In the standard configuration the threshold is expressed in tick units — <code>tickTime</code> (for example 2000 ms) with limits such as <code>initLimit</code> and <code>syncLimit</code> — and the client also sets its own session timeout when it connects.</p>
+</div>
+<div class="key-concept">
+  <p><strong>The negotiated timeout is clamped, not taken as requested.</strong> The client proposes a session timeout when it connects, but the server grants only a value inside a tick-based window. If \(t_{req}\) is the requested timeout and \(T_{tick}\) is the configured <code>tickTime</code>, the negotiated timeout is:</p>
+  <p>\[ t_{neg} = \min\bigl(\max(t_{req},\; 2\,T_{tick}),\; 20\,T_{tick}\bigr) \]</p>
+  <p><strong>Worked trace</strong> with the standard \(T_{tick} = 2000\) ms, so the legal window is \([4000,\; 40000]\) ms:</p>
+  <ul>
+    <li>Client requests \(t_{req} = 1000\) ms (\(1\) s) → clamped up to \(t_{neg} = 4000\) ms (\(4\) s): a very short threshold is refused, because the ensemble cannot reliably detect death that fast.</li>
+    <li>Client requests \(t_{req} = 10000\) ms (\(10\) s) → granted as-is, \(t_{neg} = 10000\) ms: inside the window, no adjustment.</li>
+    <li>Client requests \(t_{req} = 60000\) ms (\(60\) s) → clamped down to \(t_{neg} = 40000\) ms (\(40\) s): a very long threshold is refused, because a dead client would keep its ephemeral nodes and locks hostage for too long.</li>
+  </ul>
+  <p><strong>Disconnect is not expiry.</strong> If the client loses its connection but reconnects to any ensemble server <em>within</em> \(t_{neg}\), the same session (same session ID) resumes and its ephemeral nodes survive untouched. Only if the gap exceeds \(t_{neg}\) does the ensemble expire the session — deleting its ephemerals and notifying watchers — and the client discovers the expiry only when it next manages to reconnect. The lower bound protects the ensemble from over-eager failure detection; the upper bound protects clients from a zombie session's leftovers lingering indefinitely.</p>
 </div>
 <h3 id="5.8.3-what-if-zookeeper-itself-dies">5.8.3 What If ZooKeeper Itself Dies?</h3>
 <p>The natural question follows: ZooKeeper receives heartbeats from clients — what happens if ZooKeeper itself is not alive? Is there another ZooKeeper?</p>
@@ -444,6 +483,40 @@
 <p>In the same sense, a watch captures the <strong>context of the Z nodes</strong> — especially whether there is a change, and the health of the nodes (slow or fast, up or down). You configure what you want to be notified about. Watches turn ZooKeeper from a passive store into an event-driven one: interested clients are told the moment something relevant changes.</p>
 <div class="warning-box">
   <p><strong>Pitfall: a watch fires once.</strong> A watch is a one-time operation: when the notification fires, the watch is used up, and the client must register it again to keep receiving notifications about the same path. If a change happens in the window between receiving a notification and re-registering the watch, that notification can be missed. ZooKeeper's designers anticipated this: setting a watch also reads the node's data, so clients can coalesce notifications — they always get the current data together with the change signal.</p>
+</div>
+<div class="important-note">
+  <p><strong>Which call sets which watch — the trigger matrix.</strong> "Setting a watch" is not one operation; the three read calls each register a different kind of watch, and each kind fires on a different set of events. ZooKeeper maintains two lists internally — <em>data watches</em> and <em>child watches</em> — and a call's return value tells you which list it joins:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Read call (sets the watch)</th>
+        <th>Watch kind</th>
+        <th>Events that fire it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>exists(path)</code></td>
+        <td>Data watch — the only call that can watch a node that does not exist yet</td>
+        <td><strong>Created</strong> (the node appears), <strong>Changed</strong> (its data is set), <strong>Deleted</strong></td>
+      </tr>
+      <tr>
+        <td><code>getData(path)</code></td>
+        <td>Data watch</td>
+        <td><strong>Changed</strong> (its data is set), <strong>Deleted</strong> — no Created, because the data read itself proves the node already existed</td>
+      </tr>
+      <tr>
+        <td><code>getChildren(path)</code></td>
+        <td>Child watch — watches the child list, not the node's own data</td>
+        <td><strong>Child</strong> (children added or removed), <strong>Deleted</strong> (the watched node itself disappears)</td>
+      </tr>
+    </tbody>
+  </table>
+  <ul>
+    <li><strong>Writes fire the mirror-image watches:</strong> a successful <code>create</code> fires a data watch on the new node and a child watch on its parent; a successful <code>setData</code> fires data watches on that node; a successful <code>delete</code> fires data and child watches on the node and a child watch on its parent.</li>
+    <li><strong>Ordering guarantee:</strong> a client never sees new data for a watched node before it sees the watch event, and watch events arrive in the same order as the updates that caused them — so a handler can trust the sequence "event first, then read the fresh value."</li>
+    <li><strong>Persistent recursive watches (since 3.6.0)</strong> are the exception to one-time firing: registered with <code>addWatch</code>, they are <em>not</em> removed when they trigger, and they fire for node-created, node-data-changed, and node-deleted events on the registered node and (optionally) all its descendants recursively. They never fire child-changed events — for a recursive watcher that signal would be redundant. They are removed explicitly with <code>removeWatches</code>.</li>
+  </ul>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> a watch is the notification mechanism for changes in the cluster of Z nodes — the client registers interest, ZooKeeper pushes the change. The professor's analogy: a watch is like exception handling — it captures the context of what happened (the node's state and health) instead of letting the system fail silently. Watches make ZooKeeper event-driven rather than polled.</p>
@@ -481,6 +554,42 @@
 <p>So a write is a small, simple transaction that gets sent to every node as one indivisible unit. That is the transport mechanism behind the write path of Section 5.10.1: the leader broadcasts, and the ensemble receives the same transaction, atomically.</p>
 <div class="important-note">
   <p><strong>The standard form: total order broadcast.</strong> The reference literature calls the same mechanism <em>total order broadcast</em>: every node receives the same messages in the same order — exactly the property that keeps replicas identical, since applying the same writes in the same order keeps every copy consistent. ZooKeeper's implementation is the <strong>Zab</strong> protocol — the "modified Paxos" from Section 5.4. Zab orders changes to state (transactions) rather than Paxos-style updates to the entire state, and it uses an epoch counter similar to Paxos's proposal numbers. The lecture's "atomic broadcast" and the literature's "total order broadcast" are the same concept.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Inside Zab: three server roles and two phases.</strong> Section 5.4 described election in plain language; the protocol underneath has fixed roles and a strict two-phase life cycle. First, the roles — note that only two of the three vote:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Server role</th>
+        <th>Votes toward quorum?</th>
+        <th>Job</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Leader</strong></td>
+        <td>Yes — counts itself</td>
+        <td>Stamps each transaction with a <em>zxid</em>, broadcasts it as a proposal, and commits it only after a quorum has acknowledged it.</td>
+      </tr>
+      <tr>
+        <td><strong>Follower</strong></td>
+        <td>Yes</td>
+        <td>A voting learner: persists proposals, ACKs them in order, delivers them on COMMIT, serves client reads, and forwards client writes to the leader.</td>
+      </tr>
+      <tr>
+        <td><strong>Observer</strong></td>
+        <td><strong>No</strong></td>
+        <td>A non-voting learner: otherwise identical to a follower — clients connect to it, it forwards writes and serves local reads — but it only hears vote <em>results</em>, never takes part in the agreement. Observers can be added in large numbers (even in a remote datacenter, over less reliable links) without enlarging the quorum or slowing commits; an observer failing or disconnecting costs the ensemble nothing.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Phase 1 — leader activation (how a new leader becomes safe).</strong> After election, the leader first syncs every follower to its own state: it sends any committed proposals a follower is missing, or a full snapshot if the follower is too far behind, and tells followers to discard any divergent uncommitted proposals from the old leader's epoch. Only then does it propose a special <strong>NEWLEADER</strong> transaction; followers ACK it once synced, and the leader commits it when a quorum has ACKed. Until that commit, the leader accepts <em>no</em> client writes.</p>
+  <p><strong>Phase 2 — active messaging (the everyday write path).</strong> For each client write, the leader stamps a proposal with the next zxid and broadcasts it over FIFO channels; each follower writes it to persistent storage and ACKs <em>in order</em>; as soon as a quorum has ACKed, the leader issues COMMIT; followers deliver (apply) the transaction only when the COMMIT arrives. Acknowledging a proposal therefore means "recorded durably," and committing means "a quorum holds it" — which is why a committed write survives any minority of crashes.</p>
+  <p><strong>The two numbers that run the protocol.</strong> A quorum must be a strict majority, so with \(n\) voting servers the quorum size and the number of tolerated failures are:</p>
+  <p>\[ q = \left\lfloor \frac{n}{2} \right\rfloor + 1, \qquad f = \left\lfloor \frac{n-1}{2} \right\rfloor \]</p>
+  <p>so \(n = 3, 5, 7\) tolerate \(f = 1, 2, 3\) failures, while \(n = 4\) still tolerates only \(1\) — the formal version of the odd-count rule in Section 5.11.3. And the zxid that totally orders proposals packs two counters into one 64-bit value — epoch (leadership term) in the high 32 bits, a per-epoch counter in the low 32 bits:</p>
+  <p>\[ zxid = epoch \cdot 2^{32} + counter \]</p>
+  <p>Because the epoch occupies the high bits, lexicographic comparison of zxids compares epoch first — a proposal from a newer leader always sorts after every proposal of the old one, which is exactly the election ranking ("highest zxid wins") sketched in Section 5.4.1. Observers are the escape hatch from the \(f\) formula above when read load grows: scale <em>learners</em> freely, keep the <em>voting</em> ensemble at 3 or 5 (Section 5.12).</p>
 </div>
 <h3 id="5.11.3-the-availability-rule">5.11.3 The Availability Rule</h3>
 <p>The practical rule the professor states: <strong>as long as the majority of the servers are available, the service is available.</strong> Because the state is replicated across the ensemble, you do not need every node up — you need the majority. This is the fault-tolerance payoff of replication: a minority of dead nodes does not stop the service.</p>
@@ -651,6 +760,45 @@
 <p>These five guarantees are the answer to "why can I trust this system to coordinate my cluster": ordered, atomic, consistent, durable, and time-bounded operations — the properties built from everything earlier in the session (FIFO sessions, the write path, replication, and the threshold configuration).</p>
 <div class="warning-box">
   <p><strong>Precision: what the guarantees do and do not cover.</strong> The literature adds two precision points. First, strictly speaking, ZooKeeper gives linearizable (atomic) <em>writes</em>; <em>reads</em> may be stale by default — a client that needs to see its own latest write must request it explicitly (in the reference client, a <code>sync</code> call before the read). Second, the guarantees hold for the coordination data — the small, slow-changing state in Z nodes — not for the high-volume event stream. The event stream itself is handled by the data flow layer (Kafka, Section 5.16), while ZooKeeper coordinates the ensemble underneath. Keep the two roles separate and the guarantees make sense.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace: when is a stale read legal?</strong> The five guarantees name <em>sequential consistency</em>, but the sharp question is what it permits that <em>linearizability</em> forbids. The two models, formally:</p>
+  <ul>
+    <li><strong>Sequential consistency</strong> — all operations appear to take effect in <em>some</em> total order, and that order respects each individual client's own operation order (the FIFO discipline of Section 5.8.1). Real time across <em>different</em> clients is not respected.</li>
+    <li><strong>Linearizability</strong> — stronger: each operation appears to take effect instantaneously at some point <em>between its invocation and its response</em>, so the order also respects real time across clients. Once a write has returned success, every later read must see it (or a newer value).</li>
+  </ul>
+  <p>Now trace one write through an ensemble whose follower \(S\) is lagging the leader \(L\) by one transaction:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Step</th>
+        <th>Event</th>
+        <th>Sequential consistency</th>
+        <th>Linearizability</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>1</td>
+        <td>Client A writes <code>/config/mode = on</code>; quorum ACKs; the write returns success.</td>
+        <td>Write is placed in the total order.</td>
+        <td>Write takes effect no later than its response — the recency point is fixed here.</td>
+      </tr>
+      <tr>
+        <td>2</td>
+        <td>Client B reads <code>/config/mode</code> from lagging follower \(S\) <em>without</em> syncing, and gets the old value <code>off</code>.</td>
+        <td><strong>Legal.</strong> B's read is serialized before A's write in the total order; A's write was by a <em>different</em> client, so no per-client order is violated.</td>
+        <td><strong>Illegal.</strong> A's write completed (step 1 returned) before B's read began, yet the read misses it — a recency violation.</td>
+      </tr>
+      <tr>
+        <td>3</td>
+        <td>B calls <code>sync()</code> — its serving server catches up to the leader's state — then re-reads and gets <code>on</code>.</td>
+        <td>Legal, and now also matches the stronger model for this trace.</td>
+        <td>This is the standard workaround: sync before the read makes the read reflect all writes the leader had committed when the sync ran.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading ZooKeeper's contract correctly:</strong> writes go through quorum commit (Section 5.11.2), so they are linearizable; reads are served immediately by whichever server the client is attached to, so they are only sequentially consistent and may be stale exactly as in step 2. The <code>sync()</code> call before a read closes that window in practice by forcing the serving server up to the leader's current state first — with one precision: sync is itself not a quorum operation, so the truly strict guarantee comes from performing a quorum operation (a write) before the read. The step-2 stale read is therefore not a bug or a broken guarantee; it is the deliberate performance/consistency trade the ensemble makes, and an application that needs step-3 freshness must ask for it explicitly.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> ZooKeeper's contract with everything that relies on it is five guarantees — sequential consistency, atomicity, single system image, reliability, and timeliness. Each one is engineered from the session's building blocks: FIFO sessions, atomic broadcast, replication, persistence, and the threshold configuration. They are the reason a distributed cluster can trust a coordination service at all.</p>

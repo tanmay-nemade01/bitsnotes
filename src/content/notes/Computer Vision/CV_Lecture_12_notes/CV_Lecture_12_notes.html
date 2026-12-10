@@ -375,6 +375,46 @@
   </ul>
 </div>
 <p>The negative log function acts as an asymmetric error amplifier. When the predicted probability \(\hat{Y}_{i, j, c}\) for the correct class is close to 0, the curve \(- \log(\hat{Y})\) climbs steeply toward infinity, generating steep gradient signals that heavily penalize errors. Conversely, when the prediction is confident and correct (\(\hat{Y}_{i, j, c} \to 1\)), the loss approaches 0 with a near-zero slope, leaving confident correct weights undisturbed.</p>
+<div class="key-concept">
+  <p><strong>Beyond Plain Cross-Entropy — Imbalance-Aware Segmentation Losses:</strong> The averaged cross-entropy above treats every pixel identically, which is exactly the class-imbalance weakness flagged below. Three canonical modifications attack that weakness in different ways.</p>
+  <p><strong>1. Class-weighted cross-entropy.</strong> Multiply each pixel term by a weight \(w_c\) for its true class \(c\): \[ \mathcal{L}_{\text{WCE}} = -\frac{1}{H \cdot W} \sum_{i=1}^{H} \sum_{j=1}^{W} w_{y_{i,j}} \log \hat{Y}_{i,j,y_{i,j}} \] where \(y_{i,j}\) is the ground-truth class at \((i,j)\). A standard choice is inverse-frequency weighting, \(w_c \propto 1/f_c\) with \(f_c\) the fraction of training pixels in class \(c\), or median-frequency balancing, \(w_c = f_{\text{median}} / f_c\). Weights are computed from the training split only and are usually clipped or renormalised, because an unbounded \(1/f_c\) for a vanishingly rare class produces destabilising gradients. Weighting changes <em>how much</em> each class matters; it does not change the per-pixel independence of the loss.</p>
+  <p><strong>2. Soft Dice loss.</strong> Replace the hard counts of Section 12.5.5 with predicted probabilities \(p_{i,j,c} = \hat{Y}_{i,j,c}\), which makes the Dice coefficient differentiable: \[ \text{Dice}_c = \frac{2 \sum_{i,j} p_{i,j,c} Y_{i,j,c} + \epsilon}{\sum_{i,j} p_{i,j,c} + \sum_{i,j} Y_{i,j,c} + \epsilon}, \qquad \mathcal{L}_{\text{SoftDice}} = 1 - \frac{1}{F} \sum_{c=1}^{F} \text{Dice}_c \] This is a <em>region-level</em> objective: the whole mask contributes through one ratio per class, so a foreground class occupying 1% of pixels is not swamped by background pixels the way it is under per-pixel averaging. The smoothing constant \(\epsilon\) keeps the ratio defined when a class is absent from both prediction and ground truth.</p>
+  <p><strong>3. Focal loss.</strong> Let \(p_t = \hat{Y}_{i,j,y_{i,j}}\) be the predicted probability of the true class at a pixel. The multiclass focal loss is \[ \mathcal{L}_{\text{Focal}} = -(1 - p_t)^{\gamma} \log p_t \] For \(\gamma = 0\) it reduces exactly to cross-entropy. For \(\gamma > 0\) (the dense-detection study that introduced it used \(\gamma = 2\)) easy, correctly classified pixels are multiplicatively down-weighted, so training concentrates on the hard pixels — typically object boundaries and rare classes — instead of the millions of easy background pixels.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Loss</th>
+        <th>Mechanism</th>
+        <th>Helps When</th>
+        <th>Watch Out For</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Weighted CE</strong></td>
+        <td>Reweights per-pixel terms by true-class frequency</td>
+        <td>Fixed, known class imbalance</td>
+        <td>Extreme weights for rare classes; weight estimation from the training split only</td>
+      </tr>
+      <tr>
+        <td><strong>Soft Dice</strong></td>
+        <td>Region-level ratio of soft overlap to total soft mass</td>
+        <td>Tiny foreground objects against dominant background</td>
+        <td>Noisier gradients for very small or empty masks; ignores per-pixel calibration</td>
+      </tr>
+      <tr>
+        <td><strong>Focal</strong></td>
+        <td>Down-weights easy pixels by \((1-p_t)^{\gamma}\)</td>
+        <td>Loss dominated by easy background / easy negatives</td>
+        <td>Can under-train already-correct regions; \(\gamma\) is an extra hyperparameter</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Production segmentation objectives frequently combine the two views: \[ \mathcal{L} = \mathcal{L}_{\text{CE/WCE}} + \lambda \, \mathcal{L}_{\text{SoftDice}} \] Cross-entropy supplies a stable per-pixel gradient everywhere (including background), while the Dice term directly rewards region overlap for every class. The scalar \(\lambda\) balances the two gradient scales.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace — Soft Dice and Focal Down-Weighting:</strong> Take four foreground probabilities \(p = [0.9, 0.8, 0.2, 0.1]\) against ground truth \(y = [1, 1, 0, 0]\). Omitting \(\epsilon\): \[ \text{Dice} = \frac{2(0.9 + 0.8)}{(0.9 + 0.8 + 0.2 + 0.1) + (1 + 1)} = \frac{3.4}{4.0} = 0.85, \qquad \mathcal{L}_{\text{SoftDice}} = 0.15 \] For focal loss with \(\gamma = 2\), an easy pixel with \(p_t = 0.99\) is scaled by \((1 - 0.99)^2 = 0.0001\), whereas a hard pixel with \(p_t = 0.10\) is scaled by \((1 - 0.10)^2 = 0.81\) — an 8100-fold ratio of relative emphasis, on top of the \(-\log p_t\) terms themselves.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope & Assumptions</strong>:</p>
   <ul>
@@ -648,6 +688,40 @@
   <p><strong>Case 2: Bed of Nails Unpooling (Max Unpooling with Switch Variables)</strong> During the encoder's forward max-pooling pass, the network memorizes the coordinate index (switch variable) of the maximum activation in each \(2 \times 2\) window. During unpooling, the value is placed back into that exact coordinate, while all other three positions in the \(2 \times 2\) block are filled with zero. Suppose the stored pooling switches recorded locations: top-right for 6, top-right for 8, bottom-left for 3, and bottom-right for 5: \[ \mathbf{Z}_{\text{bed\_of\_nails}} = \begin{bmatrix} 0 & 6 & 0 & 8 \\ 0 & 0 & 0 & 0 \\ 3 & 0 & 0 & 0 \\ 0 & 0 & 0 & 5 \end{bmatrix} \in \mathbb{R}^{4 \times 4} \] <em>Disadvantage:</em> Storing switch coordinates requires significant memory during high-resolution passes, and the resulting sparse grid inserts artificial zeros that delete continuous feature signals.</p>
 </div>
 <p>Because deterministic unpooling uses fixed heuristics that cannot adapt to complex textures, modern architectures rely heavily on learnable transpose convolutions.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Interpolation and Sub-Pixel Upsampling Operators:</strong> Transpose convolution is not the only way to grow a feature map. Three further operators complete the standard upsampling family, and the first two are fixed rather than learned:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Operator</th>
+        <th>Learnable?</th>
+        <th>How It Works</th>
+        <th>Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Bilinear / Bicubic Interpolation</strong></td>
+        <td>No — fixed kernel</td>
+        <td>Each output pixel is a weighted average of its neighbouring input pixels. For a target position at fractional offsets \((a, b) \in [0,1]^2\) inside a cell, bilinear weights \((1-a)(1-b)\), \(a(1-b)\), \((1-a)b\), \(ab\) sum to 1; bicubic extends the support to a \(4 \times 4\) neighbourhood with a cubic kernel</td>
+        <td>Smooth and artifact-free geometry, but blurs detail and cannot learn task-specific reconstruction</td>
+      </tr>
+      <tr>
+        <td><strong>Resize-Convolution (Up-Convolution)</strong></td>
+        <td>Partly — resize fixed, convolution learned</td>
+        <td>First resize the low-resolution map by nearest-neighbour or bilinear interpolation, <em>then</em> apply an ordinary convolution at the high resolution to refine edges and texture</td>
+        <td>Avoids the uneven stamp overlap of transpose convolution, at the cost of running the refinement convolution on the larger high-resolution grid</td>
+      </tr>
+      <tr>
+        <td><strong>Sub-Pixel Convolution (Pixel Shuffle)</strong></td>
+        <td>Yes — learned at low resolution</td>
+        <td>A convolution at the <em>low</em> resolution produces \(C \cdot r^2\) channels for upscale factor \(r\); a parameter-free rearrangement then deals those \(r^2\) channel groups into an \(r \times r\) spatial block: \[ \mathbb{R}^{H \times W \times C r^2} \;\longrightarrow\; \mathbb{R}^{Hr \times Wr \times C} \]</td>
+        <td>All learned computation happens on the small grid, so it is cheap; the \(r^2\) learned phase filters can imprint periodic shuffling patterns if trained poorly</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The design axis is <em>where</em> learning happens: interpolation learns nothing, resize-convolution learns at high resolution, sub-pixel convolution learns at low resolution and rearranges, and the transpose convolution of Section 12.3.3 learns while scattering. Decoder blocks in practice mix these choices per stage rather than committing to one operator throughout.</p>
+</div>
 <h3 id="12.3.3-transpose-convolution-mathematical-formulation">12.3.3 Transpose Convolution Mathematical Formulation</h3>
 <p>Transpose convolution—historically called deconvolution or fractionally strided convolution—is a learnable upsampling operator. True mathematical deconvolution (an exact inverse filter that inverts \(x * k\)) does not exist for general lossy convolutions. Transpose convolution instead transposes the transformation matrix of a standard convolution, reversing the forward and backward passes.</p>
 <div class="key-concept">
@@ -726,6 +800,10 @@
     <li><strong>Uneven Overlap and Checkerboard Artifacts</strong>: When kernel size \(K\) is not cleanly divisible by stride \(S\), some output pixels receive more overlapping stamp contributions than their neighbors. This produces regular high-frequency intensity oscillations known as checkerboard artifacts. In modern pipelines, bilinear upsampling followed by a standard \(3 \times 3\) convolution is often preferred to eliminate checkerboard distortion.</li>
     <li><strong>Boundary Truncation via Padding</strong>: When \(P > 0\), the outer \(P\) rows and columns of the accumulated stamp matrix are discarded.</li>
   </ul>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace — Counting Stamp Overlap (1D):</strong> The checkerboard mechanism is countable. Work in one dimension with \(P = 0\) and three input positions. With kernel size \(K = 3\) and stride \(S = 2\), the stamps start at positions \(0, 2, 4\), each covering 3 outputs, giving output length \((3-1) \cdot 2 + 3 = 7\). The number of stamps covering each output position is \[ [1,\; 1,\; 2,\; 1,\; 2,\; 1,\; 1] \] Interior positions alternate between receiving one contribution and two, so neighbouring outputs are built from unequal numbers of input values before any learned weights are applied — a periodic high-frequency pattern. With \(K = 4\), \(S = 2\) (kernel divisible by stride) the stamps start at \(0, 2, 4\) with length 4, the output length is \((3-1) \cdot 2 + 4 = 8\), and the coverage is \[ [1,\; 1,\; 2,\; 2,\; 2,\; 2,\; 1,\; 1] \] uniform over the interior. Divisibility \(K \bmod S = 0\) removes this <em>structural</em> unevenness; learned weight magnitudes can still vary, which is one reason the resize-then-convolve operator introduced in Section 12.3.2 is often preferred in generators and decoders.</p>
+  <p><strong>Completing the Output-Size Formula — Output Padding:</strong> The dimension rule of Section 12.3.3, \(O = (I-1)S - 2P + K\), is the dilation-free, zero-output-padding case of the general transpose-convolution size \[ O = (I - 1) \cdot S - 2P + d(K - 1) + O_{\text{pad}} + 1 \] where \(d\) is dilation and \(O_{\text{pad}}\) is <em>output padding</em>. Output padding exists because a forward strided convolution maps several input sizes to the same output size (the floor in Section 12.2.2 discards the remainder), so exact shape inversion from \((K, S, P)\) alone is ambiguous. Example: \(I = 3, K = 3, S = 2, P = 0\) gives \(O = 7\) at \(O_{\text{pad}} = 0\), and \(O = 8\) at \(O_{\text{pad}} = 1\), with the same kernel — output padding adjusts the canvas size, it does not add zero rows to the result. Frameworks typically keep \(0 \le O_{\text{pad}} &lt; S\) when mirroring a specific forward convolution.</p>
 </div>
 <div class="diagram-container my-6 text-center">
   <svg viewBox="0 0 320 285" class="diagram-svg" role="img" aria-label="Five by five accumulator grid whose center cell receives nine overlapping stamps and whose corners receive one">
@@ -906,6 +984,53 @@
     <li><strong>Border Mismatches in Unpadded Networks</strong>: Forgetting to crop encoder skip maps when implementing unpadded U-Net architectures produces dimension mismatch errors during concatenation.</li>
   </ul>
 </div>
+<h3 id="12.4.4-multiscale-context-mechanisms-beyond-u-net">12.4.4 Multi-Scale Context Mechanisms Beyond U-Net</h3>
+<p>U-Net recovers detail with symmetric concatenation skips, but it is one member of a wider family of multi-scale dense-prediction designs. The families below differ mainly in <em>where</em> context is gathered and <em>how</em> features at different resolutions are fused:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Architecture Family</th>
+      <th>How Multi-Scale Context Is Obtained</th>
+      <th>Fusion Operator</th>
+      <th>Strength / Limit</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Fully Convolutional Network (FCN)</strong></td>
+      <td>Classification fully-connected layers become convolutions, producing coarse score maps; finer score maps are predicted from shallower layers and combined</td>
+      <td>Learned upsampling of score maps, added across layers (skip fusion at the score level)</td>
+      <td>First end-to-end per-pixel labelling design; boundaries remain coarse because fusion happens on class scores, not rich features</td>
+    </tr>
+    <tr>
+      <td><strong>Feature Pyramid Network (FPN)</strong></td>
+      <td>Bottom-up backbone produces a pyramid; a top-down pathway carries strong semantics from deep, coarse levels back to fine levels</td>
+      <td>Lateral \(1 \times 1\) projections to a common channel width, then element-wise <em>addition</em> of the upsampled top-down map, finished by a \(3 \times 3\) convolution</td>
+      <td>Every pyramid level is semantically strong at fixed channel cost; addition forces the lateral projection to align channel semantics before merging</td>
+    </tr>
+    <tr>
+      <td><strong>DeepLab / ASPP</strong></td>
+      <td>Atrous (dilated) convolutions — Section 12.2.1 — enlarge the field of view without downsampling, and parallel atrous branches at several dilation rates sample context at multiple scales simultaneously, typically with an image-level pooling branch</td>
+      <td>Concatenation of the parallel rate branches, then \(1 \times 1\) projection</td>
+      <td>Multi-scale context at high output stride with no decoder at all in the base design; coarse-stride backbones still lose fine boundary detail</td>
+    </tr>
+    <tr>
+      <td><strong>Pyramid Scene Parsing (PSPNet / PPM)</strong></td>
+      <td>Spatial pyramid pooling of the bottleneck features at several bin sizes, from global pooling to coarse spatial bins, so both scene-level and local context are represented</td>
+      <td>Each pyramid level is upsampled and <em>concatenated</em> with the bottleneck features</td>
+      <td>Strong global context for scene parsing; pooling bins discard within-bin position, so fine localisation must come from elsewhere</td>
+    </tr>
+    <tr>
+      <td><strong>HRNet</strong></td>
+      <td>Maintains a <em>parallel high-resolution stream throughout</em> instead of collapsing to a single bottleneck, with repeated exchange between resolution streams</td>
+      <td>Periodic multi-resolution fusion (resize + add/concatenate) at every stage</td>
+      <td>Preserves localisation detail by construction; sustained high-resolution computation is memory- and FLOP-heavy</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Fusion Operator Contrast — Concatenation vs. Addition:</strong> U-Net concatenates, \([\mathbf{Z}_{\text{upsampled}} \,\|\, \mathbf{Z}_{\text{encoder\_skip}}]\), so channel depth <em>grows</em> (\(C_{\text{dec}} + C_{\text{enc}}\)) and the following convolutions learn how to mix the two feature sets. FPN instead adds, \(\mathbf{P}_l = \phi_l(\mathbf{C}_l) + \text{Up}(\mathbf{P}_{l+1})\), where \(\phi_l\) is a \(1 \times 1\) lateral projection forcing both maps into a common channel width and semantic space before merging — channel depth stays fixed, but the projection must make the two representations commensurate. FCN fuses even later, adding class-score maps rather than features. Neither operator is universally superior: concatenation buys expressiveness at memory cost, addition buys efficiency at alignment cost.</p>
+</div>
 <h3 id="12.4.5-industry-applications-in-medical-imaging">12.4.5 Industry Applications in Medical Imaging</h3>
 <p>U-Net remains the gold standard backbone in biomedical imaging and surgical computer vision:</p>
 <ul>
@@ -979,6 +1104,12 @@
   <li>Taking the ratio yields the pixel-level mask IoU:</li>
 </ol>
 <p>\[ \text{IoU}_{\text{mask}} = \frac{\sum_{i=1}^{H} \sum_{j=1}^{W} \mathbb{I}(Y_{i, j} = 1 \land \hat{Y}_{i, j} = 1)}{\sum_{i=1}^{H} \sum_{j=1}^{W} \mathbb{I}(Y_{i, j} = 1 \lor \hat{Y}_{i, j} = 1)} \]</p>
+<div class="key-concept">
+  <p><strong>From Per-Mask IoU to Dataset-Level Mean IoU (mIoU):</strong> Benchmarks do not report a single mask IoU; they accumulate a confusion matrix over the whole dataset. Let \(C_{a,b}\) count pixels whose ground truth is class \(a\) and whose prediction is class \(b\) (rows = ground truth, columns = prediction). For class \(c\): true positives are the diagonal entry \(C_{c,c}\), false positives are the rest of column \(c\), and false negatives are the rest of row \(c\), giving \[ \text{IoU}_c = \frac{C_{c,c}}{\sum_a C_{a,c} + \sum_b C_{c,b} - C_{c,c}} = \frac{\text{TP}_c}{\text{TP}_c + \text{FP}_c + \text{FN}_c} \] Mean IoU averages these per-class values equally: \[ \text{mIoU} = \frac{1}{F} \sum_{c=1}^{F} \text{IoU}_c \] Frequency-weighted IoU instead weights each class by its ground-truth share \(n_c / N\): \[ \text{FW-IoU} = \sum_{c=1}^{F} \frac{n_c}{N} \, \text{IoU}_c \] Edge case: a class absent from both ground truth and prediction contributes \(0/0\) and must be excluded from the mean (as must any designated ignore/void label, excluded from the matrix entirely); a class absent from ground truth but predicted contributes \(\text{IoU}_c = 0\). The protocol choice must be stated alongside the number.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace — Three-Class Confusion Matrix:</strong> Rows are ground truth (Background, Road, Vehicle), columns are predictions: \[ \mathbf{C} = \begin{bmatrix} 160 &amp; 15 &amp; 5 \\ 10 &amp; 60 &amp; 10 \\ 5 &amp; 15 &amp; 20 \end{bmatrix}, \qquad N = 300 \text{ pixels} \] Row sums (ground-truth counts) are \(180, 80, 40\); column sums (predicted counts) are \(175, 90, 35\). Per-class IoU: \[ \text{IoU}_{\text{BG}} = \frac{160}{180 + 175 - 160} = \frac{160}{195} \approx 0.821, \quad \text{IoU}_{\text{Road}} = \frac{60}{80 + 90 - 60} = \frac{60}{110} \approx 0.545, \quad \text{IoU}_{\text{Vehicle}} = \frac{20}{40 + 35 - 20} = \frac{20}{55} \approx 0.364 \] Therefore \[ \text{mIoU} = \frac{0.821 + 0.545 + 0.364}{3} \approx \mathbf{0.577}, \qquad \text{Pixel Accuracy} = \frac{160 + 60 + 20}{300} = \mathbf{0.800} \] and \(\text{FW-IoU} = \frac{180}{300}(0.821) + \frac{80}{300}(0.545) + \frac{40}{300}(0.364) \approx 0.686\). <em>Sense-check:</em> overall pixel accuracy (0.800) flatters the model because the dominant background class is easy; mIoU (0.577) exposes the weak vehicle class, which is precisely why segmentation benchmarks report mIoU rather than accuracy.</p>
+</div>
 <h3 id="12.5.5-relationship-to-dice-coefficient-and-f1-score">12.5.5 Relationship to Dice Coefficient and F1-Score</h3>
 <p>In biomedical segmentation benchmarks, researchers frequently report the Dice Similarity Coefficient (DSC) alongside IoU. The Dice Coefficient is mathematically identical to the classification \(F_1\)-score.</p>
 <div class="key-concept">

@@ -452,6 +452,52 @@ DETAIL: column value_num of table sample depends on type positive_numeric</code>
   <pre><code>SELECT * FROM colors;</code></pre>
   <p>All existing records remain intact and readable.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Evolving a Domain with ALTER DOMAIN:</strong> Creating a domain is only half its lifecycle. Section 10.2.5 shows how composite types evolve with <code>ALTER TYPE</code>; domains have a parallel <code>ALTER DOMAIN</code> command with eight sub-forms, none of which require dropping and recreating the type (and therefore none of which risk the column-destroying <code>DROP DOMAIN ... CASCADE</code> above):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>ALTER DOMAIN Form</th>
+        <th>Effect on Every Column Using the Domain</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>SET DEFAULT expr</code> / <code>DROP DEFAULT</code></td>
+        <td>Changes the fallback value for later inserts that omit the column. Existing rows are never rewritten.</td>
+      </tr>
+      <tr>
+        <td><code>SET NOT NULL</code> / <code>DROP NOT NULL</code></td>
+        <td><code>SET</code> succeeds only when no column of the domain currently contains a NULL; the whole fleet of columns tightens at once.</td>
+      </tr>
+      <tr>
+        <td><code>ADD CONSTRAINT name CHECK (...)</code></td>
+        <td>All columns using the domain are re-validated immediately, unless <code>NOT VALID</code> is appended (see rollout below).</td>
+      </tr>
+      <tr>
+        <td><code>DROP CONSTRAINT</code> / <code>RENAME CONSTRAINT</code></td>
+        <td>Removes or renames one named check without touching the base type or any other constraint. <code>IF EXISTS</code> turns a missing constraint into a notice instead of an error, which makes migration scripts re-runnable.</td>
+      </tr>
+      <tr>
+        <td><code>VALIDATE CONSTRAINT name</code></td>
+        <td>Scans stored values once to certify a constraint previously added as <code>NOT VALID</code>. New writes were already enforced throughout.</td>
+      </tr>
+      <tr>
+        <td><code>RENAME TO</code>, <code>OWNER TO</code>, <code>SET SCHEMA</code></td>
+        <td>Identity and placement changes, exactly parallel to <code>ALTER TYPE</code> in Section 10.2.5; associated constraints move with the domain.</td>
+      </tr>
+    </tbody>
+  </table>
+  <pre><code>ALTER DOMAIN us_postal_code SET DEFAULT '10001';
+ALTER DOMAIN us_postal_code
+    ADD CONSTRAINT zipchk CHECK (char_length(VALUE) = 5);
+ALTER DOMAIN us_postal_code DROP CONSTRAINT zipchk;
+ALTER DOMAIN us_postal_code RENAME CONSTRAINT zipchk TO zip_check;</code></pre>
+  <p>Two precedence rules complete the picture. First, defaults stack by specificity: a <strong>column</strong> <code>DEFAULT</code> overrides the <strong>domain</strong> default, which in turn overrides any default of the underlying base type — so one table can deviate from the fleet default without redefining the domain. Second, when a domain carries several <code>CHECK</code> constraints, they are tested in <strong>alphabetical order by constraint name</strong>, so naming constraints deterministically controls which violation is reported first. A domain may also be built over another domain (a <em>derived domain</em>), so fleet-wide rules can be layered: a strict domain inherits the checks of the domain it derives from. Domains may additionally carry a <code>COLLATE</code> clause fixing the collation of text domains fleet-wide, instead of inheriting whatever collation the base type or column supplies.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — Rolling Out a New Domain CHECK on a Live Table, and the NULL Bypass:</strong> <code>ALTER DOMAIN ... ADD CONSTRAINT</code> without <code>NOT VALID</code> scans every existing row while holding locks, and it cannot even see rows inserted by still-uncommitted concurrent transactions, so a bad concurrent write can slip past the scan. The race-safe rollout is three steps: (1) <code>ADD CONSTRAINT ... NOT VALID</code> — scans nothing, but every <em>new</em> write is enforced from the commit of this statement onward; (2) commit, then wait for every transaction started before that commit to finish; (3) <code>VALIDATE CONSTRAINT</code> — scans stored data to certify the constraint without blocking concurrent writes. Only <code>CHECK</code> constraints accept <code>NOT VALID</code>. Separately, domain <code>NOT NULL</code> is checked only when a value is <em>converted</em> to the domain type: a NULL arriving from the nullable side of an outer join, or from an empty scalar sub-select such as <code>(SELECT domcol FROM tab WHERE false)</code>, is already typed as the domain and bypasses the check entirely. Best practice is therefore to let the domain allow NULL and put <code>NOT NULL</code> on the column itself, where it is enforced on storage rather than on conversion. A related limitation: <code>ADD CONSTRAINT</code>, <code>VALIDATE CONSTRAINT</code>, and <code>SET NOT NULL</code> currently fail when the domain (or a domain derived from it) is used inside a composite, array, or range column in any table — nested uses must be migrated by another route.</p>
+</div>
 <h3 id="10.1.6-architectural-scope-and-cross-engine-comparisons">10.1.6 Architectural Scope and Cross-Engine Comparisons</h3>
 <div class="warning-box">
   <p><strong>Scope and Boundaries:</strong></p>
@@ -583,6 +629,68 @@ CREATE TABLE rate OF rate_t (
   <p><strong>Lifecycle coupling:</strong> the typed table is <em>dependent</em> on its type. Altering or dropping <code>rate_t</code> with <code>CASCADE</code> propagates to <code>rate</code>, so schema evolution must account for every typed table bound to the type.</p>
   <p><em>Sense-check:</em> defining the composite type once and deriving multiple typed tables from it centralizes the column structure, while each derived table can add its own defaults and table-level integrity rules.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — CREATE TYPE Has Five Forms, Not Two:</strong> This lecture has used <code>CREATE TYPE ... AS (...)</code> (composite) and <code>CREATE TYPE ... AS ENUM (...)</code> (Section 10.3). The full command actually has five forms, and confusing them produces baffling syntax errors — for example, omitting <code>AS</code> from a composite definition makes PostgreSQL parse the statement as a shell type instead:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Form</th>
+        <th>Syntax Shape</th>
+        <th>What It Creates / Who May Use It</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Composite</strong></td>
+        <td><code>CREATE TYPE name AS (attr type, ...)</code></td>
+        <td>Row/record type (this section). The <code>AS</code> keyword is essential.</td>
+      </tr>
+      <tr>
+        <td><strong>Enum</strong></td>
+        <td><code>CREATE TYPE name AS ENUM ('a', 'b', ...)</code></td>
+        <td>Ordered label set (Section 10.3). Labels must be under 64 bytes each.</td>
+      </tr>
+      <tr>
+        <td><strong>Range</strong></td>
+        <td><code>CREATE TYPE name AS RANGE (SUBTYPE = subtype, ...)</code></td>
+        <td>A new range type over a subtype with a B-tree ordering, with optional canonicalization (<code>CANONICAL</code>), difference (<code>SUBTYPE_DIFF</code>), and multirange parameters. Range values built from the built-in range types are covered in Lecture 20; this form is how a <em>new</em> range type is defined.</td>
+      </tr>
+      <tr>
+        <td><strong>Base</strong></td>
+        <td><code>CREATE TYPE name (INPUT = ..., OUTPUT = ..., INTERNALLENGTH = ...)</code></td>
+        <td>A brand-new scalar type with C/low-level input-output functions. <strong>Superuser only</strong>, because a faulty definition can crash the server.</td>
+      </tr>
+      <tr>
+        <td><strong>Shell</strong></td>
+        <td><code>CREATE TYPE name;</code></td>
+        <td>A placeholder with only a name and owner — a forward reference that a later full definition replaces in place.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>One automatic side effect applies to every form: whenever a user-defined type is created, PostgreSQL also creates its associated <strong>array type</strong>, named with a leading underscore (for example <code>_address</code> for <code>address</code>), and locatable robustly through <code>pg_type.typarray</code> rather than by assuming the underscore convention. The array type tracks its element type's owner and schema and is dropped when the element type is dropped.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Example — Shell Type Bootstrap for a Base Type:</strong> A base type's input function must return the new type, but the type does not exist until its input function is registered — a chicken-and-egg dependency solved by the shell form:</p>
+  <pre><code>-- Step 1: shell placeholder (name + owner, no behaviour yet)
+CREATE TYPE box;
+
+-- Step 2: I/O functions may now declare box as argument/result type
+CREATE FUNCTION my_box_in(cstring)  RETURNS box   AS ... ;
+CREATE FUNCTION my_box_out(box)     RETURNS cstring AS ... ;
+
+-- Step 3: full definition replaces the shell entry in place
+CREATE TYPE box (
+    INPUT = my_box_in,
+    OUTPUT = my_box_out,
+    INTERNALLENGTH = 16
+);
+
+CREATE TABLE myboxes (
+    id integer,
+    description box
+);</code></pre>
+  <p>The same shell-first pattern is required to write a range type's <code>CANONICAL</code> function, which takes and returns the range type being defined. For base types, <code>INPUT</code> and <code>OUTPUT</code> are mandatory; <code>RECEIVE</code>/<code>SEND</code> add binary I/O, <code>TYPMOD_IN</code>/<code>TYPMOD_OUT</code> support modifiers such as <code>char(5)</code>, and <code>INTERNALLENGTH</code> (or <code>VARIABLE</code>), <code>PASSEDBYVALUE</code>, <code>ALIGNMENT</code>, and <code>STORAGE</code> declare the internal representation — which is why defining genuine base types belongs to extension/C programmers, while application schemas use domains, composites, and enums.</p>
+</div>
 <h3 id="10.2.3-data-insertion-using-the-row-constructor">10.2.3 Data Insertion Using the ROW Constructor</h3>
 <p>When inserting data into a composite column, use the SQL standard <code>ROW(...)</code> constructor. The constructor bundles comma-separated scalar values into a composite record matching the type definition.</p>
 <div class="example-box">
@@ -600,6 +708,24 @@ INSERT INTO companies (address) VALUES (ROW('New York', 'US'));</code></pre>
        2 | ("New York",US)</code></pre>
   <p>Values containing spaces or special punctuation (such as <code>"London"</code> and <code>"New York"</code>) are automatically quoted inside the parenthesis representation.</p>
   <p><em>Sense-check:</em> The two distinct attributes (<code>city</code> and <code>country</code>) are successfully stored and retrieved as a single composite value within the <code>address</code> column.</p>
+</div>
+<div class="example-box">
+  <p><strong>Beyond ROW(...) — Subfield-Target Writes and Text-Literal Input:</strong> Sections so far write whole composite values and read subfields. PostgreSQL also allows writing <em>individual subfields</em> directly, which is the natural form for patching one attribute of a stored record without rebuilding the whole <code>ROW(...)</code>:</p>
+  <pre><code>-- Bump one field of the stored composite; no parentheses after SET,
+-- parentheses required when referencing the column on the right-hand side:
+UPDATE companies
+SET address.city = (address).city || ' (HQ)'
+WHERE (companies.address).country = 'UK';
+
+-- Insert by naming subfields; unsupplied subfields receive NULL:
+INSERT INTO companies (address.city, address.country)
+VALUES ('Paris', 'FR');</code></pre>
+  <p>The asymmetry is the parser rule from Section 10.2.4 applied to writes: in the <code>SET</code> target and the <code>INSERT</code> column list, <code>column.field</code> is unambiguous because the grammar expects a subfield target, whereas on the right-hand side <code>(address).city</code> needs parentheses so that <code>address</code> is not read as a table name.</p>
+  <p>Composite values can also be written as <strong>text literals</strong> — the external input syntax that the output display in Section 10.2.3 is rendering. Fields are separated by commas inside parentheses, and any field containing commas, parentheses, double quotes, backslashes, or significant whitespace must be double-quoted (embedded quotes and backslashes are escaped with a backslash, or written doubled):</p>
+  <pre><code>'("fuzzy dice",42,1.99)'   -- valid inventory_item literal (text input form)
+'("fuzzy dice",42,)'       -- third field is NULL: nothing between comma and ')'
+'("",42,)'                  -- first field is an EMPTY STRING, third is NULL</code></pre>
+  <p>The last two lines are the critical distinction: a <strong>completely empty field position means NULL</strong>, while <strong><code>""</code> means a non-NULL empty string</strong>. Applications that serialize composites to text (exports, replication streams, CSV pipelines) must preserve this distinction or silently convert empty strings into NULLs and back. The <code>ROW(...)</code> constructor avoids the quoting layer entirely and is preferred in hand-written SQL; the literal form matters when composite values arrive as text from clients, files, or foreign data sources.</p>
 </div>
 <h3 id="10.2.4-field-access-and-disambiguation-syntax">10.2.4 Field Access and Disambiguation Syntax</h3>
 <p>To select an individual field from a composite column, use dot notation. You must wrap the composite column name in parentheses:</p>
@@ -643,6 +769,15 @@ INSERT INTO inventory (item) VALUES (ROW('paper', 20, 10.99));</code></pre>
   <p>Both rows satisfy the predicate since \(4.99 > 3.99\) and \(10.99 > 3.99\).</p>
   <p><em>Sense-check:</em> Subfield extraction inside filtering predicates works identically to standard table column operations, provided parentheses surround the composite column.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Composite Comparison Is Lexicographic — With a NULL Twist:</strong> Section 10.2.1 defined a composite value as a tuple \(c = (v_1, \dots, v_n)\), but never stated how tuples <em>compare</em>. Row-wise comparison proceeds field by field, left to right, stopping at the first pair that decides the result:</p>
+  \[ (a_1, a_2) < (b_1, b_2) \iff a_1 < b_1 \;\lor\; \big(a_1 = b_1 \land a_2 < b_2\big) \]
+  <p>Formally, \(\text{ROW}(a_1, a_2) < \text{ROW}(b_1, b_2)\) is TRUE if \(a_1 < b_1\), or if \(a_1 = b_1\) and \(a_2 < b_2\); equality holds only when every corresponding pair is non-NULL and equal. This is the same lexicographic order as dictionary words, and it is what <code>ORDER BY</code> uses when the sort key is a whole composite value or a whole-row reference: <code>ORDER BY c</code>, <code>ORDER BY c.*</code>, and <code>ORDER BY ROW(c.*)</code> all sort rows by their field sequence.</p>
+  <p>Whole-row expansion follows the same identity: <code>c.*</code> in a select list expands to <code>c.name, c.supplier_id, c.price</code> field by field. The expansion is a <em>rewrite</em>, not a function call — so <code>(myfunc(x)).*</code> actually invokes <code>myfunc(x)</code> once <em>per expanded field</em> (three times for a three-field composite). To evaluate an expensive function once and expand its stored result, bind it in the <code>FROM</code> clause instead: <code>SELECT m.* FROM some_table, LATERAL myfunc(x) AS m;</code> Outside a top-level expansion context, <code>c.*</code> does not expand at all — it denotes the same composite value as <code>c</code>, and is simply clearer style signalling that a composite (not a column named <code>c</code>) is intended.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — Row Constructors and Composite Values Disagree About NULL:</strong> Comparing two <code>ROW(...)</code> constructors yields <strong>UNKNOWN</strong> whenever the outcome depends on a NULL pair: <code>ROW(1,2,NULL) = ROW(1,2,NULL)</code> is not TRUE, and <code>ROW(1,2,NULL) &lt; ROW(1,3,0)</code> is TRUE only because comparison stops at the second field and never reaches the NULL. Comparing two <em>typed composite values</em> (for example columns, or function results) follows the opposite rule required for consistent sorting and indexing: <strong>two NULL fields are considered equal, and a NULL field is considered larger than any non-NULL field</strong>. The same-looking expression therefore returns UNKNOWN in one context and TRUE or FALSE in the other. When NULL-sensitive logic matters, use <code>IS DISTINCT FROM</code> / <code>IS NOT DISTINCT FROM</code>, which never yield NULL: two NULLs are not distinct, and a NULL is distinct from every non-NULL value. Special operators <code>*=</code>, <code>*&lt;</code>, and their siblings compare internal binary representations; they exist for materialized-view and replication internals and are not meaningful for application queries.</p>
+</div>
 <h3 id="10.2.5-modifying-attributes-schemas-and-ownership">10.2.5 Modifying Attributes, Schemas, and Ownership</h3>
 <p>PostgreSQL allows modifying existing composite types using the <code>ALTER TYPE</code> command.</p>
 <div class="example-box">
@@ -663,6 +798,39 @@ ALTER TYPE my_underscore_address SET SCHEMA test_sqm;</code></pre>
   <p><strong>Operation 4: Adding an attribute to the composite type</strong></p>
   <pre><code>ALTER TYPE test_sqm.my_underscore_address ADD ATTRIBUTE street_address VARCHAR(150);</code></pre>
   <p>Always prefix the type name with its schema name when the type resides outside <code>public</code>.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Remaining Composite Evolution Operations:</strong> The worked example above covered renaming the type, changing its owner, moving its schema, and <code>ADD ATTRIBUTE</code>. Three further forms complete the <code>ALTER TYPE</code> taxonomy for composites, and they are the risky ones, because they change the shape that typed tables (Section 10.2.2) depend on:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing Form</th>
+        <th>Semantics</th>
+        <th>Typed-Table Behaviour</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>RENAME ATTRIBUTE old TO new</code></td>
+        <td>Renames one field inside the composite definition, e.g. <code>ALTER TYPE test_sqm.my_underscore_address RENAME ATTRIBUTE city TO town;</code> Every <code>(col).town</code> reference must then use the new name.</td>
+        <td rowspan="3">All three default to <code>RESTRICT</code>: the operation is refused while a typed table (or a descendant of a typed table) depends on the type being altered. Appending <code>CASCADE</code> propagates the change to those typed tables instead of refusing. Contrast implicit row types of ordinary tables, which have no typed-table dependents of this kind.</td>
+      </tr>
+      <tr>
+        <td><code>DROP ATTRIBUTE [IF EXISTS] name [CASCADE | RESTRICT]</code></td>
+        <td>Removes a field from the composite; stored values lose that field. <code>IF EXISTS</code> makes the statement a no-op with a notice when the attribute is already gone.</td>
+      </tr>
+      <tr>
+        <td><code>ALTER ATTRIBUTE name SET DATA TYPE new_type</code></td>
+        <td>Retypes one field, e.g. widening <code>country VARCHAR(20)</code> to <code>VARCHAR(40)</code>. An optional <code>COLLATE</code> clause can set the field's collation at the same time.</td>
+      </tr>
+    </tbody>
+  </table>
+  <pre><code>-- All three evolved in one parallel statement (actions combine):
+ALTER TYPE test_sqm.my_underscore_address
+    ADD ATTRIBUTE postcode VARCHAR(10),
+    ALTER ATTRIBUTE country SET DATA TYPE VARCHAR(40),
+    DROP ATTRIBUTE IF EXISTS legacy_code;</code></pre>
+  <p>Multiple attribute actions can be combined into a single <code>ALTER TYPE</code> command and apply in parallel, so a schema evolution touching several fields is one atomic catalog change rather than a sequence of intermediate states. To alter an attribute you must own the type and hold <code>USAGE</code> on the new attribute's data type — the same privilege pattern as creating the composite in Section 10.2.2.</p>
 </div>
 <h3 id="10.2.6-scope-architectural-boundaries-and-cross-engine-comparisons">10.2.6 Scope, Architectural Boundaries, and Cross-Engine Comparisons</h3>
 <div class="warning-box">
@@ -822,6 +990,25 @@ DROP TYPE sample_type;</code></pre>
   <pre><code> {red,green,purple,orange,blue}</code></pre>
   <p>Attempting to add a label that already exists raises an error, ensuring label uniqueness.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — What pg_enum Actually Stores, and Why Insertion Position Costs:</strong> The diagram in Section 10.3.6 showed rows resolve through <code>pg_enum</code>, but the catalog holds more than labels. Each label row carries <code>enumtypid</code> (the type's OID), <code>enumlabel</code>, and <code>enumsortorder</code> (a float) — and it is <code>enumsortorder</code>, not the label text, that defines the ordering \(e_1 < e_2 < \dots < e_k\) from Section 10.3.1:</p>
+  <pre><code>SELECT e.enumlabel, e.enumsortorder
+FROM pg_enum e
+JOIN pg_type t ON t.oid = e.enumtypid
+WHERE t.typname = 'my_colors'
+ORDER BY e.enumsortorder;
+--  enumlabel | enumsortorder
+-- ----------+---------------
+--  red      |             1
+--  green    |             2
+--  purple   |           2.5
+--  orange   |             3
+--  blue     |             4</code></pre>
+  <p>Labels declared at <code>CREATE TYPE</code> time receive integer sort orders. A label inserted <code>AFTER 'green'</code> (Step 3 above) receives the fractional value halfway to the next integer, so no existing label needs renumbering — ordering is a stored float, not a list position. The trade-off is performance: comparisons involving a mid-list inserted value are sometimes slower than comparisons among originally declared values, because the fast path that assumes dense integer ordering no longer applies (the same slowdown can even occur for an end-append if the server's OID counter has wrapped). In practice the cost is insignificant; if it ever matters, the documented remedies are dropping and recreating the enum type, or dump-and-restore. Labels are also <strong>case-sensitive with significant whitespace</strong> (<code>'happy'</code>, <code>'Happy'</code>, and <code>' happy'</code> are three different labels) and each label is limited to 63 bytes in a standard build.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — ADD VALUE Visibility Inside Transactions, and Cross-Enum Comparison:</strong> Two production rules that the in-place examples above do not surface. <strong>(1) A new label is not usable inside the transaction that adds it.</strong> If <code>ALTER TYPE ... ADD VALUE</code> executes inside a transaction block, PostgreSQL accepts the statement, but the new value cannot be referenced — by <code>INSERT</code>, <code>UPDATE</code>, or even a comparison — until that transaction commits. A migration script wrapped in one big transaction that adds a label and then inserts rows using it therefore fails mid-script, even though each statement is individually correct; the add must commit first (or run outside the block) and only then may data use the label. For idempotency, <code>ALTER TYPE name ADD VALUE IF NOT EXISTS 'label'</code> turns a duplicate-label error into a notice, which is the enum-value analogue of the <code>pg_type</code> guard in Section 10.3.5. <strong>(2) Distinct enum types are never comparable,</strong> even when their labels coincide: comparing a <code>mood</code> column to a <code>happiness</code> column raises <code>operator does not exist: mood = happiness</code>. The legitimate bridge is the same text step as the Section 10.3.4 migration — <code>person.current_mood::text = holidays.happiness::text</code> — which compares labels as strings and deliberately bypasses enum ordering. (In that migration the bridge was a cast between two versions of one type; here it is a comparison between two independent types, so ordering semantics must not be assumed across the bridge.)</p>
+</div>
 <h3 id="10.3.4-production-migration-strategy-for-dropping-enum-values">10.3.4 Production Migration Strategy for Dropping Enum Values</h3>
 <p>While PostgreSQL allows adding and renaming enum values in-place, it does <strong>not</strong> provide an <code>ALTER TYPE ... DROP VALUE</code> command. When business logic deprecates an existing enum value, administrators must execute a 5-stage production migration.</p>
 <div class="key-concept">
@@ -942,6 +1129,58 @@ flowchart LR
     </tr>
   </tbody>
 </table>
+<div class="key-concept">
+  <p><strong>Choosing the Discrete-Set Mechanism — ENUM, Domain CHECK IN, Column CHECK, or Reference Table:</strong> This lecture introduced two discrete-set mechanisms in isolation — the <code>valid_color</code> domain with <code>CHECK (VALUE IN (...))</code> in Section 10.1.4 and the <code>currency</code>/<code>status</code> enums here — while Section 10.3.6 already advises reference tables for frequently changing values. The selection rule that connects them:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>ENUM (10.3)</th>
+        <th>Domain CHECK IN (10.1.4)</th>
+        <th>Column CHECK</th>
+        <th>Reference Table + FK</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Shared across tables?</strong></td>
+        <td>Yes — one schema type reused by every column of that type.</td>
+        <td>Yes — one schema domain reused fleet-wide.</td>
+        <td>No — repeated per table; can drift between tables.</td>
+        <td>Yes — one parent table; enforced by foreign key.</td>
+      </tr>
+      <tr>
+        <td><strong>Storage / ordering</strong></td>
+        <td>4-byte catalog OID per row; sorts by declared position.</td>
+        <td>Stored as the base text; sorts alphabetically, not by intent.</td>
+        <td>Stored as base text; alphabetical.</td>
+        <td>Integer/text key per row; order is whatever you model (e.g. a sort column).</td>
+      </tr>
+      <tr>
+        <td><strong>Adding a value</strong></td>
+        <td>In place, but unusable until the adding transaction commits.</td>
+        <td><code>ALTER DOMAIN</code> drop/re-add the CHECK (or domain-owned constraint edit); existing rows re-validated or staged with <code>NOT VALID</code>.</td>
+        <td><code>ALTER TABLE</code> replace the CHECK per table.</td>
+        <td>Plain <code>INSERT</code> into the parent — no DDL at all.</td>
+      </tr>
+      <tr>
+        <td><strong>Removing a value</strong></td>
+        <td>Impossible in place — 5-stage type replacement (10.3.4).</td>
+        <td>Edit the set in the one domain definition; validate with <code>VALIDATE CONSTRAINT</code>.</td>
+        <td>Edit each table's CHECK.</td>
+        <td><code>DELETE</code> the parent row (FK blocks it while children reference it).</td>
+      </tr>
+      <tr>
+        <td><strong>Labels carrying data</strong> (names, descriptions, translations, ordering metadata)</td>
+        <td>No — a label is a bare string.</td>
+        <td>No — a literal in a predicate.</td>
+        <td>No.</td>
+        <td>Yes — arbitrary columns, joins, and multilingual text.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The decision procedure follows directly: if the set is small (the under-50 guidance of Section 10.3.6), static, shared across tables, and its declaration order is meaningful, use an <strong>ENUM</strong>. If the set is shared and static but must also carry the full domain machinery (defaults, collation, layered checks) or evolve by editing one predicate, use a <strong>domain CHECK IN</strong>. If the rule is genuinely local to one column, a <strong>column CHECK</strong> suffices and a schema type is over-engineering. If values change without deployments, need descriptions or translations, or must be referenced by foreign keys from other tables, use a <strong>reference table</strong> — the proper relational design, at the cost of a join. This is exactly the trade-off the companion literature flags: PostgreSQL enums ease migration from systems with per-column enums, but a small reference table with a foreign key remains the fully relational option, and joins against such tables are well supported by the engine.</p>
+</div>
 <div class="warning-box">
   <p><strong>Common Pitfalls:</strong></p>
   <ol>

@@ -495,6 +495,9 @@
 <div class="important-note">
   <p><strong>Graph convention:</strong> in a resource allocation graph an edge from a <em>reusable</em> resource's dot to a process means a request was granted — the process holds that instance. An edge from a <em>consumable</em> resource's dot to a process instead marks that process as the <em>producer</em> of that resource, not its holder. Reading the second kind of edge as an allocation would make the cycle rules of 10.3 meaningless for message-based deadlocks.</p>
 </div>
+<div class="warning-box">
+  <p><strong>Livelock — busy without progress:</strong> deadlock is not the only way a system can fail to progress. In a <em>livelock</em>, two or more processes continuously change state in response to each other without doing useful work — neither is blocked, yet no progress is made. Stallings' classic trace: \(P_0\) and \(P_1\) repeatedly set and clear their entry flags in perfect alternation — each defers to the other, both re-assert, both defer again — indefinitely. Strictly this is not deadlock, because a slight speed difference would let one process win; some execution sequences succeed. Deadlock is stronger: <em>no</em> sequence succeeds without external intervention. The practical sting: wait-for-cycle detectors find nothing in a livelock (there is no wait cycle to find), so only progress monitors — “has any useful work completed recently?” — expose it.</p>
+</div>
 
 <h2 id="10.2-the-four-necessary-conditions-for-deadlock">10.2 The Four Necessary Conditions for Deadlock</h2>
 <p>Four conditions characterize a deadlock. All four must hold at the same time. They are called the characterization of deadlocks, and you should not forget them: mutual exclusion, hold and wait, no preemption, and circular wait.</p>
@@ -600,6 +603,9 @@
 <h3 id="10.4.2-ignoring-the-problem">10.4.2 Ignoring the Problem</h3>
 <p>Ignoring the deadlock is the last way of handling it. In real-time systems the possibility of a deadlock is pretty much small — it may happen something like once in a year or two — so this case is often handled by simply acting as if the problem had not occurred and going ahead. We will return to this point at the end, because it matches what real organizations actually do.</p>
 <p>Ignoring is not carelessness; it is an economic choice. Prevention, avoidance, and detection all run constantly and therefore cost constantly, while an undetected deadlock may cost almost nothing for months at a time. If a deadlock does arrive, the system degrades — held resources sit idle, waiting processes pile up — until an operator notices and restarts it. That restart is the de facto "recovery" of the ignore strategy.</p>
+<div class="important-note">
+  <p><strong>The practical hybrid — ignore plus timeout:</strong> few real systems ignore deadlocks purely. The common middle ground is a lock-wait <em>timeout</em>: wait on the lock for a bounded interval, and only if the wait persists, run the detection check or abort the waiter. PostgreSQL makes the trade-off explicit in its <code>deadlock_timeout</code> setting (default 1s): the deadlock check is relatively expensive, so the server optimistically waits first — most waits resolve by ordinary release — and checks only after the timeout. Raising the timeout wastes less time in needless checks but delays reporting real deadlocks; lowering it catches deadlocks sooner at higher checking cost. The timeout thus converts the ignore strategy's “hope it never happens” into “assume it is rare, verify only on suspicion” — the same economics as periodic detection, at finer grain.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> three strategies — stop it before it happens (prevention or avoidance), let it happen and then fix it (detection and recovery), or pretend it never happens (ignore). The next sections build the first two in detail, and the last section of the lecture circles back to why practice leans on ignoring.</p>
 </div>
@@ -654,6 +660,26 @@
 
 <h2 id="10.5-deadlock-prevention">10.5 Deadlock Prevention</h2>
 <p>The idea of prevention is to make sure at least one of the four necessary conditions never holds. Since all four conditions are needed for a deadlock, if any one of them is knocked out, the deadlock cannot occur. Note the difference from avoidance, which we will see next: prevention does not need any a priori information. In advance, we do not know how many resources each process will need, and that is fine — we just stop one of the conditions from ever being true.</p>
+<div class="key-concept">
+  <p><strong>Possibility versus existence — and indirect versus direct prevention:</strong> the four conditions are not all of the same kind. Mutual exclusion, hold and wait, and no preemption are <em>policy</em> conditions — properties of how the system chooses to allocate. Together they make deadlock <em>possible</em>. Circular wait is a <em>circumstance</em>: a particular sequence of requests that happens to close a loop. Only when that loop is <em>unresolvable</em> — every member blocked, no member able to run and release — does deadlock <em>exist</em>. Stallings states the two levels exactly:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Candidate concept</th>
+        <th>Possibility of deadlock</th>
+        <th>Existence of deadlock</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Required conditions</strong></td>
+        <td>1. Mutual exclusion<br />2. Hold and wait<br />3. No preemption</td>
+        <td>1. Mutual exclusion<br />2. Hold and wait<br />3. No preemption<br />4. <em>Unresolvable</em> circular wait</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>This split gives prevention its two forms. <strong>Indirect prevention</strong> breaks one of the three policy conditions (10.5.1–10.5.3), so deadlock becomes impossible. <strong>Direct prevention</strong> allows the three policy conditions but prevents circular wait itself by ordering (10.5.4). Avoidance is different from both: it <em>allows</em> all three policy conditions and steers dynamically so the unresolvable loop is never reached. That is why avoidance permits more concurrency than prevention — it restricts grants, not policies.</p>
+</div>
 <h3 id="10.5.1-breaking-mutual-exclusion">10.5.1 Breaking Mutual Exclusion</h3>
 <p>Mutual exclusion can be attacked directly: resources are either shareable or non-shareable. For non-shareable resources we must keep mutual exclusion, but for shareable resources it is not required. A read-only file is the classic example: any number of processes can use it at the same time. Only when something is being written to a file do we need exclusion. So by designing resources to be shareable where possible — for instance, read-only files — the mutual exclusion condition simply does not occur, and that condition of the deadlock is prevented.</p>
 <p>The honest limit: most resources cannot be shared. A printer cannot serve two processes at once, and only one process may update a file at a time. So breaking mutual exclusion is the cheapest prevention where the resource allows it, and it is off the table for intrinsically non-shareable resources — which is why the other three conditions each need their own protocols.</p>
@@ -804,6 +830,16 @@
 <h2 id="10.8-the-banker-s-algorithm">10.8 The Banker's Algorithm</h2>
 <p>The Banker's algorithm handles deadlock avoidance when resource types have multiple instances. Under this algorithm, each process must claim the maximum use of the resources in advance. Whenever a process requests a resource, it may have to wait; and once a process gets all its resources, it must return them within a finite amount of time — after some point it has to release them. One honest note: the Banker's algorithm is not a very powerful algorithm, but it is the standard one we use to avoid a deadlock in this setting.</p>
 <p>Why the name? The idea comes from banking: a banker must never lend out cash in a way that leaves it unable to honor every customer's declared need when that customer asks for it. The algorithm applies the same principle to resources: never allocate in a way that could leave some process unable to finish.</p>
+<div class="important-note">
+  <p><strong>Why the Banker's algorithm is rarely deployed — four restrictions:</strong> the safety proof is only as good as its assumptions. Stallings lists them explicitly, and each one fails in a general-purpose system:</p>
+  <ul>
+    <li><strong>Maximums declared in advance.</strong> Every process must state its maximum demand before running. Modular and multithreaded applications routinely cannot: a library deep in the call stack may request a lock or buffer that top-level code never anticipated, so no honest maximum exists to declare.</li>
+    <li><strong>Process independence.</strong> Execution order must be unconstrained by synchronization requirements. Producer–consumer pairs, pipeline stages, and any protocol with a forced order violate this — the safety algorithm assumes any finishing order is available, but synchronization may forbid the very order it picks.</li>
+    <li><strong>Fixed resource pool.</strong> The number of instances of each type must stay constant. Hot-plugged devices, dynamically created semaphores, and elastic cloud pools change the totals the safety check was built on.</li>
+    <li><strong>No exit while holding.</strong> A process must release everything before terminating. A crash, kill, or fault exit that strands held resources invalidates the pretend-completion arithmetic.</li>
+  </ul>
+  <p>Violate any restriction and the guarantee collapses silently: the safety algorithm still returns an answer, but the answer no longer means anything. That — not raw speed — is the main reason production systems lean on ignore, detection, and timeouts instead.</p>
+</div>
 <h3 id="10.8.1-the-data-structures">10.8.1 The Data Structures</h3>
 <p>The algorithm works on four data structures. Let there be \(n\) processes and \(m\) resource types.</p>
 <ul>
@@ -1018,6 +1054,47 @@
 <p>Note that P2 is making a request for one instance of resource type C — request (0,0,1) — one more than it was asking before. We take the processes in some order — it can be any order, for example P0, P2, P3, P4, P1 — and check each one; the aim is only to check all of them. For a request to be satisfied, the condition Request[i] \(\le\) Work would have to hold. Consider P2: its request (0,0,1) against work (0,0,0) — the third component needs 1 ≤ 0, which is false, so the request cannot be granted and Finish[P2] stays false. The same happens for every process that has a request: even if some other process asks for any resource, it cannot be granted, because there are no free instances.</p>
 <div class="example-box">
   <p><strong>Full trace.</strong> Work = (0,0,0). P0's request is (0,0,0) — every component is zero, so it is less than or equal to work, and P0 is not waiting on anything: Work becomes (0,0,0) + (0,1,0) = (0,1,0) and Finish[P0] = true. Now P2's request (0,0,1) ≤ (0,1,0)? The C component says 1 ≤ 0 — no. P3's request (1,0,0) ≤ (0,1,0)? The A component says 1 ≤ 0 — no. P1's request (2,0,2) ≤ (0,1,0)? No. P4's request (0,0,2) ≤ (0,1,0)? The C component says 2 ≤ 0 — no. No further process can complete, so Finish stays false for P1, P2, P3, and P4 — those four are deadlocked. The system is in a deadlock state: there are insufficient resources to fulfill the processes' requests. We have detected the deadlock — <strong>P1 to P4 are the deadlocked processes</strong>.</p>
+</div>
+<h3 id="10.9.4-safety-versus-detection-algorithms">10.9.4 Safety versus Detection Algorithms</h3>
+<p>The safety algorithm (10.8.3) and the detection algorithm (10.9.2) look alike — both simulate completions and add allocations back to a work vector — which is precisely why they get confused. They answer different questions with different matrices:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Aspect</th>
+      <th>Safety algorithm (avoidance)</th>
+      <th>Detection algorithm</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Question</strong></td>
+      <td>Prospective: <em>if</em> we grant this, <em>can</em> every process still finish?</td>
+      <td>Retrospective: <em>has</em> a deadlock already formed?</td>
+    </tr>
+    <tr>
+      <td><strong>Matrix compared to Work</strong></td>
+      <td>\(\text{Need}[i] = \text{Max}[i] - \text{Allocation}[i]\) (declared future)</td>
+      <td>\(\text{Request}[i]\) (current outstanding request)</td>
+    </tr>
+    <tr>
+      <td><strong>Initial Finish</strong></td>
+      <td>\(\text{Finish}[i] = \text{false}\) for all \(i\)</td>
+      <td>\(\text{Finish}[i] = \text{false}\) iff \(\text{Allocation}[i] \ne 0\); zero-allocation processes start finished</td>
+    </tr>
+    <tr>
+      <td><strong>Work update</strong></td>
+      <td>\(\text{Work} = \text{Work} + \text{Allocation}[i]\) (pretend the process ran to its Max and released)</td>
+      <td>\(\text{Work} = \text{Work} + \text{Allocation}[i]\) (optimistically reclaim: assume no further requests)</td>
+    </tr>
+    <tr>
+      <td><strong>Failure meaning</strong></td>
+      <td>Unsafe state — <em>possible</em> future deadlock; refuse the grant</td>
+      <td>Deadlock — processes with \(\text{Finish}[i] = \text{false}\) <em>are</em> deadlocked; recover</td>
+    </tr>
+  </tbody>
+</table>
+<div class="important-note">
+  <p><strong>Cost and invocation:</strong> the multi-instance detection algorithm needs \(O(m \times n^2)\) operations — the same bound as safety: up to \(n\) selection rounds, each scanning up to \(n\) processes over \(m\) components. Invoke it on every request that cannot be granted immediately and you catch the deadlock at birth <em>and</em> can name the process whose request completed the cycle (jointly caused, but identifiable). Invoke it hourly or when CPU utilization drops below 40 percent and you save the overhead but inherit many cycles at once, with no identifiable completer. Production databases split the difference with a wait-before-check timer (see 10.4.2): the check is expensive, so the system waits first and checks only if the wait persists.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> detection starts from "the deadlock may already exist": single-instance systems collapse the resource allocation graph into a wait-for graph and look for a cycle in \(O(n^2)\) time; multi-instance systems run the detection algorithm — work starts as available, and any process left with Finish false is deadlocked. Detection locates the deadlock; recovery (the next section) decides what to do with it.</p>

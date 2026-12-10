@@ -769,6 +769,42 @@ assembled_df = assembler.transform(df)</code></pre>
   <p><strong>Worked example.</strong></p>
   <p>Row values in separate columns: <code>feature_1=1.0</code>, <code>feature_2=2.0</code>, <code>feature_3=3.0</code>. After assembly the <code>features</code> column holds the dense vector \[ [1.0,\ 2.0,\ 3.0]. \] <strong>Answer: one dense vector column.</strong> Sense-check: order follows <code>setInputCols</code> order.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Nulls and Unseen Categories: <code>Imputer</code> and <code>handleInvalid</code> Policies.</strong> §15.2.1 lists nulls as an ingestion problem, but no stage so far repairs them. <code>Imputer</code> is an <strong>Estimator</strong> over numeric columns that replaces a configurable missing sentinel (default <code>NaN</code>; all <code>null</code> values are treated as missing too) with a per-column surrogate learned at <code>fit</code> time: <code>strategy="mean"</code> (default), <code>"median"</code>, or <code>"mostFrequent"</code>. It does not support categorical columns — imputing category codes with a mean would invent values that are not categories.</p>
+  <pre><code>from pyspark.ml.feature import Imputer
+
+imputer = Imputer(inputCols=["income", "age"], outputCols=["income_filled", "age_filled"])
+imputer.setStrategy("median")  # learned per column on training data only
+filled_df = imputer.fit(df).transform(df)</code></pre>
+  <p>Where a stage cannot impute, it exposes a <code>handleInvalid</code> policy instead. The three recurring options are: <code>"error"</code> (throw — the safe default while debugging), <code>"skip"</code> (drop the offending row), and <code>"keep"</code> (retain with a sentinel).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>Invalid case</th>
+        <th>Policies beyond "error"</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>VectorAssembler</code></td>
+        <td><code>null</code> or <code>NaN</code> in an input column</td>
+        <td><code>"keep"</code> stores <code>NaN</code> in the vector; <code>"skip"</code> drops the row</td>
+      </tr>
+      <tr>
+        <td><code>StringIndexer</code></td>
+        <td>Unseen label at serve time</td>
+        <td><code>"skip"</code> drops the row; <code>"keep"</code> assigns index <code>numLabels</code> (one extra bucket)</td>
+      </tr>
+      <tr>
+        <td><code>OneHotEncoder</code></td>
+        <td>Index never seen at fit time</td>
+        <td><code>"keep"</code> assigns an extra categorical index; <code>"skip"</code> is unavailable here</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Serve-time rule:</strong> choose the policy when the <em>fitted model</em> is built and ship it inside the <code>PipelineModel</code> — a scoring batch containing a new city or a null income must follow the train-time contract, not crash or silently re-fit.</p>
+</div>
 <h3 id="15.4.2-bucketizer">15.4.2 Bucketizer</h3>
 <div class="key-concept">
   <p><code>Bucketizer</code> is a <strong>Transformer</strong> that discretizes a continuous feature into bucket indices using user-defined splits \(S = [s_0, s_1, \ldots, s_k]\). Value \(x\) maps to bucket index \(i\) when \[ s_i \le x < s_{i+1}, \] with \(i \in \{0, 1, \ldots, k-1\}\). (The last interval may include the upper endpoint depending on configuration; default teaching form uses half-open intervals as above.)</p>
@@ -897,6 +933,41 @@ scaler.setOutputCol("scaled_features")
 
 scaler_model = scaler.fit(df)
 rescaled_df = scaler_model.transform(df)</code></pre>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Complete the Scaling Family.</strong> §15.4.4–15.4.5 cover two of Spark's six canonical scaling/thresholding stages. The missing four differ in <em>which statistics they fit</em>, whether they act <strong>column-wise</strong> across rows or <strong>row-wise</strong> within a vector, and whether they preserve sparsity:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage (type)</th>
+        <th>Rule fitted at <code>fit</code> / fixed</th>
+        <th>Use when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>MaxAbsScaler</code></strong> (Estimator)</td>
+        <td>\(x' = x / \max_j |x_j|\) per column; range \([-1,1]\), no centering</td>
+        <td>Sparse data: preserves zeros, so one-hot/TF vectors stay sparse</td>
+      </tr>
+      <tr>
+        <td><strong><code>RobustScaler</code></strong> (Estimator)</td>
+        <td>\(x' = (x - \mathrm{median}) / (Q_3 - Q_1)\) per column (quantile range, default lower 0.25 / upper 0.75)</td>
+        <td>Outlier-heavy columns where mean/\(\sigma\) (StandardScaler) are distorted</td>
+      </tr>
+      <tr>
+        <td><strong><code>Normalizer</code></strong> (Transformer)</td>
+        <td>Row-wise: \(\mathbf{x}' = \mathbf{x} / \|\mathbf{x}\|_p\), with \(p=2\) by default (\(p=1\) or \(p=\infty\) selectable)</td>
+        <td>Only each row's direction/magnitude mix matters (e.g., document vectors)</td>
+      </tr>
+      <tr>
+        <td><strong><code>Binarizer</code></strong> (Transformer)</td>
+        <td>Fixed threshold \(t\): \(x' = 1.0\) if \(x &gt; t\), else \(0.0\) (works on <code>Double</code> or <code>Vector</code>)</td>
+        <td>Presence/absence semantics; also the Bernoulli counterpart of <code>Bucketizer</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sparsity warnings (fit-time behaviour).</strong> Centering destroys sparsity: <code>StandardScaler</code> with <code>withMean=True</code> and <code>RobustScaler</code> with <code>withCentering=True</code> both build dense output, and <code>MinMaxScaler</code> densifies because zeros map to non-zero values. <code>MaxAbsScaler</code> never centers, and <code>Normalizer</code> only rescales stored entries — apply either to high-dimensional sparse vectors without densifying them. Note also the order-of-operations difference: the four Estimators above learn column statistics over the whole training set, whereas <code>Normalizer</code> and <code>Binarizer</code> need no data scan at all.</p>
+</div>
 <h3 id="15.4.6-elementwiseproduct">15.4.6 ElementwiseProduct</h3>
 <div class="key-concept">
   <p><code>ElementwiseProduct</code> is a <strong>Transformer</strong> applying a Hadamard (element-wise) product with a fixed weight vector. For \(\mathbf{x}, \mathbf{w} \in \mathbb{R}^{d}\), \[ \mathbf{y} = \mathbf{x} \circ \mathbf{w} = [x_1 w_1,\ x_2 w_2,\ \ldots,\ x_d w_d]^{T}. \]</p>
@@ -1024,6 +1095,31 @@ ngram_df = ngram.transform(clean_df)</code></pre>
   <p><strong>Text trace.</strong></p>
   <p>Text: <code>"The quick fox is quick"</code>. Tokenizer → <code>["the","quick","fox","is","quick"]</code>. StopWordsRemover → <code>["quick","fox","quick"]</code>. Bigrams (\(n=2\)) → <code>["quick fox","fox quick"]</code>. <strong>Answer: two bigrams from three tokens.</strong> Sense-check: stop words removed before n-grams so collocations are content-bearing.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — <code>HashingTF</code> + <code>IDF</code>: the TF-IDF Pair.</strong> The four stages above end with raw counts (<code>CountVectorizer</code>). Production text pipelines then reweight those counts, because a term appearing in every document ("the", "data", "spark") carries almost no discriminative information. Spark splits this into two composable stages:</p>
+  <ul>
+    <li><code>HashingTF</code> (<strong>Transformer</strong>) — maps each term through MurmurHash 3 into one of <code>numFeatures</code> buckets (default \(2^{18} = 262{,}144\)) and counts per bucket. No vocabulary is fit, so there is no global term-to-index map; the cost is <em>hash collisions</em> (distinct terms sharing a bucket), reduced by using a larger, power-of-two dimension. <code>binary=True</code> clips every non-zero count to 1.0.</li>
+    <li><code>IDF</code> (<strong>Estimator</strong>) — fits one weight per feature over the corpus and returns an <code>IDFModel</code> that rescales each TF vector:
+    \[
+    \mathrm{IDF}(t, D) = \log \frac{|D| + 1}{\mathrm{DF}(t, D) + 1}, \qquad \mathrm{TFIDF}(t, d, D) = \mathrm{TF}(t, d) \cdot \mathrm{IDF}(t, D)
+    \]
+    where \(|D|\) is the number of documents and \(\mathrm{DF}(t, D)\) counts documents containing \(t\). The \(+1\) smoothing avoids division by zero for unseen terms, and a term in every document gets \(\log 1 = 0\) — exactly the down-weighting intended.</li>
+  </ul>
+  <pre><code>from pyspark.ml.feature import HashingTF, IDF
+
+hashing_tf = HashingTF(inputCol="filtered_words", outputCol="raw_features", numFeatures=1024)
+raw_df = hashing_tf.transform(clean_df)          # Transformer: no fit needed
+
+idf = IDF(inputCol="raw_features", outputCol="features")
+tfidf_df = idf.fit(raw_df).transform(raw_df)      # Estimator: DF counts from training corpus</code></pre>
+  <p><strong>Contrast with <code>CountVectorizer</code>:</strong> <code>CountVectorizer</code> <em>fits</em> an explicit vocabulary (top <code>vocabSize</code> terms by corpus frequency, terms below <code>minDF</code> documents excluded), so its vectors are collision-free but the vocabulary must be shipped with the model. <code>HashingTF</code> needs no fit and handles unseen terms gracefully, at the price of collisions. Either TF source feeds the same <code>IDF</code> Estimator — and in both cases the IDF weights must be fit on training documents only.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked TF-IDF trace (4 documents).</strong></p>
+  <p>Corpus: \(d_1 = \) "data spark spark", \(d_2 = \) "data java", \(d_3 = \) "spark java", \(d_4 = \) "data data java". Document frequencies: \(\mathrm{DF}(\text{data}) = 3\), \(\mathrm{DF}(\text{spark}) = 2\), \(\mathrm{DF}(\text{java}) = 3\), with \(|D| = 4\).</p>
+  <p>\[ \mathrm{IDF}(\text{spark}) = \log\tfrac{5}{3} \approx 0.511, \qquad \mathrm{IDF}(\text{data}) = \mathrm{IDF}(\text{java}) = \log\tfrac{5}{4} \approx 0.223. \]</p>
+  <p>In \(d_1\), \(\mathrm{TF}(\text{spark}) = 2\) and \(\mathrm{TF}(\text{data}) = 1\), so \(\mathrm{TFIDF}(\text{spark}, d_1) = 2 \times 0.511 \approx 1.022\) against \(\mathrm{TFIDF}(\text{data}, d_1) = 1 \times 0.223 \approx 0.223\). <strong>Answer: "spark" outweighs "data" roughly 4.6-to-1 in \(d_1\)</strong>, even though both appear — because "spark" is rarer across the corpus. Sense-check: a term in all 4 documents would score \(\log(5/5) = 0\).</p>
+</div>
 <h3 id="15.4.11-dimensionality-reduction-pca-principal-component-analysis">15.4.11 Dimensionality Reduction: PCA (Principal Component Analysis)</h3>
 <div class="key-concept">
   <p><code>PCA</code> is an <strong>Estimator</strong> that projects feature vectors from \(\mathbb{R}^{d}\) onto the top \(k\) principal components (\(k < d\)) that preserve maximum variance. Textbook definition: PCA finds directions of maximum variance in high-dimensional data and projects onto a smaller subspace while retaining most information; it is used when variables are strongly correlated (e.g., exploratory reduction before modeling).</p>
@@ -1039,6 +1135,14 @@ pca_model = pca.fit(df)
 pca_df = pca_model.transform(df)</code></pre>
 <div class="warning-box">
   <p><strong>Scope:</strong> PCA assumes features are on comparable scales — standardize first when units differ. It finds linear variance directions; nonlinear structure may need other methods. Choosing \(k\) trades compression against retained variance.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Mechanism — Covariance Eigendecomposition.</strong> PCA is an Estimator because its parameters are the eigenvectors of the training covariance. For a training matrix \(X \in \mathbb{R}^{n \times d}\) with column means \(\boldsymbol{\mu}\), center each row, \(\mathbf{X}_c = X - \mathbf{1}\boldsymbol{\mu}^{\mathsf{T}}\), then form \[ \boldsymbol{\Sigma} = \frac{1}{n-1}\,\mathbf{X}_c^{\mathsf{T}} \mathbf{X}_c \in \mathbb{R}^{d \times d}. \] Eigendecomposing the symmetric matrix \(\boldsymbol{\Sigma}\mathbf{V} = \mathbf{V}\boldsymbol{\Lambda}\) gives orthogonal directions \(\mathbf{v}_1, \ldots, \mathbf{v}_d\) ordered by eigenvalue \(\lambda_1 \ge \lambda_2 \ge \cdots \ge \lambda_d \ge 0\). The fitted <code>PCAModel</code> stores the top \(k\) directions \(\mathbf{V}_k = [\mathbf{v}_1 \cdots \mathbf{v}_k]\) plus the training mean, and projects any row as \[ \mathbf{z} = (\mathbf{x} - \boldsymbol{\mu})^{\mathsf{T}} \mathbf{V}_k \in \mathbb{R}^{k}. \] Because \(\lambda_i\) is the variance along \(\mathbf{v}_i\), the <em>explained-variance ratio</em> \(\lambda_i / \sum_j \lambda_j\) (and its cumulative sum over the top \(k\)) tells you exactly how much variance the projection keeps — the principled way to choose <code>setK()</code> instead of guessing.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked projection.</strong></p>
+  <p>Suppose the fitted covariance is \(\boldsymbol{\Sigma} = \begin{bmatrix} 2 &amp; 1 \\ 1 &amp; 2 \end{bmatrix}\). Its eigenpairs are \(\lambda_1 = 3\) with \(\mathbf{v}_1 = (1,1)/\sqrt{2}\) and \(\lambda_2 = 1\) with \(\mathbf{v}_2 = (1,-1)/\sqrt{2}\) (check: \(\boldsymbol{\Sigma}(1,1)^{\mathsf{T}} = (3,3)^{\mathsf{T}} = 3(1,1)^{\mathsf{T}}\)). PC1 therefore retains \(3/(3+1) = 75\%\) of total variance.</p>
+  <p>Project the centered vector \(\mathbf{x}_c = (2, 0)\): \[ z_1 = \mathbf{x}_c \cdot \mathbf{v}_1 = \tfrac{2}{\sqrt{2}} \approx 1.414, \qquad z_2 = \mathbf{x}_c \cdot \mathbf{v}_2 = \tfrac{2}{\sqrt{2}} \approx 1.414. \] With \(k=1\) the output is the single coordinate \(z_1 \approx 1.414\) (<strong>Answer</strong>), discarding the orthogonal coordinate that carries only 25% of variance. Sense-check: the two coordinates have equal magnitude here because \((2,0)\) sits exactly between the two eigen-directions.</p>
 </div>
 <div class="diagram-container my-6 text-center">
   <svg viewBox="0 0 460 360" class="diagram-svg" role="img" aria-label="Scatter of points in two dimensions elongated along a diagonal: the first principal component follows the long diagonal axis, the second is orthogonal and shorter, and projecting to k equals 1 collapses the points onto the long axis.">
@@ -1086,6 +1190,47 @@ pca_df = pca_model.transform(df)</code></pre>
 <p><strong>Real-world & domain.</strong> Retail and ad pipelines chain SQLTransformer (derived amounts), StringIndexer + OneHotEncoder (store and segment), StandardScaler or MinMaxScaler, optional PCA, then a classifier — all inside one <code>Pipeline</code> artifact for identical train and serve transforms. Multilingual document analytics use StopWordsRemover language packs before CountVectorizer-based models.</p>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Feature tools are Transformers or Estimators that end in one numeric vector column. Next: fit models, tune hyperparameters, and evaluate on distributed data.</p>
+</div>
+<h3 id="15.4.12-additional-feature-stages-beyond-the-lecture">15.4.12 Additional Feature Stages Beyond the Lecture</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Extraction, Interaction, and Selection Stages.</strong> Spark's feature package groups stages as <em>extraction</em>, <em>transformation</em>, and <em>selection</em>. Five canonical stages from those groups have not appeared yet; each fills a distinct hole — nonlinear boundaries without hand-written SQL, cross-feature products, hashing without a fitted vocabulary, tree-ready categorical metadata, and supervised feature pruning:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage (type)</th>
+        <th>Mechanism</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>PolynomialExpansion</code></strong> (Transformer)</td>
+        <td>Expands \(\mathbf{x} \in \mathbb{R}^{d}\) to all monomials up to <code>degree</code>: for \(d=2\), degree 2 gives \([x_1, x_2, x_1^2, x_1 x_2, x_2^2]\) (5 features, \(\binom{d+\text{degree}}{\text{degree}} - 1\) in general)</td>
+        <td>Linear models gain curved boundaries; dimension explodes with degree — regularize</td>
+      </tr>
+      <tr>
+        <td><strong><code>Interaction</code></strong> (Transformer)</td>
+        <td>Multiplicative cross of whole columns: every value of column A times every value of column B (two 3-dim vectors → 9-dim output, e.g. \([1,2,3] \times [8,4,5] \to [8,4,5,16,8,10,24,12,15]\))</td>
+        <td>Unlike <code>PolynomialExpansion</code>, crosses only the listed columns — cheaper, targeted</td>
+      </tr>
+      <tr>
+        <td><strong><code>FeatureHasher</code></strong> (Transformer)</td>
+        <td>Hashing trick over mixed numeric/string/boolean columns into <code>numFeatures</code> buckets; strings hash <code>"col=value"</code> to an indicator 1.0, numerics hash the column name and carry their value; nulls are ignored (implicit zero)</td>
+        <td>No vocabulary to fit or ship; collisions possible — prefer power-of-two <code>numFeatures</code></td>
+      </tr>
+      <tr>
+        <td><strong><code>VectorIndexer</code></strong> (Estimator)</td>
+        <td>Fits a <code>VectorIndexerModel</code> that declares features with at most <code>maxCategories</code> distinct values categorical, rewrites them as 0-based indices, and attaches <code>categoryMaps</code> metadata the tree algorithms in §15.1.3 read</td>
+        <td>Replaces manual per-column indexing inside vectors; threshold choice changes which features trees split on as categories</td>
+      </tr>
+      <tr>
+        <td><strong><code>ChiSqSelector</code></strong> (Estimator)</td>
+        <td>Supervised selection: a chi-squared independence test between each feature and the label ranks features; <code>selectorType</code> keeps the top <code>numTopFeatures</code> (default 50), a percentile, or all features passing an \(fpr\)/\(fdr\)/\(fwe\) p-value cutoff</td>
+        <td>Prunes noise features before fitting; categorical features and non-negative values assumed</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Selection order:</strong> expand/hash/interact first (§15.4.12 rows 1–3), index categoricals for trees (§15.4.7–15.4.8 or <code>VectorIndexer</code>), assemble (§15.4.1), then prune with a selector (§15.4.12, last row) before scaling and fitting — every fitted statistic along the way belongs to the shipped <code>PipelineModel</code>.</p>
 </div>
 
 <h2 id="15.5-distributed-model-training-hyperparameter-tuning-and-evaluation">15.5 Distributed Model Training, Hyperparameter Tuning, and Evaluation</h2>
@@ -1188,6 +1333,16 @@ print(f"Test R-Squared Score: {r2_score}")</code></pre>
   <p>Suppose after fit: \(\hat{y} = 2.5\,x + 40\) where \(x=\) study hours, \(\hat{y}=\) grade. For test point \(x=4\): prediction \(2.5\times 4 + 40 = 50\). If true grade is \(52\), residual \(=2\). Across many points, \(R^{2}\) near 1 means predictions track label variance; near 0 means little better than predicting the mean. <strong>Answer for this row: prediction 50.</strong> Sense-check: more study hours ⇒ higher predicted grade given positive coefficient.</p>
 </div>
 <p><strong>Complexity & cost.</strong> Linear regression on Spark scales with rows × features × iterations of the underlying optimizer; sparse high-\(d\) problems lean on sparse vector kernels (§15.1.3). Shuffle cost appears mainly at the train/test split and during metric aggregation.</p>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — What <code>regParam</code> and <code>elasticNetParam</code> Actually Penalize.</strong> §15.5.2 grids over two parameters of <code>LinearRegression</code> that were never defined. Spark fits the penalized least-squares objective (up to the usual \(1/n\) averaging of the loss term): \[ \min_{\mathbf{w},\, w_0}\; \frac{1}{2n} \sum_{i=1}^{n} \bigl(y_i - w_0 - \mathbf{x}_i^{\mathsf{T}} \mathbf{w}\bigr)^{2} \;+\; \lambda \left[ (1-\alpha)\,\frac{1}{2}\,\|\mathbf{w}\|_2^{2} \;+\; \alpha\,\|\mathbf{w}\|_1 \right], \] where <code>regParam</code> is the overall strength \(\lambda \ge 0\) and <code>elasticNetParam</code> is the mix \(\alpha \in [0,1]\). The <code>fit()</code> optimizer descends this penalized objective (visible via <code>model.summary.objectiveHistory</code>), so the grid in §15.5.2 is literally a search over penalty strength and penalty shape.</p>
+  <ul>
+    <li>\(\alpha = 0\): <strong>Ridge</strong> — only the \(\ell_2\) term; coefficients shrink smoothly, none is forced to exactly zero.</li>
+    <li>\(\alpha = 1\): <strong>Lasso</strong> — only the \(\ell_1\) term; the diamond-shaped constraint sets weak coefficients to exactly 0 (built-in feature selection).</li>
+    <li>\(0 &lt; \alpha &lt; 1\) (elastic net): both penalties active — sparse <em>and</em> stable under correlated features, unlike Lasso alone.</li>
+    <li>\(\lambda = 0\): the penalty vanishes and the objective reduces to ordinary least squares.</li>
+  </ul>
+  <p><strong>Worked penalty value.</strong> For \(\mathbf{w} = [2.0, -1.0]\), \(\lambda = 0.1\), \(\alpha = 0.5\): \(\|\mathbf{w}\|_2^2 = 5\) and \(\|\mathbf{w}\|_1 = 3\), so the penalty is \(0.1\,[\,0.25 \times 5 + 0.5 \times 3\,] = 0.1 \times 2.75 = 0.275\). <strong>Answer: 0.275 added to the averaged squared loss.</strong> Sense-check: raising \(\lambda\) trades fit for smaller/sparser \(\mathbf{w}\); the intercept \(w_0\) is not penalized.</p>
+</div>
 <h3 id="15.5.2-automated-hyperparameter-tuning-with-paramgridbuilder">15.5.2 Automated Hyperparameter Tuning with ParamGridBuilder</h3>
 <div class="key-concept">
   <p><strong>Purpose.</strong> Search a grid of hyperparameters automatically with cross-validation instead of hand-written nested loops.</p>
@@ -1221,6 +1376,55 @@ best_model = cv_model.bestModel</code></pre>
 </div>
 <div class="warning-box">
   <p><strong>When to use / alternatives.</strong> Use grid + CV when the parameter space is small and discrete. Prefer random/smarter search or coarser grids when each fit is expensive. Do not tune on the final test set — tune inside training data via CV, then report test metrics once.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — <code>TrainValidationSplit</code>, and Tuning a Whole <code>Pipeline</code>.</strong> Spark ships a second tuner beside <code>CrossValidator</code>. Both wrap any Estimator — including an entire <code>Pipeline</code>, so featurization and model parameters are chosen jointly — take the same <code>ParamGridBuilder</code> grid and Evaluator, and <strong>refit the winning parameters on the full training dataset</strong> before returning. They differ only in how the grid is scored:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Tuner</th>
+        <th>Scoring</th>
+        <th>Fitting runs (grid \(G\), folds \(k\))</th>
+        <th>Prefer when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>CrossValidator</code></td>
+        <td>\(k\) fold pairs; each configuration is scored by its <em>average</em> metric across folds</td>
+        <td>\(G \times k\) fits (+ final refit)</td>
+        <td>Small/medium data — the reliable default (Lecture §15.5.2: \(6 \times 3 = 18\) fits)</td>
+      </tr>
+      <tr>
+        <td><code>TrainValidationSplit</code></td>
+        <td>One split at <code>trainRatio</code> (e.g. 0.8); each configuration scored once on the validation part</td>
+        <td>\(G\) fits (+ final refit)</td>
+        <td>Large data or expensive fits, where a single split estimates performance well enough (same grid: 6 fits)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Both tuners evaluate configurations <strong>serially by default</strong> (<code>parallelism=1</code>); setting <code>parallelism</code> to 2+ evaluates that many configurations concurrently — up to roughly 10 suits most clusters, beyond which executor contention eats the gain. The tuner's <code>bestModel</code> is a fitted <code>PipelineModel</code> when the estimator is a <code>Pipeline</code>: every stage inside it is already a Transformer carrying its train-time metadata.</p>
+  <pre><code>from pyspark.ml import Pipeline
+from pyspark.ml.feature import StringIndexer, OneHotEncoder, VectorAssembler, StandardScaler
+from pyspark.ml.regression import LinearRegression
+from pyspark.ml import PipelineModel
+
+# One Estimator holding the whole feature contract of §15.4
+pipeline = Pipeline(stages=[
+    StringIndexer(inputCol="city", outputCol="city_idx", handleInvalid="keep"),
+    OneHotEncoder(inputCol="city_idx", outputCol="city_vec", dropLast=True),
+    VectorAssembler(inputCols=["age", "income", "city_vec"], outputCol="features"),
+    StandardScaler(inputCol="features", outputCol="scaled_features", withStd=True, withMean=False),
+    LinearRegression(featuresCol="scaled_features", labelCol="grades"),
+])
+
+model = pipeline.fit(train_data)            # PipelineModel: all stages now Transformers
+predictions = model.transform(test_data)    # identical featurization at serve time
+
+# Persist the fitted contract; reload it in a scoring job without refitting anything
+model.write().overwrite().save("/models/grades-pipeline")
+scoring_model = PipelineModel.load("/models/grades-pipeline")</code></pre>
+  <p><strong>Why this matters:</strong> fitting indexers, encoders, and scalers inside the <code>Pipeline</code> is what makes the leakage warnings of §15.3 enforceable — tuners and CV folds refit those stages per fold automatically, and <code>save</code>/<code>load</code> ships the exact train-time mappings (including <code>handleInvalid="keep"</code> above) to production.</p>
 </div>
 <h3 id="15.5.3-distributed-classification-and-binary-evaluators">15.5.3 Distributed Classification and Binary Evaluators</h3>
 <div class="key-concept">

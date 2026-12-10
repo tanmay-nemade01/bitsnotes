@@ -425,6 +425,37 @@
   </table>
   <p>Fit the scaler on the training fold only, then reuse that same fitted object on the test set; fitting it on the full dataset leaks test-set information and optimistically biases results.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the three scalers above — completing the numerical toolkit.</strong> Table 5.2.1 (standardization, min–max, robust) is not the whole family. Four further choices recur in security pipelines, each solving a failure the three above leave open:</p>
+  <table>
+    <thead>
+      <tr><th>Missing method</th><th>Mechanism</th><th>Use it when / avoid when</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Quantile (Rank-Gauss) transform</strong></td>
+        <td>Maps each feature through its own empirical CDF \(F\) to a target distribution \(G\): \(x' = G^{-1}(F(x))\), uniform on \([0,1]\) or Gaussian. Implemented by scikit-learn's <code>QuantileTransformer</code>.</td>
+        <td>Heavy skew <em>plus</em> outliers (e.g. bytes-per-second with a few extreme flows) where robust scaling still leaves a long tail. It collapses extremes to the boundary quantiles, so avoid it when the <em>magnitude</em> of an extreme is itself the signal.</td>
+      </tr>
+      <tr>
+        <td><strong>Max-absolute scaling</strong></td>
+        <td>\(x' = x / \max_j |x_j|\) per feature, into \([-1,1]\), with <strong>no centering</strong>.</td>
+        <td>Sparse count/TF-IDF-style vectors: centering (standardization, min–max shift) would turn every structural zero into a non-zero and destroy sparsity. MaxAbs preserves zeros exactly.</td>
+      </tr>
+      <tr>
+        <td><strong>Winsorization / clipping</strong></td>
+        <td>Clamp values to fitted percentiles, e.g. replace \(x\) below the 1st percentile with that percentile and \(x\) above the 99th with that value. <em>Trimming</em> instead deletes those rows.</td>
+        <td>When extreme flows must stay in the training set (deleting them changes \(n\) and class balance and can delete the attack class entirely) but must not dominate distances. Always fit the percentiles on the training fold only.</td>
+      </tr>
+      <tr>
+        <td><strong>Cyclic (sine/cosine) time encoding</strong></td>
+        <td>Replace a periodic integer \(h\) with two features \(\sin(2\pi h/P)\) and \(\cos(2\pi h/P)\), where \(P\) is the period (24 for hour-of-day, 7 for weekday).</td>
+        <td>Telemetry timestamps: raw hour makes 23:00 and 00:00 maximally distant, although they are one hour apart across midnight. On the circle they become neighbours.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — cyclic encoding.</strong> For \(P = 24\): hour 0 gives \((\sin,\cos) = (0.000,\,1.000)\); hour 1 gives \((0.259,\,0.966)\); hour 23 gives \((-0.259,\,0.966)\). The encoded distance from hour 23 to hour 0 is therefore the same small step as hour 0 to hour 1, whereas the raw distance \(|23-0| = 23\) falsely suggests they are almost a full day apart. A linear or distance-based model can now learn "late-night" as one contiguous region wrapping through midnight — directly serving the 3 AM login pattern of Section 5.2.2.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Numerical transformations convert raw security data into features that models can learn from. The right transform depends on the data distribution (skewed, count, timing) and the detection goal (center estimation, outlier detection). Next, we tackle a different kind of challenge: categorical data, where the number of possible values can be astronomical.</p>
 </div>
@@ -454,6 +485,20 @@
   <p><em>How it works:</em> For each IP address \(x\), the mean encoding is:</p>
   <p>\[ \text{mean\_enc}(x) = \frac{\text{count of malicious appearances of } x}{\text{total appearances of } x} \]</p>
   <p>This converts a categorical value into a single floating-point number that directly encodes the <em>risk level</em> of that category. New or unseen IP addresses get a default value (typically the global malicious rate).</p>
+</div>
+<div class="key-concept">
+  <p><strong>Smoothed mean (target) encoding — shrinking rare categories toward the global rate.</strong> The raw ratio above has a sharp edge case: an IP seen exactly <em>once</em>, maliciously, encodes as \(1.0\) — indistinguishable from an IP malicious in 10,000 of 10,000 appearances. The standard fix is the <em>m-estimate</em> (Bayesian smoothing with an equivalent sample size \(m\) and prior \(p\) = global malicious rate), which augments the observed counts with \(m\) virtual samples distributed at the prior:</p>
+  <p>\[ \text{mean\_enc}_{m}(x) = \frac{\text{count}_{\text{malicious}}(x) + m \cdot p}{\text{count}_{\text{total}}(x) + m} \]</p>
+  <p>When \(m = 0\) this reduces to the raw ratio; as \(m\) grows, every category's encoding is pulled toward \(p\). A second leakage guard accompanies it: <em>leave-one-out / out-of-fold encoding</em> — when encoding a training row, exclude that row's own label from its category average (or compute encodings within cross-validation folds), so a category's single malicious row cannot certify itself.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — rare vs. established IP.</strong> Let the global malicious rate be \(p = 0.02\) and choose \(m = 20\).</p>
+  <ul>
+    <li><strong>Rare IP</strong> (1 malicious appearance out of 1): raw encoding \(= 1/1 = 1.00\); smoothed \(= \dfrac{1 + 20(0.02)}{1 + 20} = \dfrac{1.4}{21} \approx 0.067\) — barely above the global rate, correctly reflecting near-total uncertainty.</li>
+    <li><strong>Established IP</strong> (80 malicious out of 100): raw \(= 0.80\); smoothed \(= \dfrac{80 + 0.4}{100 + 20} = \dfrac{80.4}{120} = 0.67\) — still high, because 100 observations outweigh the 20 virtual prior samples.</li>
+  </ul>
+  <p><strong>Result:</strong> evidence volume, not just the observed fraction, now determines the encoded risk. Tune \(m\) by cross-validation; small \(m\) suits categories with many observations each, large \(m\) suits the long tail of one-off IPs, hashes, and domains typical of security logs.</p>
+  <p><strong>Learned entity embeddings (the neural alternative).</strong> When the downstream model is a neural network, high-cardinality fields (source IP, domain, file hash) are often handled neither by one-hot nor by a hand-set target statistic, but by an <em>embedding</em>: each category index \(i\) is mapped through a learned lookup table \(E \in \mathbb{R}^{|C| \times d}\) to a dense vector \(E[i]\), trained jointly with the rest of the network (e.g. PyTorch <code>nn.Embedding(num_embeddings, embedding_dim)</code>, whose weight matrix has shape \((\text{num\_embeddings}, \text{embedding\_dim})\)). Unlike mean encoding, similarity between categories is learned from co-occurrence with the label and with each other — two IPs contacting the same C2 infrastructure can acquire nearby vectors — at the cost of requiring far more training data and losing the direct "risk rate" interpretability of a target statistic.</p>
 </div>
 <div class="key-concept">
   <p><strong>Frequency encoding</strong> captures popularity scores. The concept connects to the <em>Pyramid of Pain</em> framework — reputation scores for IP addresses. If an IP address is used by major services like Google, Meta, or cloud providers, it is likely benign because those organizations have strong security postures. If an IP address is obscure and rarely seen in legitimate traffic, it warrants suspicion.</p>
@@ -604,6 +649,20 @@
   <p>These regexes must be applied <em>before</em> the standard tokenizer runs, so the IOC is preserved as a single token rather than being split.</p>
 </div>
 <div class="key-concept">
+  <p><strong>Layer 1.5: normalize and decode <em>before</em> the regexes run.</strong> Threat reports are written to be safe to read and hard to machine-parse, so the IOCs on the page are often deliberately disguised. Running Layer-1 regexes on the raw text therefore misses exactly the indicators that matter. Security-aware pipelines insert an ordered normalization stage first:</p>
+  <ol>
+    <li><strong>Unicode-normalize and case-fold.</strong> Convert to a single Unicode normalization form (NFC, as IDNA requires before registration) and lower-case, so that a domain written with decomposed accented characters or mixed case matches its canonical form. This is inert for plain ASCII IOCs.</li>
+    <li><strong>Percent-decode (bounded).</strong> Replace each <code>%xx</code> escape with its byte/character — e.g. <code>evil%2Ecom</code> becomes <code>evil.com</code>, <code>%2F</code> becomes <code>/</code> — repeating or iterating only while the string keeps changing, and keep the <em>decoded</em> form as an additional feature rather than discarding the raw form.</li>
+    <li><strong>Decode HTML entities.</strong> <code>&amp;#46;</code> and <code>&amp;period;</code> are a dot in disguise in scraped web/report text.</li>
+    <li><strong>Re-fang defanged IOCs.</strong> Reports defang indicators so readers cannot click them accidentally: <code>hxxp</code> for <code>http</code>, <code>[.]</code>, <code>(.)</code>, or <code> DOT </code> for a dot, <code>[@]</code> for <code>@</code>. A deterministic re-fanging pass (<code>hxxp</code>→<code>http</code>, bracketed dot→<code>.</code>) restores a matchable IOC.</li>
+    <li><strong>Decode IDNA labels for display features.</strong> An internationalized domain may appear in its ASCII-compatible (A-label) form beginning <code>xn--</code>, which is the Punycode encoding of the Unicode (U-label) form. Decoding it when building human-readable features exposes homoglyph substitutions that the ASCII form hides; the A-label itself must still be retained as a feature, since <code>xn--</code> presence is itself informative.</li>
+  </ol>
+  <p>Only after this stage do the Layer-1 regexes and the standard tokenizer run, in that order.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — decoding is not free.</strong> (1) <em>Double encoding:</em> <code>%252E</code> decodes once to <code>%2E</code>, not to a dot; decode-until-stable (with a small iteration cap) is required, but unbounded recursion is a denial-of-service vector on adversarial input. (2) Decoding <em>destroys evidence</em> if done destructively: retain both raw and normalized forms as features, because the encoding layer itself (e.g. double percent-encoding, heavy defanging) is a behavioural signal. (3) Percent-decoding without UTF-8 validation can manufacture invalid byte sequences or smuggle separators (<code>%2F</code>, <code>%5C</code>) into a field that downstream path handling treats as inert — decode for <em>feature extraction</em>, never before using the value as a filesystem path or query.</p>
+</div>
+<div class="key-concept">
   <p><strong>Layer 2: Domain-specific parsers for complex patterns.</strong> For web intrusion detection, you need to parse SQL injection patterns in access payloads. An <em>access payload</em> is a specifically crafted string input to a web form that can bring down a website, steal data, or deface it.</p>
   <p>For example, a SQL injection payload might look like:</p>
   <pre><code>' OR 1=1; DROP TABLE users; --</code></pre>
@@ -686,6 +745,15 @@
   <p>where \(A\) and \(B\) are the n-gram sets of the two strings. A Jaccard similarity close to 1 means the strings are very similar; close to 0 means they are very different. For the example above:</p>
   <p>\[ J = \frac{|\{\text{gle, le., e.c, .co, com}\}|}{|\{\text{goo, oog, ogl, gle, le., e.c, .co, com, g00, 00g, 0gl}\}|} = \frac{5}{11} \approx 0.45 \]</p>
   <p>A threshold (say, \(J > 0.6\)) can be used to flag suspicious domains.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond Jaccard — three further string-similarity measures.</strong> Jaccard over n-gram <em>sets</em> discards position, multiplicity, and edit structure, and its scale misleads: in the worked example above, <code>g00gle.com</code> scores only \(J = 5/11 \approx 0.45\), below the suggested 0.6 threshold, despite being a blatant impersonation. Three standard complements fix different blind spots:</p>
+  <p><strong>(i) Sørensen–Dice coefficient</strong> over the same n-gram sets, \( \text{Dice}(A,B) = \dfrac{2|A \cap B|}{|A| + |B|} \). For the trigrams above: \(2(5)/(8+8) = 0.625\) — higher than Jaccard on identical evidence (Dice weights shared n-grams twice), so Dice and Jaccard thresholds are <em>not interchangeable</em>; any threshold must be re-tuned per metric.</p>
+  <p><strong>(ii) Cosine similarity over n-gram count vectors</strong> (Section 5.6's formula applied to sub-word counts instead of words). Unlike set measures, repeated trigrams now count repeatedly, so <code>googoo.com</code>-style padding inflates similarity — useful when repetition itself is the attack, misleading when it is not.</p>
+  <p><strong>(iii) Levenshtein edit distance</strong> — the minimum number of single-character insertions, deletions, and substitutions converting one string into the other, computed by dynamic programming. With \(d[i][j]\) the distance between the first \(i\) characters of \(a\) and first \(j\) of \(b\), and cost \(c = 0\) if the characters match else \(1\):</p>
+  <p>\[ d[i][j] = \min\{\, d[i-1][j] + 1,\;\; d[i][j-1] + 1,\;\; d[i-1][j-1] + c \,\}, \qquad d[i][0]=i,\; d[0][j]=j \]</p>
+  <p><strong>Worked trace.</strong> <code>google.com</code> → <code>g00gle.com</code> requires exactly <strong>2 substitutions</strong> (each <code>o</code>→<code>0</code>), so \(d = 2\) and normalized similarity \(1 - d/\max(|a|,|b|) = 1 - 2/10 = 0.80\). Edit distance answers the operationally right question — "how many keystrokes separate this domain from the brand?" — whereas n-gram overlap answers "how much sub-structure survived?", which collapses once a substitution poisons every window touching it (here 3 of 8 trigrams from 2 edits). Its own blind spot: plain Levenshtein charges a transposition (<code>googel</code>) as 2 edits, same as two substitutions; the Damerau variant adds a transposition operation at cost 1, matching keyboard-transposition typos.</p>
+  <p><strong>Practical rule:</strong> use edit distance for <em>candidate generation</em> against a brand list (small \(d\), length-normalized), n-gram metrics for fast pre-filtering at registry scale, and treat all three as features for a classifier rather than as standalone verdicts — legitimate domains can be edit-close to a brand by coincidence.</p>
 </div>
 <h3 id="5.5.2-how-n-gram-analysis-works">5.5.2 How N-gram Analysis Works</h3>
 <p>The analysis works as follows:</p>
@@ -784,6 +852,25 @@
   <p><strong>Cosine similarity.</strong> Once each document is represented as a TF-IDF vector, you can compare documents using <em>cosine similarity</em> — the cosine of the angle between two vectors:</p>
   <p>\[ \text{cosine\_sim}(\mathbf{a}, \mathbf{b}) = \frac{\mathbf{a} \cdot \mathbf{b}}{||\mathbf{a}|| \times ||\mathbf{b}||} \]</p>
   <p>A cosine similarity of 1 means the documents are identical in their word usage; 0 means they share no words. This is the metric used to compare a new email against a spam corpus.</p>
+</div>
+<div class="key-concept">
+  <p><strong>BM25 — saturating term frequency with soft length normalization.</strong> TF-IDF's TF grows linearly: stuffing a keyword 100 times earns 100× the weight of once, and a long document is penalized only through the TF denominator. Production search therefore scores documents with <strong>BM25</strong> (Okapi BM25), the probabilistic-retrieval weighting behind Lucene/Elasticsearch — the search stack invoked earlier in this section. For term \(t\) in document \(d\), with raw frequency \(f(t,d)\), document length \(|d|\), average length \(\text{avgdl}\), and tuning constants \(k_1\) and \(b\):</p>
+  <p>\[ \text{BM25}(t,d) = \text{IDF}(t) \cdot \frac{f(t,d)\,(k_1 + 1)}{f(t,d) + k_1\left(1 - b + b\,\dfrac{|d|}{\text{avgdl}}\right)} \]</p>
+  <p> summed over the query/document terms of interest (the IDF factor may use Section 5.6.1's \(\log(N/\text{df})\) or the positive smoothed Robertson–Spärck Jones variant used in practice). The two constants have exact semantics: \(\mathbf{k_1}\) controls <em>saturation</em> — \(k_1 = 0\) degenerates to a binary presence model, large \(k_1\) approaches raw frequency, and typical values lie in \([1.2,\,2]\); \(\mathbf{b \in [0,1]}\) controls <em>length normalization</em> — \(b = 0\) disables it, \(b = 1\) fully scales by length, and \(b \approx 0.75\) is the usual compromise between the verbosity and scope explanations for why documents differ in length.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — saturation and length, with \(k_1 = 1.5\), \(b = 0.75\).</strong> At average document length (\(|d| = \text{avgdl}\)), the TF factor \(\frac{(k_1+1)f}{f + k_1}\) and its linear-TF counterpart are:</p>
+  <table>
+    <thead>
+      <tr><th>Raw frequency \(f\)</th><th>1</th><th>3</th><th>10</th><th>100</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>BM25 TF factor</td><td>1.000</td><td>1.667</td><td>2.174</td><td>2.463</td></tr>
+      <tr><td>Linear TF (for contrast)</td><td>1</td><td>3</td><td>10</td><td>100</td></tr>
+    </tbody>
+  </table>
+  <p>The factor is bounded above by \(k_1 + 1 = 2.5\): the 100th repetition adds almost nothing, so keyword stuffing in a phishing email or a stuffed threat report cannot buy relevance linearly. Length acts the same way softly: the same \(f = 3\) in a document four times the average length (\(|d| = 4\,\text{avgdl}\)) earns \(\frac{2.5 \cdot 3}{3 + 1.5(0.25 + 0.75 \cdot 4)} = \frac{7.5}{7.875} \approx 0.952\), below even a single occurrence in an average-length document — the long document is treated as verbose rather than proportionally more on-topic.</p>
+  <p><strong>TF-IDF vs. BM25, in one line each:</strong> TF-IDF is a <em>feature-weighting</em> scheme feeding a classifier (Section 5.6.2) with linear TF and per-document cosine normalization; BM25 is a <em>ranking</em> score with saturating TF and corpus-relative length normalization, designed for retrieval. Substituting BM25-weighted vectors as classifier features is legitimate and often stronger on long, variable-length security text (full mail threads, long reports) precisely because of saturation — but its \(k_1, b\) then become hyperparameters to validate, not constants to copy.</p>
 </div>
 <p>Real-world: TF-IDF is the foundation of index searching. If you have used ELK (Elasticsearch, Logstash, Kibana) or any search platform, TF-IDF is the simplest algorithm at its core. Modern search engines have evolved to PageRank, LLM-based search, and much more advanced techniques, but TF-IDF remains the conceptual foundation.</p>
 <h3 id="5.6.2-spam-detection-use-case">5.6.2 Spam Detection Use Case</h3>
@@ -1047,6 +1134,23 @@
   <p>These graph features capture attack-path structure that flat feature vectors miss.</p>
 </div>
 <div class="key-concept">
+  <p><strong>The three graph features, formally.</strong> Let \(G = (V, E)\) be a host-communication graph with \(n = |V|\) nodes. The names above are computable statistics, not metaphors:</p>
+  <ul>
+    <li><strong>Degree centrality</strong> (normalized): \(C_D(v) = \dfrac{\deg(v)}{n-1}\) — the fraction of other hosts \(v\) talks to directly. High degree flags broadcast-y hubs and potential pivot points.</li>
+    <li><strong>Betweenness centrality</strong>: \(C_B(v) = \sum_{s \ne v \ne t} \dfrac{\sigma(s,t \mid v)}{\sigma(s,t)}\), where \(\sigma(s,t)\) is the number of shortest \(s\)-to-\(t\) paths and \(\sigma(s,t \mid v)\) counts those passing through \(v\). Each source–target pair donates a fractional vote split over its shortest paths. (Exact computation is Brandes' algorithm, \(O(nm)\) on unweighted graphs; sampled-source variants exist for very large graphs.)</li>
+    <li><strong>PageRank</strong>: \(PR(v) = \dfrac{1-\alpha}{n} + \alpha \sum_{u \to v} \dfrac{PR(u)}{\text{outdeg}(u)}\), iterated to convergence with damping \(\alpha\) (conventionally \(0.85\)). Rank flows along directed edges from important senders, split over their out-links; the teleport term \((1-\alpha)/n\) keeps rank from being trapped in cycles or leaking out of dangling nodes with no out-edges.</li>
+  </ul>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — a lateral-movement chain \(A - B - C - D\).</strong> Undirected, edges \(A\!-\!B\), \(B\!-\!C\), \(C\!-\!D\); \(n = 4\).</p>
+  <ul>
+    <li><strong>Degree:</strong> \(\deg = (1,2,2,1)\), so normalized \(C_D = (\tfrac13, \tfrac23, \tfrac23, \tfrac13)\).</li>
+    <li><strong>Betweenness (unnormalized):</strong> the six host pairs contribute as follows — \(A\!-\!C\) passes only through \(B\) (+1 to \(B\)); \(B\!-\!D\) only through \(C\) (+1 to \(C\)); \(A\!-\!D\) through both \(B\) and \(C\) (+1 each); the three adjacent pairs pass through nobody. Totals: \(C_B = (0,\,2,\,2,\,0)\); normalized by the maximum possible \((n-1)(n-2)/2 = 3\), \(B\) and \(C\) score \(2/3\) each.</li>
+    <li><strong>Reading:</strong> \(B\) and \(C\) tie on both measures here, but compromise of either one severs or observes the chain — betweenness is the feature that encodes "the attacker must pass through here," which degree alone cannot express (a high-degree leaf server can have betweenness zero).</li>
+  </ul>
+  <p><strong>Result:</strong> feed \(C_D\), \(C_B\), and \(PR\) per host (computed per time window, on the directed graph of initiations where direction is known) as features for pivot/bridge detection; expect coarse ties on small graphs and informative spread at enterprise scale, where the \(O(nm)\) cost and sampled approximations matter.</p>
+</div>
+<div class="key-concept">
   <p><strong>Wrapper methods</strong> optimize detection rate by iteratively evaluating subsets of features and selecting the combination that maximizes model performance. The process:</p>
   <ol>
     <li>Start with all \(d\) features.</li>
@@ -1174,6 +1278,14 @@
     <li><strong>Contextual signals</strong> — time of day, known events, threat intelligence feeds</li>
   </ul>
   <p>No single feature is sufficient. The combination of multiple feature types creates a richer representation that can distinguish benign anomalies from malicious activity.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — why even an excellent detector's alerts are usually wrong (the base-rate effect).</strong> Detection quality is usually quoted as sensitivity \(P(A \mid M)\) (alarms given truly malicious) and false-positive rate \(P(A \mid \neg M)\) (alarms given benign). What an analyst holding one alert actually needs is the inverse conditional, \(P(M \mid A)\), given by Bayes' theorem with prevalence \(\pi = P(M)\):</p>
+  <p>\[ P(M \mid A) = \frac{\pi \cdot P(A \mid M)}{\pi \cdot P(A \mid M) + (1-\pi) \cdot P(A \mid \neg M)} \]</p>
+  <p>Take a strong detector — sensitivity \(0.99\), false-positive rate \(0.01\) ("99% accurate" on both classes) — in an environment where malicious events are rare, \(\pi = 0.001\) (one in a thousand events). Per 100,000 events: 100 are malicious, yielding \(0.99 \times 100 = 99\) true alarms; 99,900 are benign, yielding \(0.01 \times 99{,}900 = 999\) false alarms. Hence</p>
+  <p>\[ P(M \mid A) = \frac{0.001 \times 0.99}{0.001 \times 0.99 + 0.999 \times 0.01} = \frac{0.00099}{0.01098} \approx 0.09 \]</p>
+  <p><strong>Result:</strong> only about <strong>9% of alerts are true</strong> — roughly 1 alarm in 11 — despite the detector's impressive per-class rates. This is Axelsson's base-rate fallacy for intrusion detection: because benign events outnumber malicious ones by orders of magnitude, the false-alarm term dominates the denominator, and alert <em>precision</em> is governed far more by the false-positive rate and the prevalence than by sensitivity. Halving prevalence or raising sensitivity barely moves \(P(M \mid A)\); cutting the false-positive rate to \(0.001\) raises it to \(\approx 0.50\).</p>
+  <p><strong>Feature-engineering consequence:</strong> this arithmetic is the quantitative form of the Cisco cricket-match failure — a spike detector operating at low prevalence <em>must</em> mostly fire on benign anomalies. The levers available at the feature level are exactly those that reduce \(P(A \mid \neg M)\) without touching sensitivity: contextual features (known-event calendars, update windows), per-entity baselines, and corroborating feature layers (entropy, n-grams, threat intelligence) that an alert must satisfy jointly before it is raised. Threshold tuning that ignores prevalence optimizes a laboratory metric while guaranteeing alert fatigue in production.</p>
 </div>
 <div class="warning-box">
   <p><strong>Pitfall 1: Treating anomaly detection as a complete security solution.</strong> Anomaly detection is a <em>filter</em>, not a classifier. It flags unusual activity; it does not determine whether that activity is malicious. Always follow up anomaly alerts with contextual analysis.</p>

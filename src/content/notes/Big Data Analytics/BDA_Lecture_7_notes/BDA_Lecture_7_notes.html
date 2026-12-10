@@ -622,6 +622,21 @@
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> Hive compiles HQL into a DAG that can run on MapReduce (slow, disk-bound, deprecated), Tez (single-DAG pipelining), or Spark (in-memory). All three read the same HDFS blocks. Next, we look at how users and applications actually <em>reach</em> Hive — the CLI, the web UI, and HiveServer2.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — a fourth execution mode: LLAP (Live Long and Process).</strong> MapReduce, Tez, and Spark above are <em>batch</em> engines: every query pays container-allocation and JVM-startup cost before doing useful work — the 15–30 s overhead of Section 7.5.2. <strong>LLAP</strong>, added in Hive 2.0, attacks exactly that cost with a hybrid model built on top of the Tez DAG: long-lived <strong>LLAP daemons</strong> run persistently on worker nodes (integrated with YARN/NodeManagers) instead of being launched per query.</p>
+  <p><strong>Mechanism:</strong> the daemon handles I/O, caching, and query-fragment execution — pre-fetching and caching column chunks, running multi-threaded JIT-friendly operator pipelines, and eliminating most startup costs. Small or short queries are largely executed directly inside the daemon; heavy lifting (large shuffles) still runs in standard YARN containers under a Tez ApplicationMaster, which can simply rerun a failed fragment on another node, since LLAP nodes are stateless — any request carries its data location and metadata with it.</p>
+  <table>
+    <thead>
+      <tr><th>Mode</th><th>Startup per query</th><th>Where intermediates live</th><th>Best for</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>MapReduce</td><td>Full job launch every query</td><td>Disk (HDFS between jobs)</td><td>Legacy batch (deprecated)</td></tr>
+      <tr><td>Tez</td><td>DAG launch per query</td><td>Memory / local disk, pipelined</td><td>Large batch analytics</td></tr>
+      <tr><td>LLAP (over Tez)</td><td>Daemons already running; near-zero</td><td>Cached column chunks + Tez containers</td><td>Interactive BI, repeated ad-hoc queries</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Selection rule:</strong> LLAP removes the per-query startup tax that makes batch Hive feel sluggish interactively, at the cost of reserving daemon resources cluster-wide. It changes <em>latency</em>, not storage: like every mode above, LLAP reads the same HDFS blocks.</p>
+</div>
 
 <h2 id="7.4-client-interfaces-for-accessing-apache-hive">7.4 Client Interfaces for Accessing Apache Hive</h2>
 <h3 id="7.4.1-command-line-interfaces-web-ui-and-hiveserver2-jdbc-integration">7.4.1 Command Line Interfaces, Web UI, and HiveServer2 JDBC Integration</h3>
@@ -704,6 +719,20 @@
 </ol>
 <div class="key-concept">
   <p><strong>Reading the diagram as a loop:</strong> Query goes <em>down</em> (client → driver → metastore → YARN → HDFS) and results come <em>back up</em> (HDFS → YARN → driver → client). The metastore is consulted once, early, to resolve the schema; the heavy lifting happens inside YARN-managed containers.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Inside step 2–3 — the Compiler pipeline:</strong> "Compiler" above is itself four stages. The <strong>Driver</strong> receives the query and hands it to the Compiler, which (1) <strong>parses</strong> the query string into a parse tree; (2) runs the <strong>Semantic Analyser</strong>, which transforms the parse tree into an internal, block-based query representation — verifying column names against metastore metadata, expanding <code>*</code>, performing type-checking and implicit conversions, and collecting every partition-column expression so partitions can later be pruned; (3) the <strong>Logical Plan Generator</strong> converts that representation into a tree of relational operators (filter, join, aggregate…) with Hive-specific operators (a <code>reduceSink</code> marks each map–reduce boundary), and the optimizer rewrites the plan — e.g. collapsing a chain of joins into one multi-way join, or pushing a partial aggregation map-side; (4) the physical plan is emitted as a <strong>DAG of stages</strong> for the Execution Engine to run on YARN.</p>
+  <pre><code>HQL text
+   |  Parser                -> parse tree
+   v
+Semantic Analyser           -> verified blocks, * expanded, types checked,
+   |                            partition predicates collected for pruning
+   v
+Logical Plan Generator      -> operator tree (+ optimizer rewrites,
+   |                            reduceSink at map/reduce boundaries)
+   v
+Physical Plan (DAG)         -> Execution Engine -> YARN containers</code></pre>
+  <p><strong>Where statistics enter:</strong> rule-based rewrites need no counts, but cost-based choices (which plan shape is cheapest) need table/column statistics, gathered explicitly with <code>ANALYZE TABLE t COMPUTE STATISTICS FOR COLUMNS;</code> and stored by the metastore. Format support also matters: ORC, for example, supports the cost-based optimizer and stores column-level metadata (Section 7.10.1). Practical consequence: a freshly loaded table with no statistics forces the optimizer to plan blind — run <code>ANALYZE TABLE</code> after bulk loads before expecting sensible plans on large joins.</p>
 </div>
 <h3 id="7.5.2-performance-limitations-olap-batch-analytics-vs-oltp-transactions">7.5.2 Performance Limitations: OLAP Batch Analytics vs OLTP Transactions</h3>
 <div class="warning-box">
@@ -1030,6 +1059,22 @@ SET hive.txn.manager = org.apache.hadoop.hive.ql.lockmgr.DbTxnManager;
 <div class="warning-box">
   <p><strong>Scope — implicit conversion direction:</strong> Hive will <em>silently widen</em> a type when an expression needs it (a <code>TINYINT</code> becomes an <code>INT</code>), but it will <em>not</em> silently narrow. To force a narrowing conversion you must use <code>CAST</code>, e.g., <code>CAST('1' AS INT)</code>. This one-directional conversion rule prevents accidental data loss in expressions.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — the missing primitive types: <code>DECIMAL</code>, <code>DATE</code>, <code>TIMESTAMP</code>, <code>INTERVAL</code>.</strong> The table above is incomplete for production schemas. Four further primitive families are standard Hive columns:</p>
+  <table>
+    <thead>
+      <tr><th>Type</th><th>Declaration</th><th>Semantics</th><th>Choose it when</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>DECIMAL</code></td><td><code>DECIMAL(precision, scale)</code>; defaults <code>DECIMAL(10,0)</code>, max precision 38, scale &le; precision</td><td>Exact arbitrary-precision decimal (Java <code>BigDecimal</code>), stored as an unscaled integer</td><td>Money, equality checks, rounding — wherever <code>DOUBLE</code>'s approximation is unacceptable</td></tr>
+      <tr><td><code>DATE</code></td><td><code>DATE '2013-01-01'</code></td><td>Year-month-day only, no time-of-day; range 0000-01-01 to 9999-12-31</td><td>Day-grained facts; also the natural partition column type</td></tr>
+      <tr><td><code>TIMESTAMP</code></td><td><code>'2012-01-02 03:04:05.123456789'</code></td><td>Timestamp with nanosecond precision; timezone-less epoch offset (<code>to_utc_timestamp</code>/<code>from_utc_timestamp</code> convert)</td><td>Event times needing sub-second resolution</td></tr>
+      <tr><td><code>INTERVAL</code></td><td><code>INTERVAL '1' DAY</code>, <code>INTERVAL '1-2' YEAR TO MONTH</code></td><td>Day-to-second and year-to-month durations (since Hive 1.2)</td><td>Duration arithmetic between timestamps/dates</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Precision arithmetic (worked):</strong> in <code>DECIMAL(p, s)</code>, \(p\) counts all digits of the unscaled value and \(s\) the digits right of the decimal point, so the largest magnitude is \(\frac{10^{p} - 1}{10^{s}}\). Hence <code>DECIMAL(5,2)</code> spans \(-999.99\) to \(999.99\); omitting scale gives <code>DECIMAL(5)</code> \(= \text{DECIMAL}(5,0)\), the integers \(-99{,}999\) to \(99{,}999\); omitting precision entirely gives <code>DECIMAL(10,0)</code>. Unlike <code>DOUBLE</code>, which stores a very close approximation, <code>DECIMAL</code> stores the exact representation — <code>CAST(18446744073709001000BD AS DECIMAL(38,0))</code> (note the <code>BD</code> postfix) keeps integers beyond <code>BIGINT</code> exact.</p>
+  <p><strong>Complex-type caveat:</strong> a fourth complex type, <code>UNIONTYPE&lt;...&gt;</code>, exists on paper — a value holding exactly one of several declared types, tagged by a zero-based integer created via <code>create_union(tag, value)</code> — but official documentation is blunt: support is incomplete, queries referencing UNIONTYPE in <code>JOIN</code>/<code>WHERE</code>/<code>GROUP BY</code> fail, and no syntax extracts tag or value, so it is effectively pass-through-only. Model choice-of-type data with <code>STRUCT</code>/<code>MAP</code> instead.</p>
+</div>
 <h3 id="7.7.2-complex-data-types-struct-map-array">7.7.2 Complex Data Types (STRUCT, MAP, ARRAY)</h3>
 <p>Hive complex data types allow representing nested data structures directly within table columns — the reason Hive can model "objects" inside a row without a separate table per attribute. All three use angle-bracket notation to declare element types, and they can nest to arbitrary depth.</p>
 <div class="example-box">
@@ -1349,6 +1394,26 @@ Tracking URL: http://localhost:8088/proxy/application_1722345678901_0061/</code>
   <li><strong>Behavior:</strong> Launches a full MapReduce / Tez job across YARN containers.</li>
   <li><strong>Reason:</strong> Mappers must parse individual data splits, compute local partial counts/sums, shuffle intermediate values over the network, and Reducers must combine partial aggregations into a single final scalar output. That map-shuffle-reduce pipeline <em>requires</em> a distributed job.</li>
 </ul>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — <code>INSERT INTO</code> vs. <code>INSERT OVERWRITE</code>, multitable insert, and CTAS.</strong> Section 7.10.2 showed <code>INSERT INTO … VALUES</code> for single rows and Section 7.11 used <code>INSERT INTO</code> from a staging table, but production Hive loads are usually <code>INSERT … SELECT</code> — and the <code>INTO</code>/<code>OVERWRITE</code> choice changes rerun behaviour completely:</p>
+  <table>
+    <thead>
+      <tr><th>Form</th><th>Effect on target</th><th>Rerun safety</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>INSERT INTO TABLE t SELECT …</code></td><td><strong>Appends</strong> to the table (or named partition), keeping existing data</td><td>Rerunning duplicates rows — dangerous for nightly batch jobs</td></tr>
+      <tr><td><code>INSERT OVERWRITE TABLE t [PARTITION (…)] SELECT …</code></td><td><strong>Replaces</strong> the whole table, or only the named partition</td><td>Idempotent: rerunning rebuilds the same partition cleanly</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked pattern — daily rebuild:</strong> <code>INSERT OVERWRITE TABLE metals PARTITION (metal='gold') SELECT shop_id, short_form, weight FROM metals_temp WHERE metal='gold';</code> replaces only the <code>gold</code> partition; other partitions are untouched. Adding <code>IF NOT EXISTS</code> to a partition overwrite makes it a no-op when that partition already exists. One restriction links back to Section 7.5.2: on ACID tables with a transaction manager configured, <code>INSERT OVERWRITE</code> is disabled (it would destroy transaction history) — use <code>TRUNCATE TABLE</code> or <code>DROP PARTITION</code> followed by <code>INSERT INTO</code> instead.</p>
+  <p><strong>Multitable insert (one scan, many outputs):</strong> Hive can fan one source scan into several targets in a single statement, so the source is read once instead of once per target:</p>
+  <pre><code>FROM records2
+INSERT OVERWRITE TABLE stations_by_year SELECT year, COUNT(DISTINCT station) GROUP BY year
+INSERT OVERWRITE TABLE records_by_year  SELECT year, COUNT(1) GROUP BY year
+INSERT OVERWRITE TABLE good_records_by_year
+  SELECT year, COUNT(1) WHERE temperature != 9999 AND quality IN (0, 1, 4, 5, 9) GROUP BY year;</code></pre>
+  <p><strong>CTAS atomicity:</strong> <code>CREATE TABLE t AS SELECT …</code> derives the new table's columns from the SELECT and is atomic — other users see either the complete table or no table at all; if the SELECT fails, the table is not created. That makes CTAS the safe way to materialise a staging parse (e.g. the RegexSerDe table of Section 7.10.1) into a binary format: <code>CREATE TABLE stations_orc STORED AS ORC AS SELECT * FROM stations;</code></p>
+</div>
 
 <h3 id="7.10.5-hive-views-logical-virtual-tables">7.10.5 Hive Views (Logical Virtual Tables)</h3>
 <div class="key-concept">
@@ -1524,6 +1589,24 @@ FROM metals_temp;</code></pre>
   </table>
   <p><strong>When to pick which:</strong> use static partitioning for controlled, known, few partitions (e.g., today's date) where you want an explicit audit trail; use dynamic partitioning when a large bulk load contains many categories and you want Hive to sort them automatically without human error.</p>
 </div>
+<div class="warning-box">
+  <p><strong>Safety limits and invisible partitions — two dynamic-partitioning traps.</strong> Dynamic partitioning is powerful enough to create unbounded directories, so Hive caps it by default. Exceeding a cap aborts the job rather than silently truncating data:</p>
+  <table>
+    <thead>
+      <tr><th>Property</th><th>Default</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>hive.exec.max.dynamic.partitions.pernode</code></td><td>100</td><td>Max dynamic partitions created by one mapper/reducer node</td></tr>
+      <tr><td><code>hive.exec.max.dynamic.partitions</code></td><td>1000</td><td>Max dynamic partitions created in total by the job</td></tr>
+      <tr><td><code>hive.exec.max.created.files</code></td><td>100000</td><td>Max HDFS files created by all tasks in the job</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Diagnostic rule:</strong> a dynamic-partition job that dies mid-load with a limit/`too many partitions` error is usually <em>correctly</em> refusing a high-cardinality partition column (Section 7.12.1) — fix the grain (bin the column, or bucket instead), do not merely raise the caps. Note also that <code>strict</code> mode (the default) requires at least one static partition, so overwriting <em>every</em> partition dynamically needs <code>mode=nonstrict</code> as in Section 7.11.4.</p>
+  <p><strong>Registering partitions copied outside Hive (MSCK):</strong> Hive only knows partitions recorded in the metastore. If an external pipeline copies directories such as <code>metal=gold/</code> straight into the table folder on HDFS, queries silently miss them — the files exist, but no partition points at them. To make the metastore aware of partitions added directly to HDFS, run:</p>
+  <pre><code>MSCK REPAIR TABLE metals;                       -- or: ALTER TABLE metals RECOVER PARTITIONS;
+SHOW PARTITIONS metals;                          -- verify registration</code></pre>
+  <p>For a single known partition, register it explicitly instead: <code>ALTER TABLE metals ADD PARTITION (metal='gold') LOCATION '/…/metal=gold';</code> — remembering that <code>ADD PARTITION</code> changes metadata only and does not load data; if the location holds no files, queries simply return nothing. Verify every repair with <code>SHOW PARTITIONS</code> rather than trusting the command's exit status.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> Partitioning splits a table into HDFS subdirectories so filtered queries skip irrelevant data (partition pruning). Static partitioning trusts the human's typed value (and can silently corrupt data); dynamic partitioning routes rows by their actual values. But partitioning suits only <em>low-cardinality</em> columns — for high-cardinality columns we need the next tool, bucketing.</p>
 </div>
@@ -1632,6 +1715,20 @@ ROW FORMAT DELIMITED
   LINES TERMINATED BY '\n'
 STORED AS TEXTFILE;</code></pre>
 <p><code>CLUSTERED BY (weight)</code> names the clustering column — the value fed into the hash — and <code>INTO 3 BUCKETS</code> fixes the number of output files at three. To actually <em>fill</em> the buckets according to the definition, production practice sets <code>SET hive.enforce.bucketing = true;</code> (or relies on Hive 2.x+ defaults) so that inserts produce exactly the declared number of buckets.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — <code>SORTED BY</code> within buckets, filling buckets correctly, and <code>SKEWED BY</code>.</strong></p>
+  <p><code>CLUSTERED BY</code> decides <em>which file</em> a row lands in; <code>SORTED BY</code> additionally orders rows <em>inside</em> each bucket file. The two clauses compose in one declaration:</p>
+  <pre><code>CREATE TABLE bucketed_users (id INT, name STRING)
+CLUSTERED BY (id) SORTED BY (id ASC) INTO 4 BUCKETS;</code></pre>
+  <p>Each bucket file is then internally sorted by <code>id</code>, so operations that consume a bucket can merge sorted streams instead of re-sorting.</p>
+  <p><strong>Skew variant:</strong> <code>SKEWED BY (key) ON (1, 5, 6)</code> declares frequent heavy-hitter values in advance, so Hive splits those out into separate files (or directories with <code>STORED AS DIRECTORIES</code>) and can include or skip the whole file per query — one hot bucket no longer dominates every job.</p>
+  <p><strong>How buckets must be filled:</strong> <code>CLUSTERED BY</code>/<code>SORTED BY</code> describe how data is <em>read</em>; they do not re-sort whatever you load. Two failure modes follow:</p>
+  <ul>
+    <li><strong>Unchecked external files:</strong> Hive does <strong>not</strong> check that externally produced files match the declared bucketing — neither bucket count nor clustering column. A mismatch yields errors or undefined behaviour at query time, so never <code>LOAD DATA</code> hand-made files into a bucketed table and assume they conform.</li>
+    <li><strong>Let Hive do the bucketing:</strong> <code>SET hive.enforce.bucketing = true;</code> makes Hive select the reducer count equal to the bucket count automatically, after which <code>INSERT OVERWRITE TABLE bucketed_users SELECT * FROM users;</code> produces exactly the declared layout.</li>
+  </ul>
+  <p>Without enforcement you must match reducers to buckets manually (<code>SET mapred.reduce.tasks = 4;</code> for the table above) and use <code>CLUSTER BY</code>/<code>SORT BY</code> in the SELECT.</p>
+</div>
 <h3 id="7.12.4-physical-storage-and-single-table-logical-view">7.12.4 Physical Storage and Single Table Logical View</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Does Hive treat bucketed data as three separate tables or as a single table?</p>

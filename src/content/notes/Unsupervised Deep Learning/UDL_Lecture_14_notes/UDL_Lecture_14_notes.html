@@ -285,6 +285,38 @@
   <p class="text-xs text-slate-500 mt-2"><strong>Figure:</strong> Time runs left to right: trajectories of one starting point fan out, the band's centre traces \( \sqrt{\bar{\alpha}_t}\,\mathbf{x}_0 \) toward zero, and its width traces \( \sqrt{1-\bar{\alpha}_t} \) toward one.</p>
 </div>
 <p>The practical gift is the shortcut: this closed form lets you jump straight to any timestep. You never need to walk through \( \mathbf{x}_1, \mathbf{x}_2, \ldots \) one at a time; you can leap from \( \mathbf{x}_0 \) to any \( \mathbf{x}_i \) or \( \mathbf{x}_j \) in one shot. During training this matters enormously — for each training image we pick a random timestep \( t \), synthesize \( \mathbf{x}_t \) in a single line of algebra, and ask the network to denoise it. Without the shortcut, every training example would cost up to \( T \) sequential noising operations.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Choosing the Noise Schedule, Not Just Naming It:</strong> Section 14.1.1 defined the schedule \( \beta_1,\ldots,\beta_T \) but never said how to pick its shape. The shape matters because it decides how many training timesteps land at each signal-to-noise ratio. Define the per-timestep signal-to-noise ratio and its log:</p>
+  <p>\[ \mathrm{SNR}_t \;=\; \frac{\bar{\alpha}_t}{1-\bar{\alpha}_t}, \qquad \lambda_t \;=\; \log \mathrm{SNR}_t \]</p>
+  <p>Large \( \lambda_t \) means the sample is mostly signal; large negative \( \lambda_t \) means it is almost pure noise. A good schedule spends timesteps evenly across the \( \lambda_t \) range the network actually has to learn, instead of wasting hundreds of steps in one regime. Three standard families:</p>
+  <table>
+    <thead>
+      <tr><th>Schedule family</th><th>How \( \bar{\alpha}_t \) drifts</th><th>Failure mode it fixes</th><th>Trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Linear \( \beta_t \)</strong> (original DDPM)</td>
+        <td>\( \beta_t \) interpolated linearly, e.g. \( 10^{-4} \to 0.02 \) over \( T = 1000 \); \( \bar{\alpha}_t \) falls quickly and early</td>
+        <td>Simple baseline; adequate at high resolution</td>
+        <td>The last quarter of steps is almost pure noise and contributes little. Skipping up to roughly 20% of the reverse prefix of a linear-schedule model barely changes FID — direct evidence of wasted timesteps</td>
+      </tr>
+      <tr>
+        <td><strong>Cosine \( \bar{\alpha}_t \)</strong> (Improved DDPM)</td>
+        <td>\( \bar{\alpha}_t = f(t)/f(0) \) with \( f(t) = \cos^2\!\left(\frac{t/T+s}{1+s}\cdot\frac{\pi}{2}\right) \); \( \beta_t = 1 - \bar{\alpha}_t/\bar{\alpha}_{t-1} \), clipped at \( 0.999 \)</td>
+        <td>Destroys information too fast early and too abruptly late; small-resolution models suffer most</td>
+        <td>The offset \( s = 0.008 \) keeps \( \sqrt{\beta_0} \) just below the pixel bin size \( 1/127.5 \), so the first steps are not impossibly hard to predict. \( \bar{\alpha}_t \) changes slowly near both ends and near-linearly in the middle</td>
+      </tr>
+      <tr>
+        <td><strong>Log-SNR interpolation</strong> (variational diffusion)</td>
+        <td>\( \lambda_t \) interpolated (near-)linearly between chosen endpoints; recover \( \bar{\alpha}_t = \mathrm{sigmoid}(\lambda_t) = \mathrm{SNR}_t/(1+\mathrm{SNR}_t) \)</td>
+        <td>Uncontrolled concentration of timesteps at extreme SNRs</td>
+        <td>Endpoints are the design choice: too narrow a range either never reaches clean data or never reaches pure noise; the schedule must be learnable-checkable by plotting \( \lambda_t \) before training</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Diagnostic before training:</strong> plot \( \bar{\alpha}_t \) and \( \lambda_t \) against \( t \). If most timesteps sit at \( \lambda_t \ll 0 \) (pure noise) or \( \lambda_t \gg 0 \) (nearly clean), the network spends its capacity on a regime that barely matters, and sampling inherits the waste. The schedule is a fixed, untrained choice — but it is a hyperparameter with the same leverage as architecture size.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> The closed form relies on three assumptions. First, the noise added at each step is Gaussian and independent across steps — that is what lets variances simply add. Second, the process is Markov: each \( \mathbf{x}_t \) depends only on \( \mathbf{x}_{t-1} \). Third, the schedule \( \beta_t \) is fixed in advance and the per-step noise must stay small (\( \beta_t \ll 1 \)); if a single step injected huge noise, the reverse step would stop being well-approximated by a Gaussian and everything built later in this lecture would wobble. If any assumption fails — say, correlated noise or a learned schedule that blows up mid-chain — the one-shot jump to \( \mathbf{x}_t \) is no longer valid and training loses its cheap data augmentation property.</p>
 </div>
@@ -329,6 +361,16 @@
 <p>Reading the notation: \( \boldsymbol{\theta} \) (theta) is the collection of all network weights being learned, and \( \mathbf{x}_{0:T} \) abbreviates the whole sequence \( \mathbf{x}_0, \mathbf{x}_1, \ldots, \mathbf{x}_T \). Each reverse step is written as a Gaussian whose mean vector \( \boldsymbol{\mu}_\theta \in \mathbb{R}^{d} \) and covariance \( \boldsymbol{\Sigma}_\theta \in \mathbb{R}^{d \times d} \) come from a network:</p>
 <p>\[ p_\theta(\mathbf{x}_{t-1} \mid \mathbf{x}_t) = \mathcal{N}\!\left(\mathbf{x}_{t-1};\ \boldsymbol{\mu}_\theta(\mathbf{x}_t, t),\ \boldsymbol{\Sigma}_\theta(\mathbf{x}_t, t)\right) \]</p>
 <p>Both quantities are time-varying: they change with \( t \) and depend on the current noisy sample \( \mathbf{x}_t \). Why is a Gaussian a fair approximation for the true reverse step? Because the schedule keeps each \( \beta_t \) small, one denoising move covers only a short distance, and over such short distances the messy multi-modal reverse distribution is close to normal — the same reason a short stretch of any smooth curve looks like a straight line. A deep network takes \( \mathbf{x}_t \) and \( t \) and estimates the mean (and variance) so that the likelihood of the data is maximized.</p>
+
+<div class="key-concept">
+  <p><strong>Formal Detail — Learning \( \boldsymbol{\Sigma}_\theta \) Instead of Fixing It:</strong> Section 14.2.3 wrote the reverse covariance as a network output, but the original DDPM never learns it: it fixes \( \boldsymbol{\Sigma}_\theta = \sigma_t^2 \mathbf{I} \) with either \( \sigma_t^2 = \beta_t \) (the upper bound, as if the unknown \( \mathbf{x}_{t-1} \) were isotropic noise) or \( \sigma_t^2 = \tilde{\beta}_t \) (the lower bound from the tractable posterior of Section 14.3.3, as if \( \mathbf{x}_0 \) were a known point). The two bounds nearly coincide except near \( t = 0 \), which is why fixing either barely hurts sample quality — yet the first few reverse steps dominate the likelihood bound, so the variance choice is exactly where log-likelihood is won or lost.</p>
+  <p>Improved DDPM learns the variance safely by interpolating between those bounds <em>in log space</em>. The network emits one extra value \( \mathbf{v} \) per dimension (unconstrained), and the variance is</p>
+  <p>\[ \boldsymbol{\Sigma}_\theta(\mathbf{x}_t, t) \;=\; \exp\!\bigl(\mathbf{v}\log\beta_t + (1-\mathbf{v})\log\tilde{\beta}_t\bigr) \qquad\text{(elementwise)} \]</p>
+  <p>Directly predicting a variance from scratch is unstable because the sensible range is so narrow; predicting a <em>position between two known bounds</em> keeps every output sane by construction (in practice the network stays inside the interval even though nothing forces it to).</p>
+  <p>The training trick is a hybrid objective. The simple loss of Section 14.3.4 has no gradient with respect to \( \boldsymbol{\Sigma}_\theta \) at all, so the variance is trained by a small dose of the full bound, with the mean stopped out:</p>
+  <p>\[ L_{\text{hybrid}} \;=\; L_{\text{simple}} + \lambda\, L_{\text{vlb}}, \qquad \lambda = 0.001, \qquad \text{stop-gradient on } \boldsymbol{\mu}_\theta \text{ inside } L_{\text{vlb}} \]</p>
+  <p>\( L_{\text{simple}} \) remains the main teacher for the mean; the down-weighted \( L_{\text{vlb}} \) term only tunes the variance. The payoff is practical, not just probabilistic: with learned variances rescaled automatically when sampling striding uses a subsequence of timesteps, models sample well with an order of magnitude fewer network passes (tens instead of hundreds or thousands) at negligible quality loss — the variance learned at training absorbs the error that coarse stepping introduces.</p>
+</div>
 <p>Unrolling the product makes sampling concrete — the procedure called <strong>ancestral sampling</strong>: draw \( \mathbf{x}_T \) from the prior, sample \( \mathbf{x}_{T-1} \) from \( p_\theta(\mathbf{x}_{T-1} \mid \mathbf{x}_T) \), then \( \mathbf{x}_{T-2} \), continuing down to the final transition \( p_\theta(\mathbf{x}_0 \mid \mathbf{x}_1) \). One full generation costs \( T \) sequential network evaluations.</p>
 <div class="example-box">
   <p><strong>Trace on a toy chain (\( T = 2 \)).</strong> Suppose we have already trained two tiny networks producing scalar means. Generation runs: (1) draw \( x_2 \sim \mathcal{N}(0, 1) \); imagine the die gives \( x_2 = -0.40 \). (2) Feed \( x_2 \) and \( t = 2 \) into the network; say it outputs mean \( \mu_\theta(-0.40, 2) = -0.30 \) with variance \( \Sigma_\theta = 0.10 \); drawing from that Gaussian yields \( x_1 = -0.25 \). (3) Feed \( x_1 \) and \( t = 1 \); output mean \( \mu_\theta(-0.25, 1) = 1.10 \) with variance \( 0.05 \); the final draw gives \( x_0 = 1.07 \). Each step nudges the value toward wherever the model believes real data lives — after hundreds of such steps on real images, the endpoint lands on a plausible photo. Sense-check: the trajectory moved from a standard-normal draw toward structured values, and every intermediate number stayed finite and moderate.</p>
@@ -447,6 +489,20 @@
 <div class="example-box">
   <p><strong>Worked example (one pixel).</strong> Keep \( \bar{\alpha}_t = 0.72 \), so \( \sqrt{\bar{\alpha}_t} \approx 0.849 \) and \( \sqrt{1-\bar{\alpha}_t} \approx 0.529 \). Draw \( x_0 = 1.0 \) and true noise \( \epsilon = -1.0 \). Form the input: \( x_t = 0.849 \times 1.0 + 0.529 \times (-1.0) \approx 0.320 \). Suppose the network, seeing \( x_t \) and \( t \), outputs \( \hat{\epsilon} = -0.9 \). Then \( L_t = (-1.0 - (-0.9))^2 = (-0.1)^2 = \mathbf{0.01} \). A lazier network guessing \( \hat{\epsilon} = -0.5 \) suffers \( (-0.5)^2 = 0.25 \) — twenty-five times worse. Gradient descent therefore pushes predictions toward the exact injected noise. Sense-check: perfect prediction would give \( L_t = 0 \), and any error shows up squared, punishing big misses hardest.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Completing the Parameterization Taxonomy — \( \boldsymbol{\epsilon} \), \( \mathbf{x}_0 \), and \( \mathbf{v} \):</strong> The training target can be any invertible reparameterization of the same information. This lecture trains \( \boldsymbol{\epsilon}_\theta \) (Section 14.3.4) and derives an \( \mathbf{x}_0 \) estimate from it (Section 14.6.1). The third widely used target is the <em>velocity</em> \( \mathbf{v} \), a rotation of the pair \( (\mathbf{x}_0, \boldsymbol{\epsilon}) \):</p>
+  <p>\[ \mathbf{v} \;\equiv\; \sqrt{\bar{\alpha}_t}\,\boldsymbol{\epsilon} \;-\; \sqrt{1-\bar{\alpha}_t}\,\mathbf{x}_0 \]</p>
+  <p>Because the coefficients satisfy \( \bar{\alpha}_t + (1-\bar{\alpha}_t) = 1 \), each target converts exactly into the others. From a network output \( \hat{\mathbf{v}}_\theta(\mathbf{x}_t, t) \):</p>
+  <p>\[ \hat{\mathbf{x}}_\theta \;=\; \sqrt{\bar{\alpha}_t}\,\mathbf{x}_t \;-\; \sqrt{1-\bar{\alpha}_t}\,\hat{\mathbf{v}}_\theta, \qquad \hat{\boldsymbol{\epsilon}}_\theta \;=\; \sqrt{1-\bar{\alpha}_t}\,\mathbf{x}_t \;+\; \sqrt{\bar{\alpha}_t}\,\hat{\mathbf{v}}_\theta \]</p>
+  <p><strong>Why \( \mathbf{v} \) exists — stability at the SNR extremes.</strong> Recovering \( \hat{\mathbf{x}}_\theta \) from an \( \boldsymbol{\epsilon} \)-prediction divides by \( \sqrt{\bar{\alpha}_t} \), which explodes as \( \bar{\alpha}_t \to 0 \) (the pure-noise end): tiny \( \boldsymbol{\epsilon} \) errors become enormous clean-image errors, which is tolerable with 1,000 steps but fatal when sampling with a handful of large hops. The \( \mathbf{v} \) parameterization implies an \( \hat{\mathbf{x}}_\theta \) that stays stable across the whole SNR range, and it has the unique property that DDIM step sizes become independent of the SNR. Empirically all three targets train comparably well at full step counts; the parameterization choice only bites when steps are few.</p>
+  <p><strong>Loss weighting is parameterization in disguise.</strong> Since \( \boldsymbol{\epsilon} = (\mathbf{x}_t - \sqrt{\bar{\alpha}_t}\mathbf{x}_0)/\sqrt{1-\bar{\alpha}_t} \), an \( \boldsymbol{\epsilon} \)-space squared error equals an SNR-weighted \( \mathbf{x}_0 \)-space error, and a \( \mathbf{v} \)-space error equals an \( (\mathrm{SNR}+1) \)-weighted one:</p>
+  <p>\[ \bigl\lVert \boldsymbol{\epsilon} - \hat{\boldsymbol{\epsilon}}_\theta \bigr\rVert^2 \;=\; \frac{\bar{\alpha}_t}{1-\bar{\alpha}_t}\,\bigl\lVert \mathbf{x}_0 - \hat{\mathbf{x}}_\theta \bigr\rVert^2 \;=\; \mathrm{SNR}_t\,\bigl\lVert \mathbf{x}_0 - \hat{\mathbf{x}}_\theta \bigr\rVert^2, \qquad \bigl\lVert \mathbf{v} - \hat{\mathbf{v}}_\theta \bigr\rVert^2 \;=\; \bigl(1+\mathrm{SNR}_t\bigr)\,\bigl\lVert \mathbf{x}_0 - \hat{\mathbf{x}}_\theta \bigr\rVert^2 \]</p>
+  <p>So the "dropped weights" of Section 14.3.4 are not neutral: \( \boldsymbol{\epsilon} \)-MSE silently over-weights high-SNR (nearly clean) timesteps and assigns <em>zero</em> weight exactly where \( \bar{\alpha}_t = 0 \). Truncated-SNR and SNR+1 weightings exist to repair specific pathologies of that choice.</p>
+  <div class="example-box">
+    <p><strong>Worked conversion trace (\( \bar{\alpha}_t = 0.64 \), one pixel).</strong> Take \( \sqrt{\bar{\alpha}_t} = 0.8 \) and \( \sqrt{1-\bar{\alpha}_t} = 0.6 \). True values: \( x_0 = 2.0 \), \( \epsilon = 0.5 \). Forward sample: \( x_t = 0.8 \times 2.0 + 0.6 \times 0.5 = 1.9 \). True velocity: \( v = 0.8 \times 0.5 - 0.6 \times 2.0 = 0.4 - 1.2 = -0.8 \). Suppose the network predicts \( \hat{v} = -0.8 \) exactly. Recovered clean data: \( \hat{x}_\theta = 0.8 \times 1.9 - 0.6 \times (-0.8) = 1.52 + 0.48 = 2.0 \). Recovered noise: \( \hat{\epsilon}_\theta = 0.6 \times 1.9 + 0.8 \times (-0.8) = 1.14 - 0.64 = 0.5 \). Sense-check: both exact conversions return the true inputs, and neither involved division by a small \( \sqrt{\bar{\alpha}_t} \) — that is the stability the \( \mathbf{v} \) target buys at the noisy end. Final answer: <strong>\( \hat{x}_\theta = 2.0 \), \( \hat{\epsilon}_\theta = 0.5 \)</strong>.</p>
+  </div>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -513,6 +569,38 @@
   <p><strong>Intuition:</strong> think of the two paths as a summary writer and an editor. The down path writes an increasingly compressed summary of the scene ("a cat on a sofa, warm lighting"); the up path re-expands that summary into full-resolution form. The skip connections hand the editor the original working notes at every paragraph, so no concrete detail gets paraphrased away.</p>
 </div>
 <p>Inside diffusion training, this network estimates \( \boldsymbol{\epsilon}_\theta(\mathbf{x}_t, t) \). Feed it \( \mathbf{x}_t \); subtract its scaled noise estimate to get \( \mathbf{x}_{t-1} \); feed that in again with the next time value; repeat until \( \mathbf{x}_0 \).</p>
+
+<div class="important-note">
+  <p><strong>Inside the Blocks — Anatomy the Baseline Description Omits:</strong> Section 14.4.3 described the hourglass silhouette, and one sentence allowed that "attention mechanisms can also be bolted on." Production diffusion U-Nets (DDPM, Improved DDPM, ADM, latent diffusion) share a specific block anatomy that explains <em>where</em> each ingredient sits and why:</p>
+  <table>
+    <thead>
+      <tr><th>Component</th><th>Standard choice</th><th>Reason / cost</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Residual block (all stages)</td>
+        <td>GroupNorm \( \to \) SiLU activation \( \to \) convolution, with a residual addition around the pair; stages repeat this block (commonly three per resolution level)</td>
+        <td>GroupNorm avoids batch-statistics coupling between samples that happens to be harmful when one batch mixes wildly different timesteps \( t \)</td>
+      </tr>
+      <tr>
+        <td>Time conditioning inside each block</td>
+        <td>Scale-and-shift (FiLM-style): the projected time embedding produces per-channel gain \( \mathbf{w} \) and bias \( \mathbf{b} \), injected as \( \mathrm{GroupNorm}(\mathbf{h}) \odot (\mathbf{w}+1) + \mathbf{b} \)</td>
+        <td>Refines Section 14.4.4's "add the embedding": replacing \( \mathrm{GroupNorm}(\mathbf{h}+\mathbf{v}) \) with a per-channel gain/bias lets the timestep modulate feature <em>scale</em> as well as offset, at every spatial position, and measurably improved FID in the Improved DDPM ablations</td>
+      </tr>
+      <tr>
+        <td>Self-attention</td>
+        <td>Multi-head global self-attention (every spatial position interacts with every other) at low resolutions only — e.g. \( 16 \times 16 \) and additionally \( 8 \times 8 \), with four heads sharing the total channel count</td>
+        <td>Attention cost grows with the <em>square</em> of position count. At \( 128 \times 128 \) there are \( 16{,}384 \) positions (\( \approx 2.7 \times 10^8 \) position pairs per head); at \( 16 \times 16 \) there are \( 256 \) positions (\( 65{,}536 \) pairs) — over \( 4{,}000\times \) cheaper, while the bottleneck features are exactly the semantic ones that benefit from global interaction</td>
+      </tr>
+      <tr>
+        <td>Skip connections</td>
+        <td>Encoder feature maps <em>concatenated</em> onto decoder maps (Section 14.4.3), doubling channels at each up level, then reduced by the block's convolution</td>
+        <td>Not to be confused with the residual <em>additions inside</em> blocks: skips concatenate across the hourglass, residuals add within a block</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading a real config:</strong> "channels \( [C, 2C, 3C, 4C] \), three residual blocks per level, attention at the two lowest levels" fully specifies the skeleton before any weights exist — the ablation-driven architecture search behind ADM (better architecture found by systematic ablation, matching BigGAN-deep quality in as few as 25 forward passes) is precisely the tuning of these four choices, not of the hourglass idea itself.</p>
+</div>
 <h3 id="14.4.4-time-conditioning-through-sinusoidal-embeddings">14.4.4 Time Conditioning Through Sinusoidal Embeddings</h3>
 <p>One requirement is easy to miss: the network must know which denoising step it is on. Early steps face a nearly pure-noise canvas and should make broad structural guesses; late steps face nearly finished images and should fix fine grain. The same input values demand different answers at different times, so time must enter the computation. The fix is to embed the scalar time \( t \) — a fully connected layer turns, say, \( t = 2000 \) into a vector. That embedding goes in as a condition to every block of the U-Net. Next round, the embedding for \( t = 1999 \) enters, and so on down to the last step. One shared network serves all timesteps — training and storing thousands of separate networks would be hopeless.</p>
 <p>Typically the time representation uses <em>sinusoidal positional embeddings</em>, the same device used to encode position in attention models, as covered in the deep neural networks material. For an embedding vector of width \( d_{\text{emb}} \), the values are fixed sines and cosines at geometrically spaced frequencies:</p>
@@ -663,6 +751,36 @@
 </div>
 <h3 id="14.6.4-the-speed-trade-off">14.6.4 The Speed Trade-Off</h3>
 <p>Honesty demands acknowledging the weakness: image generation with diffusion is slow. Anyone who has asked a chatbot to edit an uploaded image has felt the wait, because such tools lean on diffusion-like incremental refinement. The vanilla formulation is nearly a Markov chain — each removal depends on the immediately preceding step, so \( t = 1000 \) means a thousand sequential passes through a heavy network, and sequential passes cannot be parallelized across time. DDIM softens this by skipping steps, but iteration remains inherent. One-shot generators do not pay this cost — more on that in a moment.</p>
+
+<div class="important-note">
+  <p><strong>Beyond DDIM's \( \eta \) Knob — Higher-Order ODE Solvers:</strong> The \( \eta \)-family of Section 14.6.3 changes only how much fresh noise each step injects (\( \eta = 1 \) DDPM up to \( \eta = 0 \) DDIM); every member still takes <em>first-order</em> steps that treat the network output as constant across the hop. That assumption is what breaks when hops grow: the trajectory curves, and a first-order (Euler-like) integrator steps off it. The deterministic end of the family is better understood as an ODE — the probability-flow ODE has the same marginals as the forward process, and DDIM is one particular integrator for it. Once sampling is numerical integration, classical solver order becomes the lever:</p>
+  <table>
+    <thead>
+      <tr><th>Solver</th><th>Mechanism</th><th>Network evals</th><th>When it wins</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>DPM-Solver</strong> (multistep, high-order)</td>
+        <td>Analytically integrates the linear part of the diffusion ODE exactly, leaving an exponentially weighted integral of the network output; multistep variants reuse the previous step's evaluations instead of probing new points, with a guaranteed convergence order</td>
+        <td>1 per step (history reused)</td>
+        <td>Very low budgets: high quality in 10–20 evaluations, a \( 4\!-\!16\times \) speedup over previous training-free samplers, with no retraining</td>
+      </tr>
+      <tr>
+        <td><strong>Heun / trapezoidal</strong> (as used in EDM)</td>
+        <td>Predictor–corrector: take an Euler step, evaluate the network again at the predicted endpoint, and average the two slopes (trapezoidal rule); second-order accurate</td>
+        <td>2 per step (except the last)</td>
+        <td>Mid-range budgets where accuracy per step matters more than evals per step; EDM's contribution was identifying the best-performing time discretization and sampler schedule around this integrator (35 evaluations per image at state-of-the-art FID)</td>
+      </tr>
+      <tr>
+        <td><strong>DDIM \( \eta = 0 \)</strong> (baseline, Section 14.6.3)</td>
+        <td>First-order deterministic hop built from \( \hat{\mathbf{x}}_\theta \)</td>
+        <td>1 per step</td>
+        <td>Simplicity and 20–50 steps; degrades sharply when hops are stretched much further, because curvature error is never corrected</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Choosing:</strong> the solver and the \( \eta \) knob are not independent dials. High-order ODE solvers integrate the <em>deterministic</em> (\( \eta = 0 \)) trajectory more accurately; they do not replace stochastic ancestral sampling, whose noise injection is a different equation. The practical rule: pick the evaluation budget first (10–20 → multistep solver; 30–50 → Heun or retuned DDIM), then verify that the timestep <em>spacing</em> matches the solver — uniform spacing wastes evaluations where the trajectory bends least, which is why solver-specific step schedules are part of each method, not an afterthought.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope and pitfalls:</strong></p>
   <ul>
@@ -796,6 +914,33 @@
 <p>Why does this help so much? Count the work. The pixel image holds about \( 1000 \times 600 = 600{,}000 \) spatial positions; the latent grid holds about \( 40 \times 60 = 2{,}400 \). Every convolution sweeps over positions and every self-attention layer compares pairs of positions, so shrinking the grid by tens of times per side slashes computation per step by similar orders — and since generation runs that cost once per timestep, the savings multiply across the whole chain. Doing the whole denoising conversation in that small space therefore cuts computation sharply while improving both generation speed and output quality — an excellent trade-off between performance and computational cost. Quality improves too because the autoencoder has already stripped out imperceptible high-frequency detail, letting the diffusion network spend its capacity on structure that actually matters. The design is also flexible: swap or adjust the autoencoder input to serve different tasks.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> Latent diffusion assumes a good pretrained autoencoder exists for your data type — the diffusion half inherits any blindness or artifacts of its encoder-decoder pair. Fine textures the autoencoder discards cannot be recovered later, so the compression factor must stay moderate. It also adds a second trained component to maintain: train the autoencoder first, freeze it, then run diffusion inside its latents.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Inside Latent Diffusion — Two Stages, Not One:</strong> Section 14.8.2's "encode, diffuse, decode" hides the design decisions that make the recipe work. Latent diffusion (Rombach et al.) separates <em>perceptual compression</em> from <em>semantic compression</em>: most bits of a digital image are imperceptible high-frequency detail, and only the remainder is semantic structure worth generating.</p>
+  <p><strong>Stage 1 — perceptual compression (trained once, then frozen).</strong> An autoencoder encoder \( \mathcal{E} \) maps \( \mathbf{x} \in \mathbb{R}^{H \times W \times 3} \) to \( \mathbf{z} = \mathcal{E}(\mathbf{x}) \in \mathbb{R}^{h \times w \times c} \), downsampling by a factor \( f = H/h = W/w \) (a power of two), and decoder \( \mathcal{D} \) reconstructs. It is trained with a <em>perceptual loss plus a patch-based adversarial objective</em> — pixel losses alone (\( L_1, L_2 \)) produce blurry reconstructions off the image manifold, while the adversarial term enforces local realism. To keep the latent space tame, one of two regularizers is applied:</p>
+  <table>
+    <thead>
+      <tr><th>Stage-1 regularizer</th><th>Mechanism</th><th>Latent character</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>KL-reg.</strong></td>
+        <td>Slight KL penalty pulling the latent distribution toward a standard normal (VAE-style, deliberately weak)</td>
+        <td>Continuous latents; extremely faithful reconstruction</td>
+      </tr>
+      <tr>
+        <td><strong>VQ-reg.</strong></td>
+        <td>Vector-quantization layer inside the decoder (a VQGAN with the codebook absorbed into \( \mathcal{D} \))</td>
+        <td>Discrete-ish codes; reconstruction slightly behind KL-reg., yet diffusion sample quality sometimes <em>better</em></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Because Stage 1 is frozen before diffusion training begins, there is no delicate weighting between reconstruction quality and the generative prior — the failure mode of jointly trained encoder-plus-prior models. The compression factor is the key knob: \( f \in \{4, 8\} \) is the empirical sweet spot. At \( f = 1\!-\!2 \) almost all perceptual compression is left to the diffusion model and training crawls; at \( f = 32 \) Stage 1 destroys information irreversibly and achievable fidelity stagnates no matter how long Stage 2 trains.</p>
+  <p><strong>Stage 2 — semantic compression (the diffusion U-Net), plus how conditioning really enters.</strong> Section 14.8.1 described text conditioning as adding an embedding \( \mathbf{c} \) alongside the time embedding. Latent diffusion instead uses <em>cross-attention</em> at intermediate U-Net layers: image features supply the queries, the token sequence of the condition supplies keys and values:</p>
+  <p>\[ \mathrm{Attention}(\mathbf{Q},\mathbf{K},\mathbf{V}) = \mathrm{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^{\top}}{\sqrt{d}}\right)\mathbf{V}, \qquad \mathbf{Q} = \mathbf{W}^{(i)}_{Q}\,\boldsymbol{\varphi}_i(\mathbf{z}_t), \quad \mathbf{K} = \mathbf{W}^{(i)}_{K}\,\boldsymbol{\tau}_\theta(y), \quad \mathbf{V} = \mathbf{W}^{(i)}_{V}\,\boldsymbol{\tau}_\theta(y) \]</p>
+  <p>Here \( \boldsymbol{\varphi}_i(\mathbf{z}_t) \) is a flattened intermediate U-Net representation, \( y \) is the conditioning input (text prompt, class label, layout), and \( \boldsymbol{\tau}_\theta(y) \in \mathbb{R}^{M \times d_\tau} \) is its encoding by a domain-specific encoder (a transformer for text). Every image position attends over <em>all</em> condition tokens, so different regions can bind to different words — a spatial selectivity a single added vector cannot express. Dense, spatially aligned conditions (semantic maps, low-resolution images, inpainting masks) take the other route: they are <em>concatenated</em> to the latent input, which also lets the model run convolutionally at resolutions beyond training.</p>
+  <p><strong>Latent rescaling.</strong> The signal-to-noise ratio of the diffusion process depends on the latent scale, so latents are rescaled (component-wise standard deviation) to roughly unit variance before diffusion; skipping this silently shifts the effective noise schedule and damages generation at resolutions above \( 256 \times 256 \), even though Stage-1 reconstruction metrics look unchanged.</p>
 </div>
 <p>Real-world: state-of-the-art text-to-image systems build on this recipe — named examples included <strong>DALL-E</strong> and Meta's models. <strong>Stable Diffusion</strong> performs diffusion in the latent space of pretrained autoencoders, cutting computational load significantly without compromising performance — which is why a consumer GPU can run it at home. The same machinery extends to video: generate a sequence of frames from a text prompt, following the exact pattern used for images — a topic reserved for the closing session.</p>
 <div class="key-takeaway">

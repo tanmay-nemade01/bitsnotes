@@ -581,6 +581,72 @@
   </ul>
 </div>
 
+<div class="important-note">
+<p><strong>Beyond the Lecture — <code>GROUPING SETS</code>, <code>GROUPING()</code>, and Ranking Windows:</strong> Three standard extensions complete the operator family above. <code>ROLLUP</code> and <code>CUBE</code> are only two ways of generating grouping sets; the general <code>GROUPING SETS</code> clause enumerates the combinations explicitly, and its effect is equivalent to a <code>UNION ALL</code> of one subquery per grouping set. Because the analyst lists only the sets actually needed, selective sets avoid the \(2^K\) explosion warned about above:</p>
+<pre><code class="language-sql">
+GROUP BY GROUPING SETS ((Time_Dim.Year, Location_Dim.State),
+                        (Time_Dim.Year),
+                        ())
+</code></pre>
+<p>Subtotal rows in such output carry <code>NULL</code> in the rolled-up columns, which is indistinguishable from a genuine <code>NULL</code> value already present in the data. The <code>GROUPING()</code> function removes that ambiguity: it returns a bit mask in which each bit is \(1\) when the corresponding grouping column was <em>not</em> part of the grouping set that produced the row, and \(0\) when it was (the rightmost argument is the least-significant bit). For sales rows \((2024, \text{CA}, 10)\), \((2024, \text{NV}, 20)\), \((2025, \text{CA}, 5)\) under <code>ROLLUP(Year, State)</code>:</p>
+<table>
+<thead>
+<tr>
+  <th>Year</th>
+  <th>State</th>
+  <th>SUM(Sales)</th>
+  <th>GROUPING(Year, State)</th>
+  <th>Row Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>2024</td>
+  <td>CA</td>
+  <td>10</td>
+  <td>0</td>
+  <td>Detail row — both columns grouped</td>
+</tr>
+<tr>
+  <td>2024</td>
+  <td>NV</td>
+  <td>20</td>
+  <td>0</td>
+  <td>Detail row — both columns grouped</td>
+</tr>
+<tr>
+  <td>2025</td>
+  <td>CA</td>
+  <td>5</td>
+  <td>0</td>
+  <td>Detail row — both columns grouped</td>
+</tr>
+<tr>
+  <td>2024</td>
+  <td>NULL</td>
+  <td>30</td>
+  <td>1</td>
+  <td>Year subtotal — State bit set (not grouped)</td>
+</tr>
+<tr>
+  <td>2025</td>
+  <td>NULL</td>
+  <td>5</td>
+  <td>1</td>
+  <td>Year subtotal — State bit set (not grouped)</td>
+</tr>
+<tr>
+  <td>NULL</td>
+  <td>NULL</td>
+  <td>35</td>
+  <td>3</td>
+  <td>Grand total — both bits set</td>
+</tr>
+</tbody>
+</table>
+<p>Window queries also include a <em>ranking</em> family that the moving-average example above does not exercise. <code>ROW_NUMBER()</code> numbers rows consecutively within the partition, breaking ties arbitrarily. <code>RANK()</code> gives tied (peer) rows the same rank but leaves gaps after a tie (\(1, 2, 2, 4\)), while <code>DENSE_RANK()</code> counts peer groups without gaps (\(1, 2, 2, 3\)); <code>NTILE(n)</code> splits the partition into \(n\) near-equal buckets, and <code>LAG</code>/<code>LEAD</code> fetch a value offset rows before or after the current row. Finally, a frame can be delimited by <code>ROWS</code> (a physical count of rows) or by <code>RANGE</code> (a bound on the <code>ORDER BY</code> value, where peer rows are always included or excluded together) — the choice changes results whenever the ordering contains duplicates.</p>
+</div>
+
 
 <h3 class="subsection-title" id="9.1.6">9.1.6 Student Questions and Answers</h3>
 
@@ -846,6 +912,14 @@
   </ul>
 </div>
 
+<div class="key-concept">
+<p><strong>Latency Budget Decomposition and Event-Time Correctness:</strong> The end-to-end lag \(L = T_{\text{avail}} - T_{\text{event}}\) defined in 9.2.3 is a sum of stage latencies, and only the individual terms can be engineered:</p>
+<p>\[ L_{\text{total}} = L_{\text{capture}} + L_{\text{queue}} + L_{\text{process}} + L_{\text{load}} + L_{\text{serve}} \] Verbal description: total availability lag equals capture delay plus queue waiting plus processing plus load plus time until the result is visible to queries; the terms telescope because each stage starts where the previous one ends.</p>
+<p><strong>Worked trace:</strong> an ATM withdrawal at \(10{:}00{:}00.000\) is captured in \(5\) ms, waits \(40\) ms in the queue, is transformed and enriched in \(60\) ms, loaded into the ODS in \(25\) ms, and visible to the balance check \(10\) ms later, giving \(L_{\text{total}} = 5 + 40 + 60 + 25 + 10 = 140\) ms. A design that promises "real-time" but cannot name these five terms cannot say <em>where</em> its latency budget is spent or which stage to optimize.</p>
+<p><strong>Event time vs. processing time:</strong> <em>Processing time</em> is the wall clock of the machine executing an operation; it is the simplest notion and gives the lowest latency, but it is non-deterministic — results depend on arrival speed, queue backlog, and outages. <em>Event time</em> is the timestamp embedded in each record at the producing device; in a perfect world it yields consistent results regardless of arrival order, but only by waiting for out-of-order events, which is possible for only a finite period. Streaming systems therefore track progress in event time with <em>watermarks</em>: a watermark \(W(t)\) declares that event time has reached \(t\) and no further elements with timestamp \(t' \le t\) are expected. Elements that still arrive after the watermark has passed their timestamp are <em>late elements</em>; allowing bounded lateness trades delay directly against completeness.</p>
+<p><strong>Consequence for RTDW design:</strong> the intra-day pipeline of 9.2.3 (full cleansing retained, data still provisional) is exactly this trade-off made operational — the fast path publishes with an aggressive watermark, and the parallel nightly batch is the allowed-lateness mechanism that repairs whatever arrived too late to be correct the first time. Choosing the watermark delay is therefore a business decision about tolerable error, not a purely technical setting.</p>
+</div>
+
 
 <h3 class="subsection-title" id="9.2.7">9.2.7 Student Questions and Answers</h3>
 
@@ -969,6 +1043,43 @@
     </li>
   </ul>
   <p><strong>Sense Check:</strong> Vectorized column scanning over contiguous RAM memory blocks eliminates disk I/O wait states entirely.</p>
+</div>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — Inside a Column Store: Delta/Main Stores, Merge, and Encoding Choice:</strong> The compression trace above names dictionary and run-length encoding but not the mechanism that lets a compressed column store accept writes at all. Production column stores split each column segment into two parts. The <em>main store</em> holds the large, compressed, effectively immutable bulk of the data, optimized for scans and snapshots. The <em>delta store</em> is a small uncompressed writable area that absorbs inserts, updates, and deletes as they arrive — the same mutable-working-set vs. frozen-data separation used by hybrid OLTP/OLAP engines. Queries must then read both parts and skip main-store rows invalidated by delta updates, so the delta store is periodically <em>merged</em>: its rows are encoded in bulk and appended to the main store, after which the delta store empties. Merge is deliberately infrequent because it is a bulk rewrite; deferring it too long inflates every scan with delta overhead, while merging too often wastes the compression the main store exists to provide.</p>
+<p><strong>Choosing an encoding is a per-column statistics decision:</strong></p>
+<table>
+<thead>
+<tr>
+  <th>Encoding</th>
+  <th>Favourable Column Statistics</th>
+  <th>Stored Form</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>Dictionary</strong></td>
+  <td>Low distinct count \(D\) relative to row count \(N\)</td>
+  <td>Distinct values listed once; each row stores a code of \(\lceil \log_2 D \rceil\) bits</td>
+</tr>
+<tr>
+  <td><strong>Run-Length (RLE)</strong></td>
+  <td>Long runs of repeated values (sorted or clustered storage)</td>
+  <td>One \((value, count)\) pair per run instead of per row</td>
+</tr>
+<tr>
+  <td><strong>Delta</strong></td>
+  <td>Ordered, slowly varying numeric or timestamp columns</td>
+  <td>First value plus successive differences, which are small integers</td>
+</tr>
+<tr>
+  <td><strong>Bit-Packing</strong></td>
+  <td>Small integer ranges after dictionary or delta coding</td>
+  <td>Fixed narrow bit width per value, chosen from the observed maximum</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Worked trace:</strong> take the column \([\text{US}, \text{US}, \text{CA}, \text{US}, \text{US}, \text{US}, \text{NV}]\). Dictionary coding assigns codes \(\text{US}{=}0, \text{CA}{=}1, \text{NV}{=}2\); with \(D = 3\) distinct values each code needs \(\lceil \log_2 3 \rceil = 2\) bits, so seven rows cost \(7 \times 2 = 14\) bits plus the three-entry dictionary, versus \(7 \times (\text{2 bytes} \times 8) = 112\) bits of raw strings. RLE on this <em>unsorted</em> column produces four runs — \((\text{US}, 2), (\text{CA}, 1), (\text{US}, 3), (\text{NV}, 1)\) — barely better than raw, which is why RLE depends on physical clustering or sorting, whereas dictionary coding works on any order. A 50-state column needs \(\lceil \log_2 50 \rceil = 6\) bits per row (since \(2^5 = 32 &lt; 50 \le 64 = 2^6\)), independent of how the states are interleaved.</p>
 </div>
 
 <h3 class="subsection-title" id="9.3.5">9.3.5 Multi-Dimensional Data Modeling and Multi-Dimensional Expressions (MDX)</h3>
@@ -1175,6 +1286,37 @@
   </ul>
 </div>
 
+<div class="important-note">
+<p><strong>Beyond the Lecture — Completing the Hadoop Stack: YARN, Combiner and Skew, and Engines Beyond MapReduce:</strong> HDFS and MapReduce are only two of the four Hadoop layers. The <em>NameNode</em> holds the namespace and block-location metadata (in RAM, which is why small files hurt), while <em>DataNodes</em> store the blocks and serve read/write requests. Above them, <strong>YARN</strong> separates cluster resource management from job scheduling: a global <em>ResourceManager</em> arbitrates all cluster resources through its Scheduler (allocating containers of CPU, memory, disk, and network) and ApplicationsManager; a per-machine <em>NodeManager</em> runs containers and reports their usage back; and a per-application <em>ApplicationMaster</em> negotiates containers and monitors the job's tasks. Because resource management is no longer fused to MapReduce, several engines can share one cluster:</p>
+<table>
+<thead>
+<tr>
+  <th>Engine / Mechanism</th>
+  <th>What It Adds Beyond the Lecture's MapReduce-Only Picture</th>
+  <th>Trade-Off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>Combiner</strong> (MapReduce-internal)</td>
+  <td>Optional local pre-aggregation at each mapper before the shuffle, valid when the reduce operation is associative and commutative (sum, count, max). Partial sums collapse many \((key, 1)\) pairs into one per mapper.</td>
+  <td>Extra local CPU; useless or incorrect for non-associative reductions (median, most-frequent-value)</td>
+</tr>
+<tr>
+  <td><strong>Apache Spark</strong></td>
+  <td>A unified large-scale analytics engine executing general directed-acyclic-graph (DAG) execution plans instead of a fixed map-then-reduce shape, with Spark SQL and Structured Streaming above the same core.</td>
+  <td>Intermediates held for reuse consume cluster memory; benefits shrink for single-pass jobs where MapReduce suffices</td>
+</tr>
+<tr>
+  <td><strong>Interactive SQL engines (Presto/Trino class)</strong></td>
+  <td>SQL directly over HDFS and lakehouse storage with per-query planning instead of batch job translation, serving the dashboard-style access Hive-on-MapReduce cannot.</td>
+  <td>Query cost and concurrency must be governed explicitly; they read the same files but add no storage guarantees of their own</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Failure mode the basic model hides — key skew:</strong> the shuffle routes every value for one key to a single reducer. If one key dominates the data (for example, one viral product page in a clickstream count, or a default <code>NULL</code> region), that reducer becomes a straggler while the rest of the cluster idles, and total job time is set by the slowest reducer. Standard remedies are a custom partitioner that splits hot keys by a sub-key (salting) and re-aggregates afterwards, or pre-aggregation with the combiner so the hot key's partial sums arrive from many mappers already reduced. Skew diagnosis is therefore a first step whenever a MapReduce-style batch job's runtime is dominated by one near-finished task.</p>
+</div>
+
 
 <h3 class="subsection-title" id="9.4.5">9.4.5 Student Questions and Answers</h3>
 
@@ -1249,6 +1391,47 @@
 <p><strong>Targeted Incentive Generation</strong>: The system evaluates active promotional discounts and dynamically renders targeted banner offers or pop-up deal notifications on the user's browser, increasing sales conversion rates.</p>
   </li>
 </ul>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — From Raw Clickstream to Sessions: Sessionization Reliability:</strong> A raw web log is a stateless stream of isolated page retrievals; nothing in HTTP marks where one visit ends and the next begins. Before clickstream rows can load into a fact table, the pipeline must <em>clean</em> the log (remove error responses, embedded media/object hits, and known bot traffic), <em>sessionize</em> the surviving hits into visits, and reconcile gaps left by browser caches and proxy servers that serve pages without ever contacting the origin server. Session identification methods differ sharply in reliability:</p>
+<table>
+<thead>
+<tr>
+  <th>Session Identification Method</th>
+  <th>Reliability</th>
+  <th>Characteristic Failure Mode</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>Persistent cookie</strong></td>
+  <td>Most reliable — identifies the returning visitor across visits</td>
+  <td>Cookie identifies a <em>computer/browser</em>, not a person: shared family or office machines merge several people, and one person on phone, laptop, and office PC appears as three visitors; deleted or blocked cookies reset identity</td>
+</tr>
+<tr>
+  <td><strong>Session cookie</strong></td>
+  <td>Good within a single visit</td>
+  <td>Dies when the browser closes, so return visits cannot be linked</td>
+</tr>
+<tr>
+  <td><strong>Login / SSL identity</strong></td>
+  <td>Strong where the visitor authenticates</td>
+  <td>Covers only the logged-in subset; full-session encryption carries overhead</td>
+</tr>
+<tr>
+  <td><strong>Hidden field / URL session ID</strong></td>
+  <td>Works while the application propagates the ID</td>
+  <td>Breaks when the visitor follows an external link or third-party content that drops the parameter — one real session fragments into several</td>
+</tr>
+<tr>
+  <td><strong>IP + time-contiguous heuristic</strong></td>
+  <td>Weakest — last resort needing no cookies</td>
+  <td>Dynamically assigned IPs are reused by different visitors within minutes, and many visitors behind one corporate firewall or carrier NAT share a single IP simultaneously, so unrelated clicks merge into false mega-sessions</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Clock synchronization trap:</strong> a busy site collects logs on many physical servers processing hundreds of page events per second, and those servers' clocks are unlikely to agree to a hundredth of a second. Timestamps must therefore be normalized onto one timeline during ingestion, or events from two servers interleave incorrectly and session boundaries drawn on time gaps become meaningless. The practical consequence: every clickstream-derived measure (pages per visit, session duration, funnel conversion) inherits the error rate of the sessionization method chosen, which is why method selection belongs in the webhouse design, not in a later analytics fix-up.</p>
+</div>
 <h3 class="subsection-title" id="9.5.4">9.5.4 Real-World Applications: Merchant Analytics and Financial Web Reporting</h3>
 
 <div class="example-box">
@@ -1424,6 +1607,37 @@
   <p><strong>Data Lake Governance Breakdown:</strong> Without ACID schema enforcement (Delta Lake), a raw Data Lake degrades into an unmanageable "Data Swamp."</p>
     </li>
   </ul>
+</div>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — Open Table Formats Under the Lakehouse: Commit and Update Mechanics:</strong> The lakehouse layer above names Delta Lake and Apache Iceberg but not <em>how</em> either makes file stores transactional, nor the third major format, Apache Hudi. All three share one invariant: data files are immutable, so every commit appends new files and atomically publishes a new table <em>snapshot</em> (a versioned metadata view) through a catalog or log; readers see exactly one consistent snapshot. They differ in where the snapshot lives and in how updates and deletes are physically applied:</p>
+<table>
+<thead>
+<tr>
+  <th>Format</th>
+  <th>Snapshot / Commit Mechanism</th>
+  <th>Update-Delete Strategy and Trade-Off</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>Delta Lake</strong></td>
+  <td>An ordered transaction log stored with the table is the source of truth for the latest version; each commit appends a log entry and old data files are removed only by an explicit VACUUM, which is what makes time travel to older versions possible within retention.</td>
+  <td>File-level replacement: MERGE, UPDATE, and DELETE commit new files for the affected data and tombstone the superseded ones in the log. Reads stay simple (only live files), but write-heavy workloads rewrite untouched rows sharing a file. Idempotent ingestion is supported by labelling each write with a unique application ID and a monotonically increasing transaction version, so a retried job's duplicate write is ignored.</td>
+</tr>
+<tr>
+  <td><strong>Apache Iceberg</strong></td>
+  <td>Each snapshot is a manifest of data (and delete) files, published by atomically swapping the catalog's current-snapshot pointer; schema and partition evolution are metadata changes that do not rewrite data.</td>
+  <td>Configurable per write: <em>copy-on-write</em> rewrites affected data files (fast reads, heavier writes), while <em>merge-on-read</em> writes delete files that readers apply at query time (cheap writes, scan cost grows until deletes are compacted into data files).</td>
+</tr>
+<tr>
+  <td><strong>Apache Hudi</strong></td>
+  <td>A timeline of instant actions recorded with the table governs transactions and table services such as compaction and clustering over open file formats.</td>
+  <td>Offered as two table types: <em>COPY_ON_WRITE</em> rewrites files on update for read-optimized queries, while <em>MERGE_ON_READ</em> logs updates/deletes incrementally and relies on compaction to fold them in — the same write-cost vs. read-cost exchange as Iceberg, chosen per table.</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Selection rule of thumb:</strong> immutable, append-mostly data queried interactively favours copy-on-write semantics, because reads never pay a merge tax; streaming ingestion with frequent upserts favours merge-on-read, because writes stay small and cheap, provided scheduled compaction keeps the delete-file backlog from taxing every scan. The snapshot mechanism — not the file format — is what delivers the ACID, time-travel, and schema-enforcement properties credited to lakehouses in 9.6.4.</p>
 </div>
 
 

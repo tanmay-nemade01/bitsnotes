@@ -236,6 +236,16 @@
         <p><strong>Worked trace.</strong> Run <code>mvn dependency:analyze</code> on the hello-world pom of Section 8.7.4. A report line such as <code>[WARNING] Used undeclared dependencies found:</code> followed by <code>commons-lang3</code> means source code calls a class from that library while the pom forgot to declare it; <code>[WARNING] Unused declared dependencies found:</code> means a declared library has no bytecode reference. The goal first executes the <code>test-compile</code> phase so it can analyze compiled bytecode, which is why the project must build cleanly before the report is meaningful.</p>
         <p><strong>Caveat.</strong> Because the default analyzer works at <em>bytecode level</em>, it cannot see references made through reflection or configuration and can report false positives. The plugin lets you whitelist such cases (<code>ignoredUnusedDeclaredDependencies</code>) or force a dependency as used (<code>usedDependencies</code>), and you can turn the report into a CI gate with <code>-DfailOnWarning</code>. <strong>Final answer:</strong> <code>mvn dependency:analyze</code> replaces manually guessing which libraries are in use — it closes the diagnostic loop opened in Section 8.2.5.</p>
       </div>
+      <div class="example-box">
+        <p><strong>Mechanism — dependency mediation: which version wins a diamond conflict?</strong> Section 8.2.5 described transitive dependencies being painful to track manually, and Section 8.2.6 said the tool "works out what those libraries themselves need." The decision rule Maven applies when two paths in the tree demand different versions of one artifact is <em>dependency mediation</em>, and it has exactly three rules:</p>
+        <ol>
+          <li><strong>Nearest definition wins.</strong> Maven uses the version of the <em>closest</em> dependency to your project in the tree. Canonical trace from the Maven documentation: project <code>A</code> depends on <code>B</code> and <code>E</code>; <code>B → C → D 2.0</code> while <code>E → D 1.0</code>. The path <code>A → E → D 1.0</code> is shorter than <code>A → B → C → D 2.0</code>, so <strong><code>D 1.0</code> is used</strong> when building <code>A</code> — even though <code>D 2.0</code> is newer.</li>
+          <li><strong>First declaration wins ties.</strong> If two versions sit at the same depth, the one declared first in the POM wins. Declaration order is therefore build semantics, not cosmetics.</li>
+          <li><strong><code>dependencyManagement</code> overrides mediation.</strong> A version pinned in <code>&lt;dependencyManagement&gt;</code> (Section 8.7.6's parent-POM mechanism) — or simply declared directly on your own project — takes precedence over whatever the transitive tree would have chosen. This is the escape hatch when nearest-wins picks a version your code cannot run against.</li>
+        </ol>
+        <p>A fourth, surgical tool completes the set: an <strong>exclusion</strong>. If <code>X</code> depends on <code>Y</code> and <code>Y</code> depends on an unwanted <code>Z</code>, the owner of <code>X</code> can exclude <code>Z</code> from <code>Y</code>'s subtree with an <code>&lt;exclusion&gt;</code> element — pruning one branch without touching versions elsewhere.</p>
+        <p><strong>Reading it back.</strong> This is exactly what <code>mvn dependency:tree</code> prints: the resolved tree with the winning version on each leaf. Adding <code>-Dverbose</code> also lists the <em>omitted</em> nodes — the losing versions mediation discarded — so a conflict becomes a one-command inspection instead of folklore: run <code>mvn dependency:tree -Dverbose</code>, find your artifact twice (once resolved, once marked omitted for conflict), and the rule above tells you why the winner won. <strong>Final answer: nearest definition, then first declaration, unless <code>dependencyManagement</code> or an explicit declaration in your own POM overrides both — and <code>dependency:tree -Dverbose</code> shows you the evidence.</strong></p>
+      </div>
       <div class="warning-box">
         <p><strong>Pitfalls.</strong></p>
         <ul>
@@ -408,6 +418,40 @@
       <div class="important-note">
         <p><strong>Intuition + analogy.</strong> Build tools are like the checklists an airline crew runs before take-off — same steps every time (compile, test, package), executed in the right order, no step skipped, no step run twice. A <em>task-oriented</em> tool (Ant, MSBuild) runs a fixed list of tasks and keeps no memory between builds; a <em>product-oriented</em> tool (Make, SCons) looks at files and timestamps and skips work whose output is already up to date — the <em>incremental build</em> that can save hours on large C/C++ projects. Think of the difference as a cook who always reboils everything (task-oriented) versus one who checks whether the rice is still warm first (product-oriented).</p>
       </div>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — three modern build tools the technology map omits.</strong> The survey above stops at Make, SCons, Ant, MSBuild, Rake, Maven, and Gradle. Production C/C++ and very large multi-language codebases also rely on three later designs, each of which splits the job differently:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>Design</th>
+              <th>How It Differs from the Tools Above</th>
+              <th>Trade-Off</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>CMake</strong></td>
+              <td>A meta-build system: it generates native build files instead of executing the build itself</td>
+              <td>One set of build files drives a chosen <em>generator</em> (Makefile, Ninja, IDE project); <code>find_package()</code> propagates transitive dependencies, so a consumer inherits a library's link requirements automatically</td>
+              <td>Two-stage workflow (configure, then build); the generated files, not CMake, do the compiling</td>
+            </tr>
+            <tr>
+              <td><strong>Ninja</strong></td>
+              <td>A deliberately minimal build executor — the "assembler" to other tools' high-level languages</td>
+              <td>It is <em>intended to be used with a separate program generating its input files</em> (CMake and GN are its named generators); it keeps almost no syntax and no built-in compile rules, so its startup and incremental decisions stay near-instant</td>
+              <td>Unreadable by hand and useless alone — always paired with a generator such as CMake</td>
+            </tr>
+            <tr>
+              <td><strong>Bazel</strong></td>
+              <td>A hermetic, action-graph build and test tool for very large multi-repository codebases</td>
+              <td>It describes <em>concepts</em> — libraries, binaries, scripts, data — loads <code>BUILD</code> files written in Starlark, builds an action graph, and <em>caches all previously done work, tracking changes to both file content and build commands</em>; sandboxed (hermetic) execution maximizes reproducibility</td>
+              <td>Steep learning curve and strict hermeticity; pays off at 100k+ source files, not on small projects</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>The pattern to retain:</strong> Make and SCons decide and execute in one tool; CMake-plus-Ninja separates deciding (the generator) from executing (Ninja); Bazel merges build, test, and caching into one hermetic action graph. When a team says "our build is slow to <em>start</em>, not slow to compile," it is reaching for the Ninja split; when it says "our build differs per machine," it is reaching for Bazel-style hermeticity.</p>
+      </div>
       <div class="warning-box">
         <p><strong>Pitfalls.</strong></p>
         <ul>
@@ -512,6 +556,44 @@
         <p><strong>How the goals relate — one sentence each.</strong> <code>clean</code> erases the previous build's output from <code>target/</code>; <code>package</code> compiles, tests, and produces the packaged artifact in <code>target/</code>; <code>install</code> does everything <code>package</code> does and then copies the artifact into the local <code>.m2</code> repository so other local projects can use it as a dependency; <code>deploy</code> does everything <code>install</code> does and then uploads the artifact to the remote or corporate repository where the whole organization (and other pipelines) can pull it. Each goal is the previous one plus one more step — a ladder from your disk to the organization's warehouse.</p>
         <p><em>(One strict note: in standard Maven, <code>clean</code> is a separate lifecycle goal — <code>mvn package</code> on its own does not erase <code>target/</code>. The professor describes the combined intent; in practice teams run <code>mvn clean package</code> to get exactly that behavior, and <code>mvn clean</code> remains the best practice before any release build.)</em></p>
       </div>
+      <div class="key-concept">
+        <p><strong>Formal model — the goals above are phases of three lifecycles.</strong> Maven is based around the central concept of a <em>build lifecycle</em>: there are three built-in lifecycles — <strong>default</strong> (build and distribute the artifact), <strong>clean</strong> (just <code>pre-clean → clean → post-clean</code>), and <strong>site</strong> (generate and deploy project documentation) — and invoking any phase executes <em>every phase of that lifecycle in order, up to and including the one named</em>. That is why <code>mvn install</code> "does everything package does": by definition, reaching <code>install</code> passes through <code>package</code>.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Default-lifecycle phase (in order)</th>
+              <th>What happens there</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>validate → initialize → generate-sources → process-sources → generate-resources → process-resources</code></td>
+              <td>Correctness checks, build-state setup, source/resource generation and filtering into <code>target/classes</code></td>
+            </tr>
+            <tr>
+              <td><code>compile → process-classes</code></td>
+              <td>Main sources compiled (for <code>jar</code> packaging: the <code>compiler:compile</code> goal is bound here)</td>
+            </tr>
+            <tr>
+              <td><code>generate-test-sources → process-test-sources → generate-test-resources → process-test-resources → test-compile → process-test-classes</code></td>
+              <td>Test sources generated, test resources processed, tests compiled</td>
+            </tr>
+            <tr>
+              <td><code>test → prepare-package → package</code></td>
+              <td>Unit tests run against compiled classes (<code>surefire:test</code>); the distributable artifact (JAR/WAR) is produced (<code>jar:jar</code>)</td>
+            </tr>
+            <tr>
+              <td><code>pre-integration-test → integration-test → post-integration-test → verify</code></td>
+              <td>The packaged artifact is deployed into a test environment, integration tests run, the environment is torn down, and quality criteria are checked — the stage <code>package</code> never reaches</td>
+            </tr>
+            <tr>
+              <td><code>install → deploy</code></td>
+              <td>Artifact copied to the local repository, then to the remote repository</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>Two consequences worth memorizing.</strong> First, <em>a phase is made of plugin goals</em>: packaging (Section 8.7.4) binds default goals to phases — e.g. for <code>jar</code> packaging, <code>resources:resources</code> at <code>process-resources</code>, <code>compiler:compile</code> at <code>compile</code>, <code>surefire:test</code> at <code>test</code>, <code>jar:jar</code> at <code>package</code> — and a goal bound to zero phases can still be invoked directly, as in <code>mvn clean dependency:copy-dependencies package</code>, where the two named phases run as phases and the middle goal runs where written. Second, the operating rule: <em>select the phase matching your outcome and call only that last phase</em> — <code>mvn verify</code> is the preferred default call when uncertain, because everything before it runs anyway and integration tests plus checks ride along. A phase with no goals bound to it simply executes nothing.</p>
+      </div>
       <h3 id="8.7.6-project-inheritance">8.7.6 Project Inheritance</h3>
       <p>Maven supports project inheritance: with the pom file you can inherit configurations, so you can maintain your component-level dependencies via Maven — group ID, version, project configuration, dependency, plugin configuration, and so on. How does it work? Under the project you mention the parent: which project is to be inherited by this particular module. In the parent section you can mention the Maven training parent — this is the group ID and this is the version that has to be inherited for this particular project; the project is the Maven training project, and the packaging is jar packaging. So you can inherit the configurations — you can implement project inheritance in Maven.</p>
       <p>The textbook calls this a <em>dependency refactoring</em>: instead of declaring versions in every project, define them once in a parent project — wrapping the <code>&lt;dependencies&gt;</code> block in <code>&lt;dependencyManagement&gt;</code> — and child projects declare their dependencies with no version at all; the version comes from the parent. A shared parent pom is exactly how an organization keeps consistent library versions across dozens of projects.</p>
@@ -530,6 +612,16 @@
         <p><strong>Intuition + analogy.</strong> A multi-module project is like a tool chest whose outer box (the parent pom) holds multiple drawers (the modules). The outer box has packaging type <code>pom</code> — it produces no artifact of its own; it only lists and coordinates the drawers. When you build the chest, every drawer is built in dependency order, each producing its own artifact. The analogy breaks because drawers can depend on other drawers — <code>maven-training-web</code> typically depends on <code>maven-training</code> — so the build order is not simply top-to-bottom but follows the module dependency graph.</p>
       </div>
       <p>The connection to Section 8.1 closes the loop: multi-module Maven projects are how Maven supports component-based design — one parent pom grouping the components of an application, each module with its own artifact and its own dependency declarations, all versioned and built together.</p>
+      <div class="example-box">
+        <p><strong>Mechanism — reactor ordering is a topological sort over modules.</strong> The analogy above said drawers are "built in dependency order," but not <em>how</em> that order is computed. When a command runs against the aggregating parent, Maven builds all declared modules as one <em>reactor</em>: Maven traverses into every subproject and executes the requested phase in each — but only after sorting the modules so that every module is built <em>after</em> the modules it depends on. That sort is the same DAG logic as Section 8.8.2's task graph, applied to modules instead of tasks.</p>
+        <p><strong>Worked trace.</strong> An e-grocery reactor has a parent pom (packaging <code>pom</code>, no artifact of its own) aggregating three modules: <code>cart</code> (no module dependencies), <code>payment</code> (depends on <code>cart</code> — Section 8.1.3's chain), and <code>web</code> (depends on both <code>cart</code> and <code>payment</code>). The <code>&lt;modules&gt;</code> list order is irrelevant; the reactor computes:</p>
+        <ol>
+          <li><strong>Build <code>cart</code> first</strong> — it is the only module with no unbuilt module-dependencies (indegree zero in the "must-build-before" graph).</li>
+          <li><strong>Build <code>payment</code> next</strong> — its sole module dependency, <code>cart</code>, now exists in the reactor, so it is built against the just-built <code>cart</code> artifact instead of a stale copy from the local repository.</li>
+          <li><strong>Build <code>web</code> last</strong> — both of its dependencies are built; assembling <code>web</code> consumes the fresh <code>cart</code> and <code>payment</code> artifacts.</li>
+        </ol>
+        <p>Formally, this is Kahn's algorithm on the module graph: repeatedly emit a module whose dependencies have all been emitted, removing its outgoing edges, until no module remains. The running time is \(O(V + E)\) for \(V\) modules and \(E\) inter-module edges — cheap, which is why the reactor can re-sort on every invocation. The failure mode is the punchline tying back to Section 8.5: if <code>payment</code> also depended on <code>web</code>, every module would retain an unbuilt dependency forever, no module would ever reach indegree zero, and the sort would stall — a cycle in the reactor is unbuildable in one pass, which is precisely why the circular case needs the build ladder's multi-pass hack instead.</p>
+      </div>
       <div class="key-takeaway">
         <p><strong>Recap.</strong> Maven, owned by the Apache Software Foundation, is a build and dependency management tool built on convention over configuration: a standard <code>src/main</code>, <code>src/test</code>, <code>target</code> structure; a <code>pom.xml</code> identifying the project by group ID, artifact ID, and version; packaging, dependencies, and plugins declared inside; goals <code>clean</code>, <code>package</code>, <code>install</code>, <code>deploy</code> moving the artifact from <code>target/</code> to the <code>.m2</code> local repository to the remote repository; and project inheritance plus multi-module projects as the mechanism for component-based builds. The next section contrasts this with its rival: Gradle.</p>
       </div>
@@ -543,6 +635,52 @@
       <p>Gradle is an open source build automation tool. Its build scripts are written in a <em>domain-specific language</em> (DSL). It is high performance because it runs only the required tasks which have been changed — it does not run the entire code, just the tasks that have been changed. Gradle also has a <em>build cache</em> that helps reuse the task outputs from the previous run: with the build cache there is no need to run all the tasks — only the changed task runs, and other task outputs can be accessed from the build cache. Gradle has the ability to share the build cache within different machines.</p>
       <p>It is based on a JVM foundation, so the prerequisite for working with Gradle is the Java Development Kit, similar to Maven. And it is not just limited to Java — you can use it for other languages. As mentioned, Kotlin and Gradle is the best combination that you generally find in an organization.</p>
       <p>The textbook groups Gradle with the new generation of build tools (Buildr, Gradle, Gantt) that "feature internal DSLs for building software" while making complex challenges like dependency management and multiproject builds just as easy as the older tools. Where Ant and Maven write their DSL in XML (an <em>external</em> DSL you must learn separately), Gradle's DSL is <em>internal</em>: the build script is a real programming language (Groovy or Kotlin), so the script has the full power of a general-purpose language.</p>
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — Gradle dependency configurations: the <code>api</code> versus <code>implementation</code> decision.</strong> Section 8.2.3 split dependencies into build-time and runtime, and Section 8.7.4 sketched Maven's scopes. Gradle expresses the same idea as named <em>configurations</em> in the <code>dependencies {}</code> block, where the configuration name comes first and the group:name:version notation follows — <code>implementation 'com.google.guava:guava:23.0'</code> declares Guava for compile-and-runtime use. The Java Library plugin predefines this family:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Configuration</th>
+              <th>On the compile classpath?</th>
+              <th>On the runtime classpath?</th>
+              <th>Leaked to consumers of a library?</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>api</code></td>
+              <td>Yes</td>
+              <td>Yes</td>
+              <td><strong>Yes</strong> — required for both compilation and runtime, and <em>included in the published API</em></td>
+            </tr>
+            <tr>
+              <td><code>implementation</code></td>
+              <td>Yes (your own compilation)</td>
+              <td>Yes</td>
+              <td><strong>No</strong> — needed to compile and run <em>your</em> code, but hidden from consumers' compile classpaths</td>
+            </tr>
+            <tr>
+              <td><code>compileOnly</code> / <code>compileOnlyApi</code></td>
+              <td>Yes</td>
+              <td>No</td>
+              <td>Only <code>compileOnlyApi</code> exposes it in the published API; neither ships at runtime</td>
+            </tr>
+            <tr>
+              <td><code>runtimeOnly</code></td>
+              <td>No</td>
+              <td>Yes</td>
+              <td>No — e.g. a JDBC driver needed only when the application runs</td>
+            </tr>
+            <tr>
+              <td><code>testImplementation</code> / <code>testCompileOnly</code> / <code>testRuntimeOnly</code></td>
+              <td>Test compile / test compile / —</td>
+              <td>— / — / test runtime</td>
+              <td>No — scoped to the test source set, mirroring the test variants of the three above</td>
+            </tr>
+          </tbody>
+        </table>
+        <p><strong>The producer/consumer rule this teaches:</strong> when you publish a <em>library</em>, every type in your public API that mentions a dependency forces that dependency into <code>api</code>, because consumers must compile against it; everything else belongs in <code>implementation</code>, which keeps your internal dependencies — and your freedom to change them without breaking consumers — private. Declaring everything <code>api</code> (the old <code>compile</code> habit) leaks implementation detail into every consumer's classpath and rebuilds the world on each of your internal changes.</p>
+      </div>
       <h3 id="8.8.2-tasks-and-the-directed-acyclic-graph">8.8.2 Tasks and the Directed Acyclic Graph</h3>
       <p>The core concept is creating <em>tasks</em> and dependencies between them. Gradle calculates a directed acyclic graph (DAG) to determine which tasks have to be executed in which order. The graph can be changed through custom tasks, more plugins, or other modifications of the existing dependencies. You can work with plugins to allow Gradle to work with other languages — Groovy, Kotlin, C++ — you just need to install those appropriate plugins.</p>
       <p>This is the same dependency-network idea from Section 8.6, made the heart of the tool: the build is a set of tasks (compile, test, package, ...), each task depends on others, and Gradle resolves the DAG — remembering which tasks ran and which outputs are up to date — to decide what to run and in what order.</p>
@@ -565,6 +703,10 @@
       <p>This three-part anatomy is what makes incremental builds and the build cache possible: Gradle records the task's inputs and outputs; on the next run it compares them. If the inputs are unchanged and the outputs already exist, the task is <em>up-to-date</em> and Gradle skips it, reusing the previous output — locally, and even across machines when the build cache is shared. Inputs can be files (a source folder), property values, or even other tasks' outputs; outputs are usually files or directories the action produces.</p>
       <div class="example-box">
         <p><strong>Worked example — the compileJava task.</strong> In a typical Java build, the <code>compileJava</code> task has: inputs — the source files under <code>src/main/java</code> and the compiler options; action — invoke the Java compiler to translate the sources to bytecode; outputs — the <code>build/classes/java/main</code> directory. On the second run, if no source file or option changed, Gradle marks the task up-to-date and does not recompile — the compile step that Maven always repeats is simply skipped. <strong>Final answer: action + inputs + outputs is the complete anatomy of any Gradle task, and it is what enables skipping unchanged work.</strong> Sense-check: this exactly explains Gradle's performance claim — it runs only the changed tasks because unchanged tasks prove, from their recorded inputs and outputs, that they have nothing to do.</p>
+      </div>
+      <div class="key-concept">
+        <p><strong>Mechanism — how "unchanged" is proven: the build cache key.</strong> The paragraph above said Gradle "records the task's inputs and outputs" and compares them. The precise mechanism: because a task declares <em>all</em> of its inputs and outputs, Gradle computes a <strong>build cache key</strong> that uniquely defines the task's outputs from its inputs. The inputs contributing to that key are: the task type and its classpath; the names of the output properties; the names and values of declared input properties; the classpath of the Gradle distribution, <code>buildSrc</code>, and plugins; and the content of the build script where it affects the task's execution. Two executions with the same key are, by construction, the same task — so a later build (locally, or on another machine sharing the cache) can <em>load</em> the outputs instead of executing: the console marks this <code>:compileJava FROM-CACHE</code> rather than running it, distinct from <code>UP-TO-DATE</code>, which means the outputs already sit in this workspace from the previous run.</p>
+        <p><strong>Failure modes this creates — read them off the key definition.</strong> (1) <em>Incomplete inputs produce incorrect hits:</em> if a task secretly reads a file it never declares, the key does not change when that file changes, so Gradle reuses outputs computed from the <em>old</em> file — the stale-output bug of Section 8.8.3's pitfalls, now with its exact cause. (2) <em>Volatile or absolute-path inputs produce misses:</em> inputs containing timestamps or absolute paths differ on every machine, so the key never matches anywhere else and the shared cache is silently useless — the fix is declaring path sensitivity (relative paths) so the key captures <em>content</em>, not location. (3) <em>The prerequisite test:</em> before trusting any cache, run the build twice in a row — every task with declared outputs must report <code>UP-TO-DATE</code> on the second run; a task that re-executes on an unchanged second run has undeclared inputs or outputs, and caching it would be caching a lie. Not every task is cacheable, either: copy-like and lifecycle tasks are deliberately excluded because executing them is cheaper than storing and fetching their outputs.</p>
       </div>
       <div class="warning-box">
         <p><strong>Pitfalls.</strong></p>

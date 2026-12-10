@@ -264,6 +264,41 @@
 </div>
 <p><strong>Assumption and scope.</strong> This design assumes messages are append-only and never edited once written — the broker only ever adds to a partition. If a system needs to modify already-stored events in place, Kafka is the wrong tool. Also, ordering is guaranteed <em>within</em> a partition only; Kafka makes no ordering promise across different partitions of the same topic.</p>
 <p><strong>Pitfalls.</strong> A common beginner trap is to believe that deleting a message from one consumer's read deletes it for everyone — it does not; each consumer group tracks its own offset. Another is to think the offset is global across the topic; it is local to a partition, so two partitions each restart their numbering at 0. And a third: reading "from the beginning" (offset 0) replays every retained message, which can flood a consumer that expects only new arrivals.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — retention is a policy choice, not only a clock.</strong> The segment-deletion mechanism above describes the default <code>delete</code> policy: data ages out by time (<code>retention.ms</code>) or by size (<code>retention.bytes</code>). Kafka topics, however, select a <em>cleanup policy</em> (<code>cleanup.policy</code>), and the standard taxonomy has three members:</p>
+  <table>
+    <thead>
+      <tr>
+        <th><code>cleanup.policy</code></th>
+        <th>Retention rule</th>
+        <th>Storage grows with</th>
+        <th>Typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>delete</code> (default)</td>
+        <td>whole segments removed once older than the time limit or beyond the size cap</td>
+        <td>message history — every event ever written inside the window</td>
+        <td>event streams, telemetry, audit trails that must keep full history</td>
+      </tr>
+      <tr>
+        <td><code>compact</code></td>
+        <td>for each key, only the most recent record is kept; older values for that key are discarded in background cleaning</td>
+        <td>current state — the number of distinct keys, not the number of updates</td>
+        <td>changelog / state topics (e.g. latest profile per user) that must be rebuildable from offset 0</td>
+      </tr>
+      <tr>
+        <td><code>compact,delete</code></td>
+        <td>compaction as above, plus a time limit after which even the latest value is dropped</td>
+        <td>state inside a bounded time window</td>
+        <td>session or temporary-state topics whose keys expire</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked compaction trace.</strong> One partition of a keyed topic receives, in offset order: <code>user-42 → {city: Pune}</code> (offset 100), <code>user-42 → {city: Mumbai}</code> (offset 137), <code>user-9 → {city: Delhi}</code> (offset 140), <code>user-42 → null</code> (offset 155). After the cleaner processes the inactive segments, offset 100 is discarded because offset 137 superseded it; offset 137 is later discarded (or removed entirely once the null tombstone itself ages past the deletion horizon) because the null value at offset 155 marks the key deleted. Offsets are <em>not</em> renumbered — surviving records keep their original offsets, so a consumer reading from 0 sees gaps and simply skips them. The still-active tail segment is never compacted, so the most recent value for a key may temporarily appear twice until cleaning reaches it.</p>
+  <p><strong>Scope condition:</strong> compaction only makes sense when records carry a key and "latest value wins" is the desired semantics. Keyless events, or event-sourcing topics where every historical event matters, must stay on <code>delete</code> — compacting them would silently erase history.</p>
+</div>
 <h3 id="9.2.2-worked-walkthrough-the-producer-consumer-demo">9.2.2 Worked Walkthrough: The Producer–Consumer Demo</h3>
 <p>This demo was postponed from the previous class, because that class was spent on the sample paper. Today it runs end to end. The full sequence needs Zookeeper, then the Kafka broker, then a topic, then a producer and a consumer, and the commands come from the Kafka documentation — the instructor's standing advice is that none of these commands need to be memorized; copy them from the documentation.</p>
 <pre><code>zookeeper-server-start.bat C:\streaming\confluent\etc\kafka\zookeeper.properties
@@ -276,6 +311,11 @@ kafka-console-consumer.bat --topic example_event --from-beginning</code></pre>
   <p><strong>Inputs and outputs.</strong> The input is a running Zookeeper service plus a running broker; the output is a topic named <code>example_event</code> on broker <code>localhost:9092</code>, with one console window producing lines of text and another consuming them.</p>
 </div>
 <p><strong>Step 1 — start Zookeeper.</strong> In a command window, run <code>zookeeper-server-start.bat</code> with the complete path to <code>zookeeper.properties</code>. The shell initially failed to recognize the properties file, and the fix was to give the entire path instead of a partial one. Once the file loads, Zookeeper is up. Zookeeper is the coordination service the Kafka cluster depends on — it keeps track of which brokers are alive and which partitions each consumer should read — and it must run first. This is the reason the demo script order is not arbitrary: the broker registers itself with Zookeeper, and consumers read their assignment from Zookeeper, so nothing works until Zookeeper is up.</p>
+<div class="important-note">
+  <p><strong>Version scope — ZooKeeper-first is the traditional mode, not a permanent law.</strong> The five-step sequence in this demo uses the classic ZooKeeper-based mode, in which a separate ZooKeeper ensemble stores cluster metadata (broker registrations, controller election, topic configuration). Current Kafka releases also offer <strong>KRaft</strong> mode, which removes that external dependency: cluster metadata is managed by a built-in consensus protocol (Raft) replicated across controller nodes inside Kafka itself.</p>
+  <p>KRaft nodes take one of three roles — <em>broker</em> (stores and serves partition data), <em>controller</em> (owns metadata such as partition leadership and configuration, replicated over the controller quorum), or <em>combined</em> mode (one process acting as both, the usual single-node laptop setup). A production controller quorum runs an odd number of nodes (typically 3 or 5) so it keeps a majority — and therefore keeps electing leaders and applying metadata updates — while a minority of controllers is down. In a KRaft cluster there is no <code>zookeeper-server-start</code> step at all: storage is formatted once (<code>kafka-storage.sh format</code>), and brokers/controllers start directly from <code>server.properties</code> declaring <code>process.roles</code>, <code>node.id</code>, and <code>controller.quorum.voters</code>.</p>
+  <p><strong>Diagnostic consequence:</strong> "broker never registers / no controller elected" failures have different first checks in the two modes. In ZooKeeper mode, confirm ZooKeeper is up and reachable first (Step 1 above). In KRaft mode, confirm the controller quorum is healthy and a majority is reachable — starting a ZooKeeper process there fixes nothing, because no Kafka component is listening to it.</p>
+</div>
 <p><strong>Step 2 — start the Kafka broker.</strong> In a second command window, run <code>kafka-server-start.bat</code> with the full path to <code>server.properties</code>. The broker starts, and the console reports that the Kafka server with id 0 has started. That "id 0" is the broker's identity inside the cluster; a production cluster runs several brokers with distinct ids.</p>
 <p><strong>Step 3 — create the topic.</strong> Run <code>kafka-topics.bat --create</code> and give the topic a name; instead of the default quickstart name, the topic here is <code>example_event</code>. The flags follow the standard create-topic form, with <code>--bootstrap-server localhost:9092</code> telling the command which broker to contact. Without the topic, the producer and consumer would have nothing named to attach to.</p>
 <p><strong>Step 4 — start the producer.</strong> Run <code>kafka-console-producer.bat</code> pointing at the topic. Here the class watched a live error correction: the instructor first typed the flag used for the consumer, then caught the mistake — for the console producer the flag is <code>--broker-list</code>, not <code>--bootstrap-server</code>. Once the correct flag was in place, the producer showed its greater-than prompt (<code>></code>), which means it is ready to accept input.</p>
@@ -320,6 +360,36 @@ kafka-console-consumer.bat --topic example_event --from-beginning</code></pre>
   </table>
   <p>If this consumer crashes, the coordinator hands its partition to another group member, which resumes from the last committed offset (1) rather than from where the crashed consumer actually reached (6) — records at offsets 1–5 are processed a second time. This is why message processing should be idempotent: checkpointing less often reduces bookkeeping but widens the replay window. A consumer also can never read past the high watermark (10), so unreplicated writes at offsets 11–14 stay invisible until they are replicated.</p>
 </div>
+<div class="key-concept">
+  <p><strong>The replication machinery behind the high watermark.</strong> Each partition has one <em>leader</em> replica (on one broker) and zero or more <em>follower</em> replicas (on other brokers), with the total count set by the topic's replication factor. At any instant, some replicas are <em>in-sync</em> — caught up with the leader and eligible to take over — forming the <strong>ISR</strong> (in-sync replica set). A write is appended to the leader, forwarded to ISR followers, and only becomes the <em>high watermark</em> (the read ceiling in the trace above) once every ISR replica has stored it. If a follower falls behind beyond a timeout, the leader shrinks the ISR and continues without waiting for it; when the follower recovers, it truncates its log to the high watermark, copies the missing records, and rejoins the ISR:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Producer setting</th>
+        <th>When the producer is acked</th>
+        <th>Durability / latency trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>acks=0</code></td>
+        <td>immediately, often before the broker stores anything</td>
+        <td>lowest latency, highest throughput; a broker failure can lose the record silently</td>
+      </tr>
+      <tr>
+        <td><code>acks=1</code></td>
+        <td>after the leader alone has stored it</td>
+        <td>balanced default; record survives producer/network failure but is lost if the leader dies before replicating</td>
+      </tr>
+      <tr>
+        <td><code>acks=all</code></td>
+        <td>after the leader and all current ISR followers have stored it (record reaches the high watermark)</td>
+        <td>strongest durability; pays ISR round-trip latency on every write</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The guardrail that makes <code>acks=all</code> meaningful:</strong> <code>min.insync.replicas</code> (commonly 2 with replication factor 3). If the ISR shrinks below this floor, the leader <em>rejects</em> <code>acks=all</code> writes with a not-enough-replicas error instead of quietly weakening the guarantee — the topic trades availability for durability until a follower catches up and rejoins. If the leader broker itself fails, a new leader is elected from the ISR (with unclean election disabled by default, a caught-up-but-out-of-sync replica is not eligible), which is exactly why consumers never read past the high watermark: everything below it is guaranteed to exist on the next leader too.</p>
+</div>
 <p><strong>Step 6 — send messages.</strong> Everything typed in the producer window flows to the consumer window: the instructor typed "Hello" and then "Hello Kafka", and both appeared on the consumer side. That is the whole mechanism in miniature — the producer writes messages to the topic, the broker holds them, and the consumer reads them off.</p>
 <div class="example-box">
   <p><strong>Worked trace — the demo on real inputs.</strong></p>
@@ -335,6 +405,19 @@ kafka-console-consumer.bat --topic example_event --from-beginning</code></pre>
   <p><strong>Result:</strong> each line typed at the producer prompt appears verbatim in the consumer window, in the same order. <strong>Sense-check:</strong> the consumer received exactly the two messages that were sent, in the order they were sent — nothing was dropped, nothing was reordered, because both messages landed in the same partition and were consumed in offset order.</p>
 </div>
 <p>Real-world: Confluent offers a free version of Kafka, and the same console commands shown here are the quickest way to prove a Kafka cluster is alive before wiring it to real applications. Production teams use the identical five-step sequence — Zookeeper, broker, topic, producer, consumer — as the sanity check after a fresh install.</p>
+<div class="key-concept">
+  <p><strong>How the producer picks a partition.</strong> The demo's console producer sends keyless lines, so the choice is invisible — but every production producer runs a <em>partitioner</em> that, for each record, must select one of the topic's \(N\) partitions. The standard taxonomy has two branches:</p>
+  <ul>
+    <li><strong>Key present — hash routing.</strong> The partition is a deterministic function of the record key, so every record with the same key lands in the same partition and is therefore consumed in production order:
+    \[
+    p \;=\; \text{toPositive}\bigl(\text{murmur2}(\text{keyBytes})\bigr) \;\bmod\; N
+    \]
+    The <code>toPositive</code> step maps the signed 32-bit hash into a non-negative range before the modulo. This is Kafka's default partitioner and needs no configuration.</li>
+    <li><strong>Key absent — sticky batching.</strong> With no key to hash, the producer sticks to one partition until its current record batch is ready to send (batch size reached or linger time expired), then moves to the next. Stickiness keeps batches large and sequential-write friendly, but imposes <em>no</em> ordering or affinity guarantees across records.</li>
+  </ul>
+  <p><strong>Worked trace.</strong> Topic <code>orders</code> has \(N = 3\) partitions; the illustrative hash values below are given so the arithmetic can be checked directly. Record[key=<code>user-42</code>] has \( \text{toPositive}(\text{murmur2}) = 1{,}269{,}584{,}911 \), and \(1{,}269{,}584{,}911 \bmod 3 = 1\), so it goes to partition 1. Record[key=<code>order-7</code>] hashes to \(987{,}654{,}323\), and \(987{,}654{,}323 \bmod 3 = 2\), so it goes to partition 2. A later record with key <code>user-42</code> recomputes the identical hash and therefore the identical partition 1 — that determinism, routed through a single append-only log, is precisely what upgrades "ordering within a partition" into "ordering per key."</p>
+  <p><strong>Edge case — the hot key.</strong> Hash routing guarantees affinity, not balance: if one key (a viral post, a sentinel sensor id) generates most records, all of them pile onto one partition while sibling partitions idle, and that partition's single assigned consumer becomes the throughput ceiling. The standard remedies are to widen or salt the key (accepting weaker per-key ordering), or to drop the key and return to sticky spread — each trades the ordering guarantee for load balance, and the choice should be made deliberately, not discovered in production.</p>
+</div>
 <h3 id="9.2.3-the-demo-environment-confluent-folder-layout">9.2.3 The Demo Environment: Confluent Folder Layout</h3>
 <p>The layout of a Confluent Kafka installation explains where every command and configuration file lives. In the installation folder there is a <code>bin</code> folder, and inside it a <code>windows</code> subfolder holding Windows-compatible batch files — the <code>.bat</code> files used above. That is why the PATH entry points into <code>confluent\bin\windows</code>: the command-line tools themselves are the batch files in that subfolder.</p>
 <p>The properties files sit elsewhere: in Confluent Kafka they live in the <code>etc</code> folder, under <code>etc\kafka</code>, which holds <code>zookeeper.properties</code>, <code>server.properties</code>, and the producer and consumer properties files. If you use plain Apache Kafka instead of Confluent, the same properties files are under a <code>config</code> folder instead. The layout difference is only a folder name — <code>etc\kafka</code> in Confluent versus <code>config</code> in vanilla Apache Kafka — and every demo command needs the full path to its properties file, whichever distribution you use.</p>
@@ -428,6 +511,50 @@ kafka-console-consumer.bat --topic example_event --from-beginning</code></pre>
   </ul>
   <p>The cluster manager story repeats at a lower level: you can run Spark on YARN, on Mesos, on a simple standalone cluster manager, or on Kubernetes. In other words, Spark Core stays the same; only the resource negotiator underneath changes.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Inside one Spark application: driver, executors, workers.</strong> The diagram above names layers of software, but a running application is made of processes. Every Spark application consists of exactly one <em>driver program</em> plus a set of <em>executor</em> processes:</p>
+  <figure class="visual-intuition">
+    <pre class="mermaid">
+flowchart LR
+    subgraph Client["Client machine"]
+        D["Driver program<br/>main() + SparkContext"]
+    end
+    D -->|"requests resources"| CM["Cluster manager<br/>YARN / K8s / Standalone"]
+    CM -->|"launches executors"| W1["Worker node 1<br/>Executor JVM"]
+    CM -->|"launches executors"| W2["Worker node 2<br/>Executor JVM"]
+    D -->|"sends tasks + code"| W1
+    D -->|"sends tasks + code"| W2
+    </pre>
+    <figcaption><strong>Figure 9.1:</strong> One driver coordinates an application; per-application executors on worker nodes run its tasks and hold its cached data.</figcaption>
+  </figure>
+  <table>
+    <thead>
+      <tr>
+        <th>Process</th>
+        <th>Job</th>
+        <th>Key consequences</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Driver program</strong></td>
+        <td>runs your <code>main()</code>, creates the <code>SparkContext</code>, converts your program into tasks, and schedules them</td>
+        <td>must stay alive and network-addressable for the whole application — executors connect back to it; it should run near the worker nodes, not far away across a WAN</td>
+      </tr>
+      <tr>
+        <td><strong>Executor</strong></td>
+        <td>a JVM process launched on a worker node that runs tasks in threads and caches data in memory (or spills to disk) across them</td>
+        <td>each application gets its <em>own</em> executors, isolated in separate JVMs — applications cannot share in-memory data with each other; sharing requires an external store</td>
+      </tr>
+      <tr>
+        <td><strong>Worker node</strong></td>
+        <td>a cluster machine that can host executors for whichever applications the cluster manager places there</td>
+        <td>the cluster manager decides <em>where</em> executors run; the driver alone decides <em>what</em> they compute</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>This split is what makes the four Spark Core responsibilities concrete: the driver performs task scheduling, the executors' memory is what Core's memory management partitions between execution and caching, and fault tolerance is the driver re-scheduling lost tasks onto surviving executors. It also explains a common beginner confusion — a "cluster manager change" (YARN → Kubernetes) swaps only the resource negotiator, because neither the driver program nor the executors belong to the cluster manager.</p>
+</div>
 <p>On top of the core sit the high-level APIs. One is the structured streaming API, which the instructor called very, very powerful, popular, and innovative. The other high-level pieces are real-time processing, Spark SQL, the Machine Learning Library (MLlib), and the Graph library (GraphX). These libraries sit above Spark Core and give you ready-made building blocks — SQL queries, machine-learning models, graph algorithms — instead of raw task-level programming. For the assignment, the class will use the Machine Learning Library.</p>
 <p>The instructor's practical note: if you are good in Java, Python, or Scala, that is enough for stream processing — and this course uses Python, which means PySpark.</p>
 <p>Real-world: managed Spark platforms such as Databricks provide the same architecture as a service, and Spark integrates with the Hadoop HDFS, with Kafka, and with AWS, so the architecture you learn here is the one used in production deployments.</p>
@@ -475,11 +602,57 @@ kafka-console-consumer.bat --topic example_event --from-beginning</code></pre>
   </tbody>
 </table>
 <p>One-sentence rule: use RDD only to understand how Spark thinks; write new work in structured streaming.</p>
+<div class="example-box">
+  <p><strong>Quantifying the in-memory claim — an iterative cost model.</strong> Section 9.3.1 asserts that keeping data in memory between passes makes iterative algorithms practical. The mechanism is lineage plus caching: Spark records how each partition was derived (its <em>lineage</em>), so a lost partition is recomputed from its ancestors rather than read from a materialized intermediate file — and <em>cached</em> partitions are simply re-read from executor memory on each pass. Let \(D\) be the dataset size, \(k\) the number of passes (iterations), \(t_{\text{disk}}\) the time for one full read (or write) pass over \(D\) on disk, and \(t_{\text{mem}}\) the time for one full pass over \(D\) in memory. A classic MapReduce-style loop materializes its intermediate output to disk after every pass:</p>
+  \[
+  T_{\text{MapReduce}} \;\approx\; k\,(t_{\text{read}} + t_{\text{write}}) \;=\; 2k\,t_{\text{disk}}
+  \]
+  \[
+  T_{\text{Spark, cached}} \;\approx\; t_{\text{read}} + k\,t_{\text{mem}} \;=\; t_{\text{disk}} + k\,t_{\text{mem}}
+  \]
+  <p><strong>Worked trace.</strong> Take \(D = 120\) GB, aggregate sequential disk bandwidth \(600\) MB/s, and aggregate in-memory bandwidth \(12\) GB/s — illustrative cluster-wide figures so the arithmetic is transparent. One disk pass takes \(120{,}000 / 600 = 200\) s; one memory pass takes \(120 / 12 = 10\) s. For \(k = 50\) iterations (a modest machine-learning or graph loop): \(T_{\text{MapReduce}} \approx 2 \times 50 \times 200 = 20{,}000\) s \(\approx 5.6\) hours of pure data movement, versus \(T_{\text{Spark, cached}} \approx 200 + 50 \times 10 = 700\) s \(\approx 12\) minutes — roughly a \(28\times\) reduction before any compute time is counted, because the disk term drops from \(2k\) passes to a single initial read.</p>
+  <p><strong>Two limits the model hides.</strong> First, the cached term only holds while the working set fits in executor memory: once data spills to disk, \(t_{\text{mem}}\) degrades toward \(t_{\text{disk}}\) and the advantage evaporates — materializing a small intermediate result can then be cheaper than recomputing it. Second, lineage recomputation is only sound for <em>deterministic</em> transformations: if an operator depends on the system clock, external data, or unseeded randomness, recomputing a lost partition produces <em>different</em> data than downstream operators already consumed, and recovery must restart the affected computation instead. Persisting (caching) a partition trades memory for a shorter recomputation chain; checkpointing trades periodic disk writes for a truncated lineage — both are knobs on the same cost equation, not free wins.</p>
+</div>
 <h3 id="9.3.4-data-ingestion-and-the-machine-learning-library">9.3.4 Data Ingestion and the Machine Learning Library</h3>
 <p>Data ingestion into the Spark streaming environment can come through many platforms — Kafka, Kinesis, Twitter, and so on — and the Spark documentation shows these ingestion diagrams. The pattern is always the same: events arrive on a message platform, Spark reads them from it, and the streaming query processes them as they come. Because the sources are replayable (Kafka offsets, Kinesis position), Spark can re-read anything it missed after a crash.</p>
 <p>On the machine learning side, MLlib covers the typical tasks: classification, regression, clustering, collaborative filtering, and more. The role of machine learning in PySpark is to analyze the events in real time and make predictions and labeling on these events. The instructor's example: when you are predicting the price of a particular vegetable, you need to look at every column of the data, and the next step is data cleaning — checking each column before it feeds the model.</p>
 <div class="warning-box">
   <p><strong>Scope of MLlib in this course.</strong> MLlib is a library, not a framework: it runs inside the Spark engine you already saw, on top of data frames fed by streaming sources. For the assignment, the flow is: ingest events (Kafka or Kinesis) → load into Spark → run an MLlib task (classification, regression, clustering, or collaborative filtering) → write predictions back out. Students with no machine-learning background are not expected to know every task — the assignment focus is MLlib running on the Spark architecture, not ML theory.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — MLlib algorithms are assembled as Pipelines.</strong> Section 9.3.4 lists MLlib's task families, but production MLlib code rarely calls a bare algorithm: algorithms are composed into a <em>Pipeline</em> from three component roles, which is the API the assignment's DataFrame-based work actually uses:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Component</th>
+        <th>Contract</th>
+        <th>Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Transformer</strong></td>
+        <td><code>transform()</code> — takes a DataFrame in and returns a new DataFrame, typically appending columns; stateless, usable at scoring time</td>
+        <td>a feature transformer mapping a text column to a feature vector, or a fitted model appending a <code>prediction</code> column</td>
+      </tr>
+      <tr>
+        <td><strong>Estimator</strong></td>
+        <td><code>fit()</code> — trains on a DataFrame and produces a <em>Model</em>, which is itself a Transformer; this is where learning happens</td>
+        <td><code>LogisticRegression</code> (Estimator) → <code>LogisticRegressionModel</code> (Model/Transformer)</td>
+      </tr>
+      <tr>
+        <td><strong>Pipeline → PipelineModel</strong></td>
+        <td>an ordered chain of stages; <code>Pipeline.fit()</code> runs each Estimator's <code>fit()</code> then its <code>transform()</code>, freezing the result into a <code>PipelineModel</code> whose every stage is a Transformer</td>
+        <td><code>Tokenizer → HashingTF → LogisticRegression</code> fitted once, then <code>PipelineModel.transform()</code> scores streaming events identically</td>
+      </tr>
+      <tr>
+        <td><strong>Param / ParamMap</strong></td>
+        <td>the uniform parameter API shared by all stages; a <code>ParamMap</code> passed to <code>fit()</code> overrides per-instance setters, enabling systematic tuning sweeps</td>
+        <td>one stage instance with <code>maxIter=10</code> and another with <code>maxIter=20</code> in a single tuning run</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The pipeline discipline buys one guarantee that matters directly for streaming scoring: <strong>train/score symmetry</strong>. Because a fitted <code>PipelineModel</code> replays the <em>identical</em> feature-processing stages used in training, an event cleaned and vectorized at training time cannot drift from the same event processed live — the "check every column before it feeds the model" step from 9.3.4 becomes a stage in the chain rather than a manual habit. Two further MLlib families beyond the four named in 9.3.4 complete the standard taxonomy: <em>feature extraction and transformation</em> (tokenizers, hashing/vector assemblers, scalers), <em>dimensionality reduction</em> (PCA, SVD), frequent-pattern mining, and model selection/evaluation utilities for tuning — all expressed in the same Estimator/Transformer vocabulary.</p>
 </div>
 <p>Real-world: this is the production pattern behind real-time scoring — events arriving through Kafka or Kinesis are classified or labeled as they arrive, which is what companies mean when they say real-time prediction on streaming events.</p>
 <h3 id="9.3.5-student-questions-and-answers">9.3.5 Student Questions and Answers</h3>

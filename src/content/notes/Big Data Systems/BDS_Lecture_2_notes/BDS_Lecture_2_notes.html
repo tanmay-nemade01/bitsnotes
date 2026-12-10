@@ -370,6 +370,47 @@
   </tbody>
 </table>
 <p>CA means the design cares more about consistency and availability. CP means consistency and partition tolerance. AP means availability and partition tolerance. In practice, network partitions are bound to happen, so when a partition occurs the system must decide whether it picks consistency or availability. That is why real distributed technologies are largely either CP systems or AP systems.</p>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — PACELC: the trade-off that exists even without a partition:</strong> CAP only forces a choice <em>during</em> a partition (P). But a system with a perfectly healthy network still pays for consistency with latency: making every replica agree before answering costs at least a network round trip, so operators routinely relax consistency for speed in normal operation too. The PACELC formulation makes both branches explicit — <strong>if P, choose A or C; else (E), choose L or C</strong> — giving four design postures:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Posture</th>
+      <th>If partitioned (P)</th>
+      <th>Else, no partition (E)</th>
+      <th>What it pays for</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>PA/EL</strong></td>
+      <td>Availability — answer from any side</td>
+      <td>Latency — answer locally, relax consistency</td>
+      <td>Consistency in both branches; the availability-first replicated-store posture</td>
+    </tr>
+    <tr>
+      <td><strong>PA/EC</strong></td>
+      <td>Availability — answer from any side</td>
+      <td>Consistency — pay the round trip before answering</td>
+      <td>Latency only in healthy operation; conditional consistency guarantee</td>
+    </tr>
+    <tr>
+      <td><strong>PC/EL</strong></td>
+      <td>Consistency — refuse the minority side</td>
+      <td>Latency — answer locally, relax consistency</td>
+      <td>Availability under partition, consistency in healthy operation</td>
+    </tr>
+    <tr>
+      <td><strong>PC/EC</strong></td>
+      <td>Consistency — refuse the minority side</td>
+      <td>Consistency — pay the round trip before answering</td>
+      <td>Availability under partition and latency always; consistency never relaxed</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Why this completes the CAP picture:</strong> ask <em>two</em> questions of any design, not one — "what happens when the network splits?" (the P branch) and "what does a normal read or write cost in agreement?" (the E branch). A tunable store such as the Cassandra settings in Section 2.4.8 lets the operator slide along the E branch per query (one local acknowledgement for low latency, a quorum for consistency), while the P branch is fixed by whether minority-side operations are refused. PC/EC is exactly the posture of a transactional system that never relaxes consistency; PA/EL is the mirror posture that never waits for agreement.</p>
+</div>
 <div class="diagram-container my-6 text-center">
   <svg viewBox="0 0 520 420" class="diagram-svg" role="img" aria-label="CAP triangle: three overlapping circles for consistency, availability, and partition tolerance, with only the pairwise overlaps CA, CP, and AP and an impossible triple overlap at the centre">
     <g fill="none" stroke="currentColor" stroke-width="2">
@@ -487,6 +528,42 @@
 <h3 id="2.2.6-eventual-consistency">2.2.6 Eventual Consistency</h3>
 <p>Eventual consistency is the most relaxed level. Nodes may receive updates in any order at any point in time. The promise is only this: when writes stop, the system will converge — eventually every node holds the same values, and the system becomes consistent. The moment every user sees the same value (say \(x = 5\)), the system is consistent again. NoSQL databases generally follow eventual consistency.</p>
 <p>If a schedule fails causal consistency, it fails every stronger level too; the only level it can still satisfy is eventual.</p>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — Session (client-centric) guarantees:</strong> the five-level ladder above orders operations <em>between processes</em>. A second, weaker family orders only what <em>one client</em> observes across its own successive requests — the guarantees a single user session can rely on even when the store as a whole is only eventually consistent. Session guarantees sit below causal consistency (they constrain one client's view, not every view) but above plain eventual consistency (they remove the anomalies where a client's own operations appear to go backwards):</p>
+<table>
+  <thead>
+    <tr>
+      <th>Session guarantee</th>
+      <th>The promise (for one process / client)</th>
+      <th>Violation it prevents</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Monotonic read</strong></td>
+      <td>If a process reads value \(v\) of \(x\), every later read of \(x\) by that process returns \(v\) or a newer value</td>
+      <td>Reads going backwards: \(x\) reads 1, then 0, with no intervening write</td>
+    </tr>
+    <tr>
+      <td><strong>Monotonic write</strong></td>
+      <td>A process's writes take effect in the order it issued them</td>
+      <td>Its own earlier write arriving at a replica after its later write, so the stale value wins</td>
+    </tr>
+    <tr>
+      <td><strong>Read-your-writes</strong></td>
+      <td>A value the process wrote is visible to its later reads of that item</td>
+      <td>The client writes, is acknowledged, then re-reads from a lagging replica and does not see its own write</td>
+    </tr>
+    <tr>
+      <td><strong>Writes-follow-reads</strong></td>
+      <td>A write issued after reading \(x\) is applied on top of a value at least as recent as the one read</td>
+      <td>A decision based on a fresh read being overwritten onto a stale base, silently discarding intervening updates</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Worked trace — the vanishing cart item:</strong> a client adds an item to a replicated cart; the write is acknowledged by one replica (write concern one in Section 2.4.6 terms) but has not yet reached the replica that memoryless load-balancing picks for the next page view. The read returns the old cart without the item: read-your-writes is violated, even though the system is behaving exactly as plain eventual consistency allows. Session stickiness (route the client to a replica that has its writes, or track its last-read version and wait for replicas to catch up) restores the guarantee at a fraction of the cost of global causal ordering — and only for that client.</p>
+</div>
 <p><strong>The ladder in one view:</strong></p>
 <table>
   <thead>
@@ -524,6 +601,13 @@
     </tr>
   </tbody>
 </table>
+
+<div class="key-concept">
+<p><strong>Formal Definition — the ladder as ordering predicates:</strong> a history \(H\) is a set of read/write operations, each with an invocation and a response. Three relations on \(H\) separate the levels. <em>Program order</em> \(a &lt;_{po} b\) holds when one process issued \(a\) before \(b\). <em>Real-time order</em> \(a &lt;_{rt} b\) holds when \(a\)'s response precedes \(b\)'s invocation. <em>Happens-before</em> \(a \rightarrow b\) is the transitive closure of program order plus reads-from edges (a write \(a\) happens-before a read \(b\) that returns \(a\)'s value). Each level asserts that some total order of \(H\) exists which respects the sequential specification (each read returns the last preceding write to the same variable) and extends one of these relations:</p>
+\[ \text{linearizable:} \exists\, &lt;_{tot}\ \supseteq\ &lt;_{rt} \qquad \text{sequential:} \exists\, &lt;_{tot}\ \supseteq\ &lt;_{po} \qquad \text{causal:} \exists\, &lt; \supseteq\ \rightarrow \]
+<p>Linearizability adds real-time order to sequential consistency — equivalently, every operation appears to take effect at one instant between its invocation and its response. Strict consistency strengthens this further by wall-clock instant, which no real network delivers; linearizable (atomic) consistency is the strongest level a distributed implementation can actually provide, which is why CAP's "consistency" is normally read as linearizability. Operations with no relation between them are <em>concurrent</em>: sequential consistency still forces every process to observe one common order of concurrent operations, while causal consistency lets different replicas order concurrent operations differently.</p>
+<p><strong>Worked trace — computing a happens-before closure:</strong> let \(a = W(x{=}1)\) by \(P_1\), \(b = R(x)\) by \(P_2\) returning 1, \(c = W(y{=}2)\) by \(P_2\), and \(d = W(z{=}3)\) by \(P_3\), with no \(P_3\) operation reading anything. Edges: \(a \rightarrow b\) (reads-from), \(b \rightarrow c\) (program order), so by transitivity \(a \rightarrow c\). Operation \(d\) has no edges to or from \(a\), \(b\), or \(c\) — it is concurrent with all three. A causally consistent store may therefore deliver \(d\) before \(a\) at one replica and after \(a\) at another, but may never deliver \(c\) before \(b\) (hence never before \(a\)) anywhere: a replica showing \(y = 2\) while \(x\) is still 0 would be showing an effect before its cause. Sequential consistency would additionally forbid the two replicas from disagreeing about where \(d\) sits relative to \(a\), \(b\), and \(c\).</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> the ladder compares models of ordering, not implementations. A database does not simply "pick" strictness; the level it actually delivers depends on its replication strategy, its read and write paths, and its network behavior (as the MongoDB section shows). The schedules above assume one variable per operation; overlapping operations on different variables never conflict at any level.</p>
 </div>
@@ -578,6 +662,37 @@
     </tr>
   </tbody>
 </table>
+
+<div class="important-note">
+<p><strong>Terminology check — two different properties are both called "consistency":</strong> the table above compresses two separate axes into one row, and separating them prevents a common misreading of both CAP and ACID:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Property</th>
+      <th>What it actually constrains</th>
+      <th>Question it answers</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>CAP consistency</strong> (Sections 2.1–2.2)</td>
+      <td>Agreement between <em>replicas</em>: reads and writes appear in one shared order (linearizable in the strict CAP sense)</td>
+      <td>"Do all copies show the same history?"</td>
+    </tr>
+    <tr>
+      <td><strong>ACID consistency</strong></td>
+      <td>Integrity of <em>application invariants</em>: a transaction moves the database from one valid state to another — e.g., after a transfer, the balance still equals total deposits minus total withdrawals</td>
+      <td>"Is every stated invariant still true after this transaction?"</td>
+    </tr>
+    <tr>
+      <td><strong>ACID isolation</strong> (a separate letter)</td>
+      <td>Non-interference between <em>concurrent transactions</em>, as if each ran alone — it says nothing about replicas</td>
+      <td>"Do concurrent transactions change each other's results?"</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Why the distinction matters:</strong> a CP system can deliver full ACID transactions on its majority side (invariants hold, transactions isolated) while refusing service on the minority side — it relaxes availability, not ACID consistency. Conversely, a BASE system still has to preserve its application invariants eventually, by repair and merge rules (Section 2.3.4); what it relaxes at any instant is replica agreement. So "BASE versus ACID" is really "availability and latency first, agreement later" versus "agreement and invariants enforced before answering" — two design postures, not a claim that one side cares about correctness and the other does not.</p>
+</div>
 <h3 id="2.3.2-basic-availability">2.3.2 Basic Availability</h3>
 <p>The database will always acknowledge a client's request, either in the form of the requested data or a failure notification. The system is always available.</p>
 <div class="example-box">
@@ -593,6 +708,13 @@
 <h3 id="2.3.4-eventual-consistency">2.3.4 Eventual Consistency</h3>
 <p>Reads by different clients immediately following a write may not return consistent results. The database only attains consistency once the changes have been propagated to all the nodes. While the database is converging, it is in that soft state. As soon as the network partition is repaired, consistency prevails again.</p>
 <p><strong>A note on convergence:</strong> a system that has reached eventual consistency is said to have converged, or achieved replica convergence. When replicas conflict, convergence is helped by repair techniques: read repair (a correction triggered when a read reveals a discrepancy), write repair (a correction triggered when a write does), and asynchronous repair (correction outside the read and write paths).</p>
+
+<div class="warning-box">
+<p><strong>Pitfall — convergence needs a deterministic resolution function, and timestamps can pick the wrong winner:</strong> "eventually all replicas hold the same value" secretly assumes a rule for choosing among concurrent writes. Formally, replicas that have received the same set of updates \(O\) must compute the same state \(\phi(O)\) by a fixed deterministic function; without one, two replicas can hold different values forever and never converge at all. The most common such rule for a single-value register is <strong>last-write-wins (LWW)</strong>: keep the value with the greatest timestamp in a total order,</p>
+\[ v^{*} = v_{\max(\text{timestamp})} \]
+<p><strong>Worked trace — clock skew makes the stale write win:</strong> a stock item starts at 8. Replica A (clock correct) sells one unit at real time 10:00 and writes stock \(= 7\), timestamped 10:00:00. Replica B's clock runs 3 minutes fast; at real time 09:58 it writes stock \(= 9\) from a stale view, timestamped 10:03:00 — a <em>larger</em> timestamp than A's causally later write. Every replica now deterministically converges on 9, because \(10{:}03 &gt; 10{:}00\) in the total order, even though B's write reflects older information. <strong>Convergence is guaranteed; correctness is not.</strong> Physical-clock timestamps only approximate an ideal global time and need not respect the happens-before relation of Section 2.2 whenever node clocks skew.</p>
+<p><strong>Design consequences:</strong> a <strong>multi-value register</strong> instead keeps all concurrently written values and returns the conflict set to the application, which merges them semantically (both sales applied, stock \(= 6\)) — no update is silently discarded, but merge logic moves into the application. Choose LWW only when discarding a concurrent update is acceptable <em>and</em> clock error is bounded (synchronized clocks, or hybrid logical clocks that combine physical time with logical ordering so timestamps respect causality). Repair techniques such as read repair can deliver the winning value to stale replicas faster, but they cannot fix a winner that timestamp comparison chose wrongly.</p>
+</div>
 <h3 id="2.3.5-where-base-fits">2.3.5 Where BASE Fits</h3>
 <p>BASE is not useful for transactional systems where consistency is the concern and a high level of consistency is required. It is useful for heavy workloads, social media applications, and monitoring data for non-real-time analysis — the places where consistency is not of prime importance. All NoSQL big data systems follow the BASE model.</p>
 <div class="warning-box">
@@ -865,6 +987,90 @@ flowchart TD
 </div>
 <p>Big data solutions often receive redundant data across different data sets, and that redundancy can be exploited: interconnected data sets help assemble validation parameters and fill in missing values — a value missing in one data set may be found in another.</p>
 <p>For batch processing, validation and cleansing are achieved by an offline process called ETL — extraction, transformation, and loading. For real-time analytics, more complex in-memory systems are needed: data must be validated and cleansed as it arrives from the source, in main memory, and then analyzed on the fly.</p>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — Stage-5 diagnostics: which quality dimension fails, and where transformation happens.</strong> "Specify validation rules" becomes actionable only when each rule is attached to a named quality dimension. Data quality is high when the data faithfully represents the real-world construct it references; its integrity — accuracy and consistency maintained over the data's usable life — is attacked by four recurring defect types: noise (measured value differs from the true value by added disturbance), outliers (values outside the expected range, from entry errors or transition effects), missing values, and duplicate values. Each dimension below catches a defect type and dictates a concrete Stage-5 check:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Quality dimension</th>
+      <th>Defect it catches</th>
+      <th>Stage-5 diagnostic</th>
+      <th>Where this lecture meets it</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Accuracy</strong></td>
+      <td>Value differs from the real-world fact (including noise and outliers)</td>
+      <td>Range and plausibility bounds; cross-check against a second source</td>
+      <td>A grade entered as 9.0 instead of 3.0 skews the average it feeds</td>
+    </tr>
+    <tr>
+      <td><strong>Completeness</strong></td>
+      <td>Missing values — data that should exist does not</td>
+      <td>Null counts per field and source, tracked as a rate, not a handful of examples</td>
+      <td>Missing birth dates leaving gaps after the Stage-6 merge</td>
+    </tr>
+    <tr>
+      <td><strong>Consistency</strong></td>
+      <td>The same fact represented incompatibly across sources</td>
+      <td>Reconcile field names, units, and formats to one convention before analysis</td>
+      <td><em>surname</em> vs <em>last name</em>; dd/mm/yy vs mm/dd/yy (Stage 6)</td>
+    </tr>
+    <tr>
+      <td><strong>Uniqueness</strong></td>
+      <td>Duplicate values — the same record counted twice</td>
+      <td>Duplicate detection on the natural/business key</td>
+      <td>A sales record recorded twice inflates the monthly total</td>
+    </tr>
+    <tr>
+      <td><strong>Validity</strong></td>
+      <td>Values violating type, format, or domain rules</td>
+      <td>Schema, type, and domain validation rules; reject or quarantine failures</td>
+      <td>Invalid dates and negative quantities removed here, before they skew Stage 7</td>
+    </tr>
+    <tr>
+      <td><strong>Timeliness / recency</strong></td>
+      <td>Data too old for the decision it informs</td>
+      <td>Freshness (age-of-data) checks against the use case's tolerance</td>
+      <td>Real-time feeds validated on arrival; batch data revalidated per window</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>ETL versus ELT — when the cleansing happens:</strong> the ETL named above (extract, transform, load) cleanses and reshapes data <em>before</em> it enters the target store (schema-on-write), so only validated data ever lands there — the right fit when the target enforces a strict schema or Stage-5 rules must gate entry. <strong>ELT</strong> reverses the order (extract, load, transform): raw data is landed first in a lake or landing store, then transformed in place or at query time (schema-on-read). ELT fits when Stage-2 source identification is still exploratory — re-transforming landed raw data for a new analysis question is cheap, whereas re-running an ETL pipeline re-extracts from sources. Its risk is the mirror image: unvalidated raw data sits in the store, so downstream views must be forced through the transform layer or governance, or invalid data leaks into reports. The real-time case above follows ETL's ordering at stream speed — transform and validate in memory before analysis, exactly because there is no landing store to revisit.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Aspect</th>
+      <th>ETL</th>
+      <th>ELT</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Order</strong></td>
+      <td>Extract → <strong>Transform</strong> → Load</td>
+      <td>Extract → <strong>Load</strong> → Transform</td>
+    </tr>
+    <tr>
+      <td><strong>Schema timing</strong></td>
+      <td>Schema-on-write: target receives only cleansed, reshaped data</td>
+      <td>Schema-on-read: raw data lands first, structure imposed when queried</td>
+    </tr>
+    <tr>
+      <td><strong>Re-processing cost</strong></td>
+      <td>New questions re-run the pipeline from the sources</td>
+      <td>Landed raw data is re-transformed in place, sources untouched</td>
+    </tr>
+    <tr>
+      <td><strong>Main risk</strong></td>
+      <td>Transform cost and latency before any data is loadable</td>
+      <td>Unvalidated raw data in the store; reports must be forced through the transform layer</td>
+    </tr>
+  </tbody>
+</table>
+</div>
 <h3 id="2.5.8-stage-6-aggregation-and-representation">2.5.8 Stage 6: Aggregation and Representation</h3>
 <p>Data arrives from multiple sources, and it must be merged across data sets onto a common field.</p>
 <div class="example-box">

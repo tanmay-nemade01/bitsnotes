@@ -725,6 +725,47 @@ PE_{(pos, 2i+1)} = \cos\left(\frac{pos}{10000^{2i / d_{\text{model}}}}\right)
 <p>The professor described it simply: "It is purely mathematical -- nothing related to the word or the application. It just takes the position and transforms it into an embedding." The encoding is fixed, not learned (in the original design). You just compute it once from the formula.</p>
 </div>
 <p><strong>Key property -- relative position:</strong> The sinusoidal encoding has a useful mathematical property. For any fixed offset \(\delta\), the encoding at position \(pos + \delta\) can be expressed as a linear transformation of the encoding at position \(pos\). This means the model can learn to attend to relative positions (e.g., "the word three positions before the current one") by learning simple linear functions of the positional encoding.</p>
+
+<div class="important-note">
+<p><strong>Beyond sinusoidal -- the positional method taxonomy:</strong> Section 15.4.2 presents only the fixed sinusoidal scheme. Production Transformers draw on four further families. Only the first still adds a position vector to the embedding; the rest inject position inside the attention computation itself:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Method (missing from §15.4)</th>
+      <th>Mechanism</th>
+      <th>Strength / trade-off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Learned absolute embeddings</strong></td>
+      <td>\(X' = X_{\text{embed}} + E_{\text{pos}}\), with a trainable table \(E_{\text{pos}} \in \mathbb{R}^{L_{\max} \times d_{\text{model}}}\)</td>
+      <td>Simple and effective at a fixed maximum length (used by BERT and GPT-2), but positions beyond \(L_{\max}\) have no trained vector, so length extrapolation must be handled separately.</td>
+    </tr>
+    <tr>
+      <td><strong>Rotary Position Embedding (RoPE)</strong></td>
+      <td>Rotate each query/key pair by an angle proportional to its absolute position; nothing is added to \(X_{\text{embed}}\)</td>
+      <td>The dot product then depends explicitly on the <em>relative</em> offset (see equation below), with no extra parameters. Used by Llama-family models.</td>
+    </tr>
+    <tr>
+      <td><strong>ALiBi (Attention with Linear Biases)</strong></td>
+      <td>Add a fixed penalty \(-\,m_h\,|i-j|\) to the pre-Softmax score of head \(h\)</td>
+      <td>No positional embeddings at all; the score bias encodes a recency prior per head (\(m_h\) follows a geometric sequence across heads). Trains on short sequences and extrapolates to longer ones at test time.</td>
+    </tr>
+    <tr>
+      <td><strong>Relative position bias / embeddings</strong></td>
+      <td>Add a learned term for the offset \(i-j\) only: score \(+\,b^{(h)}_{i-j}\) (Shaw-style embeddings enter keys and values analogously)</td>
+      <td>Offset-indexed parameters are shared across all absolute positions, so relative patterns transfer across the sequence; offsets are often clipped or bucketed so rare large offsets share parameters.</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>RoPE mechanism in detail:</strong> For a query at position \(m\) and a key at position \(n\), split each vector into 2-D pairs and rotate pair \(i\) by angle \(m\theta_i\) (query) or \(n\theta_i\) (key), with \(\theta_i = 10000^{-2i/d_k}\) in the original formulation:</p>
+<p>\[
+\tilde{\mathbf{q}}_m = R_m \mathbf{q}, \qquad \tilde{\mathbf{k}}_n = R_n \mathbf{k}, \qquad
+\tilde{\mathbf{q}}_m^{\top} \tilde{\mathbf{k}}_n = \mathbf{q}^{\top} R_m^{\top} R_n\, \mathbf{k} = \mathbf{q}^{\top} R_{\,n-m}\, \mathbf{k}
+\]</p>
+<p>where \(R_m\) is the block-diagonal rotation whose \(i\)-th \(2\times2\) block rotates by \(m\theta_i\). Because rotations compose (\(R_m^{\top} R_n = R_{n-m}\)), the score is a function of the query/key <em>contents</em> and the relative offset \(n-m\) alone -- the same angle-addition structure that makes the sinusoidal encoding of §15.4.2 linearly shiftable, applied directly in attention space instead of at the input.</p>
+</div>
 <h3 class="subsection-title" id="section-15-4-3">15.4.3 Worked Example -- Positional Encoding with Two-Dimensional Vectors</h3>
 <div class="example-box">
 <p>Consider the sentence "The bank is near." Each word gets a 2-dimensional word embedding. Here \(d_{\text{model}} = 2\).</p>
@@ -975,6 +1016,42 @@ Q = X_{\text{embed}} \cdot W_Q, \quad K = X_{\text{embed}} \cdot W_K, \quad V = 
 \text{context}_{t=1} = \alpha_{\text{play, play}} \cdot V_{\text{play}} + \alpha_{\text{play, out}} \cdot V_{\text{out}}
 \]</p>
 <p>This context vector is the customized essence for "playing." It captures both what "playing" itself means and how "outside" relates to it. This context feeds into a classification layer that predicts the part-of-speech tag (e.g., verb).</p>
+
+<div class="example-box">
+<p><strong>Concrete numeric trace -- filling in the numbers for §15.5.3--15.5.4:</strong> The symbolic computation above never instantiates \(Q, K, V\). Assume the projection step has already produced \(d_k = 4\) queries/keys and \(d_v = 3\) values:</p>
+<ul>
+<li>"playing": \(Q_{\text{play}} = (3, 0, 0, 1)\), \(K_{\text{play}} = (1, 0, 0, 1)\), \(V_{\text{play}} = (1, 0, 2)\)</li>
+<li>"outside": \(Q_{\text{out}} = (0, 2, 1, 2)\), \(K_{\text{out}} = (0, 1, 1, 0)\), \(V_{\text{out}} = (0, 3, 1)\)</li>
+</ul>
+<p><strong>Step 1 -- unscaled dot products, then scale by \(\sqrt{d_k} = \sqrt{4} = 2\):</strong></p>
+<p>\[
+Q_{\text{play}}\cdot K_{\text{play}} = 3\cdot1 + 0 + 0 + 1\cdot1 = 4, \qquad
+Q_{\text{play}}\cdot K_{\text{out}} = 0 + 0 + 0 + 0 = 0
+\]</p>
+<p>\[
+\text{scores for } Q_{\text{play}} = \left(\tfrac{4}{2}, \tfrac{0}{2}\right) = (2.0,\ 0.0)
+\]</p>
+<p>\[
+Q_{\text{out}}\cdot K_{\text{play}} = 0 + 0 + 0 + 2\cdot1 = 2, \qquad
+Q_{\text{out}}\cdot K_{\text{out}} = 0 + 2\cdot1 + 1\cdot1 + 0 = 3
+\]</p>
+<p>\[
+\text{scores for } Q_{\text{out}} = \left(\tfrac{2}{2}, \tfrac{3}{2}\right) = (1.0,\ 1.5)
+\]</p>
+<p><strong>Step 2 -- row-wise Softmax</strong> (one distribution per query, over keys):</p>
+<p>\[
+\alpha_{\text{play},\cdot} = \frac{(e^{2}, e^{0})}{e^{2} + e^{0}} \approx (0.881,\ 0.119), \qquad
+\alpha_{\text{out},\cdot} = \frac{(e^{1}, e^{1.5})}{e^{1} + e^{1.5}} \approx (0.378,\ 0.622)
+\]</p>
+<p><strong>Step 3 -- weighted sums of values</strong> \(\text{context}_i = \sum_j \alpha_{i,j} V_j\):</p>
+<p>\[
+\text{context}_{\text{play}} \approx 0.881\,(1,0,2) + 0.119\,(0,3,1) = (0.881,\ 0.358,\ 1.881)
+\]</p>
+<p>\[
+\text{context}_{\text{out}} \approx 0.378\,(1,0,2) + 0.622\,(0,3,1) = (0.378,\ 1.867,\ 1.378)
+\]</p>
+<p><strong>Reading the result:</strong> "playing" keeps most weight on itself (\(0.881\)), so its context stays close to \(V_{\text{play}}\). "outside" spreads weight toward "playing" (\(0.378\) on the other token), so its second coordinate (\(1.867\)) is pulled up by \(V_{\text{play}}\)'s influence through the shared keys. The keys never changed between the two rows -- only the query, the resulting scores, and hence the weights changed.</p>
+</div>
 <p><strong>Second timestep (query = "outside"):</strong> The process is identical. The query is now \(Q_{\text{out}}\). The keys and values are <strong>reused</strong> -- same vectors, different query. New scores, new Softmax weights, new weighted sum. The resulting context captures the essence for "outside."</p>
 <h3 class="subsection-title" id="section-15-5-5">15.5.5 Visual Intuition</h3>
 <div class="diagram-container my-6 text-center">
@@ -1071,6 +1148,32 @@ flowchart TB
   </tbody>
 </table>
 <p>The standard form in the literature writes the score as \(w_v^{\top} \tanh(W_q q + W_k k)\). The professor writes the same using \(v^{\top} \tanh(W_Q Q + W_K K)\) -- identical in structure, just with different notation for the weight vector.</p>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture -- the missing scoring functions (general / bilinear, and location-based):</strong> Section 15.6.1 compares only two families -- scaled dot-product and additive (Bahdanau). The standard taxonomy also contains a <em>multiplicative</em> family that sits between them, plus a degenerate location-based baseline. Writing \(q\) for the query (target state) and \(k\) for a key (source state):</p>
+<table>
+  <thead>
+    <tr>
+      <th>Scoring function (missing variants)</th>
+      <th>Formula</th>
+      <th>How it works / trade-off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>General (bilinear / Luong multiplicative)</strong></td>
+      <td>\(a(q, k) = q^{\top} M k\), with learned \(M \in \mathbb{R}^{d_q \times d_k}\)</td>
+      <td>A learned matrix first aligns the two spaces, then a dot product is taken. If \(M = I\) it reduces exactly to the plain dot product; a full learned \(M\) can also <em>rescale and rotate</em> dimensions, so \(d_q \neq d_k\) is allowed without a \(\tanh\) MLP. Cost: \(d_q d_k\) extra parameters and a matrix product per pair -- cheaper than additive's two projections, more expressive than a bare dot product. Transformer self-attention usually folds this alignment into the learned \(W_Q, W_K\) projections instead, which is why the bare dot product suffices there.</td>
+    </tr>
+    <tr>
+      <td><strong>Location-based</strong></td>
+      <td>\(\mathbf{a}_t = \mathrm{Softmax}(W_a\, q_t)\) -- no key is consulted at all</td>
+      <td>The earliest attention baseline: weights depend only on <em>where the decoder currently is</em>, not on what each source token contains. It cannot align by content, so it learns poor alignments; its value is diagnostic -- it shows that content-based scoring terms (dot, general, additive/concat) are doing real work beyond a learned positional prior.</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Where the "concat" name fits:</strong> Luong et al. also list a concat score \(v_a^{\top} \tanh(W_a [q; k])\). This is the additive score of §15.6.1 rewritten with the query and key concatenated before one shared projection -- the additive formula remains the form to learn. The complete content-based menu is therefore: dot (identity matrix), <em>general</em> (learned matrix), and additive/concat (learned \(\tanh\) MLP).</p>
+</div>
 <h3 class="subsection-title" id="section-15-6-2">15.6.2 Visual Intuition</h3>
 <div class="diagram-container my-6 text-center">
 <pre class="mermaid">
@@ -1212,6 +1315,16 @@ flowchart TB
 </table>
 <p><strong>Interpretation:</strong> CNNs and self-attention are both parallel, but only self-attention gives a constant-length path between every pair of positions — the mechanism behind the "long-range dependencies" advantage in Section 15.7.1. The trade-off is the quadratic \(O(n^2 d)\) cost, which makes self-attention prohibitively slow for very long sequences; that limitation is what motivates the efficient-attention variants noted in the wider curriculum.</p>
 </div>
+
+<div class="key-concept">
+<p><strong>FlashAttention -- exact attention without the \(n \times n\) memory bill:</strong> The quadratic cost above is paid twice in a textbook implementation: the score matrix \(S = QK^{\top}/\sqrt{d_k} \in \mathbb{R}^{n \times n}\) is materialized in GPU high-bandwidth memory (HBM), and again in the backward pass. FlashAttention changes the <em>memory traffic</em>, not the mathematics -- its output is the exact \(\mathrm{Softmax}(QK^{\top}/\sqrt{d_k})V\) of §15.5, computed IO-aware:</p>
+<ol>
+<li><strong>Tiling:</strong> blocks of \(Q\), \(K\), and \(V\) are loaded from HBM into fast on-chip SRAM. Block scores are computed and consumed there, so the full \(n \times n\) matrix is never written to HBM.</li>
+<li><strong>Online Softmax:</strong> as each key block arrives, a running row maximum and running denominator are maintained, and the output accumulator is rescaled by the change in maximum before adding the new block's contribution -- the same rescaling identity that lets Softmax be evaluated in streaming form, applied block by block.</li>
+<li><strong>Recomputation in the backward pass:</strong> instead of storing the \(n \times n\) attention matrix for backpropagation, it is recomputed block-wise from \(Q\), \(K\), \(V\), trading a modest amount of FLOPs for far fewer HBM reads/writes.</li>
+</ol>
+<p><strong>What improves and what does not:</strong> memory for attention drops from quadratic in \(n\) to linear (only \(Q, K, V\), the output, and per-row Softmax statistics are kept), and wall-clock speed rises because HBM bandwidth -- not arithmetic -- is the binding constraint at long \(n\). The FLOP count remains \(O(n^2 d)\): FlashAttention is <em>exact</em> IO-aware attention, distinct from approximate sparse/windowed patterns that change which pairs are scored at all. Input/output complexity is optimal for a range of SRAM sizes: fewer HBM accesses than the standard algorithm, with the largest gains exactly where §15.7.4 warns naive self-attention becomes unusable.</p>
+</div>
 <h3 class="subsection-title" id="section-15-7-5">15.7.5 Recap and Bridge</h3>
 <div class="key-takeaway">
 <p>Transformers eliminate recurrence by relying entirely on attention. The three architectural variants -- encoder-only, decoder-only, and encoder-decoder -- map to three task families: understanding, generation, and transformation. The next section dives into the internal details of the Transformer encoder block, showing exactly how input embeddings, positional encoding, multi-headed attention, layer normalization, residual connections, and feed-forward layers fit together.</p>
@@ -1273,6 +1386,19 @@ W_Q^{(i)}, W_K^{(i)}, W_V^{(i)} \in \mathbb{R}^{d_{\text{model}} \times d_v}
 <p>The residual connection provides a direct path for gradients to flow backward, solving the vanishing gradient problem in deep stacks. A second residual connection wraps the feed-forward network (see below). This is the same idea as ResNet in CNNs.</p>
 </div>
 <p>The residual connection requires the attention output and input to have the same dimension (\(d_{\text{model}}\)). The projection matrix \(W_O\) ensures this by mapping the concatenated head outputs back to \(d_{\text{model}}\).</p>
+
+<div class="key-concept">
+<p><strong>Norm placement -- post-norm (original) vs pre-norm (modern):</strong> The formulas in §15.8.4--15.8.6 put LayerNorm <em>inside</em> the residual branch, before each sublayer. That is the <em>pre-norm</em> layout. Vaswani et al.'s original Transformer used the opposite order, <em>post-norm</em> ("add &amp; norm"): normalize <em>after</em> the residual addition. The two wirings are different functions, not notation variants:</p>
+<p>\[
+\text{Post-LN:}\quad \mathbf{x}_{\ell} = \mathrm{LayerNorm}\big(\mathbf{x}_{\ell-1} + \mathrm{Sublayer}(\mathbf{x}_{\ell-1})\big)
+\]</p>
+<p>\[
+\text{Pre-LN:}\quad \mathbf{x}_{\ell} = \mathbf{x}_{\ell-1} + \mathrm{Sublayer}\big(\mathrm{LayerNorm}(\mathbf{x}_{\ell-1})\big)
+\quad\text{(+ a final LayerNorm after the last block)}
+\]</p>
+<p><strong>Why it matters:</strong> In pre-LN the residual stream \(\mathbf{x}_{\ell-1}\) flows through the stack un-normalized, giving gradients a clean identity path -- deep stacks train stably without delicate learning-rate warmup. In post-LN every sublayer output is renormalized before the next block, which can destabilize early training and typically requires warmup schedules. Most modern LLMs therefore use pre-LN, which is the layout written in §15.8's equations.</p>
+<p><strong>RMSNorm (the usual pre-LN normalizer in current LLMs):</strong> LayerNorm centers by the mean before scaling; RMSNorm drops the mean-centering and the bias, keeping only the root-mean-square rescaling \(\mathrm{RMS}(\mathbf{x}) = \sqrt{\frac{1}{d}\sum_j x_j^{2} + \epsilon}\), \(\;y_j = \gamma_j\, x_j / \mathrm{RMS}(\mathbf{x})\). Re-centering invariance is dispensable in practice, so this is cheaper to compute at comparable quality.</p>
+</div>
 <h3 class="subsection-title" id="section-15-8-5">15.8.5 Feed-Forward Network</h3>
 <div class="key-concept">
 <p>After the attention sublayer and its residual connection, the data passes through a <em>positionwise feed-forward network</em>. This is where non-linearity and transformation logic are introduced. The attention mechanism does scoring, weighting, and summing -- all linear operations apart from Softmax. The FFN provides the non-linear computation:</p>
@@ -1287,6 +1413,39 @@ W_Q^{(i)}, W_K^{(i)}, W_V^{(i)} \in \mathbb{R}^{d_{\text{model}} \times d_v}
 </div>
 <p>The professor put it memorably: "Nowhere in the attention block do you see actual classification logic or non-linearity. You are just doing scoring, creating context vectors, and producing an outcome. The feed-forward network is where the intelligence for the task lives."</p>
 <p><strong>Why positionwise?</strong> The same two-layer MLP is applied independently to each position in the sequence. Every token position goes through the same weights \(W_1, W_2\). This is why it is called "positionwise" -- the network is shared across positions.</p>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture -- gated FFN variants (GLU family):</strong> Section 15.8.5 gives the original two-matrix ReLU FFN. Modern Transformers commonly replace it with a <em>gated</em> variant: two parallel projections of the same input are combined by an element-wise product \(\otimes\), one branch first passed through a smooth activation. The best-performing members are GEGLU (Gaussian Error Linear Unit gating -- GELU, a smoother ReLU, on the gate branch) and SwiGLU (Swish gating, \(\mathrm{Swish}_1(x) = x\,\sigma(x)\)):</p>
+<p>\[
+\mathrm{FFN}_{\mathrm{GEGLU}}(x, W, V, W_2) = \big(\mathrm{GELU}(xW) \otimes xV\big) W_2, \qquad
+\mathrm{FFN}_{\mathrm{SwiGLU}}(x, W, V, W_2) = \big(\mathrm{Swish}_1(xW) \otimes xV\big) W_2
+\]</p>
+<table>
+  <thead>
+    <tr>
+      <th>FFN variant</th>
+      <th>Gate-branch activation</th>
+      <th>Parameter matching</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>ReGLU</strong></td>
+      <td>\(\max(0, xW)\)</td>
+      <td rowspan="3">Three matrices (\(W, V, W_2\)) instead of two, so the hidden width \(d_{\text{ff}}\) is reduced by a factor of \(2/3\) to keep parameter count and FLOPs matched to the two-matrix FFN</td>
+    </tr>
+    <tr>
+      <td><strong>GEGLU</strong></td>
+      <td>\(\mathrm{GELU}(xW)\)</td>
+    </tr>
+    <tr>
+      <td><strong>SwiGLU</strong></td>
+      <td>\(\mathrm{Swish}_1(xW)\)</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Why the gate helps:</strong> the ungated branch \(xV\) passes information through linearly while the activated branch multiplicatively scales it per dimension -- a learned, input-dependent filter on the hidden units. In matched-parameter T5 experiments GEGLU and SwiGLU reached the best held-out perplexities of the FFN family, which is why SwiGLU is now the default FFN in Llama-family decoder stacks. Note the parameter accounting of §15.8.7 (\(8D^2\) for the FFN) applies to the two-matrix form; a GLU FFN at matched budget keeps the same total by shrinking \(d_{\text{ff}}\) as above.</p>
+</div>
 <h3 class="subsection-title" id="section-15-8-6">15.8.6 Stacking Encoder Blocks</h3>
 <div class="key-concept">
 <p>One encoder block contains these stages, in order:</p>

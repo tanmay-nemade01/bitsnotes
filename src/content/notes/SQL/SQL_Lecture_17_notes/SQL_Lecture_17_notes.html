@@ -706,6 +706,27 @@ INNER JOIN directors
   <p><strong>Scope:</strong> this section covers only <code>USING</code> on a single same-named equality key plus chaining inner joins. <strong>Scope:</strong> it does not cover multi-column <code>USING (a, b)</code>, outer joins with <code>USING</code>, or same-named columns that mean different things (where merging would hide a mistake). All examples use PostgreSQL-compatible syntax.</p>
 </div>
 <p>Cross-DB note worth keeping: PostgreSQL, MySQL, Snowflake, and Databricks/Spark SQL all support <code>USING</code>, and all follow the same output rule — the shared column appears once. MySQL and PostgreSQL also support <code>NATURAL JOIN</code>, which auto-uses every same-named column, but SQL Server has no <code>NATURAL JOIN</code> at all, so this course sticks to explicit <code>USING</code> or <code>ON</code>. The bare word <code>JOIN</code> still means <code>INNER JOIN</code> in every one of these systems.</p>
+<div class="important-note">
+  <p><strong>Beyond single-column USING — composite-key joins:</strong> when no single field identifies a row, the join predicate becomes a conjunction over several fields (a <em>composite key</em>). The rule extends the one-column form field by field: after the first equality, add <code>AND</code>, the second equality, and so on. PostgreSQL defines the shorthand exactly: joining with <code>USING (a, b)</code> produces the join condition <code>ON T1.a = T2.a AND T1.b = T2.b</code>, and the two merged columns print once each, first, in the listed order.</p>
+  <pre><code>SELECT mv.movie_name, aw.award_name
+FROM movies AS mv
+INNER JOIN movie_awards AS aw
+  ON mv.movie_name = aw.movie_name
+ AND mv.release_date = aw.release_date;
+-- equivalent shorthand, when both sides share both names:
+-- INNER JOIN movie_awards AS aw USING (movie_name, release_date)</code></pre>
+  <table>
+    <thead>
+      <tr><th>Form</th><th>Predicate produced</th><th>Output rule</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ON a … AND b …</code></td><td>\(t1.a = t2.a \land t1.b = t2.b\)</td><td>Both copies of each key column print</td></tr>
+      <tr><td><code>USING (a, b)</code></td><td>Identical conjunction</td><td>One merged <code>a</code>, then one merged <code>b</code>, printed first in listed order</td></tr>
+      <tr><td><code>ON a …</code> only (too weak)</td><td>\(t1.a = t2.a\) alone</td><td>Rows sharing <code>a</code> but differing in <code>b</code> pair up wrongly and fan out</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> an awards feed keyed by title plus date holds one row, <code>('Dune', '2020-09-03', 'Best Sound')</code>, while <code>movies</code> holds two same-title films, <code>('Dune', '1984-12-14')</code> and <code>('Dune', '2020-09-03')</code>. Joining on <code>movie_name</code> alone pairs <em>both</em> films with the 2020 award, crediting a 1984 film with a prize from 2020. Adding the second equality <code>AND mv.release_date = aw.release_date</code> leaves exactly one pair — the 2020 film. <strong>Final result: one correctly dated award row instead of two title-only pairings.</strong> Sense-check: count output rows per title — any title appearing more often after the join than in the awards feed means a missing <code>AND</code> component. Note also that every component must compare true: if either key component is NULL, that equality is unknown (Section 17.5.1) and the pair does not match under <code>=</code>.</p>
+</div>
 <h3 id="17.2.2-worked-examples">17.2.2 Worked Examples</h3>
 <div class="example-box">
   <p><strong>Example 1 (17.2.example.1) — movies to movies revenues.</strong> The revenue table shares <code>movie_id</code> with movies, so the join is one short line:</p>
@@ -1250,6 +1271,31 @@ WHERE mv.movie_lang IN ('English', 'Chinese');</code></pre>
   <p class="text-xs text-slate-500 mt-2"><strong>Figure:</strong> The GROUP BY roll-up as a descending staircase — 54 joined rows collapse into 38 comparable bars, sorted tallest-first with NULL totals sunk last.</p>
 </div>
 <p>Cross-DB note on filter behavior: <code>WHERE</code>-after-outer-join collapse works the same everywhere — PostgreSQL, MySQL, Snowflake, and Databricks/Spark SQL all apply <code>WHERE</code> after the join, so a filter on the far table removes NULL-extended rows in every engine. Keep one common syntax here.</p>
+<div class="important-note">
+  <p><strong>Placement decides preservation — extra predicates in <code>ON</code> versus <code>WHERE</code>:</strong> an <code>ON</code> clause accepts any boolean expression, not only the key equality. For an outer join, <em>where</em> an extra far-side predicate sits changes the result: a restriction in <code>ON</code> is processed before the join, so it only narrows which right rows count as matches, while a restriction in <code>WHERE</code> is processed after the join, so it tests (and usually deletes) the NULL-extended rows the outer join just preserved. With inner joins the placement does not matter; with outer joins it matters a lot.</p>
+  <pre><code>-- A: predicate in ON — preserved rows survive (4 rows)
+SELECT l.product_id, r.product_name
+FROM left_products AS l
+LEFT JOIN right_products AS r
+  ON l.product_id = r.product_id AND r.product_id &lt; 3;
+
+-- B: same predicate in WHERE — preserved rows are filtered away (2 rows)
+SELECT l.product_id, r.product_name
+FROM left_products AS l
+LEFT JOIN right_products AS r
+  ON l.product_id = r.product_id
+WHERE r.product_id &lt; 3;</code></pre>
+  <table>
+    <thead>
+      <tr><th>Placement</th><th>Timing</th><th>Effect on preserved side</th><th>Use when</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Extra predicate in <code>ON</code></td><td>Before matching</td><td>Every left row survives; non-qualifying matches become NULL-extended rows</td><td>You want "all left rows, with only qualifying partners attached"</td></tr>
+      <tr><td>Extra predicate in <code>WHERE</code></td><td>After the join</td><td>Far-side tests fail (unknown) on NULL-extended rows, deleting them like an inner join</td><td>You truly want only rows whose partner qualifies</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> in form A, ids 1 and 2 match (both ids are <code>&lt; 3</code>), id 3 finds no <em>qualifying</em> partner so it prints once with NULL right columns, and id 5 (mics) has no partner at all — <strong>4 rows, the full left table</strong>. In form B the same predicate runs after joining: the NULL-extended rows for ids 3 and 5 fail \(r.product\_id &lt; 3\) and drop, leaving <strong>2 rows</strong>. <strong>Final result: same predicate, same tables — 4 rows in <code>ON</code>, 2 rows in <code>WHERE</code>.</strong> Sense-check: if an outer join mysteriously returns inner-join counts, look for a far-side predicate sitting in <code>WHERE</code>. A predicate on the <em>preserved</em> side in <code>WHERE</code> (like the nationality cut in Section 17.7.2) does not collapse the join, because preserved rows carry real values for their own columns.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> this section covers <code>WHERE ... IN</code>, <code>GROUP BY</code> with <code>COUNT(*)</code>, double-quoted aliases, <code>SUM</code> across a second LEFT JOIN, <code>ORDER BY</code> with position and <code>NULLS LAST</code>, and <code>HAVING</code> on the <code>directors</code> (38 rows) / <code>movies</code> (53 films) / <code>movies_revenues</code> lecture schema. It does not cover RIGHT JOIN mirrors (Section 17.8) or multi-table bridge chains (Section 17.9). Syntax is PostgreSQL-compatible with cross-DB notes inline.</p>
 </div>
@@ -1266,6 +1312,27 @@ ORDER BY COUNT(*) DESC;</code></pre>
   <p>Steps: (1) run the star join and confirm 54 rows from 38 directors; (2) write the grouped query with only <code>first_name, last_name</code> as plain columns and both in <code>GROUP BY</code>; (3) alias the count with double quotes — <code>AS "total_movies"</code> — because single quotes around an alias raise an error (17.7.moment.1); (4) run and count 38 output rows, one per director, matching the 38-row directors table exactly; (5) read the top under the descending sort — the busiest directors such as Wes Anderson and Stanley lead. <strong>Final answer: 38 rows, one per director, ordered busiest-first by \(COUNT(*)\) per \((first\_name, last\_name)\).</strong> Sense-check: 38 output rows must equal the directors count (38), and the top <code>COUNT(*)</code> values must sum plausibly toward 54 plus one NULL-row director (James David with count 1 from his NULL-extended row).</p>
 </div>
 <p>Note the alias rule tucked inside that example. In PostgreSQL, a column alias with lowercase and underscores needs double quotes (<code>AS "total_movies"</code>); single quotes (<code>AS 'total_movies'</code>) fail because single quotes mean a string literal. MySQL is lenient by default but strict with <code>ONLY_FULL_GROUP_BY</code> semantics for grouping; Snowflake and Databricks/Spark SQL accept the same double-quoted alias, so the double-quote form is the portable habit.</p>
+<div class="example-box">
+  <p><strong>Counting trap — <code>COUNT(*)</code> counts joined rows, <code>COUNT(mv.movie_id)</code> counts films:</strong> after a LEFT JOIN, a director with no films still contributes one NULL-extended joined row (James David). <code>COUNT(*)</code> computes the number of input rows, so it reports that director as having 1 film. <code>COUNT(mv.movie_id)</code> computes the number of input rows in which the value is not NULL, and every column of a matched movie row is non-NULL in its key — so the same director correctly reports 0. Choose the aggregate by the question: "how many joined rows per group" takes <code>COUNT(*)</code>; "how many matching films per director" takes <code>COUNT(mv.movie_id)</code>.</p>
+  <pre><code>SELECT d.first_name, d.last_name,
+       COUNT(*) AS "joined_rows",
+       COUNT(mv.movie_id) AS "film_count"
+FROM directors AS d
+LEFT JOIN movies AS mv
+  ON mv.director_id = d.director_id
+GROUP BY d.first_name, d.last_name
+ORDER BY d.director_id;</code></pre>
+  <table>
+    <thead>
+      <tr><th>Director</th><th>Joined rows</th><th><code>COUNT(*)</code></th><th><code>COUNT(mv.movie_id)</code></th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Director with 2 films</td><td>2 matched rows</td><td>2</td><td>2</td></tr>
+      <tr><td>James David (no films)</td><td>1 NULL-extended row</td><td>1 — wrong as a film count</td><td>0 — correct</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> the 54-row directors-first join folds into 38 groups either way, but the two counts disagree exactly on groups whose only joined row is NULL-extended. <strong>Final result: 38 groups in both versions; James David reads 1 under <code>COUNT(*)</code> and 0 under <code>COUNT(mv.movie_id)</code>.</strong> Sense-check: any "films per director" column showing a minimum of 1 for a table known to contain film-less directors was computed with <code>COUNT(*)</code>. The same grain question returns after the <code>movies_actors</code> bridge in Section 17.9: a film joined through several actor credits repeats once per credit, so <code>COUNT(mv.movie_id)</code> then counts credit rows, while <code>COUNT(DISTINCT mv.movie_id)</code> counts distinct films. <code>SUM</code> behaves like the column form — over James David's single NULL-extended row it skips the NULL and returns NULL, which is why the <code>HAVING … &gt; 0</code> cut in Section 17.7.3 removes him.</p>
+</div>
 <p>A sibling filter from the same lecture keeps all directors but only American, Chinese, and Japanese nationalities:</p>
 <pre><code>SELECT d.first_name, d.last_name, mv.movie_name
 FROM directors AS d
@@ -1468,6 +1535,25 @@ FULL JOIN table2
     </g>
   </svg>
   <p class="text-xs text-slate-500 mt-2"><strong>Figure:</strong> INNER JOIN is the overlap, LEFT and RIGHT JOIN are the whole left and right circles, and FULL JOIN is both circles plus both NULL crescents.</p>
+<div class="key-concept">
+  <p><strong>Formalize — one algebra for every join count:</strong> for an equality join of tables \(A\) and \(B\), split the output into three disjoint parts: \(M\), the matched output rows; \(L_0\), the source rows of \(A\) with no match; and \(R_0\), the source rows of \(B\) with no match. Each join type keeps a different subset of the parts, so all four counts derive from the same three numbers:</p>
+  \[|\text{INNER}| = M \qquad |\text{LEFT}| = M + L_0 \qquad |\text{RIGHT}| = M + R_0 \qquad |\text{FULL}| = M + L_0 + R_0\]
+  <p>Every symbol: \(M\) counts output rows, not source rows — for each shared key value \(k\), table \(A\) contributes \(a_k\) rows and table \(B\) contributes \(b_k\) rows, and every combination pairs, giving</p>
+  \[M = \sum_k a_k \times b_k\]
+  <p>where the sum runs over key values present on both sides. A NULL key matches nothing under <code>=</code> (Section 17.5.1), so NULL-keyed rows land in \(L_0\) or \(R_0\), never in \(M\). Because \(a_k \times b_k\) multiplies, \(M\) can exceed both table sizes when keys repeat on both sides — a one-to-many join (one director, many films) repeats the director per film, and a many-to-many join through a bridge repeats both sides per pairing.</p>
+  <table>
+    <thead>
+      <tr><th>Join</th><th>Rows formula</th><th>Products check (\(M{=}3, L_0{=}1, R_0{=}2\))</th><th>Movies check, \(A{=}\)movies, \(B{=}\)directors (\(M{=}53, L_0{=}0, R_0{=}1\))</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>INNER</td><td>\(M\)</td><td>3</td><td>53</td></tr>
+      <tr><td>LEFT</td><td>\(M + L_0\)</td><td>4</td><td>53</td></tr>
+      <tr><td>RIGHT</td><td>\(M + R_0\)</td><td>5</td><td>54</td></tr>
+      <tr><td>FULL</td><td>\(M + L_0 + R_0\)</td><td>6</td><td>54</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> the products tables match on ids 1, 2, 3 (\(M = 1{\times}1 + 1{\times}1 + 1{\times}1 = 3\)), leave mic unmatched (\(L_0 = 1\)), and leave pen and paper unmatched (\(R_0 = 2\)) — reproducing every count in Sections 17.5–17.9 from one substitution. For movies and directors the single film-less director is the whole \(R_0 = 1\): FULL minus INNER is exactly \(R_0\). <strong>Final result: predict any join count before running it — count matched pairings and orphans on each side, then add the parts the join type keeps.</strong> Sense-check: LEFT minus INNER must equal the number of unmatched left rows you can find by counting each table alone; if it does not, a duplicate key is inflating \(M\) through the product term.</p>
+</div>
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> this section covers <code>FULL JOIN</code> with an equality match plus the general multi-table inner-join chain. It does not cover filtering quirks of <code>WHERE</code> on outer joins in depth (see Sections 17.7–17.8) or OUTER JOIN with <code>USING</code>/<code>NATURAL</code> variants (see Section 17.11). Examples use PostgreSQL, where <code>FULL JOIN</code> and <code>FULL OUTER JOIN</code> both work.</p>
@@ -1511,6 +1597,27 @@ JOIN movies_revenues AS r ON r.movie_id = mv.movie_id;</code></pre>
   <p>Read the chain left to right: actors links to <code>movies_actors</code> on <code>actor_id</code>; <code>movies_actors</code> links to movies on <code>movie_id</code>; movies links to directors on <code>director_id</code>; <code>movies_revenues</code> links to movies on <code>movie_id</code>. One early attempt links movies to directors on <code>movie_id</code> by mistake, and the error gives it away because the directors table holds no <code>movie_id</code>. Pointing that <code>ON</code> at the movies table (<code>mv.director_id = d.director_id</code>) fixes it. <strong>Final answer: the fixed query runs and returns the full five-table row set.</strong> Sense-check: if an <code>ON</code> column does not exist in one of the two tables named, you have pointed the link at the wrong parent — re-read the chain.</p>
 </div>
 <p>Reordering the tables, such as starting from directors or moving revenues last, returns the same rows with the columns in a new left-to-right order. So join order changes display order, not membership, for inner joins. Start from whichever table reads best.</p>
+<div class="important-note">
+  <p><strong>Mixed INNER + OUTER chains — parentheses group the join tree:</strong> the "reorder freely" rule above holds only when every join is inner. In the absence of parentheses, JOIN clauses nest left-to-right: <code>A LEFT JOIN B … JOIN C …</code> groups as <code>(A LEFT JOIN B) JOIN C</code>, so the later inner join to \(C\) retests every already-joined row and can silently revoke the preserved-side promise — a left row whose \(B\) match is missing, or whose \(C\) partner is missing, drops out at the inner join. Parentheses override the grouping: <code>A LEFT JOIN (B JOIN C …) ON …</code> builds the \(B\)–\(C\) unit first, then applies the outer join once, preserving every \(A\) row exactly once per surviving unit row.</p>
+  <pre><code>-- Default grouping: (directors LEFT JOIN movies) JOIN director_awards
+-- Only directors with awarded films survive: 2 rows in the trace below
+SELECT d.director_id, mv.movie_name, aw.award_name
+FROM directors AS d
+LEFT JOIN movies AS mv
+  ON mv.director_id = d.director_id
+JOIN director_awards AS aw
+  ON aw.director_id = mv.director_id;
+
+-- Parenthesized: directors LEFT JOIN (movies JOIN director_awards)
+-- Every director survives: 4 rows in the trace below
+SELECT d.director_id, mv.movie_name, aw.award_name
+FROM directors AS d
+LEFT JOIN (movies AS mv
+  JOIN director_awards AS aw
+    ON aw.director_id = mv.director_id)
+  ON mv.director_id = d.director_id;</code></pre>
+  <p><strong>Worked trace:</strong> directors are 1 (two films, has an award), 2 (one film, no award), and James David (no films). Default grouping: the LEFT JOIN fans director 1 to two film rows, then the inner join to <code>director_awards</code> keeps those two rows (award exists) and drops director 2's row and James David's NULL-extended row — <strong>2 rows</strong>. Parenthesized: the inner unit first keeps only awarded films (director 1's two), then the outer join preserves all three directors — director 1 prints twice with film and award, directors 2 and James print once each with NULLs — <strong>4 rows</strong>. <strong>Final result: identical tables and predicates, 2 rows unparenthesized versus 4 parenthesized.</strong> Sense-check: if a multi-join query returns fewer rows than its preserved table contains, a later <code>JOIN</code> (not <code>LEFT JOIN</code>) is grouping outside the outer join. Caveat: inside the parentheses the inner join still decides membership of the unit — director 2's unawarded film does not appear as a row in the second form; the director survives, the unawarded film does not. Choose the grouping that matches the question's preservation promise.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> (1) Expecting FULL JOIN to sort or deduplicate — it does neither; add <code>ORDER BY</code> or <code>DISTINCT</code> explicitly. (2) Writing the five-table chain with a wrong parent in <code>ON</code>, especially <code>directors.movie_id</code> which does not exist — always check the column belongs to both sides named. (3) Trying <code>FULL JOIN</code> in MySQL and hitting a syntax error — rewrite as <code>LEFT JOIN UNION RIGHT JOIN</code>. (4) Forgetting that a <code>WHERE</code> filter on one side can silently erase the <code>NULL</code> rows you kept.</p>
 </div>
@@ -1636,6 +1743,27 @@ ORDER BY t2.director_id, t2.movie_name;</code></pre>
   <p>One director block reads Goldfish, Crouching Tiger, Life of Pi while another reads Grand Budapest, Rushmore, Darjeeling. <strong>Final answer: same rows, tree-shaped order.</strong> Sense-check: rows group in director-id blocks; if the blocks scatter, the first <code>ORDER BY</code> key is wrong.</p>
 </div>
 <p>Note this is a display trick, not a true hierarchy — it borrows numeric overlap between the two id columns to force grouping. A real employee-manager hierarchy would join <code>employee.manager_id = manager.employee_id</code> on the same key meaning.</p>
+<div class="example-box">
+  <p><strong>Worked example — one-hop hierarchy with LEFT SELF JOIN (employee and manager in one table):</strong> a staff table stores each person's manager as a foreign key into the same table, <code>employees(emp_id, emp_name, manager_id)</code>, with <code>manager_id</code> NULL for the top person. Listing the table twice resolves one upward hop — each employee beside their direct manager's name:</p>
+  <pre><code>SELECT e.emp_name, mgr.emp_name AS mgr_name
+FROM employees AS e
+LEFT JOIN employees AS mgr
+  ON e.manager_id = mgr.emp_id
+ORDER BY e.emp_id;</code></pre>
+  <p><strong>Trace</strong> on five staff — Bob (root, NULL manager), Susan and Greg reporting to Bob, Robert reporting to Susan, John reporting to Robert:</p>
+  <table>
+    <thead>
+      <tr><th>Employee \(e\)</th><th>\(e.manager\_id\)</th><th>Manager row \(mgr\)</th><th>Output</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Bob</td><td>NULL</td><td>No row satisfies \(NULL = mgr.emp\_id\)</td><td>Bob beside NULL manager — root preserved by LEFT JOIN</td></tr>
+      <tr><td>Susan, Greg</td><td>Bob's id</td><td>Bob</td><td>Each beside Bob's name</td></tr>
+      <tr><td>Robert</td><td>Susan's id</td><td>Susan</td><td>Robert beside Susan</td></tr>
+      <tr><td>John</td><td>Robert's id</td><td>Robert</td><td>John beside Robert (one hop only)</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Final result: 5 rows — every employee exactly once, the root with a NULL manager.</strong> Sense-check: switching <code>LEFT JOIN</code> to <code>JOIN</code> drops Bob, leaving 4 rows, because the root's NULL <code>manager_id</code> never equals any <code>emp_id</code>. The same LEFT form also preserves a dangling <code>manager_id</code> (an id with no matching employee row, where integrity is unenforced) as a NULL manager instead of hiding the broken reference. Scope boundary: this query resolves exactly one hop up the chain; walking <em>all</em> ancestors or assigning tree levels needs recursion and is a separate technique — do not stretch this single self-join into a multi-level traversal.</p>
+</div>
 <h3 id="17.10.3-student-questions-and-answers">17.10.3 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Why list the same table twice? Can I self join without aliases? <strong>A:</strong> No. The two copies need the names <code>t1</code> and <code>t2</code> so the <code>ON</code> clause can say which copy each column comes from. Without aliases the references stay ambiguous and the query cannot run — the mirror needs its label.</p>

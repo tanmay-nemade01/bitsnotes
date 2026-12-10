@@ -676,6 +676,41 @@
 <div class="warning-box">
   <p><strong>Pitfall — naming a semantic is not an answer.</strong> "For banking we choose exactly-once" earns nothing by itself. Every choice must run the three questions for the actual problem: which activities are on the streaming path (where the guarantee is needed) and which on the batch path (where it is not), how duplicates will be detected if the consumer may see a message twice, and what the absent numbers imply. An unjustified semantic — or worse, two different semantics in one architecture — is the failure the instructor is hunting for.</p>
 </div>
+<div class="important-note">
+  <p><strong>How exactly-once is actually built — idempotence plus transactions:</strong> Section 8.4.2 chose the guarantee; this block shows the machinery that makes the strongest guarantee real in a Kafka-style pipeline, at the producer end, the consumer end, and the seam between them. Three mechanisms stack:</p>
+  <ol>
+    <li><strong>Idempotent producer (producer-end deduplication).</strong> The broker assigns each producer a producer ID, and the producer stamps every batch it writes to a partition with a sequence number \(\text{seq} = 0, 1, 2, \dots\). If an acknowledgement is lost and the producer resends, the broker recognises a repeated \((\text{producer ID}, \text{partition}, \text{seq})\) triple and discards the copy instead of appending a duplicate. Retries therefore become safe: at-least-once <em>sending</em> no longer means at-least-once <em>recording</em>.</li>
+    <li><strong>Transactional producer (atomic multi-partition write).</strong> A producer with a <code>transactional.id</code> can group several writes and an offset commit into one transaction, ended by <code>commitTransaction</code> or <code>abortTransaction</code>. Before changing transactional id, the old producer instance is fenced off, so a zombie instance cannot keep writing under the same identity. Cost: the commit/abort round trip adds latency to every batch — exactly the "expensive from both ends" charge from Section 8.4.2, now located precisely.</li>
+    <li><strong>Transactional consume–process–produce (consumer-end atomicity).</strong> The consumer's new offset is written <em>inside the same transaction</em> as the processed output records. A consumer configured with <code>isolation.level = read_committed</code> sees only committed output; aborted output stays invisible. If the transaction aborts, the consumer position reverts to its old value, so the input is reprocessed without double-applying its effect.</li>
+  </ol>
+  <table>
+    <thead>
+      <tr>
+        <th>Failure point</th>
+        <th>Without the mechanism</th>
+        <th>Mechanism that closes it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Ack lost after the broker stored the batch; producer retries</td>
+        <td>Same messages appended twice — duplicate records in the log</td>
+        <td>Idempotent producer: \((\text{producer ID}, \text{seq})\) deduplication at the broker</td>
+      </tr>
+      <tr>
+        <td>Crash after writing output records but before committing the input offset</td>
+        <td>On restart the input is reprocessed and the effect is applied twice</td>
+        <td>Consume–process–produce transaction: output and offset commit or abort together; <code>read_committed</code> hides aborted output</td>
+      </tr>
+      <tr>
+        <td>Output goes to an external database, not another Kafka topic</td>
+        <td>No single transaction spans Kafka and the database</td>
+        <td>Two-phase commit, a transactional outbox, or an idempotent sink keyed by a stable message id — the consumer-side duplicate handling Section 8.4.2 required to be specified</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the cost correctly:</strong> exactly-once here is a property of the <em>recorded effect</em>, not of network delivery — messages may still be sent twice, but sequence-number deduplication and atomic offset-plus-output commits ensure they are <em>recorded and applied</em> once. That is why the guarantee is achievable with retries, and why it is expensive: every hop pays for ids, fencing, and a commit protocol.</p>
+</div>
 <h3 id="8.4.3-one-semantics-per-architecture">8.4.3 One Semantics per Architecture</h3>
 <p>The sharpest point of the debate: you may propose only one message delivery semantics for an architecture. Whether you have a batch layer and a stream layer, you cannot have one semantics for batch and another for stream. A student tried to argue that at-least-once is architecturally weak because delegating deduplication to the processing layer violates the separation of duties — the bifurcation of layers. The instructor agreed the point was valid, and generalized it: one message delivery semantics for the whole architecture, and if you delegate the dedup work to the processing layer, then how the processing layer does that work is part of your answer, because you are the one implementing that layer.</p>
 <p>The logic behind "one semantics per architecture" is worth stating in full. The message pipeline — collection, data flow layer, processing — is one path; a message does not know whether it is a "batch message" or a "stream message" at the point it is produced, and the data flow layer cannot apply two different sets of rules to the same flow without doubling its machinery. So the guarantee is chosen for the whole architecture, and the stronger requirement (here, the card stream) sets the floor. If the processing layer is asked to clean up duplicates, the cleanup mechanism is your design decision and must be explained as part of the architecture — you cannot hand the problem to an unspecified layer.</p>
@@ -761,6 +796,37 @@
   </ol>
   <p>The producer's job is to send; the consumer's job is to say what it is interested in and fetch. Everything between — the label, the destination partition, the read position — is the broker's. That division is why the design decisions (topic names, partition counts, retention) live in the broker's configuration, not in the client code.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Key concept — replication, the ISR, and what "committed" means:</strong> Sections 8.3.4 and 8.9.2 promised that a second broker keeps the pipeline alive. This block gives that promise its mechanism. Every partition is a <em>replicated log</em>: one broker is the <strong>leader</strong> (all reads and writes go to it) and the other brokers holding copies are <strong>followers</strong>, which pull new records from the leader and apply them in the same offset order. The <strong>replication factor</strong> counts the leader plus followers — replication factor 3 means three copies, so the system can lose two brokers and still serve that partition.</p>
+  <p>The leader continuously tracks the <strong>in-sync replicas (ISR)</strong>: the followers that are alive and caught up. A follower that fails, stalls, or falls too far behind (beyond <code>replica.lag.time.max.ms</code>) is dropped from the ISR; one that catches up rejoins. A message is <strong>committed</strong> only when every ISR member has applied it to its log. Consumers read only up to the <strong>high watermark</strong> — the offset of the last committed message — so a consumer can never be handed a record that a leader failure could still erase. After a leader fails, a replacement is elected <em>only from the ISR</em>, which is what guarantees the new leader already holds every committed message.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Producer setting <code>acks</code></th>
+        <th>Behaviour</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>acks=0</code></td>
+        <td>Producer does not wait for any acknowledgement</td>
+        <td>Lowest latency; a failed write is never noticed — at-most-once in practice</td>
+      </tr>
+      <tr>
+        <td><code>acks=1</code></td>
+        <td>Leader acknowledges once the record is in its local log</td>
+        <td>Fast; but if the leader dies before replication, the acknowledged record can still be lost</td>
+      </tr>
+      <tr>
+        <td><code>acks=all</code></td>
+        <td>Leader acknowledges only after <em>all</em> ISR replicas hold the record</td>
+        <td>Strongest durability; latency is set by the slowest in-sync follower</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The topic-level setting <code>min.insync.replicas</code> completes the picture: with replication factor 3 and <code>min.insync.replicas = 2</code>, an <code>acks=all</code> write is rejected while fewer than two replicas are in sync, so durability is never silently traded away; messages become visible to consumers only once the minimum is met. The one deliberate escape hatch is <strong>unclean leader election</strong> (<code>unclean.leader.election.enable</code>): when no ISR replica survives, electing an out-of-sync follower restores availability at the price of possibly losing committed records — a raw availability-versus-consistency dial, off by default. Sizing rule of thumb that follows: tolerating \(f\) simultaneous broker failures needs replication factor at least \(f + 1\), with \(\text{min.insync.replicas} \leq \text{replication factor} - f\) for writes to keep flowing.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Topic = the subject line (chosen by the broker), partition = the independent per-machine segment that gives the stream its scale, offset = the array index inside a partition that gives each consumer its resumable read position. One coordinator — the broker — does the routing, ordering, and position tracking. With these three terms fixed, the formula for how many partitions a system needs becomes a pure arithmetic question.</p>
 </div>
@@ -829,6 +895,15 @@
     <li>Confusing total producer throughput with per-producer throughput. If the question says "50 MB/s across 100 producers," divide first — one producer writes 0.5 MB/s.</li>
     <li>Forgetting the consumer side. The formula is the <em>max</em> of the two ratios; a solution that only covers the producers is half the answer.</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the bare formula — ceil, headroom, and measured rates:</strong> \(N = \max(T_t/T_p,\ T_t/T_c)\) is the <em>minimum</em>. Three production corrections turn that minimum into a provisionable number:</p>
+  <ol>
+    <li><strong>Round up, then add growth headroom.</strong> Partitions are whole, so \(N_{\text{provisioned}} = \lceil \max(T_t/T_p,\ T_t/T_c) \rceil\) — the 16.67 of Section 8.7.2 becomes 17 before anything else. Headroom matters because raising the count later is not free: adding partitions reshuffles any <code>hash(key) % number_of_partitions</code> mapping, so messages for one key can land in a new partition and the per-key delivery-order guarantee breaks during the change. Provisioning for expected future throughput up front ("over-partitioning" for growth) buys parallelism that can be used immediately and avoids that reshuffle.</li>
+    <li><strong>\(T_p\) and \(T_c\) are measurements, not constants.</strong> The per-partition producer throughput depends on batch size, compression codec, acknowledgement setting (<code>acks</code>), and replication factor; the consumer throughput depends on how fast the application logic processes each message. A \(T_p\) measured with <code>acks=0</code> and no compression will overstate what an <code>acks=all</code> deployment sustains — so the formula must be fed numbers measured under the intended configuration, not copied from a benchmark.</li>
+    <li><strong>Each partition lives entirely on one broker.</strong> A partition is the unit of replication and parallelism, and it fits on a single server; its replicas are copies elsewhere. So \(N\) partitions spread their leaders across at least \(\min(N,\ \text{brokers})\) machines — a topic cannot use more brokers for parallelism than it has partitions, and one hot partition still loads only its leader broker. Partition count, broker count, and replication factor must be sized together, not read off the throughput formula alone.</li>
+  </ol>
+  <p><strong>Worked sense-check:</strong> take the 16.67-partition result of Section 8.7.2. Ceiling gives 17. If the system's throughput is expected to double within the topic's lifetime, provision \(2 \times 17 = 34\) partitions now: at today's load each partition runs at roughly half its measured \(T_p\), and the doubling is absorbed with no reshuffle and no repartitioning. The cost of that insurance is bookkeeping — more partitions mean more files, more metadata, and slower rebalances — which is why the headroom argument must name an expected growth rate rather than maximising \(N\) blindly.</p>
 </div>
 <h3 id="8.7.2-worked-example-10-gb-per-minute-system-throughput">8.7.2 Worked Example: 10 GB per Minute System Throughput</h3>
 <p>Problem: system throughput \(T_t = 10\) GB per minute, and the maximum throughput of a producer writing to a partition is \(T_p = 10\) MB per second. Estimate the number of partitions — and the consumer throughput it implies.</p>
@@ -910,6 +985,17 @@
   <p><strong>Step 3 — connect back to the storage formula.</strong> \(N \times n \times m\) gives the instantaneous space taken by \(N\) partitions of \(n\) messages of \(m\) KB; the retention window decides how long messages survive before the segments holding them are discarded. A design must size both: enough disk for the footprint, and enough retention headroom that a temporary consumer outage does not slide a read position off the front of the buffer.</p>
   <p><strong>Final result:</strong> about <strong>11 hours</strong> of full-rate writes fit on one 6 TB disk; real deployments run well below peak write bandwidth and typically retain days or weeks of messages. <strong>Takeaway:</strong> fast processing never removes the need for storage (Section 8.8), and a generous retention window is what lets a recovered consumer resume from its saved offset instead of losing data.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked calculation — sizing storage from rate × retention × replication:</strong> Section 8.8.1 leaves the storage formula symbolic (\(N \times n \times m\)) because exam problems often withhold \(n\) and \(m\). In a real sizing, \(n\) is not a free parameter — it is set by how long each partition must <em>retain</em> its messages. Kafka enforces retention two ways per topic: <code>retention.ms</code> (keep records for a duration) and <code>retention.bytes</code> (keep at most a size per partition); whichever limit is hit first deletes the oldest segments. With a time-based retention \(R\), the logical bytes held per partition are its share of throughput times \(R\), so:</p>
+  <p>\[ \text{Storage}_{\text{logical}} = T_t \times R \qquad \text{Storage}_{\text{cluster}} = T_t \times R \times \text{RF} \]</p>
+  <p>where \(T_t\) is the system throughput already converted to a common unit (Section 8.7) and RF is the replication factor — every retained byte is stored RF times, once per replica. Producer-side compression divides the physical figure by the compression ratio; per-record overhead and indexes add a margin on top.</p>
+  <p><strong>Step 1 — logical retention at the Section 8.7 rate.</strong> Take \(T_t = 400\ \text{MB/s}\) and a 7-day retention, \(R = 7 \times 86{,}400 = 604{,}800\ \text{s}\):</p>
+  <p>\[ \text{Storage}_{\text{logical}} = 400\ \frac{\text{MB}}{\text{s}} \times 604{,}800\ \text{s} = 241{,}920{,}000\ \text{MB} \approx 241.9\ \text{TB} \]</p>
+  <p><strong>Step 2 — apply replication.</strong> At RF \(= 3\), the cluster physically stores \(3 \times 241.9 \approx 725.8\ \text{TB}\) before compression — the disk order the \(N \times n \times m\) formula must reproduce once \(n\) is derived from the retention window rather than assumed:</p>
+  <p>\[ n \approx \frac{(T_t / N) \times R}{m} \]</p>
+  <p><strong>Step 3 — check the per-partition cap.</strong> If instead <code>retention.bytes</code> binds, storage per partition is capped directly, and total logical storage is \(N \times \text{retention.bytes}\) regardless of rate — the two retention knobs answer "how long" and "how much" respectively, and a sound design states both.</p>
+  <p><strong>Final result:</strong> at 400 MB/s with 7-day retention and RF 3, provision roughly <strong>726 TB</strong> of raw disk (less after compression) — the retention window, not the partition count alone, is what turns the symbolic \(N \times n \times m\) into a purchasable number.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Storage is \(N \times n \times m\) — partition count from the throughput formula, message capacity per partition from the offset-array picture, message size assumed small in KB. Storage is the partitions themselves, so consumption speed never justifies skipping it. The next topic leaves numbers behind: security in the generalized architecture.</p>
 </div>
@@ -924,6 +1010,36 @@
 <p>A security question framed at the level of the generalized architecture is independent of the problem statement — the instructor says it has nothing to do with the use case; it is general. Security here means identification and authorization: how secure the connections are between the tiers. The concrete checklist: the link between the collection tier and the data flow layer is connected via a secured connection only after authorization, and the analysis tier likewise connects to the data flow layer only after authorization. Protocols like TLS or SSL are exactly the vocabulary expected — a student asked "security means we have to tell about TLS or SSL or something of that sort, right?" and the answer was yes.</p>
 <div class="key-concept">
   <p><strong>Key concept — identification versus authorization.</strong> Two words carry the answer. <strong>Identification</strong> is who you are: the system can tell which producer, consumer, or broker is talking (authentication — for example, certificates or credentials). <strong>Authorization</strong> is what you may do: a producer is allowed to produce, a consumer is allowed to consume, and only after that authorization may the connection be established. In the generalized architecture the rule is the same at every seam: the collection tier and the data flow layer connect over a secured connection, and only after authorization; the analysis tier connects to the data flow layer the same way. TLS/SSL are the transport-level encryption protocols that secure the link in flight — the vocabulary the question is looking for.</p>
+</div>
+<div class="important-note">
+  <p><strong>Completing the taxonomy — three planes, not one protocol:</strong> Section 8.9.1 names identification, authorization, and TLS/SSL. A production Kafka deployment resolves each word into a concrete mechanism, and the three planes below are worth naming explicitly because each answers a different failure:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Plane</th>
+        <th>Mechanisms</th>
+        <th>What it protects</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Encryption</strong></td>
+        <td>TLS for data in transit between producers, brokers, and consumers; disk-level encryption for data at rest, with keys held in a key-management system</td>
+        <td>Sessions and stored segments against interception and stolen disks; TLS alone leaves stored copies readable, which is why at-rest encryption is a separate control</td>
+      </tr>
+      <tr>
+        <td><strong>Authentication (identification)</strong></td>
+        <td>Mutual TLS (both ends present certificates, <code>mTLS</code>); SASL mechanisms — <code>SCRAM</code> (salted challenge-response, password never sent in clear), <code>GSSAPI</code>/Kerberos, <code>PLAIN</code> (only acceptable inside TLS), <code>OAUTHBEARER</code> (JWT bearer tokens from an identity provider); OAuth 2.0/OIDC single sign-on</td>
+        <td>Proof of <em>who</em> is connecting at each seam of Section 8.9.2 — a password mechanism without TLS (<code>PLAIN</code> over a clear channel) authenticates nobody safely, which is why authentication and encryption are configured together</td>
+      </tr>
+      <tr>
+        <td><strong>Authorization</strong></td>
+        <td>Kafka ACLs granting a principal operations ({READ, WRITE, DESCRIBE, CREATE, DELETE, ALTER, CLUSTER_ACTION}) on resources (topics, consumer groups, cluster); role-based access control ({ClusterAdmin, DeveloperRead, …}) scoping the same rights to clusters, topics, or groups</td>
+        <td>Proof of <em>what</em> an authenticated client may do: a fraud-detection consumer holds READ on its topic and nothing else; a producer holds WRITE and not DELETE — least privilege per topic and group</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two supporting controls complete the picture in shared clusters: <strong>audit logging</strong> of authentication failures and ACL changes (exportable to a SIEM so a denied-login spike is visible), and <strong>per-client quotas</strong> so one tenant's produce/consume load cannot starve the others — the multi-tenancy form of the fault-tolerance walk in Section 8.9.2. Mapped back to the lecture's vocabulary: <em>identification</em> is the authentication plane, <em>authorization</em> is the ACL/RBAC plane, and <em>TLS/SSL</em> is the encryption plane — an answer naming all three planes, with a mechanism in each, covers the security question completely.</p>
 </div>
 <p>The check should also cover data at rest — messages stored in the data flow layer or in storage should be protected when written, not only while moving between tiers. In the exam answer, the two or three sentences that matter are: each tier-to-tier link is authorized, then secured (TLS/SSL), and stored data is protected as well.</p>
 <h3 id="8.9.2-the-touch-points-and-fault-tolerance">8.9.2 The Touch Points and Fault Tolerance</h3>
@@ -1041,6 +1157,14 @@
 </table>
 <div class="warning-box">
   <p><strong>Pitfall — batching cannot manufacture capacity.</strong> The trap in the exam answer: with one single producer and one single processor, there is no capacity waiting to absorb a batch, so batching is completely ruled out. Batching only amortizes capacity that already exists; it cannot create it. Match the lever to the constraint: big backlog with a capacity constraint → scale horizontally; small backlog with existing capacity → batch.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Key concept — utilisation \(\rho = r_i/r_p\) and consumer lag:</strong> Section 8.10 treats the ratio as a switch: at most 1, queue freely; above 1, backlog grows. Queueing theory sharpens both sides of that switch. Define the <strong>utilisation</strong></p>
+  <p>\[ \rho = \frac{r_i}{r_p} \]</p>
+  <p>\(\rho\) is the fraction of processing capacity the inflow keeps busy. The lecture's backlog equation, \(\text{Backlog} = (r_i - r_p) \times \Delta T\), is the <em>deterministic average-rate</em> behaviour: it is exact when \(\rho > 1\) sustained. But real arrivals and processing times vary around their averages, and as \(\rho \to 1^{-}\) the queue length and waiting time grow without bound even though \(\rho < 1\) — capacity is busy almost all the time, so a burst has nowhere to go and clears very slowly, at net rate \(r_p - r_i\). The ratio-0.99 example of Section 8.10.3 makes the point numerically: with \(r_p = 100\) messages/s and \(r_i = 99\) messages/s, a one-second burst that deposits 1,000 extra messages takes \(1000 / (100 - 99) = 1{,}000\) seconds to clear. "Below 1" is necessary, not sufficient — production sizing targets headroom, e.g. provisioning \(r_p \geq r_i / \rho_{\text{target}}\) with \(\rho_{\text{target}}\) around 0.7–0.8, so bursts clear in seconds rather than minutes.</p>
+  <p>The operational observable for this is <strong>consumer lag</strong>, read per partition from the offsets of Section 8.6.3:</p>
+  <p>\[ \text{Lag}_{\text{partition}} = \text{log-end offset} - \text{committed offset} \qquad \text{Lag time} \approx \frac{\text{Lag}_{\text{partition}} \times \text{avg message size}}{r_p} \]</p>
+  <p>The log-end offset is where more records will be appended; the committed offset is the next record the group intends to read (checkpointed by the group coordinator, internally in the <code>__consumer_offsets</code> topic). A lag that trends upward over a refresh window is the backlog equation made visible — \(r_i > r_p\) in practice, whatever the averages claimed — while a lag that spikes and returns to zero is healthy burst absorption. The diagnostic rule that closes Section 8.10: alert on <em>lag trend and lag time</em>, choose horizontal scaling when the trend is structural (\(\rho \geq 1\) or headroom exhausted), and reserve batching for the small, stable backlog where capacity already exists.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Message writing mechanisms reduce to one ratio: \(r_i / r_p \leq 1\) means a simple in-memory queue; \(> 1\) means computing the backlog \((r_i - r_p) \times \Delta T\) over the refresh window and choosing the lever — horizontal scaling of the processing layer when the backlog is large, batching only when capacity exists. That closes the concepts; the paper's appendix summaries follow.</p>

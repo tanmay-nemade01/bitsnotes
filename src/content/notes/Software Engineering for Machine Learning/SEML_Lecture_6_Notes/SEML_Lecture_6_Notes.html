@@ -503,6 +503,46 @@
         pages, and fall back to the multimodal LLM for pages where OCR returns sparse or low-confidence results. This
         balances cost against information capture.</p>
 
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — two more ingestion variants.</strong> The OCR-vs-LLM-summary framing omits two
+          production options that sit between “extract text” and “describe the image”:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Variant</th>
+              <th>How It Works</th>
+              <th>Strength</th>
+              <th>Trade-Off / Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Layout-aware document intelligence</strong></td>
+              <td>A document-analysis model returns text <em>plus</em> structure: table cells with row/column membership,
+                key–value pairs (form label → value), paragraph reading order, and a per-field confidence. The
+                structured output is chunked directly, preserving table rows that plain OCR flattens into a token
+                stream.</td>
+              <td>Deterministic, auditable extraction for forms, invoices, and reports; confidence scores enable
+                routing only low-confidence pages to an LLM</td>
+              <td>Weak on free-form diagrams and photos — it structures documents, it does not interpret pictures</td>
+            </tr>
+            <tr>
+              <td><strong>Native multimodal embedding</strong></td>
+              <td>Image and text are encoded into the <em>same</em> vector space (the CLIP approach: train on
+                image–caption pairs so matching pairs land close together). Page images are embedded directly — no
+                OCR, no generated summary — and a text query (or even an image query) is embedded into the same space
+                for similarity search.</td>
+              <td>Nothing is lost to a text bottleneck; visual similarity itself becomes retrievable</td>
+              <td>Embeddings are coarse: exact numbers in a table are retrieved less reliably than from text chunks,
+                and the store must hold image embeddings alongside text</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>In practice the four variants compose: layout-aware extraction for structured pages, multimodal embedding
+          for visual-similarity search, and LLM summaries only where interpretation — not extraction — is the
+          bottleneck.</p>
+      </div>
+
       <div class="warning-box">
         <p><strong>Common pitfall:</strong> Assuming that OCR output quality matches the original document. OCR
           introduces errors — misread characters, broken formatting, lost table structure. Always validate OCR output on
@@ -610,6 +650,66 @@
           near a chunk boundary appears in both adjacent chunks, so it is not lost.</li>
       </ul>
 
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — chunking strategies beyond the recursive splitter.</strong> The recursive
+          character splitter used above is one point in a wider design space. The variants it omits:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Strategy</th>
+              <th>How It Works</th>
+              <th>Strength</th>
+              <th>Trade-Off / Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Semantic chunking</strong></td>
+              <td>Embed each sentence (or paragraph), then start a new chunk where cosine similarity between
+                consecutive embeddings drops sharply — boundaries follow meaning shifts, not character counts.</td>
+              <td>Chunks are topically coherent; no mid-sentence cuts</td>
+              <td>Costs one embedding call per sentence at ingestion; threshold needs tuning per corpus</td>
+            </tr>
+            <tr>
+              <td><strong>Structure-aware chunking</strong></td>
+              <td>Split on the document’s own structure — Markdown/HTML headings, list items, code AST nodes,
+                table rows — and attach the heading path as metadata to every chunk.</td>
+              <td>Boundaries respect author intent; heading metadata improves retrieval of section-scoped
+                questions</td>
+              <td>Only as good as the source markup; flat PDFs have no structure to exploit</td>
+            </tr>
+            <tr>
+              <td><strong>Sentence-window / parent-document (small-to-big)</strong></td>
+              <td>Index small units (single sentences or small chunks) for precise matching, but pass the
+                surrounding window or the full parent chunk to the LLM once retrieved. Child nodes inherit the
+                parent document’s metadata.</td>
+              <td>Sharp retrieval precision with intact local context at generation time</td>
+              <td>Needs ID links from child to parent and a lookup step at query time</td>
+            </tr>
+            <tr>
+              <td><strong>Contextual chunking</strong></td>
+              <td>Before embedding (and before building a keyword index), prepend 50–100 tokens of
+                chunk-specific context generated from the whole document — e.g. “This chunk is from ACME’s Q2 2023
+                filing; the previous quarter’s revenue was 314 million dollars.” The original chunk text is
+                unchanged.</td>
+              <td>Fixes the “the company grew 3%” problem: chunks that are meaningless alone become retrievable</td>
+              <td>One LLM call per chunk at ingestion; context tokens must be excluded from the displayed
+                answer</td>
+            </tr>
+            <tr>
+              <td><strong>Late chunking</strong></td>
+              <td>Run a long-context embedding model over the <em>whole document first</em>, then split the token
+                embeddings into chunks and mean-pool each chunk. Chunking happens after contextualisation inside
+                the transformer, not before encoding.</td>
+              <td>Chunk embeddings retain full surrounding context with no extra LLM calls</td>
+              <td>Requires a long-context embedding model whose internals expose per-token embeddings</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>The recursive splitter remains the right default for unstructured text; these variants earn their cost
+          when boundaries, pronouns, or tables — not raw length — are what break retrieval.</p>
+      </div>
+
       <p><strong>Step 3 — Building the vector store.</strong> Each chunk is embedded using OpenAI's
         <code>text-embedding-3-small</code> model and persisted in ChromaDB. The chunk becomes a document object, an
         embedding vector is computed (a list of numbers representing the semantic meaning of the text), and both are
@@ -651,6 +751,38 @@
         <li>Those chunks, along with the user's query, are sent to an LLM — <strong>GPT-4o mini</strong> via the OpenAI
           API — which produces a grounded, well-formatted answer.</li>
       </ol>
+
+      <div class="key-concept">
+        <p><strong>Formal Definition — cosine similarity as an angle.</strong> For query vector \(\mathbf{q}\) and chunk
+          vector \(\mathbf{d}\), retrieval ranks chunks by</p>
+        <p>\[
+          \operatorname{sim}(\mathbf{q}, \mathbf{d}) \;=\; \cos\theta \;=\; \frac{\mathbf{q} \cdot \mathbf{d}}{\|\mathbf{q}\| \, \|\mathbf{d}\|} \;=\; \frac{\sum_i q_i d_i}{\sqrt{\sum_i q_i^2}\,\sqrt{\sum_i d_i^2}}
+          \]</p>
+        <p>\(\cos\theta = 1\) means the vectors point in exactly the same direction (identical meaning), \(0\) means
+          orthogonal (unrelated), and the score depends only on <em>direction</em>, not magnitude — which is why the
+          same embedding model must produce both sides: two models assign different directions to the same text, and
+          the angle between them is meaningless.</p>
+      </div>
+
+      <div class="example-box">
+        <p><strong>Worked trace — ranking two chunks in 2-D.</strong> Let the query be \(\mathbf{q} = [3, 4]\)
+          (\(\|\mathbf{q}\| = 5\)). Chunk A is \(\mathbf{d}_A = [4, 3]\) and chunk B is \(\mathbf{d}_B = [4, -3]\), both
+          of norm \(5\).</p>
+        <ul>
+          <li><strong>Chunk A:</strong> \(\mathbf{q} \cdot \mathbf{d}_A = 3 \cdot 4 + 4 \cdot 3 = 24\), so
+            \(\operatorname{sim} = 24 / (5 \cdot 5) = 0.96\) — nearly parallel, retrieved first.</li>
+          <li><strong>Chunk B:</strong> \(\mathbf{q} \cdot \mathbf{d}_B = 3 \cdot 4 + 4 \cdot (-3) = 0\), so
+            \(\operatorname{sim} = 0\) — orthogonal, effectively unrelated.</li>
+        </ul>
+        <p><strong>How the search stays fast at scale — HNSW.</strong> Scoring every chunk against every query is linear
+          in corpus size, so vector stores instead build a <em>Hierarchical Navigable Small World</em> (HNSW) graph:
+          vectors are nodes, edges link near neighbours, and the graph is layered — sparse long-range links on top,
+          dense short-range links below (each element’s layer is chosen with exponentially decaying probability,
+          skip-list style). Search starts at the top layer, greedily hops to the current closest node, descends, and
+          repeats, giving roughly logarithmic scaling. The price is that results are <em>approximate</em>: parameters
+          such as graph degree and search breadth trade recall against latency — a wider search returns nearer-true
+          top-\(k\) results more slowly.</p>
+      </div>
 
       <p>The LLM's role is specifically to handle the <em>language</em> aspect: taking the raw retrieved data and
         reframing it in a natural, coherent response that matches the phrasing of the user's prompt. The LLM handles
@@ -911,6 +1043,53 @@
       </div>
 
       <div class="important-note">
+        <p><strong>Beyond the Lecture — hybrid retrieval and two-stage reranking.</strong> Production RAJ rarely uses
+          either extreme alone. The two missing mechanisms:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Mechanism</th>
+              <th>How It Works</th>
+              <th>Strength</th>
+              <th>Trade-Off / Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Sparse BM25 retrieval</strong></td>
+              <td>Keyword scoring over an inverted index: term frequency saturates (BM25’s \(k_1\)), and matches in
+                short documents outweigh the same count in long ones (length normalisation via \(b\)). Exact-string
+                rare tokens — error codes, SKUs, names — dominate the ranking.</td>
+              <td>Finds the exact “TS-999” a dense embedding may only approximate as “some error code”</td>
+              <td>Vocabulary mismatch: synonyms and paraphrases score zero</td>
+            </tr>
+            <tr>
+              <td><strong>Hybrid fusion (e.g. Reciprocal Rank Fusion)</strong></td>
+              <td>Run BM25 and dense search in parallel, then fuse by rank rather than raw score:
+                \(\operatorname{score}(d) = \sum_{r} \frac{1}{k + \operatorname{rank}_r(d)}\), summed over retrievers
+                \(r\), where \(k\) is a smoothing constant that softens the top ranks.</td>
+              <td>Rank-based fusion needs no score calibration between two differently-scaled systems</td>
+              <td>Two indexes to maintain; a chunk strong in one system but absent from the other is penalised</td>
+            </tr>
+            <tr>
+              <td><strong>Cross-encoder reranking (two-stage)</strong></td>
+              <td>Stage 1 retrieves a wide candidate set (e.g. top-150) cheaply — a <em>bi-encoder</em> embeds query
+                and chunk independently and compares vectors. Stage 2 passes each (query, chunk) pair <em>jointly</em>
+                through a <em>cross-encoder</em> that reads both at once and emits one relevance score; only the top
+                ~20 survive to the LLM prompt.</td>
+              <td>Joint attention catches relevance signals independent embeddings cannot precompute; reported
+                retrieval-failure rates drop from 5.7% to 1.9% when reranking is added on top of hybrid
+                retrieval</td>
+              <td>Cross-encoders cannot precompute chunk vectors, so every candidate costs a fresh model pass —
+                latency grows with candidate-set size</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>The pattern to remember: <strong>bi-encoders for cheap wide recall, cross-encoders for expensive narrow
+            precision</strong> — and BM25 alongside both whenever exact tokens appear in queries.</p>
+      </div>
+
+      <div class="important-note">
         <p><strong>Q:</strong> If a document never abbreviates "SE for ML" but the user writes that in the query, will
           the system map it to the relevant chunks?</p>
         <p><strong>A:</strong> In the standard RAJ architecture demonstrated here, the system will not automatically
@@ -1099,6 +1278,54 @@
         started as monoliths and migrated to microservices as they grew. The monolith-to-microservices migration is one
         of the most common architectural transitions in the industry. The key lesson is not "avoid monoliths" but "know
         when you have outgrown one."</p>
+
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — the modular monolith, the missing middle option.</strong> The textbook defines
+          the classic monolith by saying its internals are “usually not <em>intentionally</em> arranged as services or
+          in layers.” Inverting that clause names a third architecture the monolith-vs-microservices framing skips:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Dimension</th>
+              <th>Classic Monolith</th>
+              <th>Modular Monolith</th>
+              <th>Microservices</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Deployable unit</strong></td>
+              <td>One process, one artifact</td>
+              <td>One process, one artifact</td>
+              <td>Many processes, many artifacts</td>
+            </tr>
+            <tr>
+              <td><strong>Module boundaries</strong></td>
+              <td>Implicit; modules interwoven, any module may call any other</td>
+              <td>Explicit bounded contexts with enforced rules: cross-module calls only through published interfaces,
+                each module owns its tables, dependency direction is checked in CI</td>
+              <td>Boundaries enforced by the network itself</td>
+            </tr>
+            <tr>
+              <td><strong>Scaling granularity</strong></td>
+              <td>Whole application only</td>
+              <td>Whole application only — the remaining monolith cost</td>
+              <td>Per service</td>
+            </tr>
+            <tr>
+              <td><strong>Operational cost</strong></td>
+              <td>Lowest: in-process calls, one log stream</td>
+              <td>Low, plus boundary-checking discipline</td>
+              <td>High: discovery, tracing, partial failure everywhere</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>A modular monolith keeps the monolith’s deployment simplicity while buying the microservices’
+          precondition: seams. When a module later needs independent scaling, it is extracted along an
+          <em>already-enforced</em> boundary (the strangler-fig migration) instead of being carved out of interwoven
+          code under deadline pressure. For ML systems the same move applies — preprocessing, training, and serving
+          begin as modules behind interfaces in one process, and only the hot module graduates to a service.</p>
+      </div>
 
       <h2 class="section-title">6.6 Monolithic ML Pattern and Iris Demo</h2>
 
@@ -1404,6 +1631,65 @@
           This anti-pattern is called a <em>distributed monolith</em>, and it is the worst of both worlds.</p>
       </div>
 
+      <div class="key-concept">
+        <p><strong>Beyond the Lecture — how services survive a failing neighbour: the circuit breaker.</strong>
+          Section 6.7 closes by naming “failure handling” as tooling microservices need; the canonical mechanism is
+          the <em>circuit breaker</em>, a proxy state machine between caller and callee. It is <em>not</em> a retry:
+          retry assumes transient failure and tries again, while a breaker assumes persistent failure and <em>stops
+          calling</em> — the two compose, but retry logic must stop when the breaker opens.</p>
+      </div>
+
+      <figure class="visual-intuition">
+        <pre class="mermaid">
+stateDiagram-v2
+    [*] --> Closed
+    Closed --> Open: failures exceed threshold in window
+    Open --> HalfOpen: cool-down timer expires
+    HalfOpen --> Closed: trial requests succeed
+    HalfOpen --> Open: any trial request fails
+        </pre>
+        <figcaption><strong>Figure 6.1:</strong> Circuit-breaker states. Closed passes calls and counts failures;
+          Open fails fast with no network call; Half-Open admits a limited number of trial requests so a recovering
+          service is not flooded.</figcaption>
+      </figure>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Companion Tactic</th>
+            <th>What It Bounds</th>
+            <th>Failure It Prevents</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Timeout</strong></td>
+            <td>Wait time per call (\(\Delta\))</td>
+            <td>Threads pile up behind a hung dependency until the pool — and then unrelated features — starve</td>
+          </tr>
+          <tr>
+            <td><strong>Retry budget</strong></td>
+            <td>Retries as a fraction of requests, with backoff</td>
+            <td>A retry storm multiplying load on an already-overloaded service</td>
+          </tr>
+          <tr>
+            <td><strong>Bulkhead</strong></td>
+            <td>Connections/threads reserved per dependency</td>
+            <td>One slow dependency consuming the entire connection pool</td>
+          </tr>
+          <tr>
+            <td><strong>Circuit breaker</strong></td>
+            <td>Consecutive/windowed failure rate before fast-fail</td>
+            <td>Cascading failure: every caller queueing, timing out, and holding resources against a dead
+              service</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <p>For the ML demo of §6.9 this is concrete: if the model service hangs, the gateway’s calls to it should time
+        out quickly and its breaker should open, so prediction failures degrade to a “model temporarily unavailable”
+        response instead of freezing every in-flight user request behind a dead inference call.</p>
+
       <hr>
 
       <p><strong>Synchronous communication in microservices.</strong> Services typically communicate synchronously
@@ -1610,6 +1896,53 @@ message PredictionResponse {
           </tr>
         </tbody>
       </table>
+
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — dimensions the comparison table omits: streaming and execution cost.</strong>
+          The table above compares formats and speed, but two mechanism-level differences decide real deployments:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Missing Dimension</th>
+              <th>Mechanism</th>
+              <th>Why It Matters for ML Systems</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>gRPC streaming (4 RPC kinds)</strong></td>
+              <td>Unary (one request, one response); server-streaming (one request, a stream of responses);
+                client-streaming (a stream in, one response out); bidirectional streaming (independent read/write
+                streams). Message order is preserved <em>within</em> a stream.</td>
+              <td>Token-by-token LLM generation and sensor/telemetry ingestion map to server- and client-streaming
+                respectively — neither fits REST’s request/response shape without polling or chunked hacks</td>
+            </tr>
+            <tr>
+              <td><strong>gRPC deadlines and split termination</strong></td>
+              <td>Clients set a deadline; expiry yields <code>DEADLINE_EXCEEDED</code>. Client and server decide
+                success independently: the server may have sent every response while the client already gave up —
+                and work completed before a cancellation is <em>not</em> rolled back.</td>
+              <td>An inference call can finish (and incur cost) after the caller stopped waiting; idempotency and
+                deadline propagation must be designed, not assumed</td>
+            </tr>
+            <tr>
+              <td><strong>GraphQL N+1 execution cost</strong></td>
+              <td>Each field has its own resolver. Resolving friends’ starships for \(N\) friends naïvely issues
+                \(1 + N\) backend requests. The standard fix batches per-tick resolver loads into one backend call
+                (e.g. DataLoader).</td>
+              <td>The “single request” win can silently become \(N+1\) database round-trips — the cost moves, it does
+                not vanish</td>
+            </tr>
+            <tr>
+              <td><strong>GraphQL demand control</strong></td>
+              <td>Because clients compose arbitrary nested queries, servers bound work via field pagination,
+                operation depth/breadth limits, and query-complexity analysis.</td>
+              <td>Without limits, one crafted query can fan out into unbounded resolver work against the same
+                databases REST endpoints would have throttled structurally</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
       <div class="warning-box">
         <p><strong>Scope — course focus.</strong> In this course, the focus is on REST. gRPC is gaining adoption in ML
@@ -1922,6 +2255,65 @@ message PredictionResponse {
         <li><strong>Persistence</strong> — events are held until consumed by all subscribers; after that, they can be
           archived for replay or audit.</li>
       </ul>
+
+      <div class="important-note">
+        <p><strong>Beyond the Lecture — the scope hidden inside “reliable, ordered, persistent”.</strong> Those three
+          guarantees are routinely overstated. Their precise meaning in a partitioned log broker such as Kafka is
+          narrower — and the gaps are where production incidents live:</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Claim</th>
+              <th>Actual Scope</th>
+              <th>Design Consequence</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Ordering</strong></td>
+              <td>Total order exists only <em>within a partition</em>: a topic is divided into totally ordered
+                partitions, each consumed by exactly one consumer within a consumer group at any time. Across
+                partitions, interleaving is arbitrary.</td>
+              <td>Events that must stay ordered (all events for one order, one device) must share a partition key;
+                global order requires a single partition — and caps throughput</td>
+            </tr>
+            <tr>
+              <td><strong>Reliable delivery</strong></td>
+              <td>At-least-once is the default reality: a consumer that processes an event but crashes before
+                committing its offset will see that event <em>again</em>. Consumer position is a single integer
+                offset per partition, checkpointed periodically.</td>
+              <td>Consumers must be <em>idempotent</em> — dedupe on an event ID — because duplicates are normal, not
+                exceptional</td>
+            </tr>
+            <tr>
+              <td><strong>Exactly-once</strong></td>
+              <td>Vendor claims need fine-print reading: end-to-end exactly-once semantics decompose into publish
+                durability (commit = all in-sync replicas applied the record) plus consume-side processing, and
+                break down where consumers or producers fail mid-flight.</td>
+              <td>Treat exactly-once as a pipeline property to engineer (idempotent producer + transactional commit +
+                idempotent consumer), never a broker switch</td>
+            </tr>
+            <tr>
+              <td><strong>Poison messages</strong></td>
+              <td>An event that deterministically crashes every consumer blocks its partition forever if redelivery
+                is unconditional.</td>
+              <td>Route failures past a retry limit to a <em>dead-letter queue</em> for inspection and replay, so
+                one bad event cannot stall the partition behind it</td>
+            </tr>
+            <tr>
+              <td><strong>Schema evolution</strong></td>
+              <td>Producers and consumers deploy independently, so event fields change underneath subscribers:
+                additive optional fields are backward-compatible; renaming or retyping a field breaks every
+                lagging consumer at once.</td>
+              <td>Version event schemas explicitly and enforce compatibility rules (additive-only changes, new topic
+                versions for breaking changes) instead of discovering breakage in production</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>Read this way, the broker guarantees become engineering obligations: partition keys carry ordering,
+          idempotent consumers absorb redelivery, dead-letter queues quarantine poison, and schema governance keeps
+          independent deployment from becoming independent breakage.</p>
+      </div>
 
       <div class="key-concept">
         <p><strong>Popular message brokers:</strong></p>

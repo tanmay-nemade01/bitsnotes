@@ -435,6 +435,22 @@
 
 <p>When dimension attributes change rapidly, treating them with conventional dimensional updates creates a structural dilemma. Overwriting historical attributes (Type 1 SCD) destroys historical auditability, while adding a new row for every minor fluctuation (Type 2 SCD) causes explosion of the dimension table's size. Data warehouse architects must decouple volatile attributes from stable demographic master data to keep dimension tables performant.</p>
 
+<div class="example-box">
+<p><strong>Worked Sizing — Projecting Monster-Dimension Row Growth Before Choosing Type 2:</strong> The qualitative warning above becomes a design decision only when converted into a row-growth projection. Let \(E\) be the number of master entities (e.g., customers or accounts), \(a\) the average number of Type 2-tracked attribute changes per entity per day, and assume each tracked change inserts one new dimension row while no historical rows are purged. The projected growth is then:</p>
+\[
+R_{\text{monster}} = E \times a \times 365
+\]
+<p><strong>Worked trace:</strong> Take \(E = 5{,}000{,}000\) accounts whose volatile risk/balance profile is tracked with full Type 2 history, at an average of \(a = 2\) tracked changes per account per day:</p>
+\[
+\begin{aligned}
+R_{\text{day}} &= 5{,}000{,}000 \times 2 = 10{,}000{,}000 \text{ new rows/day} \\
+R_{\text{year}} &= 10{,}000{,}000 \times 365 = 3{,}650{,}000{,}000 \text{ rows/year}
+\end{aligned}
+\]
+<p>Even at one-hundredth of that volatility (\(a = 0.02\), i.e. only 2% of accounts changing once a day), the projection is \(5{,}000{,}000 \times 0.02 \times 365 = 36{,}500{,}000\) new rows per year — the dimension roughly octuples in a single year, with every index, backup, and join paying for rows that mostly encode intraday fluctuations. Contrast the bounded alternative quantified in §4.3.5: five attributes banded to ten values each cap the mini-dimension at \(10^5 = 100{,}000\) rows <em>in total</em>, independent of volatility.</p>
+<p><strong>Design reading:</strong> Compute \(R_{\text{monster}}\) at design time. When projected Type 2 growth is orders of magnitude larger than the master-entity count \(E\) itself, straightforward Type 2 on the volatile attributes is not viable; split the rapidly changing attributes off (mini-dimension, §4.3) and leave the slowly changing master attributes behind in the parent dimension.</p>
+</div>
+
 <div class="key-takeaway">
 <p><strong>Recap & Bridge:</strong> A monster dimension arises when massive row counts pair with rapidly changing attributes. To prevent query SLA degradation, architects must separate static master identifiers from volatile attributes using mini-dimensions.</p>
 </div>
@@ -571,6 +587,14 @@ Percentage reduction:
 \text{Reduction \%} = \left( \frac{700,000}{1,000,000} \right) \times 100 = \mathbf{70\%}
 \]
 <strong>Sense-check:</strong> By decoupling 7 out of 10 columns into a static mini-dimension, every row insertion in the parent table requires only 3 cells instead of 10 cells, resulting in an exact 70% reduction in cell footprint expansion.</p>
+</div>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — Building Only Observed Combinations, Multiple Mini-Dimensions, and Capturing Silent Profile Changes:</strong> The bound \(N_{\text{mini}} = \prod_{i=1}^{k} V_i\) in §4.3.5 is a worst-case ceiling for a mini-dimension built out in advance with every theoretical combination. In practice ETL may instead build <em>only the combinations that actually occur</em> in the data, creating a new mini-dimension row on first observation of a band combination. Because real attributes are correlated (some band combinations never co-occur), the materialised row count can be far below \(\prod V_i\).</p>
+<p>When many demographic attributes are needed, a single mini-dimension can still breach a reasonable size limit (for example, beyond five attributes with ten bands each, \(10^5\) rows). The standard remedy is to split the attributes across <strong>multiple mini-dimensions</strong>, each with its own foreign key in the fact table, so that each lookup stays small and independently cacheable.</p>
+<div class="warning-box">
+<p><strong>Pitfall — Silent Profile Changes Are Invisible to the Fact FK:</strong> A fact-table mini-dimension key (the dual foreign key of §4.3.3) captures a customer's demographic profile only <em>at the instant of a business event</em>. If a profile changes with no transaction — a birthday, a credit-band change, a tier upgrade processed in a batch with no sale — no fact row is written, so point-in-time profiling built only from fact rows silently misses the change and its timing. Where accurate point-in-time profiling is required, capture every customer-to-mini-dimension relationship change in a supplemental factless fact table carrying effective and expiration dates alongside the customer key and mini-dimension key, so the full profile history exists independently of transaction events.</p>
+</div>
 </div>
 
 <h3 class="subsection-title">4.3.7 Student Questions and Answers</h3>
@@ -768,6 +792,11 @@ WHERE d.Natural_Customer_ID = :source_customer_id
 <p><strong>Worked trace:</strong> Natural key <code>CUST-77</code> has version <code>SK 2200</code> valid <code>[2023-01-01, 2024-06-01)</code> and version <code>SK 3310</code> valid <code>[2024-06-01, 9999-12-31)</code>. A sale on <code>2024-05-31</code> resolves to <code>SK 2200</code>; a sale on <code>2024-06-01</code> resolves to <code>SK 3310</code>. Crucially, a delayed sale dated <code>2024-03-15</code> that physically arrives in July still resolves to <code>SK 2200</code>, because the lookup is driven by the <em>event</em> timestamp rather than the ETL load timestamp.</p>
 </div>
 
+<div class="warning-box">
+<p><strong>Edge Case — Late-Arriving Dimensions (Inferred / Placeholder Members):</strong> The point-in-time mechanism above handles a <em>fact</em> that arrives late. The inverse failure is a fact that arrives <em>before its dimension context</em>: in real-time or streaming loads, a fact row may show the natural key of a customer or product whose descriptive dimension row has not yet been delivered, yet the fact must still be posted (rejecting it would lose the measurement). The standard treatment is to create a special <strong>placeholder dimension row</strong> carrying the unresolved natural key with generic <em>Unknown</em> values in most descriptive columns, and to point the fact at its surrogate key immediately.</p>
+<p>When the real dimensional context eventually arrives, the placeholder row is <strong>updated in place with a Type 1 overwrite</strong> — its surrogate key does not change, so already-loaded facts need no restatement. Two diagnostics follow: (1) reports must group placeholder rows under the Unknown member rather than counting them as real entities, and (2) a <em>retroactive</em> Type 2 change is different — a new dimension row must be inserted at the correct point in the validity interval and the associated fact rows restated to the new surrogate key, because the placeholder's Type 1 overwrite would otherwise rewrite history that should have been versioned.</p>
+</div>
+
 <h3 class="subsection-title">4.5.5 Type 3 — Add New Attribute / Soft Transition Columns</h3>
 
 <p>Under <strong>SCD Type 3</strong>, history is tracked by adding a <strong>new column</strong> (attribute) directly to the existing dimension table row, rather than adding a new row. The table stores both the current attribute value and the immediate prior attribute value side-by-side.</p>
@@ -879,6 +908,42 @@ WHERE d.Natural_Customer_ID = :source_customer_id
     </tr>
   </tbody>
 </table>
+
+<div class="important-note">
+<p><strong>Completing the SCD Taxonomy — Types 4 to 7 (Kimball Numbering):</strong> The table above covers Types 0–3 in their basic forms plus the Hybrid (2+3) overlay of §4.6.2. The canonical Kimball taxonomy continues to four further hybrid types, all motivated by the same requirement: report some facts by the attribute value in effect when the event occurred (<em>as-was</em>) and others by today's value (<em>as-is</em>), without paying Type 2 row growth on volatile attributes.</p>
+<table class="concept-table">
+  <thead>
+    <tr>
+      <th>SCD Type</th>
+      <th>Dimension Table Action</th>
+      <th>Impact on Fact Analysis</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Type 4 — Add Mini-Dimension</strong></td>
+      <td>Split the rapidly changing attribute group off into a mini-dimension with its own primary key; the fact table carries <em>both</em> the base-dimension key and the mini-dimension key (§4.3 is exactly this pattern applied to an SCD problem).</td>
+      <td>Facts associated with the rapidly changing attributes in effect when the fact occurred; earlier fact rows are never rewritten when the profile later changes.</td>
+    </tr>
+    <tr>
+      <td><strong>Type 5 — Mini-Dimension + Type 1 Outrigger</strong></td>
+      <td>Type 4, plus embed a <em>current</em> mini-dimension key as a Type 1 attribute inside the base dimension, overwritten on every profile change (logically one combined dimension to the BI tool).</td>
+      <td>As-was reporting through the fact's mini-dimension FK, plus as-is reporting of a customer's <em>current</em> profile directly from the base dimension — without tracing through the fact table.</td>
+    </tr>
+    <tr>
+      <td><strong>Type 6 — Add Type 1 Attributes to a Type 2 Dimension</strong></td>
+      <td>Keep Type 2 row versioning, and also embed current Type 1 versions of the tracked attributes on every row for the durable key, overwritten across all rows at each change. In its full "2 + 3 + 1" form a prior-value (Type 3) column is retained as well; the §4.6.2 Hybrid (2+3) is this pattern without the prior-value column.</td>
+      <td>Group or filter by either the value in effect at event time (Type 2 column) or today's value (Type 1 column) from a single join.</td>
+    </tr>
+    <tr>
+      <td><strong>Type 7 — Dual Type 1 and Type 2 Dimensions</strong></td>
+      <td>One Type 2 dimension table, but the fact table stores <em>both</em> the durable (natural) key and the surrogate primary key. The two perspectives are exposed as separate BI views over the same physical table.</td>
+      <td>As-is view: join on the durable key with the current-row flag constrained to current. As-was view: join on the surrogate key against the version in effect at event time. A further "as-of a chosen date" variant filters the Type 2 rows by effective/expiration dates first, then joins on the durable key.</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Selection reading:</strong> Move from Type 4 toward Type 7 only when the business genuinely needs the extra perspective, because each step trades ETL and query complexity for flexibility — Type 7 in particular must be unveiled only to a limited, highly analytic audience, since joining on the durable key without a current-flag or date filter silently fans out one fact row across every historical version of its dimension member.</p>
+</div>
 
 <div class="key-takeaway">
 <p><strong>Recap & Bridge:</strong> Extended Type 3 handles predictable schedule-bound changes, while Hybrid Type 2+3 allows dual-perspective reporting for unpredictable changes. Next, we contrast outriggers, mini-dimensions, and snowflaking.</p>
@@ -1078,6 +1143,35 @@ FROM Master_Date_Dimension;
   <li><code>Base_USD_Sales_Amount</code> (Converted into corporate base currency at the spot exchange rate on transaction date).</li>
   <li><code>Currency_Key</code> (Foreign key joining to a Currency Exchange Dimension).</li>
 </ul>
+
+<div class="important-note">
+<p><strong>Beyond the Lecture — Where the Exchange Rate Lives, and What Is Additive:</strong> The dual monetary columns above answer <em>what</em> is stored, but a usable multi-currency design must also decide <em>where the rate is stored</em> and <em>which sums are meaningful</em>. Two standard mechanisms exist:</p>
+<table class="concept-table">
+  <thead>
+    <tr>
+      <th>Mechanism</th>
+      <th>How It Works</th>
+      <th>Strength / Use Case</th>
+      <th>Trade-Off / Cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Rate stored in the fact row</strong></td>
+      <td>The fact physically contains one full metric set in the transaction (local) currency, the equivalent set in the corporate base currency, and the conversion rate(s) actually applied to that row. Business users never perform the multiplication themselves — a view performs the local-to-base extrapolation behind the scenes.</td>
+      <td>Fast, ordinary reporting; base-currency amounts are fully additive across all rows.</td>
+      <td>Each extra reporting currency needs another metric set; a <em>different</em> rate basis (e.g. period-close) cannot be applied retroactively.</td>
+    </tr>
+    <tr>
+      <td><strong>Daily currency conversion fact table</strong></td>
+      <td>A small fact table whose grain is one row per conversion date and currency pair, with dimensions <code>Conversion_Date_Key</code>, <code>Source_Currency_Key</code>, <code>Destination_Currency_Key</code> and both-direction rates (<code>Source_Destination_Rate</code>, <code>Destination_Source_Rate</code>) as facts.</td>
+      <td>Any manager can restate any local amount into any destination currency; supports rates (e.g. month/quarter close) not yet defined when the transaction fact was loaded.</td>
+      <td>Conversion queries are harder to write and navigate; symmetric rates must be stored explicitly because the two directional rates are not equal.</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Additivity and modelling rules:</strong> (1) Local-currency amounts are additive <em>only within a single specified currency</em> — summing yen, baht, and pounds into one total is meaningless; converted base-currency amounts are the fully additive measures. (2) A currency dimension is needed even when transaction location is known, because location does not guarantee which currency was actually used — currency and country are not in one-to-one correspondence. (3) The conversion fact does <em>not</em> need the full Cartesian product of currency pairs: with roughly 100 currencies worldwide it requires nowhere near the theoretical \(100 \times 100 = 10{,}000\) daily rows, only the pairs the business actually converts between (plus the reverse direction for each).</p>
+</div>
 
 <h3 class="subsection-title">4.9.5 Student Questions and Answers</h3>
 

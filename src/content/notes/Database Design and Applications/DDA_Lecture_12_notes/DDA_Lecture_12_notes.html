@@ -460,6 +460,34 @@
   </tbody>
 </table>
 <p>MongoDB rules one type of database — the document-oriented type: data is kept as documents, each document being a self-contained bundle of fields, which maps naturally to the way application code already structures objects. In graph databases, Neo4j is a dominant player: it stores nodes and the edges between them as first-class citizens, so a query like "who are the friends of my friends" walks edges directly instead of joining tables. Cassandra is another player in this space. Note on classification: the professor places Cassandra among the document databases, while the standard classification treats Cassandra as a wide-column store (data in rows addressed by key, with columns grouped into column families) — the practical point stands either way: each player specializes in a different shape of data and a different access pattern. Each has its own distinct advantages, and each overcomes a specific limitation that RDBMS-type databases had.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the missing fourth NoSQL model: key-value stores.</strong> The table above lists three models — document, wide-column, and graph. The standard four-model taxonomy also includes the oldest and simplest model, from which the others evolved: the <em>key-value store</em>. A key-value store exposes only two primitive operations, \(\text{put}(key, value)\) to store a record under a key and \(\text{get}(key)\) to retrieve the record for that exact key. There is no query over the content of the value and no selection on non-key attributes in the pure form — that restriction is precisely what lets the store partition keys across thousands of machines and route every lookup directly to the machine that owns the key.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Key-value variant</th>
+        <th>How it works</th>
+        <th>Best-fit access pattern</th>
+        <th>Trade-off / cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Pure key-value / in-memory cache</strong> (e.g., Redis, memcached)</td>
+        <td>Exact-key lookup only; the value is largely opaque to the store. Redis keeps data in memory and enriches the value with data structures (strings, hashes, sorted sets); memcached keeps it as opaque bytes.</td>
+        <td>Sessions, caches, counters, and leaderboards: "give me the value for this one key, now"</td>
+        <td>Fast because it answers one question well. Anything the key does not capture — "all users whose city changed" — must be handled by the application or a different store. Durability varies by variant, so a cache must be rebuildable from the system of record.</td>
+      </tr>
+      <tr>
+        <td><strong>Durable managed key-value</strong> (e.g., Amazon DynamoDB)</td>
+        <td>Every item is uniquely identified by a primary key. A partition key is fed to an internal hash function that decides which partition stores the item; an optional sort key orders items sharing a partition key. Secondary indexes can be declared explicitly for alternate access paths.</td>
+        <td>Direct item access by known key at large scale, with flexible, schemaless attributes per item</td>
+        <td>The fast path is the declared key. Queries on unindexed attributes are scans or need a secondary index built and maintained in advance — the same "creation and maintenance paid back by usage" logic as §12.4.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two consequences follow. First, key-value stores in pure form are not full databases: they typically sacrifice declarative querying, non-key selection, and multi-item transactions in exchange for scalability — and later systems re-added those features selectively, which is how the document and wide-column models above emerged from this base. Second, real applications therefore practise <em>polyglot persistence</em>: the relational store keeps the transactional core, a key-value cache serves the hottest exact-key reads, a document store keeps flexible records, and no single engine is asked to do the other's job. That combination — not a single "winning" database — is the practical conclusion of the workload-matching logic in §12.2.3.</p>
+</div>
 <p>The practical consequence: whenever a new project arrives at your organization, it is you who has to decide — and propose to your team — why the project should switch to a particular database, and what that switch saves in the long and short point of time. That decision power is the reason to understand this landscape: the engineer who can justify a database choice with reasons, not fashion, is the one whose proposals get approved.</p>
 <h3 id="12.2.3-matching-the-database-to-the-workload">12.2.3 Matching the Database to the Workload</h3>
 <p>The database you need depends on your end use case, and three contrasting workloads make the point.</p>
@@ -519,6 +547,18 @@
   <p><strong>The hash must be cryptographic, not the bucket hash of §12.5.</strong> It needs (i) <em>preimage resistance</em> — given \(h(x)\), finding \(x\) is infeasible — and (ii) <em>collision resistance</em> — finding \(x \neq y\) with \(h(x)=h(y)\) is infeasible. With SHA-256's \(2^{256}\)-sized output space, the chance that a modified block collides with the recorded hash is \(1/2^{256}\), effectively zero. Collision resistance is what turns the pointer chain into an integrity check.</p>
   <p><strong>The same compression works inside a block:</strong> the transactions are paired and hashed repeatedly until one <em>Merkle root</em> remains in the block header. A light node keeping only this root can verify that a transaction is included using a short Merkle path of \(O(\log n)\) sibling hashes, without storing the whole chain — this is the concrete mechanism behind the "proper trail of evidence" bullet above.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked trace — proving one transaction against a root alone.</strong> Renaming each hash \(H(\cdot)\) symbolically (the arithmetic is identical for SHA-256): a block holds eight transactions \(T_1, \dots, T_8\). Each leaf is the hash of one transaction, \(a_i = H(T_i)\). Internal nodes hash the concatenation of their two children, left before right:</p>
+  <p>\[b_{12} = H(a_1 \| a_2),\quad b_{34} = H(a_3 \| a_4),\quad b_{56} = H(a_5 \| a_6),\quad b_{78} = H(a_7 \| a_8)\]</p>
+  <p>\[c_{1234} = H(b_{12} \| b_{34}),\quad c_{5678} = H(b_{56} \| b_{78}),\quad \text{root} = H(c_{1234} \| c_{5678})\]</p>
+  <p><strong>Goal:</strong> a light node that stores only the root (32 bytes under SHA-256) must be convinced that \(T_3\) is in this block. A full node supplies \(T_3\) plus exactly three sibling hashes along the path to the root — \(a_4\), \(b_{12}\), and \(c_{5678}\) — one per tree level, which is \(\log_2 8 = 3\) hashes for 8 transactions and \(O(\log n)\) in general. The light node recomputes:</p>
+  <ol>
+    <li>\(a_3' = H(T_3)\), then \(b_{34}' = H(a_3' \| a_4)\) — rebuilding the leaf's pair;</li>
+    <li>\(c_{1234}' = H(b_{12} \| b_{34}')\) — note the sibling \(b_{12}\) goes on the left, because order is part of each concatenation;</li>
+    <li>\(\text{root}' = H(c_{1234}' \| c_{5678})\), and accepts \(T_3\) if and only if \(\text{root}' = \text{root}\).</li>
+  </ol>
+  <p>If anyone alters \(T_3\), step 1 already produces a different \(a_3'\), and the mismatch propagates through \(b_{34}'\) and \(c_{1234}'\) to a different root — the same avalanche that protects the block chain in §12.3.2, now localised to a single transaction. Forging a substitute \(T_3'\) that still reaches the stored root would require a hash collision. The proof shows <em>inclusion</em> only: it says nothing about whether \(T_3\)'s inputs were unspent or its signature valid, which full nodes check separately — the root is a commitment to the block's contents, not a substitute for validating them.</p>
+</div>
 <p>The history is concrete: the first Bitcoin blockchain came into being in 2009, and Ethereum in 2015 (the two dates were run together in the discussion; the standard dates are Bitcoin's blockchain going live in 2009, and Ethereum launching in 2015). Since then there has been steady advancement in blockchain technology.</p>
 <h3 id="12.3.3-a-slow-database-that-keeps-changing">12.3.3 A Slow Database That Keeps Changing</h3>
 <p>Looked at as a database, blockchain is itself one — and an early one was considered a very slow database, block-level, without much more than that. The slowness is structural, not accidental: distributing every record to many parties and verifying every block by consensus costs far more than one machine reading its own disk. The paradigm is now changing with Solana, consensus-based chains, and other blockchains coming into the picture.</p>
@@ -558,6 +598,34 @@
   <li><strong>The EVM-based systems, like Ethereum</strong>, are transaction-based systems: the Ethereum Virtual Machine executes transactions one by one under the rules of the chain, and how they handle data is completely different again.</li>
   <li><strong>Newcomers in the space</strong> — spoken as "Apptoss", read as Aptos, a separate layer-1 blockchain — are different even within that specific industry.</li>
 </ul>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how a blockchain represents "balance": UTXO versus account state.</strong> The designs above differ in consensus, but they also differ in a prior modelling choice the lecture has not yet named: what a transaction <em>is</em>.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Model</th>
+        <th>Where the balance lives</th>
+        <th>Form of a payment</th>
+        <th>What validation must check</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>UTXO (Bitcoin-style)</strong></td>
+        <td>Nowhere as a stored number: a user's balance is <em>defined</em> as the set of unspent transaction outputs that have paid that user so far.</td>
+        <td>The payer selects earlier transactions \(T_1, \dots, T_n\) that paid them at least the amount owed, consumes their outputs as inputs to a new transaction, and creates fresh outputs — one paying the recipient, one returning the remainder as "change". Consumed inputs are marked spent and can never be used again.</td>
+        <td>Each input exists, is unspent, and is authorised by its owner's signature. Spending the same output twice is a double-spend and is rejected because the output is no longer in the unspent set.</td>
+      </tr>
+      <tr>
+        <td><strong>Account / state (Ethereum, EVM)</strong></td>
+        <td>In an explicit state: a mapping from each account to its balance, storage, and a per-account <em>nonce</em> (sequence number).</td>
+        <td>A transaction debits one account and credits another, updating the state; each block records the state after its transactions execute, committed to by a state root rather than replicated in full.</td>
+        <td>The sender's balance covers the amount and the transaction's nonce is exactly the next expected sequence number for that account, which rejects replays and preserves that account's own ordering.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The BFT bound, quantified.</strong> The Byzantine-consensus row in the table above tolerates "a bounded fraction" of malicious nodes. Practical Byzantine Fault Tolerance makes the bound exact: with \(n\) replicas it tolerates up to \(f = \lfloor (n-1)/3 \rfloor\) faulty nodes, equivalently \(n \ge 3f + 1\) — so \(n = 4\) tolerates \(f = 1\) and \(n = 7\) tolerates \(f = 2\). The factor of three (not the simple majority \(n \ge 2f + 1\) of crash-fault consensus) comes from quorum intersection: two quorums of \(2f + 1\) drawn from \(3f + 1\) nodes overlap in at least \((2f + 1) + (2f + 1) - (3f + 1) = f + 1\) nodes, guaranteeing at least one honest node in the overlap even if \(f\) nodes lie to both sides. That also buys a different <em>finality</em>: a BFT-committed block is final at commit under the \(f\)-bound assumption, whereas proof-of-work finality is probabilistic — an attacker must outpace the honest chain's accumulated work, so a block buried deeper is costlier to reverse but is never absolutely final by protocol fiat.</p>
+</div>
 <p>For enterprise-level blockchain development there is an abundance of choice: what language to use, what software to use, and how the database aligns with a particular industry are all decisions you must make with awareness.</p>
 <div class="warning-box">
   <p><strong>Pitfall — judging blockchain by database speed alone:</strong> calling blockchain "a slow database" and stopping there misses the point. Its goal is not throughput; it is tamper-evidence and trustlessness — properties no traditional database offers. Measure a blockchain against the job it is hired for (immutable, auditable history) and a relational database against its own job (fast, consistent transactional access). Comparing only on speed is comparing a safe against a filing cabinet on how fast each opens.</p>
@@ -590,6 +658,11 @@
 <p>"An order higher" means roughly ten times larger: the mechanical positioning of the head (milliseconds) dwarfs the electronic transfer of the data once positioned (fractions of a millisecond). The reference treatment confirms this: the seek is called "the main culprit for the delay involved in transferring blocks between disk and memory," with average seeks of 4–10 ms versus transfer times of a fraction of a millisecond per block. So the goal of an index is to make seeking very, very fast. The index acts as a shortcut: instead of scanning everything, you look at the index and jump to the right blocks.</p>
 <div class="important-note">
   <p><strong>Intuition:</strong> an index is like the index at the back of a book. To find "acid" you do not read the whole book page by page; you jump to the page the index points at. Without an index, every lookup is a full scan; with one, you seek once to the index and then seek straight to the data you need.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond mechanical disks — flash storage changes the constants, not the principle.</strong> The seek-versus-transfer picture above is exact for a magnetic disk, where the head must physically travel. A solid-state drive (SSD) has no moving head: it is NAND flash presented through a <em>flash translation layer</em> that maps each logical page to a physical page, because a written flash page cannot be overwritten in place — its whole erase block (typically 256 KB to 1 MB, containing 128–256 pages) must be erased first, which takes about 2–5 ms, and each page survives only about \(10^{5}\)–\(10^{6}\) erasures (wear levelling spreads them). Reading fetches an entire page, very commonly 4096 bytes, just as a disk read fetches a block.</p>
+  <p>The numbers change by orders of magnitude. A random page read from an SSD takes roughly 20–100 microseconds, against 5–10 ms for a random disk access — the 30-block scan of §12.4.3 would pay about \(30 \times 20\)–\(100\,\mu\text{s} \approx 0.6\)–\(3\) ms of positioning latency instead of \(30 \times 5\text{ ms} = 150\) ms. Transfer rates rise likewise, from under about 200 MB/s on magnetic disk to roughly 500 MB/s over SATA and up to about 3 GB/s over NVMe/PCIe (model-dependent figures). SSDs also service many random requests in parallel, where a disk arm services one.</p>
+  <p>The index prescription survives this change, but for shifted reasons. On flash the winning argument is no longer "avoid the mechanical journey"; it is <em>read amplification</em> (every access still moves a whole 4 KB page, indexed or not), the remaining gap between random and sequential bandwidth, and the high cost of random <em>writes</em>, where an in-place update becomes an erase-and-rewrite of a whole block. So the correct habit is: keep the cost model of §12.4.3, replace its HDD constants with the constants of the medium actually underneath, and never import millisecond seek times into an SSD budget — or SSD microsecond figures into a disk budget.</p>
 </div>
 <h3 id="12.4.3-worked-scenario-finding-students-who-scored-10-11">12.4.3 Worked Scenario: Finding Students Who Scored 10–11</h3>
 <div class="example-box">
@@ -769,6 +842,11 @@
   <p><strong>Recap + bridge:</strong> hashing is one science with many applications: the domain is huge, the values in hand are few, buckets cluster the values, and collisions are resolved by chaining, open addressing, or multiple hashing. The same machinery runs in a DSA-course associative array and in a database index on an attribute. The next question — who gets to write when many readers and writers touch the data at once — is where hashing hands off to transactions and concurrency.</p>
 </div>
 <p>In the wider field, hash-based indexing powers key-value stores and hash indexes in relational engines, while the same bucket-and-collision ideas reappear in distributed systems as consistent hashing — the mechanism that decides which machine in a cluster stores which key.</p>
+<div class="key-concept">
+  <p><strong>Consistent hashing — the ring mechanism behind that sentence.</strong> Hash both keys and nodes into one large space (for example 32-bit integers) and lay the space out as a cycle, so the maximum hash value wraps back to 0. Each node occupies the point \(h(\text{node})\) on the ring. A key \(k\) belongs to the first node encountered when moving from \(h(k)\) in one fixed direction around the cycle (the <em>successor</em> rule: assign \(k\) to the node with the smallest \(h(\text{node})\) at or after \(h(k)\), wrapping past the maximum to the smallest node). Every participant can compute this assignment locally from the ring positions alone — no central router is needed.</p>
+  <p><strong>Worked trace.</strong> Shrink the ring to positions \(0\)–\(99\) (increasing clockwise, wrapping from 99 to 0) with nodes \(A\) at 10, \(B\) at 40, and \(C\) at 70. Four keys hash to 15, 42, 68, and 95, so the successor rule assigns: \(15 \to B\), \(42 \to C\), \(68 \to C\), and \(95 \to A\) (wrapping past 99). Now add node \(D\) at 55. Only the keys in the arc \(D\) has just claimed — positions after \(B\) up to 55 — change owner: key 42 moves from \(C\) to \(D\). The other three keys do not move. In general a new node claims an expected \(1/(N+1)\) of the ring, so of \(K\) keys only \(K/(N+1)\) move in expectation. Contrast naive placement by \(h(k) \bmod N\): adding one node changes the modulus for every key, remapping roughly \(N/(N+1)\) of them — nearly all the data — which is why the ring exists.</p>
+  <p><strong>Virtual nodes.</strong> A single ring point per machine skews load, because one unlucky gap can hand a machine a disproportionate arc. The standard fix places several <em>virtual nodes</em> per real machine at different ring positions, each owning the keys of its arc; the load then averages out over many arcs, and adding or removing a machine moves only the arcs of the virtual nodes it gains or loses — small, fast migrations instead of a reshuffle. Two scope limits: the ring decides <em>placement</em> only — it says nothing about keeping replicas consistent across those machines — and a single hot key still lands entirely on one node, which virtual nodes do not cure.</p>
+</div>
 
 <h2 id="12.6-transactions-the-problem-of-concurrent-access">12.6 Transactions: The Problem of Concurrent Access</h2>
 <h3 id="12.6.1-when-two-people-touch-the-same-data">12.6.1 When Two People Touch the Same Data</h3>
@@ -805,6 +883,34 @@
   <p><strong>The professor's analogy — tokens in everyday life:</strong> in a hospital, a bank, or a normal stall at the roadside, if anyone is served at a whimsical point of time, there would be chaos. Give the person a token — depending on the token number, you will be served. In pilgrimages, people used to stand in line for two days; now you get a token and an approximate point of time when you will be served. Hospitals and restaurants work the same way: you take a token number, you know your number, and you know the people who came before you have priority. The timestamp mechanism is the database's version of the token: the order of arrival is preserved, and each accessor knows where they stand. (Where the analogy stops: a human queue serves people in order even if they do not need the same resource; a database only needs ordering for accesses that <em>conflict</em> — two reads never need a token, because both can read the same value safely.)</p>
 </div>
 <p>These are the two mechanisms by which multiple people can access the database and still keep the user experience within a tolerable limit.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the mechanisms production systems actually ship: MVCC and optimistic validation.</strong> Locking and timestamp ordering are the two textbook mechanisms above, but modern engines add two more families that a student will meet in every real system — PostgreSQL, for instance, maintains consistency internally with multiversion concurrency control (MVCC) rather than with reader/writer locks.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing mechanism</th>
+        <th>How it works</th>
+        <th>Blocking behaviour</th>
+        <th>Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Multiversion concurrency control (MVCC)</strong></td>
+        <td>Each write does not overwrite a value; it creates a <em>new version</em> of the data item, stamped with the writing transaction's commit timestamp. Each transaction reads from a snapshot — the latest version committed at or before its start timestamp — so it sees the database as of one consistent moment. Versions no longer visible to any active transaction are garbage-collected.</td>
+        <td>A read never waits for a writer and never fails because of one, because the old version is still there to read; writers still serialise against writers on the same item (see validation below). This suits read-heavy workloads, where reads are also the operations that must never be made to wait.</td>
+        <td>Storage for retained versions, plus cleanup work. A long-running transaction pins old versions in place, so version garbage accumulates until it ends.</td>
+      </tr>
+      <tr>
+        <td><strong>Optimistic concurrency control (OCC)</strong></td>
+        <td>Transactions execute without locks, tracking what they read. At commit, a validation step checks that no item they read was overwritten by a transaction that committed meanwhile; only then are their writes installed.</td>
+        <td>No waiting at all during execution. The conflict cost is deferred to commit, where the loser must abort and retry its whole transaction.</td>
+        <td>Cheap when conflicts are rare, wasteful when they are common: a heavily contended transaction can repeatedly do all its work and be discarded at validation.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>MVCC traced on this lecture's own book.</strong> Suppose the price row holds version \(v_1 = 450\), committed at timestamp 10. A reader \(T_r\) starts at timestamp 20 and is assigned the snapshot containing \(v_1\). While \(T_r\) is still running, the author's writer \(T_w\) commits a new version \(v_2 = 380\) at timestamp 25 — it does not overwrite \(v_1\), it appends \(v_2\) beside it. \(T_r\)'s later reads still return 450 from its snapshot, exactly as if it were alone; a transaction starting after 25 reads 380. The illusion of sole access is delivered by <em>choosing which version to read</em> rather than by making anyone wait — and the one case versions cannot settle alone is two writers to the same row, handled by validating at commit (first committer wins; the second writer aborts and retries) so that no committed update silently overwrites another.</p>
+</div>
 <h3 id="12.6.6-student-questions-and-answers">12.6.6 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Can I describe the problem in my own words? You and I are working together on the same database. We are accessing the database, and I want to make a payment — and suddenly the room that I was reserving becomes not available at that point of time. I reserved the room, I chose the room, and as soon as I made the payment you tell me the room is not available. That is not good.</p>

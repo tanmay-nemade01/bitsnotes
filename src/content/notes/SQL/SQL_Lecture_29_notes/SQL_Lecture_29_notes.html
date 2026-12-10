@@ -380,6 +380,47 @@ SELECT to_tsvector('washing');</code></pre>
 <p>A lexeme folds suffix variants into one base. Walk, walks, walked, and walking share a base. Sit and sitting share a base. Stop words never reach the store. In the test <code>This is a test</code>, only test lands in the vector. In the test <code>This is a</code> with no content word, the vector holds nothing at all, because this, is, and a carry no search sense. In <code>This is an amazing story</code>, the store keeps amaze for amazing and story for story — the ING tail falls away through the English stemming rules. PostgreSQL also folds case, so PostgresSQL lands in lower case form.</p>
 <p>The language tag controls both foldings. <code>to_tsvector('english', ...)</code> applies English stemming and the English stop list; <code>spanish</code>, <code>german</code>, <code>french</code>, and the other installed configurations apply their own. Passing <code>simple</code> instead skips stemming: it lowercases and drops a minimal stop list but keeps word forms distinct, which is handy when exact tokens such as product codes matter more than sense. You can list installed configurations with <code>SELECT cfgname FROM pg_ts_config;</code>.</p>
 <p>How other engines differ, briefly, so you place this idea correctly. MySQL's <code>FULLTEXT</code> index also drops stopwords and short tokens, but its stoplist and minimum token length (<code>innodb_ft_min_token_size</code>, default 3, and <code>innodb_ft_server_stopword_table</code>) decide survival instead of a stemming dictionary, and the stored form is an inverted list hidden inside the index rather than a visible <code>tsvector</code> column you can SELECT. Snowflake and Databricks/Spark SQL expose no lexeme type: <code>SPLIT(text, ' ')</code> plus <code>LOWER</code> plus filtering against your own stop list is the hand-rolled equivalent, and stemming needs an external library or Cortex/ML step. Same goal — a compact searchable form — with PostgreSQL giving you the most transparent version.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — What a Configuration Actually Is:</strong> Section 29.2.1 named a language tag but never opened it. A text search configuration is a pipeline with two stages: a <em>parser</em> breaks the document into typed tokens (for example <code>asciiword</code>, <code>uint</code> for numbers, <code>email</code>, <code>url</code>), and then, for each token type separately, a list of <em>dictionaries</em> is consulted in order. The first dictionary that recognises a token emits the lexeme(s); dictionaries later in the list are not consulted for that token. If a dictionary knows the token as a stop word, or no dictionary recognises it, the token is discarded — which is how punctuation with no dictionary assigned never reaches the vector.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Dictionary template</th>
+        <th>Job in the list</th>
+        <th>Position rule</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Simple</strong></td>
+        <td>Lowercases; drops words on a stop-word file; returns everything else unchanged</td>
+        <td>Last — it recognises every word, so nothing placed after it is ever reached</td>
+      </tr>
+      <tr>
+        <td><strong>Synonym</strong></td>
+        <td>Maps one word to a chosen replacement, e.g. <code>postgresql → pg</code></td>
+        <td>First — most specific, so it wins before a general stemmer can mangle the word</td>
+      </tr>
+      <tr>
+        <td><strong>Thesaurus</strong></td>
+        <td>Maps whole <em>phrases</em> to one lexeme, e.g. a two-word phrase to a single code</td>
+        <td>First, via a sub-dictionary that normalises before phrase matching</td>
+      </tr>
+      <tr>
+        <td><strong>Ispell / Hunspell</strong></td>
+        <td>Morphological dictionary: matches declensions and conjugations of known words</td>
+        <td>Middle — it recognises only listed words, so a broader dictionary must follow</td>
+      </tr>
+      <tr>
+        <td><strong>Snowball</strong></td>
+        <td>Rule-based stemmer for a named language (the <code>english_stem</code> behind 29.2)</td>
+        <td>Last named dictionary — recognises everything, stemming what reaches it</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>A <em>filtering dictionary</em> is the exception to first-wins: it replaces the token with a modified token and hands it to the next dictionary — for example the <code>unaccent</code> module strips diacritics so accented and unaccented spellings converge before stemming. The general ordering rule is therefore narrow-to-broad: domain synonym or thesaurus first, general dictionary next, Snowball stemmer or <code>simple</code> last.</p>
+  <p><strong>Worked trace — why order matters:</strong> with only <code>english_stem</code> bound to <code>asciiword</code>, the debug view for <code>Paris</code> shows the stemmer producing the lexeme <code>pari</code> — the stemmer blindly strips the final <code>s</code>. Adding a synonym dictionary containing the line <code>Paris paris</code> <em>before</em> <code>english_stem</code> in the mapping makes the same token produce <code>{paris}</code> instead, because the synonym dictionary recognises it first. The documented custom-configuration recipe follows the same pattern: <code>CREATE TEXT SEARCH CONFIGURATION public.pg ( COPY = pg_catalog.english );</code> clones the built-in, a synonym dictionary is created over a file listing <code>postgres</code>, <code>pgsql</code>, <code>postgresql</code> all mapping to <code>pg</code>, and <code>ALTER TEXT SEARCH CONFIGURATION pg ALTER MAPPING FOR asciiword WITH pg_dict, english_ispell, english_stem;</code> binds the chain. Inspect any configuration you inherit with <code>\dF+</code> in psql before trusting its vectors, and note the one expensive exception: changing a <em>thesaurus</em> dictionary's parameters requires reindexing the stored vectors, whereas small stop-word edits in other dictionaries do not.</p>
+</div>
 <h3 id="29.2.2-worked-examples">29.2.2 Worked Examples</h3>
 <div class="example-box">
   <p>Example 1 — one word, three forms. Run <code>to_tsvector</code> on washes, then on washed, then on washing. Setup is one plain word per call. Substitution is the function call itself. Each run returns <code>'wash':1</code>. The end result is a one-entry vector in each case. The point is that suffixes do not split the search: three spellings, one stored base, so one later query finds all three. Sense-check: change the input to <code>wash</code> itself and the output is identical, confirming the fold is stable.</p>
@@ -454,6 +495,41 @@ SELECT to_tsvector('english', 'I am walking across the sitting room')
   </tbody>
 </table>
 <p>When to pick which: reach for <code>&</code> when every term must appear somewhere, <code>|</code> when any one suffices, <code>!</code> to carve a topic out, and <code><-></code> / <code>&lt;N&gt;</code> when word order or closeness is the claim — "military defense" the phrase versus "military ... defense" pages apart.</p>
+<div class="key-concept">
+  <p><strong>Lexeme modifiers the operator table did not show:</strong> a single lexeme inside a <code>tsquery</code> can carry two suffixes. A trailing <code>:*</code> switches that lexeme to <em>prefix matching</em> — it matches any stored lexeme beginning with the given string, so <code>'supern:*A'</code> matches words starting <code>supern</code>. A trailing weight list such as <code>:AB</code> restricts the lexeme to match only vector entries labelled with those weights (Section 29.4 shows how labels are assigned), as in <code>'Fat | Rats:AB'</code>. The two combine: <code>'star:A*B'</code> means prefix-match <code>star</code> in weights A or B. And the distance family has one more member the table omitted: <code>&lt;0&gt;</code> requires both patterns to match <em>the same word</em> at the same position.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Modifier / rule</th>
+        <th>Meaning</th>
+        <th>Example reading</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Prefix <code>:*</code></strong></td>
+        <td>Match any lexeme with this prefix, not only the exact stem</td>
+        <td><code>'defen:*'</code> reaches <code>defense</code>, <code>defensive</code>, <code>defences</code> as stored</td>
+      </tr>
+      <tr>
+        <td><strong>Weight <code>:AB</code></strong></td>
+        <td>Match only where the vector entry carries weight A or B</td>
+        <td><code>'war:A'</code> = war in the title-weighted part only</td>
+      </tr>
+      <tr>
+        <td><strong>Same word <code>&lt;0&gt;</code></strong></td>
+        <td>Both sides must match at one identical position</td>
+        <td>Useful when two patterns must coincide on a single token</td>
+      </tr>
+      <tr>
+        <td><strong>Precedence (no parentheses)</strong></td>
+        <td><code>!</code> binds tightest, then <code>&lt;-&gt;</code>, then <code>&amp;</code>, then <code>|</code> loosest</td>
+        <td><code>'a | b &amp; c'</code> reads as <code>'a | (b &amp; c)'</code>, never <code>'(a | b) &amp; c'</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Positional subtlety inside <code>&lt;-&gt;</code>:</strong> <code>&amp;</code> and <code>!</code> change meaning when they sit inside a FOLLOWED BY argument, because exact position suddenly matters. Standalone <code>!x</code> means "x anywhere is banned", but <code>'!x &lt;-&gt; y'</code> only demands that <code>y</code> is not <em>immediately after</em> an <code>x</code> — an <code>x</code> elsewhere in the document is harmless. Likewise <code>'x &amp; y'</code> alone means both appear somewhere, while <code>'(x &amp; y) &lt;-&gt; z'</code> demands that <code>x</code> and <code>y</code> coincide at the same place immediately before <code>z</code> — a different claim from <code>'x &lt;-&gt; z &amp; y &lt;-&gt; z'</code>, which allows two separate <code>x z</code> and <code>y z</code> sequences. When a phrase query returns nothing, test each arm with plain <code>&amp;</code> first, then re-tighten — exactly the diagnostic order Section 29.4 recommends.</p>
+</div>
 <h3 id="29.3.1-the-match-operator">29.3.1 The Match Operator</h3>
 <p>Build a vector from the quick brown fox sentence and test the request fox. The result is true. Test foxes and the result is still true, because both map to the same lexeme. Test fox trot and the result is false. The store is smart enough not to match a mere letter prefix: fox the animal and fox trot the dance land on distinct lexeme paths, so the first pair meets and the second pair does not. That is a step past LIKE, which would have matched the shared letters in both cases.</p>
 <p>Test jump against a vector that holds jump. The result is true. Test jumping or jumped and the result is still true. The request side runs through the same lexeme step, so all three forms meet at one base. The match is sense to sense, not raw letters to raw letters.</p>
@@ -479,6 +555,46 @@ SELECT to_tsvector('english', 'I am walking across the sitting room')
 <p>Keep requests in lower case plain words and let the builder fold the forms. Bracket each mixed logic ask. Test each arm alone before mixing arms, so a false arm is easy to spot — run <code>'fox'</code>, then <code>'dog'</code>, then <code>'fox & dog'</code>. When a query string comes from a user or an app, prefer <code>plainto_tsquery('...')</code> (which inserts <code>&</code> between words automatically) or <code>phraseto_tsquery</code> for phrase input over hand-concatenating operators, to avoid the bare-space syntax fault.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> <code>to_tsquery</code> expects operator-linked input and throws on sloppy spacing; <code>plainto_tsquery</code> and <code>websearch_to_tsquery</code> accept raw human typing instead. The assumption behind <code>to_tsquery</code> is that you, the query author, supply the logic. When the input is untrusted user text, that assumption fails — switch builders rather than string-hacking quotes around user words.</p>
+</div>
+<div class="important-note">
+  <p><strong>The four query builders compared:</strong> <code>to_tsquery</code> above is the only builder that understands the full operator language — and the only one that raises a syntax error on sloppy input. The other three builders exist for raw human typing, in increasing order of forgiving grammar:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Builder</th>
+        <th>Input grammar</th>
+        <th>Output for 'The Fat Rats'</th>
+        <th>Use it when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>plainto_tsquery</strong></td>
+        <td>Plain words only; <code>&amp;</code> inserted between surviving words; punctuation discarded, operators <em>not</em> recognised</td>
+        <td><code>'fat' &amp; 'rat'</code></td>
+        <td>Default for user-typed terms that must all appear, in any order</td>
+      </tr>
+      <tr>
+        <td><strong>phraseto_tsquery</strong></td>
+        <td>Plain words only; <code>&lt;-&gt;</code> inserted between surviving words; a dropped stop word becomes a <code>&lt;N&gt;</code> gap instead of vanishing</td>
+        <td><code>'fat' &lt;-&gt; 'rat'</code></td>
+        <td>Exact-phrase input: one typed phrase must match as a sequence</td>
+      </tr>
+      <tr>
+        <td><strong>websearch_to_tsquery</strong></td>
+        <td>Web grammar: unquoted words → <code>&amp;</code>, "quoted words" → <code>&lt;-&gt;</code>, the word <code>OR</code> → <code>|</code>, a leading dash → <code>!</code>; never raises a syntax error</td>
+        <td><code>'fat' &amp; 'rat'</code></td>
+        <td>Public search boxes, where users type quotes, <code>OR</code>, and <code>-term</code> exclusions</td>
+      </tr>
+      <tr>
+        <td><strong>to_tsquery</strong> (29.3 baseline)</td>
+        <td>Full operator language required; bare spaces are a syntax fault</td>
+        <td><code>'fat &amp; rat'</code> must be written explicitly</td>
+        <td>Trusted, developer-written queries needing <code>&lt;N&gt;</code>, weights, or prefix terms</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked traces:</strong> <code>phraseto_tsquery('english', 'the cats ate the rats')</code> produces <code>'cat' &lt;-&gt; 'ate' &lt;2&gt; 'rat'</code> — the dropped stop word <code>the</code> between <code>ate</code> and <code>rats</code> is accounted for as a two-slot span, preserving the phrase's true geometry. <code>websearch_to_tsquery('english', '"supernovae stars" -crab')</code> produces <code>'supernova' &lt;-&gt; 'star' &amp; !'crab'</code>, and even garbage input such as <code>'""" )( dummy \ query &lt;-&gt;'</code> degrades quietly to <code>'dummi' &amp; 'queri'</code> instead of erroring. Two cautions complete the picture: none of the three forgiving builders recognises tsquery operators, weight labels, or prefix markers in the input — <code>plainto_tsquery('english', 'The Fat &amp; Rats:C')</code> yields <code>'fat' &amp; 'rat' &amp; 'c'</code>, treating <code>&amp;</code> and <code>:C</code> as discarded punctuation — and <code>websearch_to_tsquery</code> recognises only its own small grammar (quotes, <code>OR</code>, dash), not <code>&amp;</code>, <code>|</code>, or <code>!</code>. Choose by who typed the string: developer → <code>to_tsquery</code>; end user → <code>plainto_tsquery</code> or <code>websearch_to_tsquery</code>.</p>
 </div>
 <p>Product search and help center search use this same AND OR NOT mix to cut huge result piles down to the useful few, and news search leans on the distance form for phrase fidelity.</p>
 
@@ -518,6 +634,16 @@ LIMIT 5;</code></pre>
 WHERE doc_tsv @@ to_tsquery('jump');</code></pre>
 <p>Rows with jump, jumps, or jumped all return, since all share the jump base. The scan never touches the raw wording for the match. It uses the lexeme plus slot store, which is the speed source. The boolean per row drives the filter, just like any WHERE test — <code>@@</code> returns true or false per row, and WHERE keeps the true ones.</p>
 <p>For production tables, replace the one-off UPDATE with a self-maintaining column so new rows never sit unindexed: either a stored generated column (<code>doc_tsv TSVECTOR GENERATED ALWAYS AS (to_tsvector('english', doc_text)) STORED</code>) or a trigger that refreshes <code>doc_tsv</code> on INSERT and UPDATE. The lecture's explicit UPDATE is the clearest way to see the twin being born; the generated column is how you keep it alive without remembering.</p>
+<div class="key-concept">
+  <p><strong>Weighting fields with setweight — title is not body:</strong> a speech's title and its full text should not vote equally. The function <code>setweight(vector, weight)</code> labels every entry of a vector with one letter — <code>A</code>, <code>B</code>, <code>C</code>, or <code>D</code> — and the concatenation operator <code>||</code> merges labelled vectors into one twin whose entries remember where they came from. The documented construction for a structured document is:</p>
+  <pre><code>UPDATE docs_president SET speech_tsv =
+    setweight(to_tsvector('english', coalesce(title, '')), 'A') ||
+    setweight(to_tsvector('english', coalesce(speech_text, '')), 'D');</code></pre>
+  <p>Two details in that pattern are load-bearing. First, <code>coalesce(field, '')</code> is mandatory hygiene: <code>to_tsvector(NULL)</code> returns <code>NULL</code>, and one <code>NULL</code> field would poison the whole concatenated vector for that row — the empty string contributes no lexemes and poisons nothing. Second, <code>setweight</code> has a three-argument form, <code>setweight(vector, 'A', '{war,peace}')</code>, that relabels only the listed lexemes and leaves the rest untouched — the shape to reach for when one hot term inside the body should be promoted without relabelling the whole field.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked effect on the speeches table:</strong> a speech whose <em>title</em> contains “war” and a longer speech that merely mentions “war” once in paragraph forty now store distinguishable entries — <code>'war':1A</code> versus <code>'war':412D</code> (illustrative slots). Three mechanisms can then spend that label. A query can <em>restrict</em> to it: <code>'war:A'</code> matches only title-weighted occurrences. Ranking can <em>price</em> it: the optional weights array of <code>ts_rank</code> defaults to <code>{0.1, 0.2, 0.4, 1.0}</code> read in the order <strong>D, C, B, A</strong> — so an A-labelled hit counts ten times a D-labelled hit by default, and the counter-intuitive array order is the single easiest ranking bug to introduce. And <code>ts_filter(vector, '{a,b}')</code> can extract only the A/B entries when an analysis wants titles alone. One honest cost must be stated: a GIN index stores only the lexemes, <em>not</em> their weight labels, so any query whose labels matter forces a heap recheck of candidate rows — keep the <code>@@</code> filter in <code>WHERE</code> so that recheck stays cheap, exactly as 29.5 builds it.</p>
+</div>
 <h3 id="29.4.1-and-searches-over-rows">29.4.1 AND Searches Over Rows</h3>
 <p>The ask jump AND quick uses the form <code>'jump & quick'</code>. Two rows return, each holding both bases. One holds jump with quickly, the other holds jump with quick — both normalize to <code>'quick'</code>, so both pass. Each arm is true, so each row passes. AND means both present anywhere in the row, in any order, at any distance. Both <code>'jump & quick'</code> and <code>'quick & jump'</code> return the same rows, because each arm is scored alone and then joined.</p>
 <h3 id="29.4.2-worked-examples">29.4.2 Worked Examples</h3>
@@ -565,6 +691,42 @@ ON docs_president USING gin (speech_tsv);</code></pre>
 </div>
 <p>GIN trades slower writes for much faster reads: each INSERT or UPDATE now maintains the lexeme entries, which pays off as soon as reads outnumber writes, the usual case for a speech archive. For bulk loads, create the index after the COPY plus UPDATE so the index builds once rather than row by row.</p>
 <p>Other engines solve the same "scan is slow" problem differently, which is worth one paragraph as a learner. MySQL builds its <code>FULLTEXT</code> index at table definition or via <code>ALTER TABLE ... ADD FULLTEXT INDEX</code>, and queries must use <code>MATCH ... AGAINST</code> to touch it — a plain <code>WHERE text LIKE</code> never will. Snowflake leans on micro-partition pruning plus explicit Search Optimization Service rather than a lexeme index, and Databricks leans on Delta data skipping plus Photon, with true text-relevance search delegated to Vector Search endpoints. Same need — avoid full scans — with PostgreSQL's GIN being the most hands-on version you build yourself.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — GIN is preferred, not the only text-search index:</strong> PostgreSQL offers exactly two index types for <code>tsvector</code>, and 29.5.1 built one of them. A <em>GiST</em> index (<code>CREATE INDEX ... USING gist (speech_tsv)</code>) is the other. They differ in what the index physically stores, and that difference decides their costs:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Property</th>
+        <th>GIN (29.5.1)</th>
+        <th>GiST</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Stored form</strong></td>
+        <td>One entry per lexeme with posting lists of matching rows</td>
+        <td>A fixed-length <em>signature</em> per document: each word hashed to one bit, all bits OR-ed together</td>
+      </tr>
+      <tr>
+        <td><strong>Exactness</strong></td>
+        <td>Exact on lexemes; heap recheck only when the query uses weight labels (GIN does not store them)</td>
+        <td><em>Lossy</em> — two words hashing to the same bit produce false matches that a heap recheck must reject</td>
+      </tr>
+      <tr>
+        <td><strong>Tuning dial</strong></td>
+        <td><code>fastupdate</code> pending list (below)</td>
+        <td><code>siglen</code> in bytes, default 124, maximum 2024 — longer signature, fewer collisions, larger index</td>
+      </tr>
+      <tr>
+        <td><strong>Verdict</strong></td>
+        <td>Preferred for text search; the right default for the speeches archive</td>
+        <td>Reach for it only with a reason (e.g. nearest-neighbour-style strategies); budget for recheck fetches</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>GIN fast update — where the write cost went:</strong> inserting one speech touches hundreds of lexeme entries, so by default GIN postpones that work into a temporary unsorted <em>pending list</em>; entries are merged into the main structure on vacuum/autoanalyze, or when the list grows past <code>gin_pending_list_limit</code>. Searches must scan the pending list as well as the main index, so a bloated pending list quietly slows reads — the mechanism behind 29.5.1's advice to build the index <em>after</em> the bulk COPY, and a reason to let autovacuum run promptly after large loads. Turning <code>fastupdate</code> off trades write speed for steadier read latency.</p>
+  <p><strong>Expression index or stored column?</strong> The twin column is not the only physical shape. An <em>expression index</em> — <code>CREATE INDEX ... USING gin (to_tsvector('english', speech_text))</code> — stores no redundant vector and less disk, but imposes two rules: only the two-argument form with an explicit configuration may appear in the index (a one-argument call would let <code>default_text_search_config</code> change under the index and corrupt dump/restore), and every query must repeat that exact expression to use it. A <em>stored column</em> (the 29.4 twin, ideally a generated column) costs the storage of the vector but frees queries from naming the configuration and avoids recomputing <code>to_tsvector</code> during rechecks — a saving that matters most under GiST. Rule of thumb: prototype with the expression index, graduate to the stored generated column when search becomes a hot path.</p>
+</div>
 <h3 id="29.5.2-worked-examples">29.5.2 Worked Examples</h3>
 <div class="example-box">
   <p>Example 1 — load check. After COPY, run <code>SELECT count(*) FROM docs_president;</code>. The count reads 35. A <code>SELECT *</code> shows the name, title, date, raw wording, and empty (NULL) vector before the UPDATE, then a full vector after the UPDATE. Setup is the file plus the COPY options; the substitution is the UPDATE; the end state is every row with both twins filled. Sense-check: any row whose vector is still NULL after the UPDATE was missed by the SET — recount NULLs with <code>WHERE speech_tsv IS NULL</code> and you should get zero.</p>
@@ -614,6 +776,32 @@ WHERE speech_tsv @@ to_tsquery('military &lt;-&gt; defense');</code></pre>
   <p>The same clip then shows the hits wrapped in angle marks instead of bold tags. The docs list more dials such as MinWords and MaxWords, which bound clip length, and MaxFragments, which caps how many clips per row return — for example <code>'StartSel = <, StopSel = >, MinWords=5, MaxWords=7, MaxFragments=1'</code> keeps one tight seven-word window per speech. Always use the same query in <code>ts_headline</code> as in the WHERE filter, or the highlighted words will drift from the matched rows. Sense-check: a clip that highlights neither term signals a query mismatch between the two calls — compare them first.</p>
 </div>
 <p>For reference across engines: MySQL shows context by returning the raw column and highlighting in the app, since <code>MATCH ... AGAINST</code> returns relevance but no clip function; Snowflake and Databricks likewise return raw text and format highlights outside SQL. PostgreSQL's <code>ts_headline</code> doing it inside the query is a genuine convenience — one reason news search and help search prototypes start here.</p>
+<div class="warning-box">
+  <p><strong>Pitfall — ts_headline output is not web-safe, and fragment mode is a different algorithm:</strong> Example 3 above showed the default single-clip headline. Two production facts complete the picture the lecture left open.</p>
+  <p>First, safety: the documentation warns explicitly that <code>ts_headline</code> output "is not guaranteed to be safe for direct inclusion in web pages". With <code>HighlightAll=false</code> (the default) some simple XML tags are stripped from the document, but arbitrary HTML markup is <em>not</em> reliably removed — documents are user- or web-sourced text, so a stored script tag can ride through a headline served to a browser. The rule for any public search page: strip HTML from the source document, or sanitise the headline output, <em>before</em> it reaches a template — the bold marks <code>&lt;b&gt;...&lt;/b&gt;</code> are the only markup you intend to add, and everything else in the clip must be treated as untrusted.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Headline mode</th>
+        <th>How fragments are chosen</th>
+        <th>Reach for it when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Non-fragment</strong> (<code>MaxFragments=0</code>, default)</td>
+        <td>One match is located; the single window within the allowed length containing the most query words is shown</td>
+        <td>Short evidence clips next to ranked rows, as in 29.6–29.7</td>
+      </tr>
+      <tr>
+        <td><strong>Fragment-based</strong> (<code>MaxFragments&gt;0</code>)</td>
+        <td>Each match is split into fragments of at most <code>MaxWords</code> words, preferring fragments with more query words and stretching them to include surrounding words when possible</td>
+        <td>Long speeches/reports where occurrences spread across sections and the reader needs several contexts</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Three further dials govern both modes: <code>HighlightAll=true</code> returns the whole document with every query word marked (ignoring the length dials — expensive on full speeches, so gate it behind matching rows only); <code>ShortWord</code> (default 3) drops short words at clip edges unless they are query terms; and <code>FragmentDelimiter</code> (default <code>...</code>) separates multiple fragments. In either mode, if no query match can be identified at all, a single fragment of the first <code>MinWords</code> words is returned — a headline with no marks is therefore a query-mismatch symptom (29.6's sense-check again), not an empty-string bug. And performance discipline from 29.6.3 still applies: <code>ts_headline</code> reparses the original document, so it belongs on filtered rows, never in a scan over the whole archive.</p>
+</div>
 <h3 id="29.6.3-practical-tips">29.6.3 Practical Tips</h3>
 <p>Build one ask at a time and count rows before adding clips. Add ORDER BY speech_date for time stories. Use ts_headline only on the rows that pass — put the <code>@@</code> test in WHERE and the headline in SELECT — so the clip work stays small. When a theme count looks surprising, headline two or three rows before charting: a single odd sense of a word can inflate a whole series.</p>
 
@@ -632,6 +820,52 @@ WHERE speech_tsv @@ to_tsquery('military &lt;-&gt; defense');</code></pre>
   <p>Long speeches can tilt raw scores, since more wording means more chances to hit. A third input to ts_rank sets a <em>normalization</em> choice — a setting that scales the score by length so long and short speeches sit on fair terms. The call shape is ts_rank with vector, query, and a number flag, as in <code>ts_rank(search_speech_text, to_tsquery('english', 'war & security & threat & enemy'), 1)</code>. The flag 1 divides by document length; the documentation lists further flags for unique-word scaling and related options. With the length flag set, the same rows rescale and the order can shift: a raw top row near 0.35 can fall behind a shorter dense speech once size stops ruling. The exact numbers shift with the flag, yet the aim stays fixed — length stops ruling the order.</p>
 </div>
 <p>The textbook's four-term demo makes the effect concrete. Unnormalized, Clinton's 1997 message tops near 0.358, partly because it is one of the longest speeches in the table; normalized by length with flag 1, Bush's 2004 speech moves to the top near 0.000103 while Truman's 1946 message drops out of the top five. Three of five rows survive both orderings — a reassuring sign those three deserve a closer read whatever the scaling.</p>
+<div class="key-concept">
+  <p><strong>The normalization integer is a bit mask, not a dial:</strong> 29.7 showed flag <code>1</code> with a generic "divides by length" gloss. The integer actually packs independent behaviours that combine with <code>|</code> and are applied in the order listed; the signature also hides an optional first argument, <code>ts_rank(weights, vector, query[, normalization])</code>, whose array is read in <strong>D, C, B, A</strong> order with defaults <code>{0.1, 0.2, 0.4, 1.0}</code> (see the setweight discussion in 29.4).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Bit</th>
+        <th>Transformation applied to the raw rank \(r\)</th>
+        <th>Effect</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>0</strong> (default)</td>
+        <td>None — document length ignored</td>
+        <td>Long documents win by sheer hit count</td>
+      </tr>
+      <tr>
+        <td><strong>1</strong></td>
+        <td>\[ r \div \bigl(1 + \ln L\bigr) \]</td>
+        <td>Gentle, logarithmic length dampening — length helps, but with diminishing returns</td>
+      </tr>
+      <tr>
+        <td><strong>2</strong></td>
+        <td>\[ r \div L \]</td>
+        <td>Strict per-word density — the textbook demo's length normalisation</td>
+      </tr>
+      <tr>
+        <td><strong>4</strong></td>
+        <td>Divide by mean harmonic distance between extents</td>
+        <td>Implemented by <code>ts_rank_cd</code> only; rewards tight clustering</td>
+      </tr>
+      <tr>
+        <td><strong>8</strong> / <strong>16</strong></td>
+        <td>Divide by unique-word count \(U\), or by \(1 + \ln U\)</td>
+        <td>Fairer when documents differ in vocabulary richness rather than raw length</td>
+      </tr>
+      <tr>
+        <td><strong>32</strong></td>
+        <td>\[ r \div (r + 1) \]</td>
+        <td>Cosmetic squashing into \((0,1)\); monotonic, so it <em>cannot</em> change the ordering</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Here \(L\) is the document length (lexeme count) and \(U\) its unique-word count. <strong>Worked trace — bit 1 versus bit 2:</strong> give two speeches the same raw rank \(r = 0.6\), one with \(L = 100\) lexemes and one with \(L = 10{,}000\). Bit 1 divides by \(1 + \ln 100 \approx 5.61\) versus \(1 + \ln 10{,}000 \approx 10.21\), yielding roughly \(0.107\) versus \(0.059\) — the long speech is penalised but still competitive. Bit 2 divides by \(100\) versus \(10{,}000\), yielding \(0.006\) versus \(0.00006\) — a hundred-fold gap that effectively ranks by density alone. Bit 1 is therefore the safer exploratory default; bit 2 answers the stricter question "hits per word". Bits combine freely — <code>1|32</code> log-dampens <em>and</em> squashes for display — because each specified transformation runs in the listed order.</p>
+  <p><strong>ts_rank_cd and the cover-density idea:</strong> <code>ts_rank</code> scores term frequency and (through weights) field importance; <code>ts_rank_cd</code> additionally scores <em>proximity</em>. It computes a cover density in the sense of Clarke, Cormack, and Tudhope (1999): the smallest window covering the query's lexemes is found, and documents whose hits cluster tightly score above documents scattering the same terms across pages — the right scorer for phrase-like asks such as <code>'military &lt;-&gt; defense'</code>. Two mechanical consequences follow: cover density needs positions, so lexemes stripped of positions by <code>strip()</code> are ignored (a fully stripped vector scores zero), and ranking is pure local arithmetic — <strong>neither function uses any global corpus information</strong>, so there is no inverse-document-frequency term; a rare word and a ubiquitous word count alike at equal local frequency. When a theme ranking feels wrong, check the flag bits and weights first, then headline the top rows — 29.6's own diagnostic — before reaching for an external scorer.</p>
+</div>
 <h3 id="29.7.1-worked-examples">29.7.1 Worked Examples</h3>
 <div class="example-box">
   <p>Example 1 — plain rank. Run the military defense ask with ts_rank and no flag. Three rows return with raw scores near 0.09, 0.58, and 0.19. Add <code>ORDER BY score DESC</code>. The top row is the tightest term fit — the 1958 Eisenhower row. Setup is the same WHERE filter as the match query; the substitution is adding the rank expression to SELECT; the end state is the same rows, honestly ordered. Sense-check: the WHERE filter and the rank call carry the identical query string, so every scored row is a matched row and no matched row lacks a score.</p>

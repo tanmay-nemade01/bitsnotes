@@ -500,6 +500,37 @@
   <p><strong>Hook — the engine computed results, but which rows should it actually send out?</strong> A streaming word-count query keeps an internal result table that grows and changes with every micro-batch. When the engine writes that table to a sink (Kafka, a database, or files), it must decide <em>how much</em> to write and <em>how often</em>. That decision is the output mode — and picking the wrong one either floods your sink with redundant data or breaks your storage format entirely.</p>
 </div>
 <p>When writing the results of streaming aggregations or queries to external sinks (such as Kafka, databases, or file storage), Structured Streaming provides three distinct <strong>output modes</strong>. The output mode defines how much accumulated state and which result rows are written to the sink during each trigger execution.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how trigger timing itself is configured:</strong> The output mode decides <em>what</em> a trigger writes; the query's <strong>trigger setting</strong> decides <em>when</em> triggers fire. The lecture's traces assume a fixed trigger interval, but Structured Streaming supports three progressively more deliberate scheduling choices for micro-batch queries:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Trigger setting</th>
+        <th>When micro-batches run</th>
+        <th>Key behaviour / trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Unspecified (default)</strong></td>
+        <td>As soon as the previous micro-batch completes — no waiting</td>
+        <td>Lowest latency the engine can sustain; a fast query triggers almost continuously, so it pays scheduling overhead even when little new data arrived</td>
+      </tr>
+      <tr>
+        <td><strong>Fixed-interval (<code>processingTime</code>)</strong></td>
+        <td>At the user-specified processing-time interval (e.g. every 5 seconds)</td>
+        <td>If the previous micro-batch overruns the interval, the next starts immediately on completion rather than waiting for the next boundary — intervals are a <em>minimum spacing target</em>, not a hard schedule; no micro-batch fires when no new data is available</td>
+      </tr>
+      <tr>
+        <td><strong>Available-now (<code>availableNow=True</code>)</strong></td>
+        <td>Processes all data available <em>now</em> (possibly across several micro-batches), then the query stops on its own</td>
+        <td>Suits periodic spin-up/process/shutdown batch-style jobs on a stream; watermark advances per micro-batch and a final no-data batch runs if needed, keeping state size predictable</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>In PySpark the choice is made at write time, e.g. <code>.trigger(processingTime="5 seconds")</code> for the fixed-interval case or <code>.trigger(availableNow=True)</code> for process-and-stop. Sense-check against the traces in this lecture: "trigger every 5 minutes" is exactly the fixed-interval case — had a micro-batch overrun its 5-minute slot, the next would have started late but immediately, shifting the \(t_{\text{sys}}\) labels without changing the watermark rules.</p>
+</div>
 <h3 id="12.2.1-complete-output-mode">12.2.1 Complete Output Mode</h3>
 <p>In <strong>Complete Mode</strong>, the entire updated result table is written to the sink at every trigger interval. The engine retains all historical aggregate state across all micro-batches and re-emits the full cumulative table state upon receiving new data.</p>
 <div class="important-note">
@@ -855,6 +886,17 @@
     </tbody>
   </table>
   <p><strong>Why this matters here:</strong> the declaration shown in Section 12.3.1, <code>window("event_time", "10 minutes")</code>, has no third argument, so it specifies a <em>tumbling</em> 10-minute window and would emit only one window per span — it cannot produce the two overlapping windows <code>[0, 10]</code> and <code>[5, 15]</code> finalized at triggers 5 and 6. To generate this trace the grouping must be <code>window("event_time", "10 minutes", "5 minutes")</code>. Generalizing, a window of width \(W\) with a slide \(S\) strictly smaller than \(W\) places each interior event in \(\lceil W/S \rceil\) windows; here \(10/5 = 2\), which is exactly why the tuple <code>(13, "owl")</code> is counted in both final windows. The optional <code>startTime</code> shifts the epoch-aligned origin (for example, 15 minutes for windows that start quarter-past the hour), which matters when aligning windows to business reporting boundaries.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — session windows, the third window type:</strong> Tumbling and sliding above are both <em>fixed-size</em> windows aligned to the clock. Spark supports a third type with a fundamentally different rule: a <strong>session window</strong> has a <em>dynamic</em> size driven by the data itself. A session starts with an input event and <strong>expands</strong> as long as each following event (for the same grouping key) arrives within a <strong>gap duration</strong> of the previous one; it closes when no event arrives within the gap after the latest event. The window's extent is therefore \([t_{\text{first}},\, t_{\text{last}} + \text{gap}]\), not a clock boundary — ideal for user sessions, where "active for 20 minutes, idle for an hour, active again" should be two sessions, not two arbitrary clock buckets.</p>
+  <p><strong>Worked trace:</strong> events for one user at \(t = 0, 3, 12\) minutes with a 5-minute gap. Events 0 and 3 are within 5 minutes of each other, so they merge into session \([0, 3+5] = [0, 8]\). Event 12 arrives more than 5 minutes after 3, so it starts a new session \([12, 17]\). Two sessions are emitted — whereas tumbling 10-minute windows would have forced these into \([0,10]\) and \([10,20]\) regardless of the idle gap.</p>
+  <pre><code>.withWatermark("timestamp", "10 minutes") \
+ .groupBy(session_window("timestamp", "5 minutes"), "userId") \
+ .count()</code></pre>
+  <ul>
+    <li><strong>Restrictions that follow from dynamic size:</strong> Update Mode is not supported for session-window aggregations (a session can still grow, so "changed rows" semantics are awkward — use Append with a watermark, or Complete); the grouping key must contain at least one column besides the session window; and the gap may be given per-row by an expression, with non-positive gaps filtered out.</li>
+    <li><strong>Cost note:</strong> merging sessions needs a sort within partitions before grouping, so by default Spark skips partial aggregation for session windows — fine for few events per key, a real cost when one key dominates a partition (a session-specific config flag re-enables partial aggregation).</li>
+  </ul>
 </div>
 <p>The timeline is tracked across system processing time \(t_{\text{sys}}\) (horizontal axis) and event timestamps \(t_{\text{event}}\) embedded in data tuples <code>(event_time, word)</code>.</p>
 <pre><code>System Processing Timeline (t_sys):
@@ -1458,6 +1500,18 @@ Reg.    Class.           Clust.   Assoc.             Agent   Reward</code></pre>
 <div class="key-concept">
   <p><strong>Formalize — the pieces of the RL loop.</strong> At each step \(t\): the agent reads the state \(s_t\) from the state space \(\mathcal{S}\); the <em>policy</em> \(\pi(a \mid s)\) gives the probability of choosing action \(a_t \in \mathcal{A}\) in that state; acting moves the environment to \(s_{t+1}\) and returns reward \(r_t\). The objective is the <em>discounted</em> sum \(\sum_{t=0}^{\infty} \gamma^t r_t\), where the discount factor \(\gamma \in [0, 1)\) makes a rupee now worth more than a rupee later — that is what makes the agent prefer quick rewards without entirely ignoring distant ones.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Formalize — MDP, value functions, and the Bellman recursion:</strong> The loop above is an instance of a <strong>Markov Decision Process (MDP)</strong> \((\mathcal{S}, \mathcal{A}, p, r, \gamma)\): transitions \(p(s', r \mid s, a)\) give the probability of next state and reward, and the <em>Markov property</em> says the future depends on the past only through \(s_t\). The discounted return collected from time \(t\) onward under policy \(\pi\) is \(G_t = \sum_{k=0}^{\infty} \gamma^k r_{t+k}\). Two expectations summarize a policy's quality:</p>
+  <p>\[ V^{\pi}(s) = \mathbb{E}_{\pi}\left[ G_t \mid s_t = s \right], \qquad Q^{\pi}(s, a) = \mathbb{E}_{\pi}\left[ G_t \mid s_t = s,\, a_t = a \right] \]</p>
+  <p>First-step decomposition of the return gives the <strong>Bellman equation</strong> — the value of a state equals the immediate reward plus the discounted value of wherever you land next:</p>
+  <p>\[ V^{\pi}(s) = \sum_a \pi(a \mid s) \sum_{s', r} p(s', r \mid s, a) \left[ r + \gamma V^{\pi}(s') \right] \]</p>
+  <p>The optimal action-value function satisfies the <strong>Bellman optimality equation</strong>, and the optimal policy is then greedy in it, \(\pi^*(s) = \arg\max_a Q^*(s, a)\):</p>
+  <p>\[ Q^*(s, a) = \sum_{s', r} p(s', r \mid s, a) \left[ r + \gamma \max_{a'} Q^*(s', a') \right] \]</p>
+  <p>When the transition model \(p\) is unknown, <strong>Q-learning</strong> estimates \(Q^*\) from experienced transitions alone, moving each estimate a step \(\alpha \in (0, 1]\) toward a bootstrapped target:</p>
+  <p>\[ Q(s, a) \leftarrow Q(s, a) + \alpha \left[ r + \gamma \max_{a'} Q(s', a') - Q(s, a) \right] \]</p>
+  <p><strong>Worked one-step trace:</strong> suppose \(Q(s, a) = 2\), the agent takes \(a\), receives \(r = 3\), lands in \(s'\) with \(\max_{a'} Q(s', a') = 4\), and \(\gamma = 0.9,\ \alpha = 0.5\). Target \(= 3 + 0.9 \times 4 = 6.6\); TD error \(= 6.6 - 2 = 4.6\); update: \(Q(s, a) \leftarrow 2 + 0.5 \times 4.6 = 4.3\). The estimate moved halfway to the target — repeated experience drives it toward \(Q^*\).</p>
+  <p><strong>The exploration–exploitation dilemma:</strong> always acting greedily on current \(Q\) may never discover better actions elsewhere, so practical agents explore \(\varepsilon\)-greedily — with probability \(\varepsilon\) pick a random action, otherwise the greedy one — decaying \(\varepsilon\) as \(Q\) estimates mature. This credit-assignment machinery, not just the return sum, is what "learning from trial and error" actually computes.</p>
+</div>
 <ul>
   <li>Real-world applications: Autonomous vehicle navigation, chess/Go game engines (DeepMind AlphaGo), robotic arm manipulation, algorithmic trading strategies.</li>
 </ul>
@@ -1471,6 +1525,36 @@ Reg.    Class.           Clust.   Assoc.             Agent   Reward</code></pre>
     <li><strong>RL is not supervised:</strong> there is no labeled "correct action"; the agent only receives a reward signal, which is delayed and sparse, making credit assignment (which action caused the reward) the hard part.</li>
     <li><strong>K-means needs \(K\) chosen up front:</strong> the algorithm partitions into exactly \(K\) clusters; choosing \(K\) wrong produces forced groupings, and the result depends on the initial centers.</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — semi-supervised and self-supervised feedback regimes:</strong> The three paradigms above assume data is either fully labelled (supervised), fully unlabelled (unsupervised), or learned from rewards (RL). Real big-data problems usually sit in between — a small labelled set plus a large unlabelled pool — which motivates two further regimes:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Regime / mechanism</th>
+        <th>How it works</th>
+        <th>Assumption it leans on</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Semi-supervised — self-training</strong></td>
+        <td>Train a supervised classifier on the labelled points; predict labels for unlabelled points; add only the most confident predictions (probability above a threshold, or top-\(k\)) as pseudo-labels; retrain; repeat until no new points pass the criterion</td>
+        <td>The classifier's confidence is meaningful — it must be reasonably calibrated, or confident mistakes become pseudo-labelled "facts" and errors compound</td>
+      </tr>
+      <tr>
+        <td><strong>Semi-supervised — label propagation / spreading</strong></td>
+        <td>Build a similarity (kernel or \(k\)-NN) graph over <em>all</em> points; true labels diffuse along edges from labelled seeds to unlabelled neighbours, clamped so seeds keep (most of) their ground truth</td>
+        <td>Smoothness/manifold structure: nearby points in feature space tend to share labels — fails when classes overlap in the chosen features</td>
+      </tr>
+      <tr>
+        <td><strong>Self-supervised pre-training</strong></td>
+        <td>Create a supervised task from the data itself (e.g. predict masked tokens from context, or predict one view of an input from another) and pre-train representations on unlabelled data; fine-tune on the small labelled set afterwards</td>
+        <td>The pretext task forces the model to learn features that transfer to the real task — nothing is labelled by humans at pre-training time</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>When it wins:</strong> labelling is the bottleneck (medical images, fraud investigations, OCR of archives) while unlabelled data is cheap — semi-supervised methods "can perform well when we have a very small amount of labeled points and a large amount of unlabeled points" precisely because the unlabelled pool reveals the shape of the data distribution. <strong>Pitfall:</strong> semi-supervised gains are assumption-dependent; if the smoothness or cluster assumption fails, pseudo-labelling can do worse than the small supervised model alone — validate on a held-out labelled set before trusting the extra data.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> ML projects follow a six-stage pipeline from collection to deployment; paradigms split by feedback type — supervised (labeled answers; regression vs. classification), unsupervised (hidden structure; clustering and association rules with Support/Confidence/Lift), and reinforcement (trial-and-error rewards). Whatever the paradigm, you need numbers to say whether a model is good — and that is the topic of the final section, evaluation metrics.</p>
@@ -1566,6 +1650,17 @@ Reg.    Class.           Clust.   Assoc.             Agent   Reward</code></pre>
     <li><strong>Reporting Accuracy alone:</strong> on a 99:1 dataset, an Accuracy of 99% may be achieved by a model that predicts the majority class for everything.</li>
   </ul>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — choosing the threshold: ROC and PR curves:</strong> Everything so far assumed hard predictions \(\hat{y} \in \{0, 1\}\). Real classifiers usually output a <em>score</em> (e.g. a fraud probability), and a threshold converts scores to predictions: predict positive iff score \(\ge \tau\). Sweeping \(\tau\) traces a whole family of confusion matrices — lowering \(\tau\) catches more fraud (Recall \(\uparrow\)) but raises more false alarms (Precision \(\downarrow\)). Two standard plots summarize the sweep:</p>
+  <ul>
+    <li><strong>ROC curve:</strong> plot the True Positive Rate \(\text{TPR} = TP/(TP+FN)\) (= Recall) against the False Positive Rate \(\text{FPR} = FP/(FP+TN)\) as \(\tau\) varies. The area under it, <strong>ROC-AUC</strong>, lies in \([0.5, 1]\): 1.0 is perfect ranking, 0.5 is no better than chance. It needs no per-label threshold optimisation — one number scores the ranking itself.</li>
+    <li><strong>Precision–Recall curve &amp; Average Precision:</strong> plot Precision against Recall over thresholds; its summary \(\text{AP} = \sum_n (R_n - R_{n-1})\,P_n\) (precision \(P_n\) at recall \(R_n\)) focuses on the positive class, so it stays informative when positives are rare — exactly the fraud setting above, where ROC can look flattering because TN dominates FPR's denominator.</li>
+  </ul>
+  <p><strong>Worked trace:</strong> true labels \(y = [0, 0, 1, 1]\), scores \([0.1, 0.4, 0.35, 0.8]\). At \(\tau = 0.8\): TP=1, FN=1, FP=0, TN=2 → TPR \(= 0.5\), FPR \(= 0\). At \(\tau = 0.4\): TP=1, FN=1, FP=1, TN=1 → TPR \(= 0.5\), FPR \(= 0.5\). At \(\tau = 0.35\): TP=2, FN=0, FP=1, TN=1 → TPR \(= 1.0\), FPR \(= 0.5\). At \(\tau = 0.1\): everything positive → TPR \(= 1.0\), FPR \(= 1.0\). The ROC points \((0,0), (0,0.5), (0.5,0.5), (0.5,1), (1,1)\) hug the top-left better than the diagonal (chance) line — a usable operating point is then picked from the curve by business cost (fraud: high-TPR region; spam: low-FPR region), not by defaulting to \(\tau = 0.5\).</p>
+  <p><strong>Two companion metrics for imbalanced data:</strong> <em>Specificity</em> (true negative rate) \(\text{TNR} = TN/(TN+FP) = 1 - \text{FPR}\) measures the negative-class side that Precision/Recall ignore; <em>Balanced Accuracy</em> averages the two class-wise rates so a majority-class guesser scores only chance:</p>
+  <p>\[ \text{Balanced Accuracy} = \frac{1}{2}\left( \frac{TP}{TP + FN} + \frac{TN}{TN + FP} \right) \]</p>
+  <p>Sense-check on this lecture's fraud numbers (TP=15, FN=5, FP=10, TN=970): Specificity \(= 970/980 \approx 0.990\), so Balanced Accuracy \(= \tfrac{1}{2}(0.75 + 0.990) \approx 0.870\) — a far less flattering (and more honest) headline than the 98.5% Accuracy.</p>
+</div>
 <h3 id="12.7.2-regression-evaluation-metrics">12.7.2 Regression Evaluation Metrics</h3>
 <p>For regression tasks predicting continuous target values \(\hat{y}_i\) against ground truth values \(y_i\) over \(N\) evaluation samples:</p>
 <ol>
@@ -1608,6 +1703,36 @@ Reg.    Class.           Clust.   Assoc.             Agent   Reward</code></pre>
     <li><strong>Reading \(R^2 = 1\) as "the model is always right":</strong> \(R^2 = 1\) means <em>on this data</em> predictions match perfectly; it says nothing about unseen data (overfitting can inflate \(R^2\)).</li>
     <li><strong>Comparing RMSE across differently scaled targets:</strong> RMSE is unit-dependent; compare \(R^2\) (unitless) or normalize instead.</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — three further regression metrics and when each is the honest choice:</strong></p>
+  <table>
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Definition</th>
+        <th>Use it when / pitfall</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Median Absolute Error (MedAE)</strong></td>
+        <td>\[ \text{MedAE} = \text{median}\left( |y_1 - \hat{y}_1|, \dots, |y_N - \hat{y}_N| \right) \]</td>
+        <td>Report the <em>typical</em> error robustly: the median ignores a few wild outliers that dominate MSE and even sway MAE; pitfall — it says nothing about the tail, so pair it with Max Error in safety-critical settings</td>
+      </tr>
+      <tr>
+        <td><strong>Mean Absolute Percentage Error (MAPE)</strong></td>
+        <td>\[ \text{MAPE} = \frac{1}{N} \sum_{i=1}^{N} \frac{|y_i - \hat{y}_i|}{\max(\epsilon, |y_i|)} \]</td>
+        <td>Errors judged <em>relative</em> to the actual value and invariant to global rescaling of the target; pitfalls — undefined/blowing up when a true \(y_i \approx 0\) (hence the \(\epsilon\) guard), and asymmetric: over-predictions are unbounded while under-predictions cap at 100%, so MAPE silently prefers models that under-predict</td>
+      </tr>
+      <tr>
+        <td><strong>Max Error</strong></td>
+        <td>\[ \text{MaxError} = \max_i |y_i - \hat{y}_i| \]</td>
+        <td>The worst-case residual — the metric for "how bad can one prediction get?"; pitfall — a single outlier decides it entirely, so it complements rather than replaces average-case metrics</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Selection rule:</strong> MSE-family metrics punish outliers quadratically, MAE linearly, MedAE not at all beyond the median — the choice is really a statement about which errors your application cannot afford. A model card that reports only one of them hides exactly the failure mode the others would expose.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> Classification models are judged through the confusion matrix — Accuracy (overall correctness), Precision (alarm quality), Recall (coverage of positives), and F1 (their balance) — while regression models are judged by error magnitudes (MSE, RMSE, MAE) and explained variance (\(R^2\)). With streaming ingestion, the ML pipeline, and evaluation metrics covered, this lecture's arc — from data in motion to judging the models trained on it — is complete.</p>

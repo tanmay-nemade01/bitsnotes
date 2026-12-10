@@ -502,6 +502,40 @@
   <p>Remove duplicates before splitting. That order matters. If the same row sits in both train and test, facts from the held-out test leak into training. That leak is called <em>data leakage</em> (test facts leaking into training, often inflating scores by 5 to 15 points). Deduplicate first, then split. Deduplicate before split stops test leakage into training.</p>
 </div>
 <p>Validate splits. Cross-fold validation, probability checks, and the population stability index, written PSI (a drift score across bins, often 0.05 per bin shift as a watch line), were named as methods to spot unstable splits and to steer away from underfit, overfit, and toward best fit. <em>Underfit</em> (model too plain, misses patterns, such as a line fit to a curve) means the model is too plain and misses patterns. <em>Overfit</em> (model memorizes training noise, such as 100 percent train but 70 percent test) means the model memorizes training noise. <em>Best fit</em> (learns patterns that hold on new data, such as 85 percent train and 83 percent test) means it learns patterns that hold on new data. Version the splits and the data so runs can be repeated. Stores named for this purpose include GitHub style version control, metadata stores, and model registries.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Choosing the Split by Dependence Structure:</strong> A plain percentage split silently assumes rows are independent and identically distributed. Three upgrades cover the cases where that assumption breaks, and each one removes a different leakage channel that dedup-before-split alone cannot stop.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Split rule</th>
+        <th>Mechanism</th>
+        <th>Leakage it blocks</th>
+        <th>Watch-out</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Stratified split</strong></td>
+        <td>Split each class separately so train and test keep (approximately) the full-set class shares: a class with share \(p_c\) contributes \(p_c \times n_{test}\) rows to test</td>
+        <td>Random-fold class starvation — with 9 percent positives in 1000 rows, a plain 80-20 draw can easily land near 11 or 25 positives in the 200-row test set instead of 18, making precision-style scores swing by fold luck</td>
+        <td>Preserves shares but hides rare-class uncertainty: folds look more homogeneous than the true sampling variation</td>
+      </tr>
+      <tr>
+        <td><strong>Group-disjoint split</strong></td>
+        <td>Assign every row of a group (patient, device, household, store) to exactly one side, so train groups \(\cap\) test groups \(= \varnothing\)</td>
+        <td>Entity memorisation: with 3 patients contributing 10 rows each, a row-wise split puts the same patient on both sides and rewards recognising the patient, not the disease pattern</td>
+        <td>Group sizes differ, so side sizes are approximate; stratify groups when class balance also matters</td>
+      </tr>
+      <tr>
+        <td><strong>Forward-in-time split</strong></td>
+        <td>Train only on rows with timestamp \(\le t_{cut}\), test only on rows after \(t_{cut}\); successive folds extend the training window, never shuffle it</td>
+        <td>Future leakage: shuffled time data trains on rows artificially close to (or after) test rows, inflating validation scores that collapse live</td>
+        <td>Needs a long enough history per fold; compare candidate models over identical time ranges</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Rule:</strong> pick the split by asking what one test row shares with training rows — a class label (stratify), an entity (disjoint groups), or a time neighbourhood (forward only). If none of the three applies, the plain percentage split in the text above is safe.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked example — 1000 rows at 80-20.</strong> Start with \(n = 1000\) rows. Drop 20 exact duplicates first, leaving 980 clean rows. Apply \(p_{train} = 0.8\): \(n_{train} = 0.8 \times 980 = 784\) and \(n_{test} = 980 - 784 = 196\). Final answers: <strong>784 training rows, 196 test rows</strong>. Sense-check: the parts sum to 980, and no duplicate ID appears on both sides because dedup ran before the split.</p>
 </div>
@@ -663,6 +697,12 @@ flowchart LR
   </tbody>
 </table>
 <p>When to pick which: live requests read online, nightly jobs and training read offline, and both cite the same feature name and version.</p>
+<div class="example-box">
+  <p><strong>Worked trace — the point-in-time (as-of) join behind offline training rows:</strong> the offline store holds <em>versions</em> of a feature, each stamped with its event time. For a training row stamped \(t\), the join may only use the latest version with event time at or before \(t\):</p>
+  <p>\[v^{*}(e, t) = v\big(\arg\max\{\, t_f : t_f \le t,\ \text{entity} = e \,\}\big)\]</p>
+  <p>where \(v^{*}(e,t)\) is the feature value joined onto entity \(e\)'s training row at time \(t\), and \(t_f\) ranges over that entity's feature event times. Trace: customer A's 30-day spend is versioned 12,400 at 2026-01-05 and 15,600 at 2026-02-03. A training row dated 2026-02-01 must join <strong>12,400</strong> (the version latest at or before 2026-02-01). A naive "join the newest row per customer" join would attach <strong>15,600</strong> — spend that had not happened yet on 2026-02-01 — and the model quietly learns from the future.</p>
+  <p><strong>Two guards complete the rule:</strong> (1) <em>Freshness (TTL):</em> if \(t - t_f^{*}\) exceeds the feature's time-to-live, return missing/stale rather than an ancient value the serving path would never see, so training matches serving. (2) <em>Knowledge time:</em> a version whose event occurred before \(t\) but only arrived in the store after \(t\) (late-arriving data) was not knowable at \(t\); strict point-in-time correctness requires the arrival stamp to satisfy the same \(\le t\) bound, otherwise backfills leak future revisions into old training rows. Final answers: <strong>correct joined value 12,400; naive latest join 15,600; the 3,200 gap is pure future leakage</strong>.</p>
+</div>
 <h3 id="16.4.2-model-registry" class="subsection-title">16.4.2 Model Registry</h3>
 <p>A <em>model registry</em> (the store for machine learning model artifacts plus linked data snapshot, code version, and model type, often 10 to 500 versions) is the store for machine learning model artifacts. It holds trained models plus linked metadata such as data snapshot, code version, and model type. It acts like version control for models.</p>
 <p>A team may try an ensemble, a random forest, and one more method side by side. The winning model is saved. In Python that save is often a pickle file or model file. The registry records which data and which code made that file. Last week built a model and saved it. Next time metrics dip, the team can open the registry, compare the past model, and see what changed in data or code. That compare is the fastest debug path when live scores fall without a code deploy.</p>
@@ -737,6 +777,47 @@ flowchart LR
 <p>Models are often black boxes. A team can run a model yet not know why it chose a value. <em>Explainable AI</em>, written XAI (methods that show which features pushed a decision and by how much, such as SHAP and LIME), opens that box a little. It shows which features pushed a decision and by how much. It supports reliability, trust, usability, fairness, privacy care, and harm reduction. It helps spot data bias, model bias, and social bias. Interpretability is the key term: can a person read why the model acted? Black box to white box through LIME and SHAP with loan and gold intuition is the running thread of this section.</p>
 <p>Named XAI techniques include SHAP, LIME, partial dependence plots, and individual conditional expectation plots. SHAP is a Python package based on game-theory shares. LIME is a package that explains one prediction at a time by testing small changes nearby. Partial dependence shows the average effect of one feature. Individual conditional expectation shows that effect per row. Google and open-source groups both ship such tools. Industry trend notes SHAP as the gold standard for interpretability while LIME stays popular for fast local reads.</p>
 <div class="key-concept">
+  <p><strong>Formal mechanisms behind the named tools.</strong> <em>LIME</em> fits a simple local surrogate \(g\) (usually a sparse linear model) around one instance \(\mathbf{x}\) by solving</p>
+  <p>\[\xi(\mathbf{x}) = \arg\min_{g \in G}\; \mathcal{L}(\hat{f}, g, \pi_{\mathbf{x}}) + \Omega(g)\]</p>
+  <p>where \(\hat{f}\) is the black-box model, \(\mathcal{L}\) is a proximity-weighted fidelity loss measuring how well \(g\) mimics \(\hat{f}\) near \(\mathbf{x}\), \(\pi_{\mathbf{x}}\) is a proximity kernel such as \(\pi_{\mathbf{x}}(\mathbf{z}) = \exp(-D(\mathbf{x},\mathbf{z})^2 / \sigma^2)\) that down-weights perturbed samples far from \(\mathbf{x}\), and \(\Omega(g)\) penalises surrogate complexity (for example, the number of features \(K\) allowed a non-zero weight). <strong>Trade-off:</strong> small \(\sigma\) and small \(K\) give a readable but possibly unfaithful (low-fidelity) explanation; widening the neighbourhood or allowing more features raises fidelity but the "local" story drifts toward a global one. Because perturbed samples are drawn at random, repeating LIME can flip a feature's sign — explanations must be stability-checked across seeds and kernel widths before they are shown to a loan officer or care team.</p>
+  <p><em>Partial dependence</em> is the global companion: for feature set \(S\) with complement \(C\),</p>
+  <p>\[\hat{f}_{S}(\mathbf{x}_{S}) = \frac{1}{n} \sum_{i=1}^{n} \hat{f}(\mathbf{x}_{S}, \mathbf{x}_{C}^{(i)})\]</p>
+  <p>which forces every training row to the same value \(\mathbf{x}_{S}\) and averages — equivalently, it averages all ICE curves. Its failure mode is correlation: forcing a 50 kg weight onto a 2 m person averages predictions for combinations that never occur, so the curve describes the model's extrapolation, not observed behaviour.</p>
+</div>
+<div class="important-note">
+  <p><strong>Missing global variant — Accumulated Local Effects (ALE):</strong> ALE repairs the correlated-feature failure by averaging <em>local differences</em> instead of predictions. The feature is cut into quantile intervals; inside each interval, rows have the feature moved to the interval's upper and lower edges, the prediction difference is averaged over rows actually in that interval (conditional, not marginal), and the interval effects are accumulated and centred. Because only rows near each value contribute, impossible feature combinations never enter the average.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Method</th>
+        <th>Averages what, over what</th>
+        <th>Scope</th>
+        <th>Failure mode to check</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>PDP / ICE</td>
+        <td>Predictions, over the marginal distribution of other features</td>
+        <td>Global (PDP), per-row (ICE)</td>
+        <td>Correlated features create unrealistic rows; flat average can hide opposing per-row effects that ICE reveals</td>
+      </tr>
+      <tr>
+        <td>ALE</td>
+        <td>Local prediction <em>differences</em>, over rows inside each quantile interval</td>
+        <td>Global main effect (and 2-D interaction effect)</td>
+        <td>Interval count trades smoothness against fidelity; effects are local, so read the curve as accumulated local steps, not one row's response</td>
+      </tr>
+      <tr>
+        <td>LIME</td>
+        <td>Black-box predictions on perturbed samples, proximity-weighted</td>
+        <td>Local, one instance</td>
+        <td>Kernel width / sample randomness can reverse signs; always report fidelity and rerun stability</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="key-concept">
   <p>Scores hide reasons. LIME shows why one case got its label by testing nearby variants. SHAP shows each feature share in the final number. Both expose weak drivers, biased drivers, and drivers to drop. That turns a black box into a more white box that reviewers can trust.</p>
 </div>
 <p>Finance, health, retail pricing, and vision teams use SHAP or LIME to defend a decision to reviewers, buyers, or care teams. A loan officer, a care team, or a buyer can read the chart without opening model code.</p>
@@ -759,6 +840,16 @@ flowchart LR
   <p><strong>Worked example — gold price SHAP waterfall from base 1483.83.</strong> One waterfall case was walked through. The base value \(f_{base}\) was about 1483.83. The final output \(f(x)\) was near 1499. Stated pushes were about plus 10 from inflation, plus 8.33 from one driver, plus 0.83 from another, and minus 2.5 from the US dollar index term. In additive form:</p>
   <p>\[f(x) = f_{base} + 10 + 8.33 + 0.83 - 2.5 + \dots\]</p>
   <p>where \(f(x)\) is the final prediction, \(f_{base}\) is the base value near 1483.83, and each signed term is one feature share. Step sum: \(1483.83 + 10 = 1493.83\), plus 8.33 gives 1502.16, plus 0.83 gives 1502.99, minus 2.5 gives 1500.49, with small remaining shares landing near <strong>1499</strong>. Final answers: <strong>base 1483.83, final near 1499, US dollar index top driver by mean absolute share</strong>. Sense-check: a 15-point net move on a 1483 base is about 1 percent, which fits a calm gold day driven by mixed macro pulls.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Formal definition — where the waterfall blocks come from:</strong> each SHAP block is a <em>Shapley value</em> from cooperative game theory. Treat the features of one instance as players splitting the payout gain \(f(\mathbf{x}) - f_{base}\). For feature \(j\) among \(p\) features, the share averages its marginal contribution over every coalition \(S\) of other features:</p>
+  <p>\[\phi_j = \sum_{S \subseteq N \setminus \{j\}} \frac{|S|!\,(p - |S| - 1)!}{p!}\,\big(val(S \cup \{j\}) - val(S)\big)\]</p>
+  <p>where \(val(S)\) is the model's expected prediction when only the features in \(S\) keep this instance's values and the rest are marginalised over a reference population, \(S!\) terms are the coalition-size weights, and \(N\) is the full feature set. Shapley values are the unique attribution satisfying four axioms — <em>efficiency</em> (shares sum exactly to \(f(\mathbf{x}) - f_{base}\), so the waterfall must close), <em>symmetry</em> (interchangeable features get equal shares), <em>dummy</em> (a feature that never changes any coalition prediction gets \(\phi_j = 0\)), and <em>additivity</em> (shares of an averaged model, such as a forest, are averages of per-model shares).</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — exact Shapley shares for a stylised three-driver gold model.</strong> Keep inflation \(I\), US dollar index \(U\), and oil \(O\); the remaining small drivers of the full run are omitted, so this trace closes to its own \(f\), not to 1499. Coalition predictions \(val(S)\), built from the stated pushes (inflation \(+10\), dollar index \(-2.5\), oil \(+0.83\) alone): \(val(\varnothing) = 1483.83\), \(val(\{I\}) = 1493.83\), \(val(\{U\}) = 1481.33\), \(val(\{O\}) = 1484.66\), \(val(\{I,U\}) = 1491.33\), \(val(\{I,O\}) = 1494.49\), \(val(\{U,O\}) = 1482.16\), \(val(\{I,U,O\}) = 1492.16\). For inflation (\(p = 3\); weights \(1/3, 1/6, 1/6, 1/3\) for coalition sizes \(0,1,1,2\)):</p>
+  <p>\[\phi_I = \tfrac{1}{3}(10.00) + \tfrac{1}{6}(10.00) + \tfrac{1}{6}(9.83) + \tfrac{1}{3}(10.00) = 9.97\]</p>
+  <p>The same averaging gives \(\phi_U = -2.44\) and \(\phi_O = +0.80\). Sense-check by efficiency: \(9.97 - 2.44 + 0.80 = 8.33 = 1492.16 - 1483.83\), exactly the payout being split. Final answers: <strong>inflation \(+9.97\), US dollar index \(-2.44\), oil \(+0.80\)</strong> — the same signs and ranking as the full waterfall, compressed to three drivers. Two limits matter in practice: exact computation needs all \(2^p\) coalitions (sampling approximations trade variance for speed as \(p\) grows), and marginalising correlated features invents unrealistic rows, so the reference population behind \(val(S)\) must be chosen deliberately — it defines what "base value" is being explained against.</p>
 </div>
 <p>Extra cases used the same lens. A medicine recommendation case used profiling plus physical traits with LIME color maps. An eye retina case used LIME to mark color, thickness, and edges that drove detection. Vision work with neural nets, convolutional nets, and OpenCV benefits most because those models hide the most. For vision the model hides edges, colors, and shapes it used, and LIME maps mark the exact zones that pushed the call, which is why retina and recommendation cases used it.</p>
 <div class="diagram-container my-6 text-center">
@@ -833,6 +924,46 @@ flowchart LR
 <p>\[\theta_{new} = \theta_{old} - \eta \times g\]</p>
 <p>where \(\theta_{old}\) is the current weight, \(g\) is the gradient direction for that step, \(\eta\) is the learning rate step size, and \(\theta_{new}\) is the updated weight. The session point was: learning rate and error rate guide tuning alongside epochs and layers. Small steps learn slow and steady. Large steps learn fast but can overshoot. Take numbers: if \(\theta_{old} = 0.80\), \(\eta = 0.10\), and \(g = 0.50\), then \(\theta_{new} = 0.80 - 0.10 \times 0.50 = 0.75\).</p>
 <p>Watch activations in neural nets. Choices include sigmoid, tanh, ReLU, and softmax. Each shapes how signals pass. Wrong choice can stall learning or skew scores. Visualize curves, debug bottlenecks, check overfit, and only then freeze training code and artifacts.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the four named activations, with formulas and failure modes:</strong> an activation's derivative decides whether gradients survive the trip back through the layers, which is why "wrong choice" stalls learning rather than merely lowering the score a little.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Activation</th>
+        <th>Formula and range</th>
+        <th>Derivative</th>
+        <th>Failure mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Sigmoid</td>
+        <td>\(\sigma(x) = \dfrac{1}{1 + e^{-x}}\), range \((0,1)\); natural for a single probability output</td>
+        <td>\(\sigma'(x) = \sigma(x)(1-\sigma(x))\), maximum \(0.25\) at \(x=0\)</td>
+        <td>Saturates for large \(|x|\): derivative tends to 0, so deep stacks multiply tiny factors — the vanishing-gradient stall</td>
+      </tr>
+      <tr>
+        <td>Tanh</td>
+        <td>\(\tanh(x) = \dfrac{e^{x} - e^{-x}}{e^{x} + e^{-x}}\), range \((-1,1)\); zero-centred hidden activations</td>
+        <td>\(1 - \tanh^2(x)\), maximum \(1\) at \(x=0\)</td>
+        <td>Same saturation as sigmoid away from 0, despite the larger peak derivative</td>
+      </tr>
+      <tr>
+        <td>ReLU</td>
+        <td>\(\mathrm{ReLU}(x) = \max(0,x)\), range \([0,\infty)\); default hidden activation</td>
+        <td>\(1\) if \(x &gt; 0\), else \(0\)</td>
+        <td>Dying ReLU: a unit pushed always negative receives derivative 0 forever and never recovers</td>
+      </tr>
+      <tr>
+        <td>Softmax</td>
+        <td>\(\mathrm{softmax}(x_i) = \dfrac{e^{x_i}}{\sum_j e^{x_j}}\); outputs in \([0,1]\), summing to 1 over classes</td>
+        <td>Jacobian \(\delta_{ij} p_i - p_i p_j\) with \(p_i = \mathrm{softmax}(x_i)\)</td>
+        <td>Overflow on large logits; subtract \(m = \max_j x_j\) first — \(\dfrac{e^{x_i-m}}{\sum_j e^{x_j-m}}\) is identical and safe</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Numeric trace — vanishing gradient:</strong> even at its best point (\(x=0\)), a sigmoid layer passes at most a \(0.25\) gradient factor (ignoring weights, for scale). Across 10 such layers the early-layer gradient is scaled by at most \(0.25^{10} \approx 9.5 \times 10^{-7}\) — effectively zero, so early layers stop learning while the loss barely moves. <strong>Softmax check:</strong> logits \((1000, 1001)\) overflow naively; shifted by \(m=1001\) they become \((-1,0)\), giving probabilities \((0.269, 0.731)\). <strong>Selection rule:</strong> sigmoid for binary probability outputs, softmax for multi-class probability outputs, ReLU-family for hidden units, tanh only in shallow or recurrent stacks where its zero-centred range helps and saturation is watched.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> These metrics and settings fit batch-trained models with clean holdouts. They assume error costs are known per domain. <strong>Assumption:</strong> validation mirrors live mix. When live mix drifts, retune metrics and limits rather than trusting frozen lab wins.</p>
 </div>
@@ -902,6 +1033,34 @@ flowchart LR
   </tbody>
 </table>
 <p>When to pick which: small-group trial points to canary, split traffic over days or weeks points to A/B, silent side run points to shadow, and twin setups with a traffic switch point to blue-green. Add downtime and risk as the reason for all four.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — two missing canonical strategies: rolling and recreate.</strong> The table above streams traffic by <em>user group</em> (canary, A/B, shadow) or by <em>whole stack</em> (blue-green). Rolling deployment instead streams by <em>instance</em>: the new version's replicas are created one or a few at a time while old replicas are terminated, keeping total capacity inside a band the whole time. Recreate is its blunt sibling: delete every old instance, then create every new one.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>Shape</th>
+        <th>Use when</th>
+        <th>Cost / risk</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Rolling</strong></td>
+        <td>Gradual instance replacement bounded by maxUnavailable (old instances allowed down) and maxSurge (extra instances allowed up); old and new serve side by side during the window</td>
+        <td>Stateless replicated services (endpoint replicas) that must stay up with no second full stack</td>
+        <td>Mixed-version window: both versions must run against the same schema and feature contract, and rollback is a reverse rollout, not an instant switch</td>
+      </tr>
+      <tr>
+        <td><strong>Recreate</strong></td>
+        <td>All old instances terminated before any new instance starts</td>
+        <td>Single-instance or cheap-to-restart jobs where a startup gap is acceptable</td>
+        <td>Downtime equals full startup time; no partial-proof window at all</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> at the common defaults (25 percent max unavailable, 25 percent max surge) with 4 replicas, availability must stay at or above \(4 - 1 = 3\) replicas and the total at or below \(4 + 1 = 5\): create 1 new (total 5), wait until it is ready, retire 1 old (available stays \(\ge 3\)), repeat. The new version is proven only in aggregate — unlike canary, no user cohort is deliberately shielded, so rolling pairs best with small steps, fast health checks, and an automated halt when error rates move.</p>
+</div>
 <p>Phased app rollouts, tenant-split model tests, and silent shadow scoring are standard release controls in product teams. That is the industry anchor for this stage.</p>
 <div class="warning-box">
   <p>Traps to avoid: promoting a canary on too few users to trust, ending an A/B test early at the first lucky day, and letting a shadow drift from live shape until its proof means nothing. Fix sample size, window, and input parity before reading results.</p>
@@ -933,6 +1092,42 @@ flowchart LR
 <div class="important-note">
   <p><strong>System Detail — SLOs in an ML context:</strong> An SLO is only useful if it is scoped to the right system. Split objectives across <em>serving</em> (endpoint error rate, latency, throughput), <em>training</em> (examples per second, plus a completion target such as 95% of runs finishing inside a time bound), and the <em>application</em> (successful model calls and shown recommendations as the app sees them, which need not match the serving team's own error rate).</p>
   <p>None of those examples measure model quality, so add SLOs tied to the <em>business purpose</em> — click-through on ranked results, or an end-to-end revenue SLO measured over longer windows and sliced by geography or customer type. Because a model's quality can decay from subtle data or world changes, ML SLOs should also cover the data (distribution and freshness) and fold in quality or confidence thresholds: unlike a 200/500 up-or-down endpoint, a classifier returns confidences across a range. This makes the SLO a control loop — measure the indicator, compare it to the target, act on the gap — and that same gap decides whether effort goes to new features or to reliability.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Formal mechanism — error budget and burn rate:</strong> an SLO of \(1 - \epsilon\) over a window \(W\) grants an error budget of \(\epsilon \times W\) bad events before the objective is breached:</p>
+  <p>\[\text{budget} = \epsilon \cdot W, \qquad B = \frac{\text{observed bad ratio}}{\epsilon}, \qquad T_{exhaust} = \frac{W}{B}\]</p>
+  <p>where \(B\) is the burn rate: \(B = 1\) consumes the budget exactly at window end, \(B = 10\) burns it ten times too fast. <strong>Worked trace:</strong> a 99.9 percent SLO (\(\epsilon = 0.001\)) over 30 days allows \(0.001 \times 43{,}200 = 43.2\) minutes of downtime-equivalent bad events. If the bad share \(s_{bad}\) from 16.7.2 runs at 1 percent instead of 0.1 percent, then \(B = 0.01 / 0.001 = 10\) and \(T_{exhaust} = 30 / 10 = 3\) days — the team has three days, not thirty, to act. Alerting on the raw ratio alone either pages on trivia (a brief 0.1 percent blip) or reacts too late (a sustained 0.2 percent), so production practice alerts on <em>budget consumption over paired long and short windows</em>.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Severity</th>
+        <th>Budget consumed</th>
+        <th>Long / short window</th>
+        <th>Burn rate \(B\)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Page</td>
+        <td>2 percent</td>
+        <td>1 hour / 5 minutes</td>
+        <td>14.4</td>
+      </tr>
+      <tr>
+        <td>Page</td>
+        <td>5 percent</td>
+        <td>6 hours / 30 minutes</td>
+        <td>6</td>
+      </tr>
+      <tr>
+        <td>Ticket</td>
+        <td>10 percent</td>
+        <td>3 days / 6 hours</td>
+        <td>1</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the table:</strong> each burn rate follows from its row, e.g. \(B = 0.02 \times 720\text{ h} / 1\text{ h} = 14.4\) for the first page row; the short window confirms the burn is still happening so alerts reset promptly. For ML and data SLIs the same arithmetic applies with \(s_{bad}\), freshness gaps, or failed-scoring ratio in place of HTTP errors — but watch the low-traffic trap: in a feed with 10 rows per hour, one bad row is a 10 percent hourly ratio (\(B = 100\) against a 99.9 percent objective), paging owners for noise. There, lengthen the window, pool related feeds, or probe with synthetic golden rows instead of paging on a single event.</p>
 </div>
 <h3 id="16.7.3-model-and-language-model-observability" class="subsection-title">16.7.3 Model and Language Model Observability</h3>
 <p>Model monitoring tracks scores, metadata, and store use for governance. It watches training versus live gaps. It triggers automation to retrain, re-evaluate, and redeploy. That loop links back to schedulers and registries. PSI, KL drift scores, golden-set checks, and canary metrics from the companion guides all feed this loop: when input mix or output quality moves past its SLO, the alarm fires and the retraining path takes over.</p>

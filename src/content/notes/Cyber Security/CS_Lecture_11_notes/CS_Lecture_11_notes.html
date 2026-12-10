@@ -501,6 +501,46 @@ flowchart LR
   <p><strong>Worked calculation:</strong> an attacker emits 100 queries per second, each 60 bytes, at an open resolver that returns 4800 bytes. Attacker send rate \(= 100 \times 60 = 6{,}000\) B/s; victim receive rate \(= 100 \times 4800 = 480{,}000\) B/s, so \(\rho = 480{,}000 / 6{,}000 = 80\). A modest 6 KB/s uplink from one machine becomes a 480 KB/s flood at the target — multiply by many resolvers and a botnet and the victim's link saturates.</p>
   <p><strong>Why defenses target the intermediary, not just the victim:</strong> both variants depend on two conditions — spoofed source addresses and intermediaries willing to answer outsiders. The recommended controls are therefore ingress filtering to block spoofed source addresses (BCP 38) and configuring recursive name servers to serve only intended clients: "By default, nameservers SHOULD NOT offer recursive service to external networks." At the victim, filtering and rate limiting still help, but once \(\rho\) is large the attack is best absorbed upstream by mitigation-as-a-service — the same conclusion the section reached for botnet floods.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the four classic floods — classify by the resource exhausted:</strong> The standard textbook categorisation is by which resource the attack consumes: <em>network bandwidth</em>, <em>system resources</em> (buffers, connection tables, network-handling code), or <em>application resources</em> (threads, database work, protocol handlers). The SYN flood above is a system-resource attack and smurf/DNS amplification above are bandwidth attacks. The variants the classic list does not name fill the remaining cells:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing variant</th>
+        <th>Resource exhausted</th>
+        <th>Mechanism and why volume filtering misses it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>UDP flood</strong></td>
+        <td>Network bandwidth / packet-processing capacity</td>
+        <td>Connectionless datagrams sent at high rate, often to random or discard ports. There is no handshake state to fill — the link and the per-packet processing cost are the target, and spoofed sources defeat source blocking.</td>
+      </tr>
+      <tr>
+        <td><strong>Teardrop / fragmented poison packet</strong></td>
+        <td>System resources (a bug, not volume)</td>
+        <td>Malformed or overlapping IP fragments crash vulnerable reassembly code. Ping of death (above) is its oversized-ICMP sibling: a handful of crafted packets can crash an unpatched stack, so rate limiting does not help — patching and malformed-packet filtering do.</td>
+      </tr>
+      <tr>
+        <td><strong>HTTP flood</strong></td>
+        <td>Application resources</td>
+        <td>Valid-looking GET/POST requests, typically from many bots, each forcing expensive work — large downloads, uncached page rendering, costly database queries. Per-request defender cost is disproportionate to attacker cost; legitimate and attack requests differ in rate and cost profile, not in protocol validity.</td>
+      </tr>
+      <tr>
+        <td><strong>Slowloris</strong></td>
+        <td>Application resources (worker threads / open connections)</td>
+        <td>Many connections send incomplete HTTP headers — extra header lines dripped periodically, never the terminating blank line. Each connection holds a server thread open awaiting completion until all threads are held and legitimate requests starve. Countermeasures are header-completion timeouts, per-source connection limits, and <em>delayed binding</em> at the load balancer, which forwards a request only once its headers are complete.</td>
+      </tr>
+      <tr>
+        <td><strong>SIP INVITE flood / costly-request attack</strong></td>
+        <td>Application resources (disproportionate processing)</td>
+        <td>One SIP INVITE (or one expensive search/query) triggers proxy lookups, DNS resolution and state setup costing the defender far more than the attacker spent sending it. The general lesson: any endpoint whose legitimate operation is expensive per request is a flood target even at modest packet rates.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why the classification matters:</strong> each row has a different defence locus. Bandwidth floods must be absorbed upstream before the victim link; poison packets need patching and parser robustness; application floods need timeouts, per-source and per-path rate limits, caching of expensive responses, and delayed binding. A threshold on total traffic volume detects the first class and routinely misses the other two.</p>
+</div>
 
 <h3 id="11.3.3-identifying-dos-and-ddos-attacks">11.3.3 Identifying DoS and DDoS Attacks</h3>
 <p>The identification strategies are common and fairly easy to spot:</p>
@@ -643,6 +683,47 @@ flowchart LR
 </div>
 <p>These eight map onto the attack chain: terminate sessions and change passwords (undo the damage), short-lived session IDs (make captured tokens expire), HTTPS (stop the eavesdropping step — encrypted traffic cannot be read for cookie values), MFA (add a second proof of identity so a stolen session is not enough), antivirus (stop the keylogger/script that harvests tokens), avoid public Wi-Fi (remove the easy capture point), and awareness (stop the user behavior that starts the chain). Each measure breaks one link; defense in depth means several at once.</p>
 <p>Real-world: with the advancement from cookies to tokens to session IDs, and with encrypted communication by default, there are also regulatory drivers: it is an RBI requirement in the banking sector that all communications be over HTTPS with TLS certificates. Note that even TLS has had its own vulnerabilities — TLS 1.1 had vulnerabilities, so the move went to 1.2, which most companies use, and TLS 1.3 has also come into existence — so certificates must keep being updated. Certificates are digital certificates that validate the server, confirming that the request or response comes from a legitimate resource.</p>
+<div class="key-concept">
+  <p><strong>Mechanism — hardening the session cookie itself:</strong> The eight measures above say <em>use</em> HTTPS and short-lived session IDs, but not how the cookie is marked so the browser itself refuses to leak it. A hardened session cookie combines all of the following attributes on every <code>Set-Cookie</code> response:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Attribute / rule</th>
+        <th>What it blocks</th>
+        <th>Limit to remember</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>Secure</code></td>
+        <td>The cookie being sent over plaintext HTTP, where any on-path listener can capture it; also raises the bar for injection-based fixation over intercepted traffic.</td>
+        <td>Does nothing once script is already running in the page — that is <code>HttpOnly</code>'s job.</td>
+      </tr>
+      <tr>
+        <td><code>HttpOnly</code></td>
+        <td>JavaScript access via <code>document.cookie</code>, so an XSS flaw cannot exfiltrate the session ID for offline reuse from the attacker's own machine.</td>
+        <td>Only protects the cookie's confidentiality: XSS can still make the victim's browser <em>send</em> requests carrying the cookie, riding the session in-place.</td>
+      </tr>
+      <tr>
+        <td><code>SameSite=Strict</code> (preferred) or <code>Lax</code></td>
+        <td>Cross-site request sending: <code>Strict</code> withholds the cookie on cross-site requests entirely; <code>Lax</code> permits only top-level safe-method navigations. Explicitly set it — never rely on a varying browser default, and never use <code>SameSite=None</code> without <code>Secure</code>.</td>
+        <td>Defence in depth against CSRF, not a replacement for an anti-CSRF token.</td>
+      </tr>
+      <tr>
+        <td><code>__Host-</code> prefix with <code>Path=/</code> and no <code>Domain</code> attribute</td>
+        <td>A subdomain (or an insecure origin) setting the session cookie for the parent domain; browsers reject cookies violating the prefix rules: <code>Set-Cookie: __Host-SessionID=&lt;value&gt;; Secure; HttpOnly; SameSite=Strict; Path=/</code></td>
+        <td>Requires the whole application to be HTTPS-only; mixed-content deployments cannot use it.</td>
+      </tr>
+      <tr>
+        <td><strong>Regenerate the session ID on every privilege change</strong></td>
+        <td>Session fixation (below): a fresh ID issued at login, password change, or role escalation, with the old ID destroyed, leaves a planted ID useless.</td>
+        <td>The server must accept only IDs it generated itself (strict mode); accepting client-supplied IDs defeats the control.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Session fixation — the insertion attack the three methods above omit:</strong> hijacking <em>steals</em> an existing ID; fixation instead <em>plants</em> an attacker-chosen ID in the victim's browser <em>before</em> login (via a malicious link, a subdomain cookie, or an HTTP response-splitting flaw). If the application then promotes that same pre-login ID to authenticated status, the attacker already knows the "secret" session credential. Regeneration at the moment of authentication — plus refusing IDs the server never issued — is the complete defence, and it works regardless of whether the traffic is HTTP or HTTPS.</p>
+  <p><strong>Two timeouts, two jobs:</strong> an <em>idle timeout</em> expires a session after inactivity (the stolen cookie dies quickly if the victim walks away), while an <em>absolute timeout</em> caps total session lifetime no matter how active it is (bounding replay of a continuously used stolen ID). Short-lived IDs in the list above need both bounds to achieve that effect.</p>
+</div>
 <h3 id="11.4.6-the-eight-man-in-the-middle-attack-types">11.4.6 The Eight Man-in-the-Middle Attack Types</h3>
 <p>A <em>man-in-the-middle</em> (MITM) attack is one where the man acts in between the communicating parties. Eight common types were listed (there can be more — this is the high-level list):</p>
 <div class="key-concept">
@@ -668,6 +749,36 @@ flowchart LR
   </ul>
   <p>The professor's prevention list is direct: <em>MFA</em> (even with the password, the attacker cannot pass the second factor such as an OTP) and <em>proper security scanners</em> (antivirus/EDR detects and removes the keylogger before it harvests anything).</p>
   <p><strong>Sense-check:</strong> the attack worked because one stolen secret (password) was enough to enter; MFA breaks the chain by requiring a second, separately-held proof — the classic reason banking logins insist on OTP even after the correct username and password.</p>
+</div>
+<div class="important-note">
+  <p><strong>Missing siblings — local-network MITM variants beyond the eight:</strong> ARP cache poisoning in the list above belongs to a family of local trust-poisoning attacks that MITRE ATT&amp;CK catalogues as Adversary-in-the-Middle sub-techniques. The three siblings the eight-type list does not name exploit mappings the victim's machine accepts automatically, with no visible peer change:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing variant</th>
+        <th>How the insertion happens</th>
+        <th>Countermeasure that breaks it</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>LLMNR / NBT-NS / mDNS name-resolution poisoning</strong></td>
+        <td>When a DNS lookup fails, Windows falls back to asking the local link (LLMNR on UDP 5355, NBT-NS on UDP 137, mDNS on UDP 5353) who owns a name. The attacker answers first, claiming to be the requested host; the victim then sends its authentication material (an NTLMv2 hash) to the attacker's system for offline cracking or relay.</td>
+        <td>Disable LLMNR, mDNS and NetBIOS name resolution by policy where they are not required, and enable SMB signing so a captured hash cannot be relayed.</td>
+      </tr>
+      <tr>
+        <td><strong>Evil twin (rogue access point)</strong></td>
+        <td>The attacker broadcasts an access point cloning a legitimate network's SSID — often with a stronger signal, or by answering probe requests for networks the device remembers. The victim associates with the fake AP, unlike passive Wi-Fi eavesdropping above, which only listens on a network the victim chose. A captive portal or spoofed certificate then harvests credentials.</td>
+        <td>Wireless intrusion prevention that flags the same SSID from an unexpected BSSID/MAC or with inconsistent encryption; user training to treat open/unsecured APs and certificate warnings as stop signals.</td>
+      </tr>
+      <tr>
+        <td><strong>DHCP spoofing (rogue DHCP server)</strong></td>
+        <td>The attacker races the legitimate server answering broadcast DHCP DISCOVER messages, replying with an OFFER/ACK that assigns the victim an attacker-controlled DNS server and default gateway. Traffic is thereafter routed through the attacker as accepted configuration, not as a broken link.</td>
+        <td>DHCP snooping on layer-2 switches, plus filtering DHCP server traffic (ports 67/68) from unknown or untrusted sources.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Shared pattern:</strong> ARP poisoning, DHCP spoofing and name-resolution poisoning all rewrite a mapping (IP-to-MAC, address assignment, name-to-host) that the endpoint trusts implicitly from the local segment. The defence is therefore at the same layer: make the switch or policy the arbiter of which devices may offer those mappings, rather than asking each endpoint to distrust its own configuration.</p>
 </div>
 <p>Real-world: SSL itself is no longer in use — SSL versions suffered many attacks, including the POODLE attacks — so the world moved to TLS (transport layer security), versions 1.0, 1.1, 1.2, and 1.3. The suggestion was to study how exactly SSL stripping works — it is easy to say "downgrade HTTPS to HTTP," but understanding how the downgrade actually happens is the valuable part; the full SSL/TLS handshake process will get more meaningful insight once the syllabus is done.</p>
 <div class="warning-box">
@@ -790,6 +901,51 @@ flowchart LR
   <p><strong>Sense-check:</strong> the attacker changed only the <em>data</em> being sent to a field, but because that data was concatenated into the query as <em>code</em>, the database executed the payload as SQL. Input validation (rejecting quotes and SQL keywords) or parameterized queries (treating input as data, never as code) removes the vulnerability at the root.</p>
 </div>
 <p>The danger goes far beyond logging in. The same injection technique can be used to read other tables (dumping customer records or password hashes), modify data, delete rows, or even execute stored procedures — anything the database user account is allowed to do. In one well-known incident, a single SQL injection was responsible for 94,057 attack requests against a site in a single day, which shows how automated the scanning for this vulnerability has become.</p>
+<div class="key-concept">
+  <p><strong>Beyond the tautology — the other injection types:</strong> The textbook classification is by <em>where the stolen data comes back</em>: <strong>in-band</strong> (results return in the page), <strong>inferential</strong> (data is reconstructed bit by bit from observed behaviour — this includes blind injection), and <strong>out-of-band</strong> (data leaves on a separate channel). The <code>' OR 1=1 --</code> bypass above is one in-band trick; the extraction types it does not show are:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Channel</th>
+        <th>Mechanism</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>UNION-based</strong></td>
+        <td>In-band</td>
+        <td>Closes the current string and appends a second <code>SELECT</code> with <code>' UNION SELECT username, password FROM users--</code>, so rows from another table are returned inside the expected result set. The appended query must match the original's column count and types — discovering that shape is usually the first extraction step.</td>
+      </tr>
+      <tr>
+        <td><strong>Error-based</strong></td>
+        <td>In-band / inferential</td>
+        <td>A deliberately ill-formed or logically incorrect query (e.g. forcing a cast failure on extracted text) makes the database embed the data in its error message. This is exactly why error messages must stay generic — verbosity converts the error page into an extraction channel, and even the mere presence of an error fingerprints an injectable parameter.</td>
+      </tr>
+      <tr>
+        <td><strong>Blind, boolean-based</strong></td>
+        <td>Inferential</td>
+        <td>No data or errors are returned at all. The attacker injects a true/false condition and reads the answer from whether the page changes (content present vs. absent, redirect vs. normal page), reconstructing the data one yes/no question at a time.</td>
+      </tr>
+      <tr>
+        <td><strong>Blind, time-based</strong></td>
+        <td>Inferential</td>
+        <td>When true and false produce identical pages, the condition is converted into a delay: the injected query sleeps for several seconds only if the guessed condition is true. Response time becomes the oracle — slow, but it works where no visible difference exists.</td>
+      </tr>
+      <tr>
+        <td><strong>Stacked / piggybacked queries</strong></td>
+        <td>In-band</td>
+        <td>A semicolon terminates the intended statement and a second statement rides along, as in the textbook's <code>Boston'; DROP TABLE OrdersTable--</code> example. This only works where the driver and server accept multiple statements in one string — disabling multi-statement execution removes the whole class, and a least-privilege database account bounds the damage when it is not disabled.</td>
+      </tr>
+      <tr>
+        <td><strong>Out-of-band</strong></td>
+        <td>Separate channel</td>
+        <td>The injected query makes the database server itself initiate a DNS lookup, HTTP request, or email carrying the extracted data to an attacker-controlled endpoint. Used when the page channel returns nothing useful; detection therefore needs egress monitoring <em>from the database server</em>, not just inbound web logs.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Second-order injection — the stored variant:</strong> the payload is first stored safely (a parameterized INSERT stores it as inert data), then later retrieved and <em>concatenated</em> into a different query — for example a stored username reused in an administrative lookup — where it finally executes. The fix follows from the mechanism: parameterization must be applied at <em>every</em> query-construction site that touches the value, including later ones, because "it came from our own database" does not make stored data trusted.</p>
+</div>
 <h3 id="11.5.2-identifying-sql-injection">11.5.2 Identifying SQL Injection</h3>
 <p>Identification approaches:</p>
 <div class="key-concept">
@@ -910,6 +1066,42 @@ SELECT * FROM users WHERE username = ? AND password = ?</code></pre>
     <li><strong>Neglecting containment speed.</strong> A zero-day exploit can be crafted with no warning; the identification must be fast, but the containment (isolate, disable, change credentials) must be faster — the blast radius depends on it.</li>
   </ul>
 </div>
+<div class="key-concept">
+  <p><strong>Interim defence while no patch exists — virtual patching and exploit mitigations:</strong> The playbook above lists controls but not their ordering in time. Between disclosure and a tested vendor patch there is a gap window, and two different mechanisms fill it. <em>Virtual patching</em> is a compensating rule deployed at a WAF, IPS, or reverse proxy that recognises the exploit pattern (a malformed field value, URL, or header) and blocks or rewrites it before it reaches the vulnerable application. It can be deployed in hours; it is not a fix, it may false-positive on legitimate traffic resembling the pattern, and it should be retired or retuned once the real patch is applied. Where no such pattern filter is possible, disabling the vulnerable feature (already in the containment list above) is the virtual patch of last resort.</p>
+  <p>The second mechanism does not block the exploit input at all — it makes the memory-corruption bug unusable even when the malicious input arrives:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mitigation</th>
+        <th>What it prevents</th>
+        <th>Key limit</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>NX / DEP</strong> (no-execute / data execution prevention)</td>
+        <td>Execution of code placed in data segments: buffer-overrun payloads that land as data cannot simply run.</td>
+        <td>Attackers pivot to reusing code already in memory (return-oriented patterns) instead of injecting new code.</td>
+      </tr>
+      <tr>
+        <td><strong>ASLR</strong> (address space layout randomization)</td>
+        <td>Exploits that depend on knowing where functions and variables sit in memory: segment and library placement is perturbed per run, so a hard-coded address fails.</td>
+        <td>Effectiveness scales with randomised entropy — a textbook figure is roughly 16 bits of uncertainty for a 32-bit library base (brute-forceable) versus up to about 40 bits on 64-bit systems.</td>
+      </tr>
+      <tr>
+        <td><strong>Stack randomization + stack canaries</strong></td>
+        <td>Predictable stack addresses, and overwrites of a saved return address: a secret cookie value placed beside the return address is checked on return, and tampering fails the process closed ("fail-stop").</td>
+        <td>Protects the stack specifically; heap-corruption paths need their own heap cookies and integrity checks.</td>
+      </tr>
+      <tr>
+        <td><strong>Heap cookies / integrity checking</strong></td>
+        <td>Heap metadata tampering: per-block cookies and freed-block metadata validation crash the corrupted process instead of handing control to the attacker.</td>
+        <td>Crash-as-defence trades availability for safety on that code path — acceptable for a security boundary, costly elsewhere.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Scope limit:</strong> NX/DEP, ASLR and canaries only mitigate <em>memory-corruption</em> vulnerabilities. They do nothing against phishing, cross-site scripting, or logic flaws, which is why the layered playbook above — allowlisting, behavioural monitoring, WAF rules, fast patching — remains necessary alongside them. The ordering is: disable or isolate what must be exposed, virtual-patch what cannot be disabled, rely on mitigations in depth, and compress the disclosure-to-patch window as far as testing allows.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> A zero-day exploit targets a vulnerability unknown to the vendor — zero days of warning, no patch, no signature. Identify it behaviorally, contain it fast, and mitigate with IDS/IPS, allowlisting, patch management, threat intelligence, and WAFs; once the vendor ships a patch, apply it quickly because the window between disclosure and patching is the exploit's remaining window.</p>
 </div>
@@ -948,6 +1140,45 @@ SELECT * FROM users WHERE username = ? AND password = ?</code></pre>
   </ul>
 </div>
 <p>Each signal exploits a telltale of tunneling: real users resolve many different domains a few times each, so a flood of queries to <em>one</em> domain is abnormal; real domains have readable names, so names full of random characters or underscores (which are legal in DNS labels but rare in normal use) stand out; and a resolver handling thousands of tunnel queries is slower and more loaded than one handling ordinary traffic. The professor's first signal also notes the traffic volume side: exfiltrating meaningful amounts of data through DNS requires many queries, so the volume itself gives the attacker away.</p>
+<div class="example-box">
+  <p><strong>Quantifying the tunnel — protocol limits make detection measurable:</strong> DNS names are bounded by the protocol itself: each label is at most 63 octets and a full name at most 255 octets in wire format. Tunnel data travelling upstream is therefore chopped into encoded labels. A common upstream encoding is Base32, because its alphabet (letters and digits, case-insensitive) survives resolvers intact; each encoded character carries 5 bits, so the raw payload recovered per query is approximately:</p>
+  \[
+  B_{\mathrm{raw}} \;\approx\; \left\lfloor \tfrac{5}{8}\, N_{\mathrm{chars}} \right\rfloor \text{ bytes}
+  \]
+  <p><strong>Worked capacity trace:</strong> take a query using three 60-character data labels (\(N_{\mathrm{chars}} = 180\)) under the attacker's parent domain. One query then carries \(\lfloor 180 \times 5/8 \rfloor = 112\) raw bytes upstream. At a modest 100 queries per second that is \(112 \times 100 = 11{,}200\) B/s, roughly 40 MB per hour — and exfiltrating even 1 MB needs \(1{,}000{,}000 / 112 \approx 8{,}900\) queries. The arithmetic is the detection signal: the tunnel's low per-query capacity forces a query <em>count</em> that legitimate name resolution never produces for a single domain.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Legitimate baseline</th>
+        <th>Tunnel signature</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Unique subdomains per parent domain</strong></td>
+        <td>A handful of repeated, cacheable names</td>
+        <td>Hundreds or thousands of never-repeating subdomains — each must be unique both to carry new data and to defeat resolver caching</td>
+      </tr>
+      <tr>
+        <td><strong>Label length and entropy</strong></td>
+        <td>Short, dictionary-like labels readers can pronounce</td>
+        <td>Labels near the 63-character maximum with high Shannon entropy, \(H = -\sum_i p_i \log_2 p_i\) bits per character, approaching the 5-bit ceiling of random Base32 data</td>
+      </tr>
+      <tr>
+        <td><strong>Query-type mix</strong></td>
+        <td>Dominantly A / AAAA, with MX/TXT only where a service needs them</td>
+        <td>Abnormal share of TXT, NULL, CNAME or MX queries for one domain — response-carrying types are the tunnel's downstream half</td>
+      </tr>
+      <tr>
+        <td><strong>Volume and cache behaviour per domain</strong></td>
+        <td>Traffic spread over many domains, repeats served from cache</td>
+        <td>Volume concentrated on one (often newly registered) domain with a near-total cache-miss rate, since no query ever repeats</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sense-check:</strong> every metric above follows from the capacity formula rather than from a vendor heuristic. A tunnel cannot exfiltrate meaningful data in few, short, repeated, dictionary-like queries — the encoding bounds guarantee it must become statistically loud in at least one of these dimensions. Monitoring only the <em>contents</em> of labels misses this; counting uniqueness, length, type mix and volume per domain does not.</p>
+</div>
 <h3 id="11.7.3-mitigating-dns-tunneling">11.7.3 Mitigating DNS Tunneling</h3>
 <p>Mitigation controls:</p>
 <div class="key-concept">

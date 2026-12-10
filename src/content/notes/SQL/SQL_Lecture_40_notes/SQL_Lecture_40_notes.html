@@ -647,6 +647,27 @@ SELECT 'products', COUNT(*) FROM products;</code></pre>
   <p><strong>Execution Trace and Output Cardinality:</strong> | Target Table | Primary Key | Foreign Keys Present | Total Records | | :--- | :--- | :--- | :--- | | <code>customers</code> | <code>customer_id</code> | None | <strong>91</strong> | | <code>orders</code> | <code>order_id</code> | <code>customer_id</code>, <code>employee_id</code>, <code>ship_via</code> | <strong>830</strong> | | <code>order_details</code> | <code>(order_id, product_id)</code> | <code>order_id</code>, <code>product_id</code> | <strong>2,155</strong> | | <code>products</code> | <code>product_id</code> | <code>supplier_id</code>, <code>category_id</code> | <strong>77</strong> |</p>
   <p><strong>Sense-Check:</strong> The <strong>830</strong> order headers fan out into <strong>2,155</strong> line items, giving an average of \(2,155 / 830 \approx 2.60\) line items per order. All <strong>77</strong> products reference valid categories, confirming database referential consistency.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked Example: Discovering the Northwind Join Graph from Catalog Metadata</strong></p>
+  <p><strong>Problem:</strong> Derive every foreign-key join edge programmatically instead of reading DDL by eye. The catalog view <code>key_column_usage</code> lists every column restricted by a unique, primary-key, or foreign-key constraint, while <code>referential_constraints</code> names the unique constraint each foreign key references. Joining the two views — and pairing columns by <code>position_in_unique_constraint</code> — reconstructs the complete join graph.</p>
+  <pre><code>SELECT rc.constraint_name,
+       kcu.table_name   AS referencing_table,
+       kcu.column_name  AS referencing_column,
+       ccu.table_name   AS referenced_table,
+       ccu.column_name  AS referenced_column
+FROM information_schema.referential_constraints rc
+JOIN information_schema.key_column_usage kcu
+  ON kcu.constraint_name   = rc.constraint_name
+ AND kcu.constraint_schema = rc.constraint_schema
+JOIN information_schema.key_column_usage ccu
+  ON ccu.constraint_name   = rc.unique_constraint_name
+ AND ccu.constraint_schema = rc.unique_constraint_schema
+ AND ccu.ordinal_position  = kcu.position_in_unique_constraint
+WHERE kcu.table_schema = 'public'
+ORDER BY referencing_table, referencing_column;</code></pre>
+  <p><strong>Expected Northwind Edges</strong> (column spellings follow the audit table above; verify against your port): <code>orders.customer_id</code> → <code>customers.customer_id</code>; <code>orders.employee_id</code> → <code>employees.employee_id</code>; <code>orders.ship_via</code> → <code>shippers.shipper_id</code>; <code>order_details.order_id</code> → <code>orders.order_id</code>; <code>order_details.product_id</code> → <code>products.product_id</code>; <code>products.supplier_id</code> → <code>suppliers.supplier_id</code>; <code>products.category_id</code> → <code>categories.category_id</code>.</p>
+  <p><strong>Sense-Check:</strong> The composite primary key <code>(order_id, product_id)</code> on <code>order_details</code> surfaces as ordinal positions 1 and 2; the <code>position_in_unique_constraint</code> pairing keeps each component aligned with the correct referenced column. Run this query before writing any multi-table join: the output is your verified join plan.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope and Assumptions:</strong></p>
   <ul>
@@ -729,6 +750,25 @@ ORDER BY ship_country, order_id;</code></pre>
     <li><strong>Three-Valued Logic (<code>3VL</code>):</strong> SQL evaluates expressions to <code>TRUE</code>, <code>FALSE</code>, or <code>UNKNOWN</code> (when <code>NULL</code> is involved).</li>
     <li><strong>The Critical <code>NOT IN</code> with <code>NULL</code> Pitfall:</strong> If a literal list or subquery inside <code>NOT IN</code> contains a <code>NULL</code>, the entire expression evaluates to <code>UNKNOWN</code> for every candidate row, returning zero rows. For example, <code>WHERE ship_country NOT IN ('USA', NULL)</code> returns an empty result set because <code>ship_country <> NULL</code> evaluates to <code>UNKNOWN</code>. Always use <code>NOT EXISTS</code> or ensure <code>NULL</code> values are excluded when inverting set conditions.</li>
   </ul>
+</div>
+<div class="key-concept">
+  <p><strong>Formal Derivation — Three-Valued Logic and Why NOT IN Collapses:</strong> SQL boolean expressions take three values: <code>TRUE</code>, <code>FALSE</code>, and <code>UNKNOWN</code> (represented by <code>NULL</code>). The logical truth tables are:</p>
+  <table>
+    <thead>
+      <tr><th>a</th><th>b</th><th>a AND b</th><th>a OR b</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>TRUE</td><td>TRUE</td><td>TRUE</td><td>TRUE</td></tr>
+      <tr><td>TRUE</td><td>FALSE</td><td>FALSE</td><td>TRUE</td></tr>
+      <tr><td>TRUE</td><td>NULL</td><td>NULL</td><td>TRUE</td></tr>
+      <tr><td>FALSE</td><td>FALSE</td><td>FALSE</td><td>FALSE</td></tr>
+      <tr><td>FALSE</td><td>NULL</td><td>FALSE</td><td>NULL</td></tr>
+      <tr><td>NULL</td><td>NULL</td><td>NULL</td><td>NULL</td></tr>
+    </tbody>
+  </table>
+  <p>Similarly, <code>NOT TRUE</code> is <code>FALSE</code>, <code>NOT FALSE</code> is <code>TRUE</code>, and <code>NOT NULL</code> is still <code>NULL</code>. Two consequences drive every <code>NULL</code> pitfall in this lecture: (1) an ordinary comparison against <code>NULL</code> yields <code>UNKNOWN</code> — for example <code>'Brazil' &lt;&gt; NULL</code> is <code>UNKNOWN</code>, never <code>TRUE</code>; (2) a <code>WHERE</code> clause keeps only rows evaluating to <code>TRUE</code>, discarding both <code>FALSE</code> and <code>UNKNOWN</code>.</p>
+  <p><strong>Worked Derivation:</strong> By definition, <code>x NOT IN (v1, ..., vn)</code> expands to the conjunction <code>x &lt;&gt; v1 AND ... AND x &lt;&gt; vn</code>. Test <code>x = 'Brazil'</code> against the list <code>('USA', NULL)</code>: <code>'Brazil' &lt;&gt; 'USA'</code> is <code>TRUE</code>, but <code>'Brazil' &lt;&gt; NULL</code> is <code>UNKNOWN</code>, so <code>TRUE AND UNKNOWN</code> collapses to <code>UNKNOWN</code>. For every other non-matching <code>x</code>, each genuine comparison is <code>TRUE</code> yet the single <code>NULL</code> comparison still forces <code>UNKNOWN</code>. Every row therefore evaluates to <code>UNKNOWN</code> and the query returns zero rows — even though <code>'Brazil'</code> plainly is not in the list. Symmetrically, <code>x IN (...)</code> with no match and one <code>NULL</code> element yields <code>UNKNOWN</code>, not <code>FALSE</code>.</p>
+  <p><strong>Safe Inversions:</strong> exclude <code>NULL</code>s from the tested set (inside a subquery, add <code>WHERE column IS NOT NULL</code>), or use the <code>LEFT JOIN ... IS NULL</code> antijoin of Section 40.9, whose null test is exact instead of <code>UNKNOWN</code>-propagating. Contrast grouping equality: <code>IS NOT DISTINCT FROM</code> treats <code>NULL</code> as a comparable value (<code>NULL IS NOT DISTINCT FROM NULL</code> is <code>TRUE</code>), which is why <code>UNION</code>/<code>DISTINCT</code> collapse duplicate <code>NULL</code>s while <code>=</code> never does.</p>
 </div>
 <p>To understand how the query engine processes these filters, picture the candidate tuple stream passing through an evaluation gate:</p>
 <pre><code>[Candidate Row: ship_country = 'Brazil']
@@ -1223,6 +1263,40 @@ LIMIT 5;</code></pre>
     <li><strong>The BETWEEN Timestamp Midnight Trap:</strong> In SQL, <code>'1997-12-31'</code> as a timestamp resolves to <code>1997-12-31 00:00:00</code>. If an order was placed at 3:00 PM on December 31st, <code>BETWEEN '1997-01-01' AND '1997-12-31'</code> excludes that order. Always use <code>>= '1997-01-01' AND < '1998-01-01'</code>.</li>
   </ul>
 </div>
+<div class="important-note">
+  <p><strong>Reusable Pattern — Sargable Half-Open Dynamic-Year Bounds:</strong> <code>BETWEEN</code> is inclusive of both endpoints (<code>a BETWEEN x AND y</code> means <code>a &gt;= x AND a &lt;= y</code>), so a timestamp calendar year is expressed exactly as a half-open interval \([Y_0, Y_0 + \text{1 year})\) where \(Y_0 = \text{DATE\_TRUNC}(\text{'year'}, \max(\text{order\_date}))\). Both bounds derive from one <code>MAX</code> evaluation, and the column itself stays unwrapped so range predicates remain sargable:</p>
+  <pre><code>WITH bounds AS (
+    SELECT DATE_TRUNC('year', MAX(order_date)) AS year_start
+    FROM orders
+)
+SELECT ship_country, ROUND(AVG(freight)::numeric, 2) AS avg_freight
+FROM orders, bounds
+WHERE order_date &gt;= bounds.year_start
+  AND order_date &lt;  bounds.year_start + INTERVAL '1 year'
+GROUP BY ship_country;</code></pre>
+  <table>
+    <thead>
+      <tr><th>order_date value</th><th>BETWEEN '1998-01-01' AND '1998-12-31'</th><th>Half-open [1998-01-01, 1999-01-01)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1998-01-01 00:00:00</td><td>IN (lower endpoint included)</td><td>IN</td></tr>
+      <tr><td>1998-12-31 15:00:00</td><td>OUT (upper literal is midnight at day start)</td><td>IN</td></tr>
+      <tr><td>1999-01-01 00:00:00</td><td>OUT</td><td>OUT (exclusive upper bound)</td></tr>
+    </tbody>
+  </table>
+  <table>
+    <thead>
+      <tr><th>Engine</th><th>Year-start truncation of x</th><th>Exclusive upper bound</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>PostgreSQL</td><td><code>DATE_TRUNC('year', x)</code></td><td><code>Y0 + INTERVAL '1 year'</code></td></tr>
+      <tr><td>MySQL</td><td><code>DATE_SUB(x, INTERVAL DAYOFYEAR(x)-1 DAY)</code></td><td><code>DATE_ADD(Y0, INTERVAL 1 YEAR)</code></td></tr>
+      <tr><td>Snowflake</td><td><code>DATE_TRUNC('year', x)</code></td><td><code>DATEADD(year, 1, Y0)</code></td></tr>
+      <tr><td>Databricks / Spark SQL</td><td><code>date_trunc('year', x)</code></td><td><code>Y0 + INTERVAL 1 YEAR</code></td></tr>
+    </tbody>
+  </table>
+  <p><strong>Cardinality Note:</strong> an aggregate scalar subquery such as <code>SELECT MAX(order_date) FROM orders</code> always returns exactly one row — <code>NULL</code> when the table is empty — so the <code>bounds</code> CTE yields one row and the multi-row scalar error cannot occur. On an empty table <code>year_start</code> is <code>NULL</code>, both comparisons evaluate to <code>UNKNOWN</code>, and the query correctly returns zero rows.</p>
+</div>
 <p>To visualize scalar subquery processing inside the query execution engine:</p>
 <pre><code>[Step 1: Scalar Subquery Execution]
 SELECT MAX(order_date) FROM orders ---&gt; '1998-05-06' ---&gt; EXTRACT(YEAR) ---&gt; 1998 (Cached Constant)
@@ -1394,6 +1468,25 @@ LIMIT 5;</code></pre>
     <li><strong>The Relational Fan-Out Trap:</strong> When joining <code>orders</code> to <code>order_details</code>, each order header row is replicated for each line item it contains. If you attempt to compute <code>SUM(O.freight)</code> inside this exact query, the freight charge for an order with 5 lines will be summed 5 times! Parent attributes must be aggregated before joining child tables or calculated in separate CTEs.</li>
     <li><strong>Customer Preservation:</strong> This query uses <code>INNER JOIN</code>, automatically excluding the two inactive customer accounts (<code>PARIS</code> and <code>FISSA</code>). To include all 91 customers (reporting <code>0.00 USD</code> for accounts with no orders), use <code>LEFT JOIN</code> and wrap the summation in <code>COALESCE(SUM(...), 0.00)</code>.</li>
   </ul>
+</div>
+<div class="example-box">
+  <p><strong>Worked Correction — Collapsing the Fan-Out Before Summing Parent Attributes:</strong> Joining <code>orders</code> to <code>order_details</code> emits one row per (header, line) pair, so a header attribute is weighted by its line count. Formally, summing a parent attribute over the joined rows gives \( \sum_{o} \text{freight}_o \cdot |\mathcal{L}_o| \), whereas the correct total is \( \sum_{o} \text{freight}_o \). For the Section 40.10.2 example — freight 20.00 USD on an order with 5 lines — the joined sum contributes \(20.00 \times 5 = 100.00\) USD instead of 20.00 USD. Child attributes such as <code>unit_price * quantity - discount</code> are safe in the same query because each line is counted exactly once; only parent attributes (<code>freight</code>, header totals) inherit the \(|\mathcal{L}_o|\) multiplier. QUICK-Stop illustrates the scale: 28 orders fan out to 86 lines, so any parent-attribute sum over the raw join silently weights that customer by line density.</p>
+  <p><strong>Correction Pattern:</strong> collapse to one row per order first, then aggregate parent attributes over the collapsed rows:</p>
+  <pre><code>WITH per_order AS (
+    SELECT O.order_id,
+           O.customer_id,
+           O.freight,
+           SUM(OD.unit_price * OD.quantity - OD.discount) AS order_revenue
+    FROM orders O
+    JOIN order_details OD ON OD.order_id = O.order_id
+    GROUP BY O.order_id, O.customer_id, O.freight
+)
+SELECT customer_id,
+       SUM(order_revenue) AS total_revenue,
+       SUM(freight)       AS total_freight_correct
+FROM per_order
+GROUP BY customer_id;</code></pre>
+  <p><strong>Diagnostic:</strong> compute <code>SUM(O.freight)</code> over the raw join and compare it with <code>SUM(freight)</code> over <code>per_order</code>. Any excess in the raw-join figure proves fan-out inflation, and the ratio of the two figures equals the line-weighted average lines per order. Rule of thumb: if an attribute is stored once per header, aggregate it before — never after — joining to lines.</p>
 </div>
 <p>To visualize the fan-out and aggregation pipeline:</p>
 <pre><code>[Customers] (1 Row: QUICK-Stop)
@@ -1765,6 +1858,14 @@ ORDER BY country;</code></pre>
     <li><strong>Data Type and Column Compatibility:</strong> Every <code>SELECT</code> in a compound query must declare the exact same number of columns, and corresponding columns must have compatible data types. For example, unioning a <code>VARCHAR</code> column with an <code>INTEGER</code> column throws a type mismatch error unless explicitly cast.</li>
     <li><strong>Placement of ORDER BY:</strong> The <code>ORDER BY</code> clause can appear only once at the very end of the entire compound statement. It sorts the final unified output. Placing <code>ORDER BY</code> inside intermediate queries is invalid syntax in ANSI SQL unless enclosed within parenthesized subqueries.</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Execution Detail — Dedup Equality and Cost:</strong> <code>UNION</code> deduplicates "in the same way as <code>DISTINCT</code>," i.e., with grouping equality rather than <code>=</code> comparison. Under grouping equality <code>NULL</code> is a comparable value (<code>NULL IS NOT DISTINCT FROM NULL</code> is <code>TRUE</code>), so if a unioned column admitted <code>NULL</code>s, many <code>NULL</code> rows would collapse to a single <code>NULL</code> row under <code>UNION</code> while <code>UNION ALL</code> preserves every one — the opposite of the <code>UNKNOWN</code> behavior of <code>= NULL</code> derived in Section 40.2.</p>
+  <p><strong>Cost Model:</strong> <code>UNION ALL</code> is pure concatenation in \(O(N)\) time with no extra pass. <code>UNION</code> adds a dedup pass costing \(O(N \log N)\) time with a sort, or \(O(N)\) expected time with a hash table whose memory grows with the number of distinct rows and spills to disk under memory pressure. Prefer the hash strategy for large unsorted inputs; prefer the sort strategy when globally sorted output is wanted anyway or an input is already sorted, so the sort doubles as the final <code>ORDER BY</code>. Rule: write <code>UNION ALL</code> unless duplicate elimination is a stated requirement.</p>
+  <pre><code>(SELECT country FROM customers ORDER BY country LIMIT 3)
+UNION ALL
+(SELECT country FROM suppliers ORDER BY country LIMIT 3);</code></pre>
+  <p><strong>Parenthesization:</strong> per-branch <code>ORDER BY ... LIMIT</code> requires parentheses around each branch, as above; without them <code>LIMIT</code> binds to the entire compound result instead of one input. The companion operators <code>INTERSECT</code> and <code>EXCEPT</code> are covered in Lecture 18.</p>
 </div>
 <p>To visualize set union deduplication versus multiset concatenation:</p>
 <pre><code>[Query 1: 21 Countries]        [Query 2: 16 Countries]

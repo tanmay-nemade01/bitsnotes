@@ -761,6 +761,42 @@ remainder section   ← do all the work that touches nothing shared</code></pre>
 </div>
 <p><strong>Recap + bridge:</strong> Peterson's solution proves that mutual exclusion, progress, and bounded waiting can be achieved in pure software — with two flags and one turn — but only for two processes and only under an atomicity assumption modern hardware may not honor. So the next step is to ask the hardware for help: atomic instructions that the CPU guarantees, starting with disabling interrupts, then test-and-set and swap.</p>
 
+<h3 id="7.4.5-lamports-bakery-algorithm-for-n-processes">7.4.5 Lamport's Bakery Algorithm: Software Mutual Exclusion for n Processes</h3>
+<p>Peterson's solution stops at two processes because <code>j = 1 - i</code> has no meaning for a third contender. The classical \(n\)-process software answer is Lamport's <strong>bakery algorithm</strong>: instead of a single shared <code>turn</code>, every process takes a numbered ticket — exactly as customers take numbered tickets at a bakery counter — and tickets are served in order. It needs no hardware instruction beyond atomic load and store, and its ticket order is what supplies bounded waiting.</p>
+<div class="key-concept">
+  <p><strong>Shared state.</strong> Two arrays of size \(n\), one slot per process: <code>choosing[n]</code> (booleans, initially false) and <code>number[n]</code> (integers, initially 0). Only \(P_i\) writes <code>choosing[i]</code> and <code>number[i]</code>; every other process may read them. <code>number[i] = 0</code> means "\(P_i\) holds no ticket".</p>
+  <p><strong>Ticket order.</strong> Tickets are compared lexicographically: \((a, b) &lt; (c, d)\) holds if and only if \(a &lt; c\), or \(a = c\) and \(b &lt; d\). The process-id half of the pair is only a tie-breaker for two processes that happen to draw the same number.</p>
+</div>
+<pre><code>choosing[i] = true;
+number[i] = 1 + max(number[0], ..., number[n-1]);
+choosing[i] = false;
+for each j != i:
+    while (choosing[j]) ;                       /* j is mid-draw: wait */
+    while (number[j] != 0 &amp;&amp; (number[j], j) &lt; (number[i], i)) ;
+/* critical section */
+number[i] = 0;</code></pre>
+<p>Read the entry section in three beats. First, \(P_i\) announces <em>choosing</em> and draws the next ticket: one more than the largest ticket currently visible, so its number is strictly larger than every ticket already published. Publishing is the assignment to <code>number[i]</code>; clearing <code>choosing[i]</code> afterwards says "my ticket is final". Second, \(P_i\) waits while any <em>smaller</em> nonzero ticket exists. Third, it enters, and on exit it releases its ticket by resetting <code>number[i] = 0</code>.</p>
+<div class="example-box">
+  <p><strong>Worked trace — three processes draw tickets.</strong> Initially all numbers are 0 and no one is choosing.</p>
+  <ol>
+    <li>P1 arrives: <code>choosing[1] = true</code>; maximum visible number is 0, so <code>number[1] = 1</code>; <code>choosing[1] = false</code>. Ticket \((1, 1)\).</li>
+    <li>P2 arrives next: maximum visible is now 1, so <code>number[2] = 2</code>. Ticket \((2, 2)\).</li>
+    <li>P0 arrives last: maximum visible is 2, so <code>number[0] = 3</code>. Ticket \((3, 0)\).</li>
+    <li>P1 compares: smaller nonzero tickets than \((1, 1)\)? \((2, 2)\) and \((3, 0)\) are both larger, so <strong>P1 enters first</strong> — even though its id is not the smallest.</li>
+    <li>P1 exits and sets <code>number[1] = 0</code>. P2's smaller-ticket check now passes, so <strong>P2 enters</strong>; then P0.</li>
+  </ol>
+  <p><em>Sense-check:</em> service order is ticket order \((1,1) \to (2,2) \to (3,0)\), which is first-come-first-served by ticket draw. A process's ticket never changes after it is published, and every later draw is larger than all tickets visible at draw time — so at most the \(n - 1\) processes already holding smaller tickets can precede a waiter. That is bounded waiting with bound \(n - 1\), from pure software.</p>
+</div>
+<p>The <code>choosing</code> array exists to close a subtle race. Suppose \(P_j\) is halfway through drawing — it has scanned the maximum but has not yet published its larger ticket. If \(P_i\) compared against \(P_j\)'s <em>old</em> number (perhaps 0, "not interested"), \(P_i\) could walk in just as \(P_j\), ticket in hand, believes it is next. The spin <code>while (choosing[j])</code> forces \(P_i\) to wait until \(P_j\)'s ticket is final, so every comparison is made against published numbers only.</p>
+<div class="warning-box">
+  <p><strong>Costs and caveats of the bakery scheme:</strong></p>
+  <ul>
+    <li><strong>Unbounded tickets.</strong> Numbers grow by one per draw and never reset, so a long-running system needs wide counters or a bounded-ticket variant; naive modular wrap-around can reorder tickets and break the proof.</li>
+    <li><strong>Same memory assumptions as Peterson.</strong> The algorithm assumes atomic loads/stores behave as the proof expects — the compiler-reordering and store-buffer hazards of Section 7.4.4 apply unchanged, so it is a teaching and theory algorithm, not a multiprocessor lock.</li>
+    <li><strong>Busy waiting.</strong> Contenders spin in the entry section; fairness is bought with burned cycles, which is precisely the cost Section 7.6 removes with block/wakeup queues.</li>
+  </ul>
+</div>
+
 <h2 id="7.5-hardware-based-solutions">7.5 Hardware-Based Solutions</h2>
 <h3 id="7.5.1-disabling-interrupts-uniprocessor-vs-multiprocessor">7.5.1 Disabling Interrupts: Uniprocessor vs Multiprocessor</h3>
 <div class="important-note">
@@ -865,6 +901,67 @@ lock = false;                /* release the lock */
 <p>This is how long a particular process can wait after it has made the request and before the request is granted — that is exactly what the bounded waiting requirement checks, and here the bound is \(n - 1\) entries in the array. So test-and-set and swap, used together, give us hardware-based process synchronization.</p>
 <p><strong>Recap + bridge:</strong> Disabling interrupts works only on a single CPU; multiprocessors need atomic instructions instead. Test-and-set and swap both implement the lock, and the waiting-array version of test-and-set adds bounded waiting with a bound of \(n - 1\). The hardware works — but the instructions are complicated for application programmers to manage by hand, which is why the next step wraps them in a simple tool: the semaphore.</p>
 
+<h3 id="7.5.5-compare-and-swap-fetch-and-add-and-load-linked-store-conditional">7.5.5 Compare-and-Swap, Fetch-and-Add, and Load-Linked/Store-Conditional</h3>
+<p>Test-and-set and swap are <em>unconditional</em> read–modify–write operations: they always write, whatever the current value is. Production systems also rely on <strong>conditional</strong> read–modify–write operations, which first compare the word against an expected value (or against a reservation) and only then update it. The three canonical forms are compare-and-swap, fetch-and-add, and the load-linked/store-conditional pair.</p>
+<div class="key-concept">
+  <p><strong>Compare-and-swap (CAS).</strong> As an atomic step on a word \(\text{word}\):</p>
+  <p>\[ \text{old} \leftarrow *\text{word}; \quad \text{if } \text{old} = \text{expected} \text{ then } *\text{word} \leftarrow \text{desired}; \quad \text{return } \text{old} \]</p>
+  <p>The word is updated <em>if and only if</em> it still holds the expected value, and the old value is always returned — so the caller learns from the return value alone whether its update landed (\( \text{old} = \text{expected}\)) or someone else changed the word first. The whole compare–conditional-store sequence is one indivisible step.</p>
+</div>
+<p>What makes any of these instructions "atomic" across cores is machinery, not magic: the cache-coherence and interconnect rules serialize operations on a single location, so during the read–modify–write step, access to that location is blocked for any other instruction referencing it. Two CAS operations aimed at the same word therefore take effect in some serial order — exactly one of them sees the pre-update value. That serialization is also the cost: contended atomic locations bounce between cores and become a bottleneck, which is why these instructions are used sparingly and on single words.</p>
+<p>Used as a lock, CAS needs only a one-word <code>bolt</code> (0 = free, 1 = held):</p>
+<pre><code>while (true) {
+    while (compare_and_swap(&amp;bolt, 0, 1) == 1)
+        ;                        /* spin: someone else holds it */
+    /* critical section */
+    bolt = 0;                    /* release */
+    /* remainder section */
+}</code></pre>
+<div class="example-box">
+  <p><strong>Worked trace — CAS lock, bolt = 0.</strong></p>
+  <ul>
+    <li><strong>P0 arrives:</strong> CAS reads 0, matches expected 0, writes 1, returns 0. Return equals expected, so <strong>P0 enters</strong>.</li>
+    <li><strong>P1 arrives while P0 is inside:</strong> CAS reads 1, does not match expected 0, writes nothing, returns 1. <strong>P1 spins</strong> and retries.</li>
+    <li><strong>P2 arrives:</strong> same as P1 — returns 1, spins. Each retry is a fresh atomic compare, not a cached check.</li>
+    <li><strong>P0 finishes:</strong> <code>bolt = 0</code>. Whichever spinning CAS executes next reads 0, writes 1, and enters; the others keep seeing 1.</li>
+  </ul>
+  <p><em>Sense-check:</em> exactly one CAS can observe the transition \(0 \to 1\), because the serialization of Section 7.5.2's atomicity applies to the compare and the store together — there is no instant at which two callers both read 0.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Primitive</th>
+      <th>Atomic semantics</th>
+      <th>What it uniquely provides</th>
+      <th>Caution</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Compare-and-swap</strong></td>
+      <td>Writes <em>desired</em> only if the word still equals <em>expected</em>; always returns the old value</td>
+      <td>Conditional update of a word or pointer: locks, plus lock-free retry loops over shared structures</td>
+      <td>Sees only the current value, not its history — the ABA problem below</td>
+    </tr>
+    <tr>
+      <td><strong>Fetch-and-add</strong></td>
+      <td>\(\text{tmp} \leftarrow *\text{ptr};\ *\text{ptr} \leftarrow \text{tmp} + \text{val};\ \text{return tmp}\), as one step</td>
+      <td>The returned old value is a unique ticket: \(\text{FetchAndAdd}(\&amp;\text{next}, 1)\) hands each caller a distinct number (ticket locks, counters)</td>
+      <td>Unconditional — it cannot test a condition before updating</td>
+    </tr>
+    <tr>
+      <td><strong>Load-linked / store-conditional</strong></td>
+      <td>Load-linked reads the word and places a reservation on its location; store-conditional stores only if the reservation is still intact, otherwise it fails and reports failure</td>
+      <td>Two-instruction conditional update (the weak-CAS pattern): detect <em>any</em> intervening write, not just a value change</td>
+      <td>Store-conditional may fail spuriously (context switch, another access), so callers must loop and tolerate retries</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfall — the ABA problem.</strong> CAS validates equality <em>now</em>, not history. Suppose a thread reads \(A\) from a shared pointer, is delayed, and meanwhile the word changes \(A \to B \to A\) — for instance a node is removed, freed, and its memory reused for a new node that happens to contain \(A\) again. When the delayed thread finally executes CAS(\(A, \text{new}\)), the comparison passes even though the object it originally read is gone. A reservation-based pair does not have this blind spot: the intervening writes invalidate the reservation even if the value returns to \(A\). In CAS-based code the standard defence is to widen the compared unit with a version/tag counter that changes on every update — compare-and-swap on the pair (pointer, tag) — so \(A\) with a new tag is no longer equal to the \(A\) that was read.</p>
+</div>
+<p>One limit carries over unchanged from Section 7.5.4: a plain CAS, fetch-and-add, or LL/SC spin gives mutual exclusion but <em>no fairness</em> — the same unlucky process can lose the atomic race forever. Conditional atomics change what can be built (in particular, retry-loop updates that make progress without holding a lock), but bounded waiting still has to be engineered on top, with tickets or waiting arrays.</p>
+
 <h2 id="7.6-semaphores">7.6 Semaphores</h2>
 <h3 id="7.6.1-what-a-semaphore-is">7.6.1 What a Semaphore Is</h3>
 <div class="important-note">
@@ -923,6 +1020,45 @@ lock = false;                /* release the lock */
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Beyond one pass — a mutex is not quite a binary semaphore.</strong> The table above treats them as the same tool, but production APIs keep one crucial distinction: <em>ownership</em>. A binary semaphore is just a restricted counter — any process that executes <code>signal</code> returns a pass, whoever it is. A mutex, by contrast, has an owner: it is either unlocked (not owned by any thread) or locked (owned by exactly one thread), and the contract is that only the owning thread may unlock it.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Binary semaphore</th>
+        <th>Mutex lock</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Who may release it</td>
+        <td>Any process executing <code>signal</code> — signalling a <em>different</em> waiting process is a legitimate, intended use</td>
+        <td>Only the thread that locked it; unlock is assumed to be called by the owner (checking variants report an error, e.g. EPERM, for a non-owner unlock)</td>
+      </tr>
+      <tr>
+        <td>What a stray release does</td>
+        <td>On a counting semaphore it manufactures an extra pass and silently breaks exclusion; on a binary semaphore it is a protocol error that must not be relied on</td>
+        <td>Unlocking by a non-owner, or unlocking an unlocked mutex, is undefined/non-portable behaviour</td>
+      </tr>
+      <tr>
+        <td>Owner re-entry</td>
+        <td>A second <code>wait</code> by the current holder blocks until someone signals — self-deadlock if nobody else can</td>
+        <td>The default (fast) kind behaves the same; a <em>recursive</em> mutex instead counts the owner's repeated locks and requires an equal number of unlocks</td>
+      </tr>
+      <tr>
+        <td>Typical role</td>
+        <td>Both exclusion <em>and</em> signalling between different processes</td>
+        <td>Exclusion only: bracket a critical section you yourself hold</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Ownership is also what makes the priority machinery of Section 7.6.5 implementable: to boost a blocking holder, a kernel must know <em>which</em> thread owns the lock it is waiting on. A mutex records that owner; a bare semaphore value does not.</p>
+</div>
+<div class="example-box">
+  <p><strong>Counterexample — signalling across processes.</strong> Let \(S\) be a binary semaphore initialized to 0. The consumer executes <code>wait(S)</code> and blocks, because no pass exists yet. Later the producer — which never executed <code>wait(S)</code> at all — executes <code>signal(S)</code>, and the consumer wakes and proceeds. This is correct, everyday semaphore usage (one process signals an event another process waits for). Expressed as a mutex it would be illegal: the producer does not own the lock, so its "unlock" violates the ownership contract.</p>
+  <p>The rule of thumb: if the releaser is <em>not</em> the acquirer, you need a semaphore (signalling); if the same thread always brackets its own critical section, you need a mutex (ownership).</p>
+</div>
 <h3 id="7.6.3-avoiding-busy-waiting-block-and-wakeup">7.6.3 Avoiding Busy Waiting: Block and Wakeup</h3>
 <p>What is <strong>busy waiting</strong>? If some process is executing in the critical section and some other process is waiting for a long time, or executing a <strong>spin lock</strong> — spinning in the same place instead of going into the critical section and executing it — that is busy waiting. We have to always avoid busy waiting. A spinning process burns CPU cycles doing nothing but re-checking a condition — on a single CPU, it even <em>steals</em> cycles from the very process it is waiting for, which can stretch the wait indefinitely.</p>
 <p>What we can do instead: each semaphore implements a <strong>waiting queue</strong> with two data items — <strong>value</strong> and <strong>pointer</strong>. The value is an integer; the pointer is an address that points to the next record present in the list. The queue supports two operations: <strong>block</strong> and <strong>wakeup</strong>.</p>
@@ -933,6 +1069,16 @@ lock = false;                /* release the lock */
 <div class="key-concept">
   <p><strong>The no-busy-waiting mechanism, step by step.</strong> The semaphore variable is a common variable with these two entries, value and pointer. When a process requests to enter the critical section, the value of the semaphore is decremented; if the value becomes less than zero, the process is added to the list and executes the block operation. On the signal side, the value is incremented; whenever this value is less than or equal to zero, a process is removed from the list, the wakeup operation is invoked, and the next process is allowed to enter the critical section and gets executed. This is how the no-busy-waiting implementation works.</p>
   <p>A useful consequence of this design: if the semaphore value is negative, its magnitude tells you how many processes are waiting. With \(S.\text{value} = -2\), two processes are asleep on the queue. The first signal raises the value to \(-1\) and wakes one of them; a second signal raises it to 0 and wakes the other; a third signal would make it 1 — a free pass again.</p>
+</div>
+<div class="important-note">
+  <p><strong>Inside wait and signal: keeping the semaphore itself atomic.</strong> Section 7.6.1 required that no two processes execute <code>wait</code> and <code>signal</code> on the same semaphore simultaneously, but left the mechanism vague. In a kernel implementation the test–decrement–enqueue sequence inside <code>wait</code>, and the increment–dequeue–wakeup sequence inside <code>signal</code>, run as one short indivisible kernel section — on a uniprocessor typically by inhibiting interrupts for roughly a dozen instructions, and on a multiprocessor by a short-lived internal spinlock that a thread holding it is not preempted away from. The practical consequence is the one flagged in Section 7.6.3: busy waiting has not been abolished, it has been <em>moved</em> — from application entry sections into these tiny kernel sections, where it is almost never contended and lasts only a few instructions. An application critical section, by contrast, may run for a long time, which is why applications block and kernel internals spin.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Failure mode — the lost wakeup.</strong> Suppose, hypothetically, that <code>wait</code> were <em>not</em> atomic. \(S = 0\). P1 tests \(S \le 0\) (true) but is preempted before it can block itself. P2 executes <code>signal(S)</code>: \(S\) becomes 1, the waiting queue is still empty, so P2 wakes nobody and leaves. P1 resumes and blocks — forever, although a pass is available and nobody will ever signal again. Every wakeup must therefore be atomic with the test that decided to sleep: the signaler either runs entirely before the test (so the test sees the pass) or entirely after the enqueue (so there is a queued process to wake). The indivisible update above is exactly this guarantee.</p>
+</div>
+<p>Queue discipline is the other half of the guarantee, and it is a fairness decision, not an implementation detail. If the waiting list is a <strong>FIFO</strong> queue (head and tail pointers in the semaphore), a process's position is fixed the moment it blocks: every <code>signal</code> serves the head, so a waiter can be overtaken by nobody and its wait is bounded by the number of processes that were already ahead of it — bounded waiting for the semaphore itself. Remove from the tail (LIFO), or order by priority, and an early waiter can be passed over indefinitely, which is the starvation mechanism already noted in Section 7.6.5. Correctness of exclusion does not depend on the discipline; the bounded-waiting requirement does.</p>
+<div class="key-concept">
+  <p><strong>Modern form — the futex.</strong> Linux implements blocking locks on a <em>futex</em>: a 32-bit word in user memory whose current value represents the lock state. In the uncontended case a thread acquires the lock with a user-space compare-and-swap and never enters the kernel at all. Only on contention does it call the kernel, passing the word's address and the value it observed ("still held"). The kernel then loads, compares, and blocks the thread <em>atomically</em> — the thread sleeps only if the word still holds the expected value; if the holder released it in between, the call returns immediately instead of sleeping. Blocking via a futex is thus an atomic compare-and-block operation, which closes precisely the lost-wakeup race above at the user/kernel boundary; a later wake operation on the same word wakes the queued waiters. POSIX mutexes and condition variables in glibc are built on these primitives.</p>
 </div>
 <h3 id="7.6.4-deadlock-with-semaphores">7.6.4 Deadlock with Semaphores</h3>
 <p>Because of this, there are chances for deadlock and starvation — as we said earlier. <strong>Deadlock</strong> happens when two or more processes are waiting indefinitely for an event that can be caused only by one of the waiting processes.</p>
@@ -961,6 +1107,42 @@ lock = false;                /* release the lock */
   <p><em>Sense-check:</em> with inheritance, P0 runs to completion without interference (its priority is now H, above M), releases the critical section, and its priority drops back to L. Only then does the scheduler choose the next process — and the next is P2 (H), exactly the process that was waiting. M does not cut in, because M was never part of the wait.</p>
 </div>
 <p>Real-world: priority inheritance is exactly the mechanism real-time operating systems use to stop low-priority tasks from indefinitely blocking high-priority ones. The best-known case is the NASA Mars Pathfinder mission in 1997: shortly after the Sojourner rover started operating, a high-priority task was repeatedly blocked by a low-priority task holding a shared resource while medium-priority tasks preempted it — a textbook priority inversion that caused the spacecraft's computer to keep resetting. The fix was switching on VxWorks' priority inheritance flag, and the mission proceeded normally.</p>
+<div class="important-note">
+  <p><strong>A second protocol — priority ceiling.</strong> Inheritance boosts the holder only <em>after</em> a higher-priority task has already blocked on it. The <strong>priority ceiling protocol</strong> instead boosts the holder the moment it locks the resource. Every shared resource is assigned a <em>ceiling priority</em> in advance — one level higher than the priority of its highest-priority potential user — and any task that locks the resource immediately runs at that ceiling priority, dropping back to its normal priority on release.</p>
+  <p><strong>Distinguishing trace.</strong> Priorities L &lt; M &lt; H, and resource \(S\) (whose users include H) has ceiling just above H. L locks \(S\) <em>before H has even requested it</em> — and is already boosted above M. When M becomes runnable it cannot preempt L, so L runs straight to its release; only then does H lock \(S\) and run. Under plain inheritance, by contrast, L would still be at L until H actually blocked, and M could delay the succession in between (the inversion this protocol exists to remove).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Priority inheritance</th>
+        <th>Priority ceiling</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Boost fires</td>
+        <td>When a higher-priority task <em>blocks</em> on the held resource</td>
+        <td>Immediately, when any task <em>locks</em> the resource — contention or not</td>
+      </tr>
+      <tr>
+        <td>Knowledge required</td>
+        <td>None in advance; the kernel discovers the holder and waiter dynamically</td>
+        <td>Static: every resource's ceiling and every potential locker must be known and assigned before runtime</td>
+      </tr>
+      <tr>
+        <td>Effect on medium tasks</td>
+        <td>An M task can still preempt L before H requests the resource</td>
+        <td>Impossible while L holds \(S\): L already runs above M from the moment it locks</td>
+      </tr>
+      <tr>
+        <td>Restoration</td>
+        <td>Holder drops back when it releases (or when a higher waiter leaves)</td>
+        <td>Holder drops back to its normal priority on release</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The price of the ceiling protocol is its static knowledge requirement: ceilings can only be assigned when the full set of tasks, their priorities, and every resource each may lock are known at design time — true for fixed real-time task sets, false for general-purpose libraries and dynamically created locks. That is why general-purpose kernels ship inheritance (dynamic, no foreknowledge needed) while hard real-time systems, with fixed task sets, can afford ceilings.</p>
+</div>
 <h3 id="7.6.6-why-semaphores-come-last">7.6.6 Why Semaphores Come Last</h3>
 <p>Putting it all together: the software-based solution, Peterson's solution, works only for two processes. So we went for hardware-based solutions using the test-and-set and swap instructions. But since those are based on hardware, they were very complicated for application programmers. We need some other tool which is very simple and effective — so we go for the semaphore.</p>
 <div class="key-takeaway">

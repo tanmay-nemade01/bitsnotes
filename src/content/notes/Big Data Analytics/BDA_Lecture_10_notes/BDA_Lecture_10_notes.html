@@ -191,6 +191,47 @@
   </ol>
   <p>In a cluster with one master and many workers, <em>wide</em> transformations such as <code>groupBy</code> and <code>join</code> need a <em>shuffle</em>: move data so that matching keys land on the same node. Network I/O is usually the dominant cost. Catalyst’s job is to shrink that cost — push filters before shuffles, drop unused columns early, and pick join strategies that avoid shipping huge tables when a small table can be broadcast instead.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Extension — Catalyst (logical) versus Tungsten (physical):</strong> The pipeline above mixes two engines that course texts usually name as a pair, "Catalyst optimizer and Tungsten execution engine." They solve different halves of the problem:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>Engine</th>
+        <th>What happens</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Parse → analyze</td>
+        <td>Catalyst</td>
+        <td>SQL text or DataFrame calls become an unresolved logical tree; the analyzer binds column names to the schema and fails early on unknown fields.</td>
+      </tr>
+      <tr>
+        <td>Logical optimize</td>
+        <td>Catalyst</td>
+        <td>Rule batches (constant folding, predicate pushdown, column pruning, join reordering) run to a fixed point on the logical tree; the cost-based optimizer (CBO) uses table/column statistics when available.</td>
+      </tr>
+      <tr>
+        <td>Physical planning</td>
+        <td>Catalyst</td>
+        <td>The optimized logical plan becomes physical operators: exchanges (shuffles), sorts, aggregates, and one concrete join strategy per join.</td>
+      </tr>
+      <tr>
+        <td>Execution</td>
+        <td>Tungsten</td>
+        <td>Physical operators run on a binary row format with whole-stage code generation, off-heap memory, and spill-aware sorting/aggregation (below).</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Tungsten's three mechanisms:</strong></p>
+  <ol>
+    <li><strong>UnsafeRow binary format.</strong> Rows are serialized into a compact binary layout (a bitmask for nulls plus fixed/variable-length fields in off-heap memory) instead of one JVM object per row. Filtering, hashing, sorting, and shuffling operate directly on those bytes, so a stage never pays to materialize and garbage-collect millions of row objects.</li>
+    <li><strong>Whole-stage code generation.</strong> A pipeline of narrow operators — say <code>Scan → Filter → Project → HashAggregate</code> — is fused into a single generated Java method: the input operator "produces" rows, each consuming operator's logic is inlined into one loop, and there is no per-row virtual call chain between operators. You can inspect the generated code with <code>df.explain(mode="codegen")</code> (or the SQL UI explain mode <code>codegen</code>).</li>
+    <li><strong>Cache- and spill-aware execution.</strong> Sorters and hash aggregates/join build sides are laid out for CPU-cache locality and, when execution memory runs out, spill sorted runs/partial aggregates to disk instead of failing — the runtime counterpart of the storage levels in 10.6.4.</li>
+  </ol>
+  <p><strong>Boundary:</strong> fusion only covers operators Spark can see through. An opaque Python UDF (10.1.2's UDF spectrum) breaks the generated pipeline at that point: rows leave the binary format, cross to a Python worker, and columnar/vectorized batches are used to amortize that crossing.</p>
+</div>
 
 <div class="key-concept">
   <p><strong>Execution hierarchy — from a physical plan to cluster work:</strong> The optimized plan is not run as one monolithic program. Spark decomposes it into a nested unit hierarchy, which is what the "executors run as RDD stages" line above actually means.</p>
@@ -229,6 +270,41 @@
 </div>
 <p>Starting in Spark 2.2+, Spark added a <em>Cost-Based Optimizer</em> (<em>CBO</em>). The CBO uses table and column statistics (row counts, cardinality, size) to estimate costs of alternative plans and pick a lower-cost one when rules alone are not enough.</p>
 <p>Because PySpark DataFrames and Scala/Java DataFrames both compile through the same Catalyst pipeline, <strong>query efficiency is unified across languages</strong>. For extreme object-allocation-heavy workloads, Scala/Java can still win on memory behavior because they stay on the JVM without a Python worker process — but the optimizer path itself is shared.</p>
+<div class="important-note">
+  <p><strong>Extension — Adaptive Query Execution (AQE): re-optimizing at runtime.</strong> Everything above happens <em>before</em> execution, when statistics are estimates. Since Spark 3.2, AQE is enabled by default (<code>spark.sql.adaptive.enabled = true</code>) and lets Spark re-optimize the plan <em>mid-query</em>, at shuffle (exchange) boundaries, using the true sizes of what each stage actually produced. Four runtime rules cover most of the benefit:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>AQE rule</th>
+        <th>Runtime trigger</th>
+        <th>Plan change</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Coalesce post-shuffle partitions</td>
+        <td>Shuffle output statistics show many tiny partitions (e.g., a small table shuffled into the default 200 partitions)</td>
+        <td>Adjacent shuffle partitions are merged toward an advisory target size (default 64 MB) so the next stage runs fewer, fuller tasks instead of hundreds of near-empty ones</td>
+      </tr>
+      <tr>
+        <td>Sort-merge → broadcast hash join</td>
+        <td>At runtime one join side is smaller than <code>spark.sql.autoBroadcastJoinThreshold</code> (10 MB default — the same threshold as static planning)</td>
+        <td>The already-shuffled small side is broadcast and hash-joined locally, skipping the sort of both sides</td>
+      </tr>
+      <tr>
+        <td>Sort-merge → shuffled hash join</td>
+        <td>Every post-shuffle partition of the build side fits within <code>spark.sql.adaptive.maxShuffledHashJoinLocalMapThreshold</code></td>
+        <td>The local sort is dropped and each partition builds a hash map, since both sides are already co-located by key</td>
+      </tr>
+      <tr>
+        <td>Optimize skew join</td>
+        <td>A partition is larger than 5× the median partition size <em>and</em> larger than 256 MB</td>
+        <td>The skewed partition is split into roughly equal tasks (replicating matching rows of the other side to each split), removing the single straggler that otherwise determines join latency</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>What AQE does not fix:</strong> it can only re-plan at exchange boundaries, and the initial plan still depends on catalog/file statistics — missing or stale statistics (no <code>ANALYZE TABLE</code>, no Parquet metadata) still produce a weak first plan that AQE then repairs. Disable it (<code>spark.sql.adaptive.enabled=false</code>) only when you need a fully deterministic plan for debugging or benchmarking, and expect the static-plan costs above to return.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope / assumptions:</strong></p>
   <ul>
@@ -424,6 +500,53 @@ df_flights = spark.read.format("json") \
 <p>Setting <code>nullable=False</code> on columns you know are always present lets Catalyst skip some null-check branches in generated code, which can improve physical execution when the guarantee is real.</p>
 <div class="warning-box">
   <p><strong>Assumption:</strong> <code>nullable=False</code> is a promise. If nulls appear anyway, you can get runtime failures or surprising drops depending on source and mode — only tighten nullability when the data contract is solid.</p>
+</div>
+<div class="important-note">
+  <p><strong>Extension — complex (nested) types and exact decimals:</strong> The three-field flight schema above uses only scalars, but real sources nest collections inside rows — the lecture's own demo tables already do: <code>person.spark_status</code> is an array column <code>[100, 200]</code>. <code>StructField</code>'s type argument accepts the full Spark type system:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Type constructor</th>
+        <th>Shape it declares</th>
+        <th>Contents-null rule</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>ArrayType(elementType, containsNull=True)</code></td>
+        <td>Ordered list in one column, e.g. <code>spark_status: ArrayType(IntegerType())</code></td>
+        <td><code>containsNull</code> mirrors the field-level <code>nullable</code> flag, one level down</td>
+      </tr>
+      <tr>
+        <td><code>MapType(keyType, valueType, valueContainsNull=True)</code></td>
+        <td>Key→value dictionary in one column, e.g. <code>MapType(StringType(), DoubleType())</code></td>
+        <td><code>valueContainsNull</code> governs nulls among the values (keys are never null)</td>
+      </tr>
+      <tr>
+        <td><code>StructType([...])</code> as a field type</td>
+        <td>A named sub-record nested inside a field (a struct within a struct)</td>
+        <td>Each nested <code>StructField</code> carries its own name/type/nullable triple</td>
+      </tr>
+      <tr>
+        <td><code>DecimalType(precision, scale)</code></td>
+        <td>Exact fixed-point decimal: <code>precision</code> = total digits, <code>scale</code> = digits right of the point, e.g. money as <code>DecimalType(10, 2)</code></td>
+        <td>Preferred over <code>DoubleType</code> for currency: binary floating point cannot represent most decimal fractions exactly, so repeated sums drift</td>
+      </tr>
+      <tr>
+        <td><code>DateType()</code>, <code>TimestampType()</code>, <code>BinaryType()</code>, <code>BooleanType()</code></td>
+        <td>Calendar dates, timestamp instants, raw bytes, true/false flags</td>
+        <td>Declare them explicitly instead of inferring from strings — cast (10.3.2) can convert a string column into any of them</td>
+      </tr>
+    </tbody>
+  </table>
+  <pre><code>from pyspark.sql.types import ArrayType, DecimalType, IntegerType, StringType, StructField, StructType
+
+person_schema = StructType([
+    StructField("name", StringType(), True),
+    StructField("spark_status", ArrayType(IntegerType(), True), True),  # e.g. [100, 200]
+    StructField("unit_price", DecimalType(10, 2), True)                  # exact money, not Double
+])</code></pre>
+  <p><strong>Working with the array:</strong> <code>col("spark_status")[0]</code> reads the first element, <code>size(col("spark_status"))</code> counts elements, and <code>explode(col("spark_status"))</code> flattens one array per row into one output row <em>per element</em> — a one-to-many expansion, so downstream row counts grow by the total array lengths. Declaring the nested type (instead of letting a JSON reader guess) is what lets Catalyst prune and shuffle these columns correctly in every later section.</p>
 </div>
 <hr>
 <h3 id="10.2.3-dataframe-column-access-and-manipulation">10.2.3 DataFrame Column Access and Manipulation</h3>
@@ -841,6 +964,37 @@ df_retail_summary = df_retail.groupBy("Country").agg(
   <p><strong>Sense-check:</strong> <code>sum(total_invoices)</code> across countries equals the number of input rows when each row is one invoice line counted once via <code>count("InvoiceNo")</code> on this toy table.</p>
 </div>
 <p>When <code>groupBy</code> runs, Spark hashes/partitions by key, may aggregate partially on the map side, shuffles so identical keys co-locate, then finishes reductions. That shuffle is why unselective grouping on high-cardinality keys can dominate job time — the same wide-transform cost story as joins (10.5).</p>
+<div class="important-note">
+  <p><strong>Extension — who sets the partition count: repartition vs coalesce.</strong> The shuffle above lands in a number of partitions fixed by <code>spark.sql.shuffle.partitions</code> (default <strong>200</strong>), and by 10.1.2's hierarchy, partitions in a stage equal tasks in that stage. Two DataFrame operations let you override the count explicitly, with opposite costs:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Operation</th>
+        <th>Dependency</th>
+        <th>When it applies</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>repartition(n, *cols)</code></td>
+        <td><strong>Wide:</strong> full shuffle, hashing rows by the given columns (or randomly when no columns are given)</td>
+        <td>Increase <em>or</em> decrease the count; rebalance skewed partitions; co-locate rows by <code>cols</code> before a later join/groupBy on the same keys</td>
+      </tr>
+      <tr>
+        <td><code>coalesce(n)</code></td>
+        <td><strong>Narrow:</strong> merges contiguous existing partitions (going 1000 → 100 partitions makes each new partition claim 10 old ones, with no shuffle)</td>
+        <td>Decrease only: merge many small partitions into fewer, larger ones, typically right before a <code>write</code> so the output is not thousands of tiny files. Requesting more partitions than exist simply keeps the current count</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sizing arithmetic:</strong> with shuffle output of \(S\) bytes spread over \(p\) partitions, each task handles roughly \(S/p\) bytes:</p>
+  \[ \text{bytes per partition} \approx \frac{S}{p} \]
+  <p>Example: a 200 GB groupBy shuffle at the default \(p = 200\) gives \(\approx\) 1 GB per task — spill and memory pressure territory for sort/aggregate stages. Raising <code>spark.sql.shuffle.partitions</code> (or <code>repartition(2000)</code>) brings tasks to \(\approx\) 100 MB each, at the price of more scheduling overhead and more, smaller output files — which a final <code>coalesce</code> can merge back before writing. (AQE's partition coalescing in 10.1.2 automates the merge half of this judgment at runtime.)</p>
+  <pre><code>df_grouped = df_flights.groupBy("ORIGIN_COUNTRY_NAME").agg(sum("count").alias("flights"))
+df_grouped.repartition(2000).write.parquet("grouped_by_origin/")   # wide: rebalance the shuffle
+df_grouped.coalesce(4).write.parquet("flights_summary/")            # narrow: 4 output files, no shuffle</code></pre>
+  <p><strong>Pitfall:</strong> <code>coalesce(1)</code> collapses everything onto a single task on a single node — correct for producing one file, catastrophic as a parallelism setting. Conversely, <code>repartition</code> on an already well-partitioned frame pays a full shuffle for no benefit.</p>
+</div>
 <div class="diagram-container my-6 text-center">
 <svg viewBox="0 0 320 200" class="diagram-svg" role="img" aria-label="Bar chart of total_quantity by Country: United Kingdom 15, France 20.">
   <line x1="40" y1="30" x2="40" y2="160" stroke="currentColor" stroke-width="1.5"/>
@@ -880,6 +1034,91 @@ df_retail_summary = df_retail.groupBy("Country").agg(
   <p><strong>Recap + Bridge:</strong> Full-table metrics collapse everything; <code>groupBy</code> + <code>agg</code> emit per-key metrics after a shuffle-friendly partial aggregate pattern. Next we combine two tables with relational joins and see how shuffle vs broadcast joins implement that on the cluster (10.5).</p>
 </div>
 <p><strong>Real-world domain connection:</strong> Country-level invoice dashboards in retail ETL are textbook Spark SQL/DataFrame workloads — the same grouped aggregates appear again as SQL <code>GROUP BY</code> once temporary views are registered (10.6).</p>
+<h3 id="10.4.2-window-functions-ranking-and-running-aggregations">10.4.2 Window Functions: Ranking and Running Aggregates Without Collapsing Rows</h3>
+<div class="key-concept">
+  <p><strong>Window function:</strong> a computation over a <em>window</em> — the subset of rows related to the current row by a <code>Window.partitionBy(...).orderBy(...)</code> specification — that is attached to every input row instead of collapsing rows the way <code>groupBy</code> does. Output row count equals input row count; each row gains new columns computed from its partition-mates.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Function</th>
+        <th>Per-window-partition semantics</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>row_number()</code></td>
+        <td>Sequential number starting at 1 within the partition; tied rows still get distinct numbers (order among ties is unspecified)</td>
+      </tr>
+      <tr>
+        <td><code>rank()</code></td>
+        <td>Rank within the partition with gaps after ties: 1, 2, 2, 4</td>
+      </tr>
+      <tr>
+        <td><code>dense_rank()</code></td>
+        <td>Rank within the partition without gaps: 1, 2, 2, 3</td>
+      </tr>
+      <tr>
+        <td><code>lag(col, offset, default)</code> / <code>lead(col, offset, default)</code></td>
+        <td>Value <code>offset</code> rows before/after the current row in window order; <code>default</code> when no such row exists (partition edges)</td>
+      </tr>
+      <tr>
+        <td>Aggregate over a frame, e.g. <code>sum(col).over(Window.rowsBetween(...))</code></td>
+        <td>Running/rolling aggregate over an explicit frame such as <code>rowsBetween(Window.unboundedPreceding, Window.currentRow)</code> (cumulative sum)</td>
+      </tr>
+    </tbody>
+  </table>
+  <pre><code>from pyspark.sql import Window
+from pyspark.sql.functions import col, desc, lag, rank, row_number, sum as wsum
+
+route_window = (
+    Window.partitionBy("ORIGIN_COUNTRY_NAME")
+          .orderBy(desc("count"))
+)
+
+df_ranked = df_flights.withColumn("rn", row_number().over(route_window)) \
+                      .withColumn("rk", rank().over(route_window)) \
+                      .withColumn("running", wsum("count").over(
+                          route_window.rowsBetween(Window.unboundedPreceding, Window.currentRow)))</code></pre>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — rank destinations within each origin.</strong> Tiny flight frame (origin, destination, count): India→USA 150, India→Canada 90, India→UK 90, India→France 10, USA→Canada 220, USA→Mexico 60. Window: <code>partitionBy(origin).orderBy(count desc)</code>.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Origin</th>
+        <th>Destination</th>
+        <th>count</th>
+        <th>row_number</th>
+        <th>rank</th>
+        <th>dense_rank</th>
+        <th>running sum</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>India</td><td>USA</td><td>150</td><td>1</td><td>1</td><td>1</td><td>150</td></tr>
+      <tr><td>India</td><td>Canada</td><td>90</td><td>2</td><td>2</td><td>2</td><td>240</td></tr>
+      <tr><td>India</td><td>UK</td><td>90</td><td>3</td><td>2</td><td>2</td><td>330</td></tr>
+      <tr><td>India</td><td>France</td><td>10</td><td>4</td><td>4</td><td>3</td><td>340</td></tr>
+      <tr><td>USA</td><td>Canada</td><td>220</td><td>1</td><td>1</td><td>1</td><td>220</td></tr>
+      <tr><td>USA</td><td>Mexico</td><td>60</td><td>2</td><td>2</td><td>2</td><td>280</td></tr>
+    </tbody>
+  </table>
+  <p>Reading the trace:</p>
+  <ol>
+    <li><strong>Ties expose the three rankings.</strong> Canada and UK both have count 90: <code>row_number</code> still separates them (2 vs 3, order not guaranteed), <code>rank</code> ties them and skips 3 (France is 4), <code>dense_rank</code> ties them with no skip (France is 3).</li>
+    <li><strong>Partitions restart.</strong> USA rows rank from 1 again — the window never mixes origins, exactly like <code>groupBy</code> keys, but the six input rows survive as six output rows.</li>
+    <li><strong>Running sum is frame-relative.</strong> India's cumulative column is 150, 240, 330, 340 in count-descending order; it ends at India's total (340), the same number a <code>groupBy("ORIGIN...").agg(sum)</code> would emit for India — but now attached to every route row.</li>
+  </ol>
+  <p><strong>Sense-check:</strong> filtering <code>rk = 1</code> after the window keeps each origin's busiest destination (USA for India, Canada for USA) — the classic "top-1 per group" pattern that <code>groupBy</code> alone cannot express without a join back.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls:</strong></p>
+  <ol>
+    <li><strong>Omitting <code>partitionBy</code>.</strong> A bare <code>Window.orderBy(...)</code> makes the whole DataFrame one window partition: one global sort, and <code>row_number</code> is global rather than per-group.</li>
+    <li><strong>Leaving the frame implicit.</strong> For aggregate window functions the default frame runs from the partition start to the current row <em>including peer rows</em> (rows tied on the order key), which can surprise running totals on ties — set <code>rowsBetween</code> explicitly when tie handling matters, as in the trace above.</li>
+    <li><strong>Expecting windowing to be free.</strong> Partitioning plus ordering is a shuffle-and-sort by the window keys (the wide-transform cost of 10.4.1), and ranking after a <code>limit</code> without <code>orderBy</code> ranks an arbitrary subset.</li>
+  </ol>
+</div>
 
 <h2 id="10.5-relational-joins-and-distributed-execution-mechanics">10.5 Relational Joins and Distributed Execution Mechanics</h2>
 <h3 id="10.5.1-relational-join-types-and-behavior">10.5.1 Relational Join Types and Behavior</h3>
@@ -1121,6 +1360,53 @@ person.join(graduate_program, join_expr, "inner").explain()</code></pre>
   </ol>
   <p><strong>Sense-check:</strong> if the “small” table secretly grew to gigabytes, broadcast can OOM executors — thresholds exist for a reason.</p>
 </div>
+<div class="important-note">
+  <p><strong>Extension — the full physical join taxonomy behind <code>explain()</code>:</strong> "shuffle join" above is a family, not one operator. Catalyst's physical planner chooses among five strategies (visible in plans as <code>SortMergeJoin</code>, <code>ShuffledHashJoin</code>, <code>BroadcastHashJoin</code>, <code>BroadcastNestedLoopJoin</code>, <code>CartesianProduct</code>):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Physical strategy</th>
+        <th>Data movement</th>
+        <th>Needs an equi-key?</th>
+        <th>Prefer when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>SortMergeJoin</code></td>
+        <td>Shuffle <em>both</em> sides by join key, sort each side, merge-join the sorted streams</td>
+        <td>Yes</td>
+        <td>Large-to-large joins; the default safe choice, and the one AQE may later convert (10.1.2)</td>
+      </tr>
+      <tr>
+        <td><code>ShuffledHashJoin</code></td>
+        <td>Shuffle both sides by key; the smaller side builds a hash map per partition</td>
+        <td>Yes</td>
+        <td>Both sides large but the build side's partitions fit in memory; skips sorting both sides</td>
+      </tr>
+      <tr>
+        <td><code>BroadcastHashJoin</code></td>
+        <td>Small side broadcast once to every executor; each probes it against local partitions</td>
+        <td>Yes</td>
+        <td>One side fits comfortably in executor memory (10.5.2's threshold story)</td>
+      </tr>
+      <tr>
+        <td><code>BroadcastNestedLoopJoin</code></td>
+        <td>Small side broadcast; each local row is compared against all broadcast rows</td>
+        <td><strong>No</strong> — also serves keyless/non-equi joins</td>
+        <td>Range or inequality predicates where no hash/sort on equality is possible; expect \(O(M \times N)\) probing cost</td>
+      </tr>
+      <tr>
+        <td><code>CartesianProduct</code></td>
+        <td>Every left row paired with every right row</td>
+        <td>No predicate at all</td>
+        <td><code>cross</code> joins (10.5.1) only — output is \(M \times N\) rows before any filter</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Overriding the choice with hints.</strong> When statistics mislead the planner, attach a hint to a relation: <code>df.join(small.hint("broadcast"), key)</code> in the DataFrame API, or <code>SELECT /*+ BROADCAST(r) */ ...</code> in SQL. The four join hints are <code>BROADCAST</code>, <code>MERGE</code> (sort-merge), <code>SHUFFLE_HASH</code>, and <code>SHUFFLE_REPLICATE_NL</code> (broadcast nested-loop); when hints appear on both sides, priority is broadcast &gt; merge &gt; shuffled-hash &gt; shuffled-replicate-NL. A hint is a strong preference, not a guarantee — Spark silently falls back when the hinted strategy cannot support the join type (for example, broadcasting a side in a full-outer join).</p>
+  <p><strong>Diagnosing skew:</strong> if one stage's tasks finish in seconds while one runs for minutes, one join key is dominating its partition. In the Spark UI's SQL/Jobs pages compare median vs maximum shuffle-partition sizes at the <code>Exchange</code> — a max/median ratio far above 1 is the skew signature. AQE's skew-join splitting (10.1.2) repairs sort-merge joins automatically; for other strategies the manual remedies are to broadcast the small side, add an explicit salt key to the hot value on both sides, or filter the hot key out and process it separately.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong></p>
   <ul>
@@ -1263,6 +1549,49 @@ Raw SQL Queries (spark.sql)     /</code></pre>
     <tr><td><code>MEMORY_ONLY_2</code>, <code>MEMORY_AND_DISK_2</code></td><td>Replicate each partition on two nodes for faster fault recovery.</td></tr>
   </tbody>
 </table>
+<div class="key-concept">
+  <p><strong>Extension — checkpointing: durability <em>and</em> lineage truncation.</strong> Caching (above) only changes <em>where</em> partitions sit; the logical plan still reaches all the way back to the source files, so a lost partition is recovered by recomputing its whole lineage. <code>df.checkpoint(eager=True)</code> is the stronger operation: it returns a checkpointed copy of the DataFrame whose logical plan is <strong>truncated</strong> at that point, with the materialized partitions saved as files inside a checkpoint directory you configure on the context (<code>sparkContext.setCheckpointDir(...)</code>, or the <code>spark.checkpoint.dir</code> configuration).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Property</th>
+        <th><code>cache()</code> / <code>persist(level)</code></th>
+        <th><code>checkpoint()</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Stored where</td>
+        <td>Executor memory/disk, per storage level</td>
+        <td>Files in the configured checkpoint directory, on the default filesystem</td>
+      </tr>
+      <tr>
+        <td>Lineage after the call</td>
+        <td>Unchanged — still points back to the original sources</td>
+        <td><strong>Truncated</strong> — the checkpointed frame is a new source; upstream operators are dropped from the plan</td>
+      </tr>
+      <tr>
+        <td>After an executor/node loss</td>
+        <td>Lost partitions are recomputed from lineage (cheap only if lineage is short)</td>
+        <td>Partitions are read back from the checkpoint files; no recomputation of the pre-checkpoint plan</td>
+      </tr>
+      <tr>
+        <td>Cost</td>
+        <td>Executor memory (and eviction pressure, 10.6.4 pitfall)</td>
+        <td>A full write of every partition plus durable storage — and a job's worth of time when <code>eager=True</code> (the default) materializes immediately</td>
+      </tr>
+      <tr>
+        <td>Typical use</td>
+        <td>Reuse within one application (10.6.4)</td>
+        <td>Iterative algorithms, where each iteration extends the plan by another stage and the un-truncated plan can grow exponentially; also long ETL lineages whose early stages are expensive to recompute</td>
+      </tr>
+    </tbody>
+  </table>
+  <pre><code>spark.sparkContext.setCheckpointDir("hdfs:///checkpoints")  # or spark.checkpoint.dir
+df_checkpointed = df_expensive_stage.checkpoint()           # eager=True by default
+df_checkpointed.cache()                                     # optional: also keep hot copy in memory</code></pre>
+  <p><strong>Pitfall:</strong> checkpointing without a configured checkpoint directory fails at runtime, and checkpoint files accumulate until the directory is cleaned — unlike a cache, nothing evicts them for you. Checkpoint when <em>lineage length</em> is the risk; cache when <em>reuse latency</em> is the risk; the two compose, as above.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Caching consumes executor memory and evicted partitions are silently recomputed — persist only reused intermediates and call <code>df.unpersist()</code> when done. In PySpark rows are always Pickle-serialized, so serialized vs deserialized levels make little practical difference.</p>
 </div>

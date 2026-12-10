@@ -386,6 +386,10 @@
 <p>This little two-variable construction is a genuine autoregressive model: a histogram plus one network, chained by the law of probability. Every architecture ahead — RNN, MADE, WaveNet, PixelCNN — is this same skeleton wearing richer clothes.</p>
 <h3 id="5.2.4-why-generation-stays-sequential">5.2.4 Why Generation Stays Sequential</h3>
 <p>Generation runs the arrows forward one variable at a time: draw \(x_1\) from its learned distribution, feed it in, draw \(x_2\) given \(x_1\), and continue. Nothing about the training objective changes that — sampling is inherently a step-by-step process for autoregressive models, because step \(i+1\) needs the value produced at step \(i\). Sequential sampling feels slow, yet autoregressive models come with many other efficiencies in exchange: training can be highly optimized, the model stays compact, and the exact density lets you score any data point you like.</p>
+<div class="warning-box">
+  <p><strong>Pitfall — Teacher Forcing and Exposure Bias:</strong> There is a quiet mismatch between how these models train and how they generate, and it explains several otherwise puzzling failures. During training, every conditional is evaluated against the <em>true</em> past: the ground-truth sequence is fed in, and the model predicts each next feature given real predecessors. Feeding answers this way is called <em>teacher forcing</em>, and it is also why convolutional and transformer engines can score all positions in parallel — with the full ground truth already known, nothing needs to be generated first. During generation the situation flips: the model conditions on <em>its own sampled</em> past, which may contain values no training example ever produced.</p>
+  <p>The mismatch has a name — <em>exposure bias</em>. One unlikely early sample shifts every later conditional off the training distribution, and the drift compounds with sequence length: short samples look fluent while long ones wander, even when the training NLL looked excellent. The standard diagnostic separates the two regimes: compare teacher-forced NLL (scoring real data given the real past) against free-running behaviour (scoring or inspecting long samples generated from the model's own outputs). A large gap between the two is the signature of exposure bias, not of bad density fitting. This is also where Section 5.7.2's self-scoring earns its keep: a generated prefix whose probability collapses mid-sequence is dragging the model off-distribution, and the exact density is what lets you detect it.</p>
+</div>
 <div class="key-takeaway">
   <p>Next we hand these conditionals to recurrent networks, the natural engine for sequences.</p>
 </div>
@@ -527,6 +531,48 @@
 </div>
 <p>The distinction deserves one more sentence. Softmax makes its outputs <em>compete</em> — they must sum to one across nodes, which suits "pick exactly one class." A binary vector has no such contest: \((1, 0, 1)\) is perfectly legal, so each output needs its own independent probability, which sigmoid provides node by node.</p>
 <p>MADE adds one requirement: outputs must live between zero and one, because each output represents a probability — \(p(x_2)\), or \(p(x_3 \mid x_1)\), and so on. A probability cannot be negative. Sigmoid outputs satisfy this, and the training objective treats each output as a probability estimate. Concretely: with binary data, output unit \(j\) emits a number \(q_j = \sigma(a_j) \in (0, 1)\), read as "the model's current estimate of that factor's probability," and cross-entropy-style NLL scoring compares \(q_j\) against the observed bit.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Choosing the Conditional Head:</strong> Every autoregressive engine in this lecture must end in a distribution over the next feature. So far two heads have appeared: independent sigmoids for binary bits, and a categorical softmax for multi-valued features. Production systems use a wider menu, matched to the data type:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Candidate Head</th>
+        <th>Data It Fits</th>
+        <th>Per-Feature Loss Term</th>
+        <th>Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Bernoulli (independent sigmoids)</strong></td>
+        <td>Binary features, as in MADE on binary MNIST</td>
+        <td>Binary cross-entropy per feature, summed over features</td>
+        <td>Cheap and exact for bits; cannot express mutual exclusivity ("exactly one of these is on")</td>
+      </tr>
+      <tr>
+        <td><strong>Categorical softmax</strong></td>
+        <td>Finite alphabets: 256 quantized audio values, 512 colour tokens in ImageGPT</td>
+        <td>Multiclass cross-entropy, \(-\ln P(y = \text{observed})\)</td>
+        <td>Flexible — makes no shape assumption; but the output layer grows with the alphabet, and neighbouring values (127 vs. 128) are treated as unrelated as distant ones (127 vs. 0)</td>
+      </tr>
+      <tr>
+        <td><strong>Discretized mixture of logistics</strong></td>
+        <td>Ordered 8-bit intensities and audio samples (PixelCNN++)</td>
+        <td>Log of a CDF difference over the observed bin (formula below)</td>
+        <td>Builds value-ordering into the head, so nearby intensities share statistical strength with far fewer output parameters than a 256-way softmax</td>
+      </tr>
+      <tr>
+        <td><strong>Gaussian mixture (mixture density head)</strong></td>
+        <td>Truly continuous features</td>
+        <td>Mixture negative log likelihood with learned means and scales</td>
+        <td>Natural continuous density, but unearned probability mass can fall outside a bounded range such as \([0, 255]\) unless the mixture is truncated or discretized</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The discretized logistic mixture replaces the softmax table with a handful of learned parameters per component — a mixture weight \(\pi_i\), a location \(\mu_i\), and a scale \(s_i\) — and scores an observed integer value \(x\) by the probability mass the continuous mixture assigns to \(x\)'s bin:</p>
+  <p>\[ p(x \mid \text{past}) = \sum_{i=1}^{K} \pi_i \left[ \sigma\!\left(\frac{x + \frac12 - \mu_i}{s_i}\right) - \sigma\!\left(\frac{x - \frac12 - \mu_i}{s_i}\right) \right] \]</p>
+  <p>Edge bins take the open tails instead of a difference: the lowest bin collects everything below its upper boundary, and the highest bin collects everything above its lower boundary, so the probabilities still sum to one. WaveNet's authors compared this mixture family against plain softmax for audio and kept the categorical head, judging that a shape-free distribution better matched raw waveforms at that time; PixelCNN++ later found the discretized logistic mixture faster to train for images. The lesson is not that one head always wins — it is that the head is a separate design choice from the autoregressive engine, and swapping it changes the loss even when the factorization is untouched.</p>
+</div>
 <h3 id="5.4.3-masks-cutting-connections-with-0-1-matrices">5.4.3 Masks: Cutting Connections with 0/1 Matrices</h3>
 <p>A mask is a matrix of zeros and ones multiplied elementwise against a weight matrix of the same shape. Where the mask holds 1, the connection survives; where it holds 0, the connection is eliminated — the weight might as well not exist, because multiplying any weight by zero gives zero. Mechanically, imposing masks on a fully connected autoencoder produces a partially connected network whose wiring enforces the autoregressive property.</p>
 <p>Shapes in the running example:</p>
@@ -571,6 +617,15 @@
   <li>Input 3 (holding \(x_1\)) connects nowhere, since every hidden number is below 3.</li>
 </ul>
 <p>That last bullet is the dead column from the mask picture, fully explained. Following paths through the network confirms each output's dependence set. Trace the connections backward from each output: the output labeled 1 reaches no input, so its value conditions on nothing — it estimates \(p(x_2)\) outright. The output labeled 2 reaches only the input carrying label 1, namely \(x_2\). The output labeled 3 reaches the inputs labeled 1 and 2 — \(x_2\) and \(x_3\) — but never \(x_1\). The colored connection traces shown in lecture — blue and green links highlighting exactly these paths — made each dependency visible. Do this trace yourself once on paper; it converts the whole scheme from mysterious to obvious-in-retrospect.</p>
+<div class="example-box">
+  <p><strong>Worked trace — the three mask matrices written out.</strong> Take the lecture's random draws at face value: hidden layer 1 carries labels \(1, 2, 2, 2\) and hidden layer 2 carries labels \(1, 2, 2, 2\). Rows are destination units, columns are source units. Applying the inclusive rule \(m \ge n\) between hidden layers:</p>
+  <p><code>M1 (inputs to hidden layer 1) =<br>1 0 0<br>1 1 0<br>1 1 0<br>1 1 0</code></p>
+  <p><code>M2 (hidden layer 1 to hidden layer 2) =<br>1 0 0 0<br>1 1 1 1<br>1 1 1 1<br>1 1 1 1</code></p>
+  <p>Look at the third column of M1: all zeros. That is the "dead column" from the lecture — the input carrying label 3 (\(x_1\), last in the ordering) reaches no hidden unit, because no hidden label satisfies \(m \ge 3\). It is not a wiring bug; it is the ordering doing its job.</p>
+  <p>At the output layer the strict rule \(n &lt; m\) applies (sources numbered strictly below the destination), giving:</p>
+  <p><code>M_out (hidden layer 2 to outputs) =<br>0 0 0 0<br>1 0 0 0<br>1 1 1 1</code></p>
+  <p><strong>Verification by path tracing.</strong> Output 1's row is entirely zero, so it conditions on nothing and estimates the marginal \(p(x_2)\). Output 2 reads only hidden unit 1 of layer 2, which reads only hidden unit 1 of layer 1, which reads only input 1 — so output 2 estimates \(p(x_3 \mid x_2)\). Output 3 reads all of hidden layer 2, and through it exactly inputs 1 and 2, so it estimates \(p(x_1 \mid x_2, x_3)\) — never \(x_1\) itself. Three rows, three conditionals, zero leakage: the strict-versus-inclusive asymmetry between M_out and M1/M2 is precisely what Section 5.4.6 described in words, now visible as numbers.</p>
+</div>
 <h3 id="5.4.6-type-a-and-type-b-masks">5.4.6 Type A and Type B Masks</h3>
 <p>Two mask flavors appeared:</p>
 <ul>
@@ -736,7 +791,22 @@
   <li>Wire residual (skip) connections so the deep structure trains.</li>
   <li>Finish with a softmax so outputs are probabilities between zero and one over the possible sample values.</li>
 </ol>
+<div class="important-note">
+  <p><strong>Beyond the Recipe — Three Details the Five Steps Compress:</strong></p>
+  <p><strong>1. Dilation cycles repeat; they do not merely double.</strong> Section 5.5.3 doubled the rate through four layers. A production stack instead runs the doubling schedule \(1, 2, 4, \ldots, 512\) and then <em>repeats the whole cycle</em> — \(1, 2, 4, \ldots, 512, 1, 2, 4, \ldots, 512\), and so on. One full cycle already reaches a receptive field of about a thousand samples at kernel width two, and stacking cycles multiplies capacity at each scale rather than pushing dilation to absurd gaps. The compounding derivation in Section 5.5.3 extends directly: each additional cycle adds its own geometric sum to the reach.</p>
+  <p><strong>2. Skips reach the output, not just the next layer.</strong> Residual connections carry activations forward inside the stack (Section 5.5.4). WaveNet additionally uses <em>parameterized skip connections</em>: every residual block also emits its activations through side \(1 \times 1\) convolutions, and these side outputs are summed together and passed to the final layers. The output therefore sees evidence gathered at every depth and every dilation scale, not only whatever survives to the top of the stack — a direct fix for the "top layer forgot the fine-grained early detail" failure.</p>
+  <p><strong>3. The softmax alphabet comes from μ-law quantization.</strong> Raw audio is stored as 16-bit integers, which would force the softmax to emit \(2^{16} = 65{,}536\) probabilities per sample. WaveNet first compresses each sample with the μ-law companding function (with \(\mu = 255\)) and quantizes the result to just 256 values:</p>
+  <p>\[ f(x_t) = \operatorname{sign}(x_t)\, \frac{\ln\!\left(1 + \mu\, |x_t|\right)}{\ln(1 + \mu)}, \qquad -1 &lt; x_t &lt; 1, \quad \mu = 255 \]</p>
+  <p>The logarithm spends many of the 256 levels on quiet sounds and few on loud ones, matching how hearing (and speech intelligibility) actually distributes — the reconstructed signal after quantization sounds very similar to the original, especially for speech. Sampling then chooses among the 256 quantized values and inverts the companding. Step 5 of the recipe above is therefore really "a 256-way categorical over μ-law levels," the same categorical device as the 512-way colour softmax in ImageGPT (Section 5.6.5), with the alphabet chosen by a perceptual compression rather than by colour depth.</p>
+</div>
 <p>Inputs and outputs: in goes a seed of audio samples; out comes, after training, a conditional distribution \(p(x_{t+1} \mid x_1, \ldots, x_t)\) at every step. Once \(p(x_2 \mid x_1)\) and friends are learned, generation loops: seed a value, sample from the predicted distribution, feed the sample back, and continue — sequential audio synthesis from a learned density. Complexity-wise, generation costs one network pass per output sample, which is why long clips take noticeable time even on strong hardware; the parallel-training advantage from Section 5.3.2 belongs to transformers, not here.</p>
+<div class="key-concept">
+  <p><strong>Conditional WaveNet — How a Density Model Becomes a Speech Synthesizer:</strong> Everything above models the unconditional density \(p(\mathbf{x})\). Text-to-speech needs \(p(\mathbf{x} \mid \mathbf{h})\): waveforms <em>given</em> the words to speak, the speaker's identity, or a musical style. Conditioning changes the factorization only by carrying the extra input into every factor:</p>
+  <p>\[ p(\mathbf{x} \mid \mathbf{h}) = \prod_{t=1}^{T} p\!\left(x_t \mid x_1, \ldots, x_{t-1}, \mathbf{h}\right) \]</p>
+  <p>The conditioning vector enters <em>inside</em> each gated unit, added to both the content branch and the gate branch, so control acts at every layer rather than only at the input:</p>
+  <p>\[ \mathbf{z} = \tanh\!\left(W_f * \mathbf{x} + V_f^{\top} \mathbf{h}\right) \odot \sigma\!\left(W_g * \mathbf{x} + V_g^{\top} \mathbf{h}\right) \]</p>
+  <p>where \(V_{f,k}\) and \(V_{g,k}\) are learned projections for layer \(k\). Two conditioning modes cover the lecture's applications. <strong>Global conditioning</strong> is a single vector \(\mathbf{h}\) shared across all timesteps — a speaker embedding, for instance — whose projection is broadcast (copied) to every time position; one WaveNet thereby captures many speakers and switches between them by swapping \(\mathbf{h}\). <strong>Local conditioning</strong> is a second time series running alongside the audio, such as linguistic features derived from text: a transposed-convolution network upsamples it to the audio sampling rate, after which the same gated-unit addition applies with \(1 \times 1\) convolutions. Conditioning preserves the whole autoregressive contract — causality, teacher-forced parallel training, serial sampling — because \(\mathbf{h}\) is external input, not future audio. It is the difference between "generate some plausible speech-like sound" and "speak this sentence in this voice," which is why the same architecture could headline both free-form speech generation and Google-grade text-to-speech.</p>
+</div>
 <h3 id="5.5.7-applying-wavenet-ideas-to-images">5.5.7 Applying WaveNet Ideas to Images</h3>
 <p>For illustration, WaveNet ran on image data despite being one-dimensional by design: read the image row by row, flatten it into a sequence, and process line after line. Nothing stops you from replacing the CNN with an RNN structure on data processed this way.</p>
 <div class="important-note">
@@ -850,6 +920,46 @@
   <p><strong>Final verdict:</strong> gated PixelCNN reaches 3.03 against 3.14 for standard PixelCNN and PixelRNN. Relatively small — but at these near-the-floor values the gap matters, and structured autoregression with the right masking beats generic mixture modeling again. Sense check: both figures sit far below the mixture baselines, so the ranking is about masking quality among autoregressive models.</p>
 </div>
 <p>Next sessions continue the lineage — PixelCNN++ and further refinements — with recommended blog posts covering the details.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — PixelCNN++: What Actually Changed:</strong> PixelCNN++ keeps the gated PixelCNN skeleton — raster ordering, vertical-plus-horizontal streams, exact likelihoods, serial sampling — and changes five engineering choices, each aimed at a weakness already visible in this section:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Modification</th>
+        <th>What Changes</th>
+        <th>Weakness It Addresses</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Discretized logistic mixture head</strong></td>
+        <td>Replaces the 256-way softmax per channel with the CDF-difference mixture likelihood of Section 5.4.2's closing discussion</td>
+        <td>Softmax treats intensity 127 as unrelated to 128 and pays for 256 outputs per channel; the mixture head encodes ordering and trains faster</td>
+      </tr>
+      <tr>
+        <td><strong>Whole-pixel conditioning</strong></td>
+        <td>Conditions on complete previous pixels instead of sequencing the red, green, and blue sub-pixels one at a time</td>
+        <td>Sub-pixel sequencing triples the effective chain length and hard-wires an arbitrary channel order (why should red always precede green?)</td>
+      </tr>
+      <tr>
+        <td><strong>Downsampling residual blocks</strong></td>
+        <td>Stacks gated residual units at progressively lower resolutions, then upsamples, so structure is captured at multiple scales</td>
+        <td>A single-resolution masked stack must spend its depth reaching global layout; coarse scales learn global structure cheaply and let fine scales polish detail</td>
+      </tr>
+      <tr>
+        <td><strong>Extra shortcut connections</strong></td>
+        <td>Shorter paths from early layers toward the output, on top of the residual skips of Section 5.5.4</td>
+        <td>Deep masked stacks are hard to optimize; shortcuts keep gradients and low-level detail flowing</td>
+      </tr>
+      <tr>
+        <td><strong>Dropout regularization</strong></td>
+        <td>Randomly disables units during training</td>
+        <td>High-capacity image density models overfit the training set; dropout trades a little likelihood fit for better held-out likelihood</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Notice what does <em>not</em> change: the chain-rule factorization over pixels, the blind-spot-free vertical/horizontal partition, and one-pixel-at-a-time sampling. PixelCNN++ is therefore best read as the same contract from Section 5.2 with a better head, a multi-scale backbone, and honest regularization — the refinements that carried this lineage to state-of-the-art likelihoods on benchmark image data.</p>
+</div>
 
 <h3 id="5.6.5-imagegpt-autoregressive-pixels-with-a-transformer" class="subsection-title">5.6.5 ImageGPT: Autoregressive Pixels with a Transformer Decoder</h3>
 <div class="important-note">

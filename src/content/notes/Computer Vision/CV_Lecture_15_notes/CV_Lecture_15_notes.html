@@ -386,6 +386,36 @@
 <div class="warning-box">
   <p>Beginners tune the threshold endlessly when light is the real problem. A threshold of 20 works for the boat-on-water case and fails for the day-night case at any setting, because the whole frame shifts. When the entire mask lights up, suspect the reference frame, not the threshold.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — maintaining the background instead of storing one photograph:</strong> The time-slot album above still stores fixed reference frames. Production background subtraction instead <em>maintains</em> the background model frame after frame, so slow daylight drift is absorbed continuously rather than matched from an album. Two related ideas are usually confused with it, so separate them first:</p>
+  <p><strong>Frame differencing is not background subtraction.</strong> Frame differencing thresholds the change between <em>consecutive</em> frames, \(D_t(x, y) = |I_t(x, y) - I_{t-1}(x, y)|\). It needs no stored empty scene, but a uniformly coloured object translating by less than its own width leaves its interior matching the previous frame — only the leading and trailing edges change, giving a hollow double-edge (ghost) outline instead of a filled silhouette; translating farther than its own width instead stamps two disjoint copies, at the old and new positions. Background subtraction compares against a maintained empty-scene model, so the whole newcomer lights up as one filled region. Frame differencing answers "what changed since the last frame"; background modelling answers "what is not part of the scene".</p>
+  <p><strong>Running maintenance.</strong> Keep a per-pixel background estimate \(B_t\) and update it every frame. A running mean uses \(B_t = (1 - \alpha) B_{t-1} + \alpha I_t\) on pixels currently classified as background, where the learning rate \(\alpha\) (values around \(0.01\)–\(0.1\) are typical) trades adaptation speed against absorption of slow objects. A temporal median keeps the last \(K\) intensities at each pixel and takes their median, \(B_t(x, y) = \mathrm{median}\{I_{t-K+1}(x, y), \ldots, I_t(x, y)\}\), applied per colour channel when needed; an efficient equivalent stores only \(B_t\) and increments it by one step when the new frame is brighter and decrements it when darker, which converges onto the median. The median is preferred in practice because a brief foreground visit cannot drag it the way it drags a mean.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Maintenance method</th>
+        <th>What is stored per pixel</th>
+        <th>Handles well</th>
+        <th>Trade-off / failure</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Running median (history of \(K\) frames)</strong></td>
+        <td>Last \(K\) intensities, or the incremental median value</td>
+        <td>Slow illumination drift; brief passers-by that never occupy a pixel for half the window</td>
+        <td>An object that dwells on a pixel for more than half the window is absorbed into the background and disappears from the mask</td>
+      </tr>
+      <tr>
+        <td><strong>Per-pixel Gaussian mixture (Stauffer–Grimson)</strong></td>
+        <td>\(K\) Gaussians (\(K = 3\)–\(7\) typical), each with weight \(\omega_k\), mean \(\mu_k\), and variance \(\sigma_k^2\), weights summing to 1</td>
+        <td>Multi-modal pixels: swaying trees, rippling water, flickering monitors, repeated shadows — each mode gets its own Gaussian</td>
+        <td>Memory and compute per pixel; new persistent objects must wait to be promoted from foreground modes to background modes</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>How the mixture decides foreground versus background.</strong> Model the pixel history as \(P(x_t) = \sum_{k=1}^{K} \omega_k \, \mathcal{N}(x_t; \mu_k, \sigma_k^2)\). This is an <em>online</em> update, not a batch mixture fit: each new observation is first tested against the Gaussians, and an observation within about \(2.5\sigma\) of a mean is a match (the closest match wins). The matched Gaussian has its mean and variance nudged toward \(x_t\) and its weight raised; unmatched Gaussians decay. If nothing matches, the least-weighted Gaussian is replaced by a new one centred on \(x_t\) with low weight and high variance — that is how a newly arrived object enters the model. Gaussians are then ordered by \(\omega_k / \sigma_k\) (frequent and tight modes first), and the smallest leading set whose weights account for most observations is labelled background; the pixel is foreground when its match falls outside that background set. Finally, morphological opening and closing remove speckle and fill holes in the raw mask, and connected components of the cleaned mask are the moving blobs. The governing edge case is <em>absorption</em>: anything that stays still long enough — a parked car, a resting pedestrian — is promoted into the background model and stops being reported, which is correct for scene modelling and wrong for object permanence. Systems that must remember parked objects therefore run the background model alongside, not instead of, object tracking.</p>
+</div>
 <h3 id="15.3.4-student-questions-and-answers">15.3.4 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> What is the main challenge with intensity subtraction followed by thresholding? <strong>A:</strong> The threshold itself is a hyperparameter, so it can be tuned, but the deeper trouble is light. A background shot at daytime against a night frame injects noise straight into the difference, and any intensity change wreaks havoc on the mask. In short: the threshold is tunable, but light shifts inject noise into the difference that no threshold setting removes.</p>
@@ -463,6 +493,12 @@
 <p>Formally, with box centers \((x_1, y_1)\) at \(t_1\) and \((x_n, y_n)\) at \(t_n\):</p>
 <p>\[v_x = \frac{x_n - x_1}{t_n - t_1}, \qquad v_y = \frac{y_n - y_1}{t_n - t_1}\]</p>
 <p>where \(v_x\) and \(v_y\) are the image-plane velocity components in pixels per second. Two-box displacement over time gives the object velocity vector.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how boxes are actually linked: assignment, gating, and track lifecycle.</strong> Section 15.5 says the tracker "links boxes across frames" but never says how the linking is decided when several objects and several detections compete in the same frame. That decision is a solved assignment problem, in three parts:</p>
+  <p><strong>1. Build a cost matrix.</strong> For every existing track \(i\) with a predicted box \(\hat{B}_i\) (its previous box carried forward by its estimated velocity; the estimator that produces the prediction is formalised in the next lecture) and every new detection \(B_j\), compute an affinity such as intersection-over-union, \(\mathrm{IoU}(\hat{B}_i, B_j)\), and store the cost \(C_{ij} = 1 - \mathrm{IoU}(\hat{B}_i, B_j)\). Centre distance or an appearance distance can replace or supplement IoU in the same matrix — the mechanism is unchanged. A detection that overlaps no predicted box has cost near 1 against every track.</p>
+  <p><strong>2. Solve the assignment optimally, then gate it.</strong> The Hungarian algorithm finds the one-to-one matching of tracks to detections that minimises the total cost \(\sum C_{ij}\) over all pairs together — not greedily pair by pair. Greedy fails whenever two tracks want the same detection: with costs \(C = \begin{bmatrix} 0.10 & 0.20 \\ 0.15 & 0.90 \end{bmatrix}\) (rows are tracks, columns are detections, cost is \(1 - \mathrm{IoU}\)), greedy takes track 1 → detection 1 at cost \(0.10\) and is then forced into track 2 → detection 2 at \(0.90\), totalling \(1.00\). The optimal assignment pairs track 1 → detection 2 (\(0.20\)) with track 2 → detection 1 (\(0.15\)), totalling \(0.35\) — every track keeps a good box instead of one track stealing both. After solving, impose a minimum-overlap gate: any assigned pair whose IoU falls below a threshold such as \(\mathrm{IoU}_{\min} = 0.3\) is rejected as implausible, so a distant detection cannot inherit an identity merely because the matrix forced a pairing.</p>
+  <p><strong>3. Run the lifecycle on the leftovers.</strong> Unmatched detections are candidate new objects: spawn a tentative track, but confirm it only after it associates successfully for several consecutive frames — the probation period suppresses one-frame detector false alarms. Unmatched tracks receive no correction this frame: coast on prediction for a bounded number of frames (bridging a brief occlusion or missed detection), then delete the track. Deletion is what prevents unbounded track growth, but it is also the identity-switch failure: an object that reappears after deletion resumes under a <em>new</em> identity, because nothing in a geometry-only cost matrix remembers who it was. That limitation, not the assignment itself, is what appearance models and re-identification later attack.</p>
+</div>
 <h3 id="15.5.3-why-detection-alone-breaks">15.5.3 Why detection alone breaks</h3>
 <p>Four failure modes pile up. Occlusion hides the object: a car slides under a bridge or into a tunnel between sightings, and no box exists to connect — the tracker cannot tell whether the car stopped or kept rolling. Fast objects outrun the frame rate. Camera shake and illumination swings break the detector itself. And running a detector on every frame burns compute while YOLO-style methods trade accuracy for speed. Detection gives boxes, but boxes alone cannot bridge gaps.</p>
 <div class="warning-box">
@@ -690,6 +726,11 @@
 <div class="warning-box">
   <p>Beginners try to solve the single equation by setting one unknown to zero. That picks an arbitrary point on the line, not the true motion — it assumes the answer instead of measuring it. The lecture never solves one pixel alone; it stacks a window first.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked trace — the normal flow component.</strong> One pixel's equation does constrain <em>one</em> specific component of motion exactly: the component along the image gradient \(\nabla I = [I_x, I_y]\), called the <strong>normal flow</strong>. Projecting any solution of \(\nabla I \cdot \mathbf{v} = -I_t\) onto the gradient direction gives</p>
+  <p>\[\mathbf{v}_n = -\frac{I_t}{\|\nabla I\|^2}\,\nabla I, \qquad \|\mathbf{v}_n\| = \frac{|I_t|}{\|\nabla I\|}\]</p>
+  <p>Every other component — motion tangential to the gradient, along the edge — is exactly the free direction along the line in \((u, v)\) space from 15.10. <strong>Numbers:</strong> take \(I_x = 3\), \(I_y = 4\), \(I_t = -25\), so the pixel's equation is \(3u + 4v = 25\) and \(\|\nabla I\| = \sqrt{3^2 + 4^2} = 5\). Then \(\mathbf{v}_n = \frac{25}{25}[3, 4] = (3, 4)\), with magnitude \(25/5 = 5\) pixels per frame; check: \(3(3) + 4(4) = 9 + 16 = 25\). Suppose the object's true motion is \((u, v) = (5, 2.5)\): it also satisfies the equation, since \(3(5) + 4(2.5) = 15 + 10 = 25\), and it decomposes as \(\mathbf{v} = \mathbf{v}_n + \mathbf{v}_{\perp} = (3, 4) + (2, -1.5)\), where the tangential part \((2, -1.5)\) is perpendicular to the gradient (\(3 \times 2 + 4 \times (-1.5) = 0\)). The pixel measured \((3, 4)\) perfectly and the tangential \((2, -1.5)\) not at all. That is the aperture problem stated as arithmetic: a single constraint buys the normal component only, and the window of neighbours in Lucas-Kanade exists precisely to supply the missing tangential evidence from other gradient directions.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> one pixel gives one line in \((u, v)\) space, so two unknowns stay unfixed until neighbours lend constraints. <strong>Bridge:</strong> spatial coherence licenses exactly that borrowing, and the next section stacks 25 neighbour equations into the Lucas-Kanade system.</p>
 </div>
@@ -778,6 +819,11 @@
 <p>\(A^\top A\) must be invertible, and its eigenvalues \(\lambda_1, \lambda_2\) decide the case — the same test met earlier in corner detection. Flat patch: both eigenvalues tiny, no intensity variation, nothing to hold onto (a plain sky with drifting cloud gives no reading). Edge: one eigenvalue large and the other small — motion along the edge stays ambiguous, so the patch is unusable. Corner or rich texture: both eigenvalues large, motion along both axes is pinned, and the window tracks. Only high-texture regions with two strong eigenvalues earn tracking.</p>
 <div class="key-concept">
   <p><strong>Eigenvalues grade the patch.</strong> Here \(\lambda_1\) is the larger eigenvalue of \(A^\top A\) (motion certainty along the best-constrained direction) and \(\lambda_2\) is the smaller one (certainty along the worst). Both large means solvable; anything else means skip.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Uncertainty, damping, and weighting — what the eigenvalues also tell you.</strong> The qualitative "both large" test in 15.11.3 has a quantitative form. Under additive Gaussian image noise of variance \(\sigma_n^2\), the covariance of the Lucas-Kanade estimate is</p>
+  <p>\[\Sigma_{\mathbf{u}} = \sigma_n^2 \left(A^\top A\right)^{-1}\]</p>
+  <p>so the eigenvalues of \(A^\top A\) are inverse variances: the small eigenvalue \(\lambda_2\) is the (scaled) inverse variance along the least-certain direction, and a near-zero \(\lambda_2\) does not merely make the patch "ambiguous" — it makes the motion error along that direction arbitrarily large, which is why edge patches produce wild along-edge guesses under tiny noise. Two standard refinements follow from the same matrix. <strong>Damping:</strong> solving \((A^\top A + \lambda I)\,\mathbf{v} = A^\top \mathbf{b}\) instead of the bare normal equations adds a small prior that biases the answer toward smaller displacements while still (mostly) minimising the squared error; a practical recipe adds about 5% of the larger eigenvalue to the smaller before inverting. On the roof-edge numbers of 15.12 (\(\lambda_1 = 8.5\), \(\lambda_2 = 0.05\)), that lifts \(\lambda_2\) to \(0.05 + 0.425 = 0.475\) — numerically stable, but still far below \(\lambda_1\), so the patch correctly stays rejected: damping repairs arithmetic, it does not manufacture texture. <strong>Weighted windows:</strong> replacing the plain sums by weighted sums, \(\sum_i w_i I_{x,i}^2\), \(\sum_i w_i I_{x,i} I_{y,i}\), and so on, with a Gaussian weight \(w_i\) centred on the tracked point, makes the shared-motion assumption safest where it is most needed — centre pixels, near the point of interest, count most, and window-edge pixels (most likely to belong to a neighbouring moving object) count least. The unweighted 5 by 5 stack of 15.11 is the special case \(w_i = 1\).</p>
 </div>
 <h3 id="15.11.4-worked-example-cloud-edge-and-pedestrian">15.11.4 Worked example: cloud, edge, and pedestrian</h3>
 <div class="example-box">
@@ -868,6 +914,16 @@
   <p><strong>Coarse-to-fine estimation rescues large motion.</strong> Solve the small-looking problem at the pyramid tip, then scale the answer back up level by level. Each doubling is exact because each downsampling halved the shift.</p>
 </div>
 <p>Think of reading a speeding car's plate through the wrong end of binoculars. The car crawls, you read the digits easily, then you flip the binoculars and multiply your reading back to full size. The analogy breaks at fine detail: the tiny view hides small obstacles, so each level must re-check its answer against the sharper image below.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — pyramidal Lucas-Kanade is warp-and-refine at every level, not solve-once-and-double.</strong> The doubling arithmetic of 15.14.2 is exact only for a single rigid translation of the whole image. Real pyramid tracking carries a <em>flow field</em> down the levels and re-solves a residual at each one:</p>
+  <ol>
+    <li>Build the pyramid by blurring and halving (the blur prevents aliasing, so fine texture does not invent false coarse motion), and start at the coarsest level with flow \(\mathbf{u}^{(\ell)} = \mathbf{0}\).</li>
+    <li>At each level, <strong>warp</strong> the second frame by the current estimate, \(\hat{I}_1(\mathbf{x}) = I_1(\mathbf{x} + \mathbf{u}^{(\ell)})\) sampled by interpolation, so the remaining misalignment between template and warped frame is only the residual correction \(\Delta\mathbf{u}\), which is small even when the total motion is large.</li>
+    <li>Run the Lucas-Kanade least-squares solve from 15.11 on the template-versus-warped pair to get \(\Delta\mathbf{u}\), and update \(\mathbf{u}^{(\ell)} \leftarrow \mathbf{u}^{(\ell)} + \Delta\mathbf{u}\); repeat the warp-and-solve step within the level until the correction becomes negligible.</li>
+    <li><strong>Propagate:</strong> upsample \(\mathbf{u}^{(\ell)}\) to the next finer level and multiply by 2 (pixel units double when the image doubles), then return to step 2, which re-checks the coarse answer against sharper detail rather than assuming it scaled perfectly.</li>
+  </ol>
+  <p>Doubling alone fails exactly where the sway example of 15.14.3 bites: the trunk's near-zero motion and the crown's sway are different motions in one image, and a single doubled tip vector cannot represent both — the per-level warp lets each window keep its own flow and refine it where the pixels actually are. The same warp-by-previous-level-flow structure reappears in modern coarse-to-fine dense methods, which is why they are usually drawn as pyramids with arrows feeding downward.</p>
+</div>
 <h3 id="15.14.2-worked-example-ten-pixels-down-to-one">15.14.2 Worked example: ten pixels down to one</h3>
 <div class="example-box">
   <p><strong>Ten-pixel shift halves to 1.25 pixels down the pyramid then scales back.</strong> Start from a 128 by 200 image carrying a 10-pixel shift. Downsample to 80 by 100: the shift drops to <strong>5 pixels</strong>. Downsample to 40 by 50: <strong>2.5 pixels</strong>. Downsample once more toward 20 by 30: about <strong>1.25 pixels</strong>. Brightness constancy and spatial coherence still hold because the picture is the same picture, only smaller, and 1.25 pixels obeys the small-motion limit. Solve for \((u, v)\) at the coarse tip, then multiply back up through each doubling — 1.25 to 2.5 to 5 to <strong>10 pixels</strong> — to recover the true motion. Sense-check: three halvings divide by 8 (\(10 / 8 = 1.25\)), and three doublings multiply back by 8.</p>
@@ -915,6 +971,11 @@
 <div class="warning-box">
   <p><strong>Scope:</strong> every window method assumes the tracked patch stays visible in both frames. Tunnels, bridges, and frame exits void that contract, and no solver can track pixels that are not there.</p>
 </div>
+<div class="warning-box">
+  <p><strong>Diagnostic — forward-backward consistency check.</strong> Occlusion is fatal only if the tracker does not <em>know</em> it happened. The standard self-check runs the tracking in both directions and demands that the round trip return home. Track point \(\mathbf{p}\) in frame \(t\) forward to \(\mathbf{p}' = \mathbf{p} + \mathbf{f}_{t \to t+1}(\mathbf{p})\), then track \(\mathbf{p}'\) backward from frame \(t+1\) and measure the round-trip error</p>
+  <p>\[e_{FB}(\mathbf{p}) = \left\| \mathbf{f}_{t \to t+1}(\mathbf{p}) + \mathbf{f}_{t+1 \to t}\big(\mathbf{p} + \mathbf{f}_{t \to t+1}(\mathbf{p})\big) \right\|\]</p>
+  <p>A point visible in both frames returns to within a fraction of a pixel, so \(e_{FB}\) stays small. An occluded point has no true correspondent in the second frame: the forward track lands on the occluder, and the backward track from there goes somewhere else entirely, so \(e_{FB}\) jumps to several pixels. <strong>Worked trace:</strong> let \(\mathbf{p} = (50, 30)\) move forward by \((6, -2)\) to \((56, 28)\). Healthy case: backward flow there is \((-5.8, 1.9)\), landing at \((50.2, 29.9)\), so \(e_{FB} = \sqrt{0.2^2 + 0.1^2} \approx 0.22\) pixels — accept and keep tracking. Occluded case: backward flow at \((56, 28)\) is \((-1, 0.5)\), landing at \((55, 28.5)\), so \(e_{FB} = \sqrt{5^2 + 1.5^2} \approx 5.2\) pixels — flag the point as occluded/unreliable, do not propagate its motion into smoothing or state estimates, and let the detector re-acquire the object when it reappears. Comparing \(e_{FB}\) against a tolerance set from the expected accuracy (sub-pixel for clean texture, looser under noise) turns the silent failures of 15.15.1 into reported ones; jointly estimating forward flow, backward flow, and consistency-masked occlusions is also how dense methods keep occluders from contaminating the flow field around them.</p>
+</div>
 <h3 id="15.15.2-light-noise-and-uniform-regions">15.15.2 Light, noise, and uniform regions</h3>
 <p>Brightness constancy is fragile. Camera motion, sensor noise, and lighting swings each void it, and errors accumulate because least squares keeps adding small residuals across 25 equations. Uniform regions add the aperture problem: where only one eigenvalue is large, or both are small, flow direction stays ambiguous. A car coated in Vantablack — the blackest black paint — shows one flat tone while moving — no gradient, no reading. A tiger merged with foliage, or grass rippling as one sheet, hides the same way. Vantablack car and tiger cases show uniform regions defeat gradients: uniform motion is still motion; the method simply cannot see it.</p>
 <div class="warning-box">
@@ -948,6 +1009,48 @@
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the missing rows of the flow taxonomy.</strong> The comparison above pits sparse Lucas-Kanade against learned FlowNet-grade flow, but the standard landscape has two more axes the lecture only touches in passing: <em>sparse</em> methods that estimate motion only at selected points (Lucas-Kanade at corners, as built in 15.11–15.12) versus <em>dense</em> methods that estimate a flow vector at every pixel; and <em>search</em> methods that explicitly try candidate displacements versus <em>differential/variational</em> methods that solve for flow from the flow equation. The variants below fill those cells. Horn-Schunck (dense variational with quadratic smoothness) and Farneback (dense polynomial-expansion fitting) were named in 15.11.1; the rows here are the canonical families still missing:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Family</th>
+        <th>How it works</th>
+        <th>Strength</th>
+        <th>Trade-off / cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Block matching</strong> (search-based)</td>
+        <td>For each block, try candidate shifts inside a search window and keep the shift whose SSD or normalised correlation against the next frame is best; sub-pixel refinement follows the integer winner</td>
+        <td>Handles large motion directly — no small-motion linearisation to violate — as long as it lies inside the search window</td>
+        <td>Cost grows with search-window area; block-constant motion blurs object boundaries and fails on rotation and deformation</td>
+      </tr>
+      <tr>
+        <td><strong>Variational TV-L1 / gradient-constancy</strong> (dense)</td>
+        <td>One energy over the whole field: a robust \(L_1\)-type data term over pixels plus a total-variation smoothness term, minimised coarse-to-fine with warping; gradient-constancy variants also penalise differences of image gradients, not just intensity</td>
+        <td>Per-pixel fields that respect motion boundaries better than quadratic smoothing, and survive illumination offsets that break pure brightness constancy</td>
+        <td>Iterative optimisation is expensive; accuracy depends on the warping schedule and regularisation weight</td>
+      </tr>
+      <tr>
+        <td><strong>PWC-Net</strong> (learned, coarse-to-fine)</td>
+        <td>Builds a feature pyramid for each frame, warps the finer level's features by the flow upsampled from the coarser level, computes a cost volume by correlating features over a small displacement range (\(\pm 4\) pixels in the original design), and refines the flow with a small CNN plus a context network</td>
+        <td>The pyramid-plus-warping structure of 15.14 learned end-to-end; strong accuracy at moderate cost</td>
+        <td>Still needs accelerators; cost-volume range caps the residual motion it can find per level</td>
+      </tr>
+      <tr>
+        <td><strong>RAFT</strong> (learned, recurrent all-pairs)</td>
+        <td>Extracts per-pixel features, builds multi-scale 4D correlation volumes for <em>all pairs</em> of pixels between the two frames, then iteratively updates the whole flow field with a recurrent unit that looks up correlation values around the current estimate</td>
+        <td>State-of-the-art accuracy and cross-dataset generalisation at the time of publication; no coarse-to-fine pyramid required</td>
+        <td>The all-pairs volume is conceptually \((WH)^2\) entries per scale, so memory is the binding constraint on large frames</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>How flow quality is scored.</strong> Classical and learned methods are compared on datasets with ground-truth flow using endpoint error (EPE), the mean pixel distance between estimated and true flow vectors:</p>
+  <p>\[\mathrm{EPE} = \frac{1}{N} \sum_{i=1}^{N} \left\| \mathbf{v}_i - \mathbf{v}_i^{\mathrm{gt}} \right\|_2\]</p>
+  <p>Driving benchmarks such as KITTI instead report an outlier percentage (the fraction of pixels whose flow is judged wrong, F1-all), because a few huge errors on road scenes matter more than the mean suggests. <strong>Worked trace:</strong> three pixels with ground-truth flows \((3, 4)\), \((0, 0)\), \((-2, 1)\) and estimates \((3, 5.2)\), \((0.3, 0.4)\), \((-2, 1)\) have per-pixel errors \(\sqrt{0^2 + 1.2^2} = 1.2\), \(\sqrt{0.3^2 + 0.4^2} = 0.5\), and \(0\), giving \(\mathrm{EPE} = (1.2 + 0.5 + 0)/3 \approx 0.57\) pixels. EPE rewards getting the typical pixel right; the outlier rate exists to punish the pixels — typically at motion boundaries and occlusions — where EPE's average hides failure.</p>
+</div>
 <p>When to pick which: ship the classical bargain where speed and power rule, and pay for learned flow where a missed millimetre costs a life.</p>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> tunnels hide, speed outruns, light breaks, flat paint blinds — and learned flow covers the cases where accuracy outweighs speed. The lecture's arc is complete: detect rarely, track cheaply, solve locally, shrink globally, and know exactly where the math stops.</p>

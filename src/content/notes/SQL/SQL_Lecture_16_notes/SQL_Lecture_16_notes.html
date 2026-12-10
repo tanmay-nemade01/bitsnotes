@@ -371,6 +371,13 @@
 <div class="key-concept">
   <p><strong>Formalize:</strong> A grouped query has two moving parts. The grouping column (named in GROUP BY) decides how rows are cut into sets, and the aggregate call (in the SELECT list) reduces each set to one value. With no GROUP BY clause there is a single implicit group — every row in the table — so a lone aggregate returns one grand answer for the whole table. Adding GROUP BY makes the groups explicit: one group per distinct value (or value combination) of the grouping column, and one aggregate answer per group. One more property matters from the start. GROUP BY wipes out duplicate values in the result, so it behaves much like DISTINCT: when rows collapse into a group, only one row per group comes back out.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Formalize — Groups as a Partition:</strong> Grouping is a partition of the surviving row set into equivalence classes. Two rows land in the same group exactly when every grouping expression assigns them the same value; a row whose grouping value is NULL belongs to the class of all other NULL-keyed rows (the NULL group traced in 16.7). Written with the aggregation operator \(\gamma\) (gamma), a grouped query over relation \(E\) with grouping expressions \(L\) and aggregates \(A\) is:</p>
+  \[
+  \gamma_{L,\,A}(E) \;=\; \bigl\{\, (k,\; A(g)) \;:\; g \in E /{\sim_L},\; k = L(g) \,\bigr\}
+  \]
+  <p>Here \(E /{\sim_L}\) is the set of equivalence classes under the relation \(\sim_L\) ("same \(L\)-values"), and \(A(g)\) reads as "the aggregate computed across all rows making up group \(g\)". Two consequences follow immediately. First, the number of output rows of a grouped query equals the number of <em>distinct grouping tuples</em> — never the number of input rows (unless every tuple is unique). Second, the implicit group of an ungrouped aggregate is simply the partition by the <em>empty</em> grouping list: with one class containing every surviving row, \(\gamma_{\emptyset,\,A}(E)\) yields exactly one answer. Adding a grouping column refines the partition — each old class splits by the new column's values — which is why multi-column grouping in 16.2 only ever makes groups smaller, never merges them.</p>
+</div>
 <div class="diagram-container my-6 text-center">
   <svg viewBox="0 0 640 320" class="diagram-svg" role="img" aria-label="Grouped-result bar chart: one bar per movie_lang group — Portuguese, German, English, Chinese, Japanese — where each bar's height is the per-group aggregate such as COUNT, and the grand total is the sum of all bar heights.">
     <line x1="80" y1="24" x2="80" y2="250" stroke="currentColor" stroke-width="2" opacity="0.6"></line>
@@ -444,6 +451,15 @@ GROUP BY CASE WHEN movie_length &gt;= 120 THEN 'long' ELSE 'short' END;</code></
   </table>
   <p><strong>Pitfall — Silent Name Resolution:</strong> PostgreSQL's asymmetry is easy to miss. If the table has a column named <code>length_band</code> and the SELECT list also aliases an expression as <code>length_band</code>, <code>GROUP BY length_band</code> quietly groups by the table column while <code>ORDER BY length_band</code> sorts by the computed alias. Repeating the expression in GROUP BY removes the ambiguity entirely, which is another reason to prefer the portable form.</p>
 </div>
+<div class="important-note">
+  <p><strong>Extension — GROUP BY ALL (Snowflake semantics):</strong> Snowflake lets the GROUP BY line be replaced by the single keyword <code>ALL</code>, meaning: group by every SELECT item that does not itself use an aggregate function. The expansion is purely mechanical — the engine copies each non-aggregate SELECT expression into the grouping list:</p>
+  <pre><code>-- Snowflake: GROUP BY ALL expands to GROUP BY movie_lang, age_certificate
+SELECT movie_lang, age_certificate, AVG(movie_length) AS average
+FROM movies
+GROUP BY ALL;</code></pre>
+  <p>If every SELECT item is an aggregate, <code>GROUP BY ALL</code> groups by nothing at all and is equivalent to omitting GROUP BY — one implicit group, one row. The keyword is therefore a shorthand for the explicit list, never a different partition.</p>
+  <p><strong>Pitfall — Silent Regrouping:</strong> Because the grouping list is derived from the SELECT list, editing display columns also edits the grain. Adding <code>director_id</code> to the SELECT list for reference silently splits every language-certificate group by director as well, and the averages change with no change to the GROUP BY line. Prefer the explicit list in queries that others maintain; reserve <code>GROUP BY ALL</code> for throwaway exploration where the SELECT list <em>is</em> the specification. Finally, do not assume the keyword travels: in PostgreSQL's syntax <code>GROUP BY [ ALL | DISTINCT ]</code> occupies a different slot with a different default meaning, so a query written for Snowflake's shorthand must be expanded by hand before it runs there. Check each engine's own definition before porting the keyword.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> Writing the aggregate without GROUP BY gives one grand total and no groups — correct syntax, wrong question. Adding the bare column without the GROUP BY line fails outright. And naming a literal function called AGGREGATE_FUNCTION fails too, since it is only a stand-in name in these notes.</p>
 </div>
@@ -487,6 +503,36 @@ GROUP BY movie_lang, age_certificate;</code></pre>
   <p>The aggregate here is AVG on movie_length, written \(\text{AVG}\). Leaving either column out of GROUP BY fails. Grouping on only one of the two is rejected for the same reason: the engine was asked for groups cut by two columns but told how to cut by one.</p>
 </div>
 <p>Imagine the groups as a grid: languages down the rows, certificates across the columns, one cell per pair, one average inside each cell. Adding a second grouping column subdivides every slice into smaller cells, so group counts multiply. The standard is strict here: SQL demands syntactic purity and ignores what it knows about primary keys, so every bare SELECT expression's columns must appear in GROUP BY even when a key would logically determine them.</p>
+<div class="important-note">
+  <p><strong>Mechanism — The Functional-Dependency Exception:</strong> Post-1999 SQL softens the syntactic rule with a semantic one. An ungrouped column may appear beside an aggregate when it is <em>functionally dependent</em> on the grouping columns: the grouped columns (or a subset of them) form a primary key of the table holding that column, so each group contains at most one row of that table and the column can only ever take one value per group. PostgreSQL implements exactly this test — grouping by a table's primary key licenses its other columns — and MySQL implements functional-dependence detection under its <code>ONLY_FULL_GROUP_BY</code> mode (on by default), including unique <code>NOT NULL</code> columns in place of a declared key.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Circumstance</th>
+        <th>Bare column accepted?</th>
+        <th>What actually happens</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Grouped columns include the table's primary key (PostgreSQL, MySQL with <code>ONLY_FULL_GROUP_BY</code>)</td>
+        <td>Yes — functionally dependent</td>
+        <td>One row per group, so the bare value is forced; there is no choice to get wrong.</td>
+      </tr>
+      <tr>
+        <td>Strict engines without FD detection (e.g. SQL Server syntax)</td>
+        <td>No</td>
+        <td>Every bare expression must be repeated in GROUP BY, even when a key logically determines it.</td>
+      </tr>
+      <tr>
+        <td>MySQL with <code>ONLY_FULL_GROUP_BY</code> disabled</td>
+        <td>Yes — permissive extension</td>
+        <td>The server is free to choose <em>any</em> row's value per group, nondeterministically; adding ORDER BY does not influence the pick, because sorting happens after values are chosen.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Diagnostic rule:</strong> if a bare value is picked from many rows, wrap it in an explicit arbitrary-row aggregate — <code>ANY_VALUE(address)</code> in MySQL and PostgreSQL — so the nondeterminism is visible in the query text instead of hidden in a permissive mode. A silent arbitrary pick is a wrong-report bug waiting for a data change: the day two rows in a group stop agreeing, the report changes without any query edit.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Multi-column grouping only subdivides — it can never merge groups that one column alone would keep apart. <strong>Assumption:</strong> the combination of grouping values is what defines a group, so two rows sharing a language but holding different certificates belong to different groups.</p>
 </div>
@@ -545,6 +591,52 @@ ORDER BY 2 DESC;</code></pre>
 <h3 id="16.3.2-why-the-order-matters">16.3.2 Why the Order Matters</h3>
 <p>This order explains three behaviors seen in the demos. First, WHERE must precede GROUP BY in the written query because row filtering happens before group cutting — a WHERE line below GROUP BY is a station out of sequence and breaks. Second, HAVING sits between GROUP BY and SELECT because it filters finished groups before output columns are built — which is also why SELECT aliases do not exist yet when HAVING runs. Third, ORDER BY and LIMIT come last because they arrange and trim finished output rows, which is why ORDER BY can sort by an aggregate or alias but cannot reach back to raw columns that SELECT dropped. Once this chain is memorized, every placement error in the section above stops looking random: each clause simply runs in its slot.</p>
 <p>One practical consequence: put selective row filters in WHERE rather than HAVING wherever both could work. Filtering west-coast states before grouping avoids computing totals for every other state only to throw them away — the engine does less grouping work when fewer rows arrive at the GROUP BY station.</p>
+<div class="example-box">
+  <p><strong>Worked trace — one query through every station.</strong> Following a five-row slice of a movies-style table through the full chain makes each station's input concrete. The query asks for languages with more than 200 total minutes among films longer than 100:</p>
+  <pre><code>SELECT movie_lang, SUM(movie_length) AS total
+FROM films
+WHERE movie_length &gt; 100
+GROUP BY movie_lang
+HAVING SUM(movie_length) &gt; 200
+ORDER BY 2 DESC;</code></pre>
+  <table>
+    <thead>
+      <tr>
+        <th>Station</th>
+        <th>What enters</th>
+        <th>What leaves the station</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>FROM</td>
+        <td>Table <code>films</code>: (English, 90), (English, 150), (German, 80), (German, 120), (German, 200)</td>
+        <td>All 5 rows, untouched</td>
+      </tr>
+      <tr>
+        <td>WHERE <code>movie_length &gt; 100</code></td>
+        <td>5 raw rows</td>
+        <td>3 rows survive: (English, 150), (German, 120), (German, 200) — the 90- and 80-minute films are gone before any grouping exists</td>
+      </tr>
+      <tr>
+        <td>GROUP BY <code>movie_lang</code></td>
+        <td>3 surviving rows</td>
+        <td>2 groups: English = {150}, German = {120, 200}; aggregates computed per group — English SUM 150, German SUM 320</td>
+      </tr>
+      <tr>
+        <td>HAVING <code>SUM(movie_length) &gt; 200</code></td>
+        <td>2 finished groups with their sums</td>
+        <td>1 group survives: German (320). English fails at 150 and is dropped whole — no English row is re-examined individually</td>
+      </tr>
+      <tr>
+        <td>SELECT, then ORDER BY 2 DESC</td>
+        <td>1 surviving group</td>
+        <td>1 output row: (German, 320); the alias <code>total</code> is minted here, one station after HAVING</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Read the trace backwards for the two classic errors:</strong> delete the WHERE line and English sums to 240, suddenly clearing the HAVING bar — WHERE changes the <em>inputs</em> to the sums, not merely the rows shown. And writing <code>HAVING total &gt; 200</code> fails because the alias <code>total</code> is born at the SELECT station, after HAVING has already run. Every placement rule in this lecture is visible in this one table.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> FROM, WHERE, GROUP BY, HAVING, SELECT, DISTINCT, ORDER BY, LIMIT — rows are picked, trimmed, grouped, group-trimmed, shaped, deduped, sorted, cut. With the chain in hand, 16.4 puts the HAVING station to work.</p>
 </div>
@@ -709,6 +801,41 @@ GROUP BY department;</code></pre>
   <p>Finance, IT, and the rest display unchanged, while <strong>the NULL group now reads as "No department" with its count of two</strong>. Because the default sort is ascending, the relabeled group sorts to the top where no report reader can miss it. The query keeps working if someone later fills in real departments for Mary and Adam — the fallback simply stops triggering — and it doubles as a data-quality net, since any fresh NULL department immediately shows up under the visible label. Sense-check: the counts are identical to the un-relabeled query; only the label changed.</p>
 </div>
 <p>Two companion facts from the reference books sharpen the picture. First, COUNT(*) counts rows while COUNT of a column counts only its non-missing values — so a NULL inside an aggregated column is skipped by SUM, AVG, MIN, MAX, and COUNT of that column. Second, dialects agree on the core here: PostgreSQL, MySQL, SQL Server, Snowflake, and Databricks all gather NULL grouping values into one group, and all offer COALESCE (plus dialect extras such as IFNULL in MySQL or NVL in Oracle-style systems) for the relabel. The common core never changes: NULLs group together, and COALESCE makes them readable.</p>
+<div class="warning-box">
+  <p><strong>Edge cases — Empty input and all-NULL measured columns:</strong> Two boundary situations pin down what aggregates return when there is nothing (or nothing non-missing) to aggregate. First, an <em>ungrouped</em> aggregate over zero rows still forms its single implicit group and returns exactly one row — but only <code>COUNT</code> returns a number: every other standard aggregate returns NULL, so SUM over no rows is NULL, not zero. A <em>grouped</em> query over zero rows returns zero rows instead, because no distinct grouping value ever occurs to form a group. The presence of HAVING without GROUP BY behaves like the ungrouped case to the end: the single group is emitted only if the HAVING condition is true, so <code>HAVING COUNT(*) &gt; 0</code> over an empty table emits nothing at all.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Input</th>
+        <th>COUNT(*)</th>
+        <th>COUNT(salary)</th>
+        <th>SUM(salary)</th>
+        <th>AVG(salary)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>No rows, no GROUP BY (one implicit group)</td>
+        <td>0</td>
+        <td>0</td>
+        <td>NULL</td>
+        <td>NULL</td>
+      </tr>
+      <tr>
+        <td>No rows, with GROUP BY department</td>
+        <td colspan="4">No output rows at all — zero groups form</td>
+      </tr>
+      <tr>
+        <td>One group whose salary is NULL in every row (3 rows)</td>
+        <td>3</td>
+        <td>0</td>
+        <td>NULL</td>
+        <td>NULL</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked denominator trace:</strong> aggregates other than <code>COUNT(*)</code> consume only non-missing inputs, and AVG divides by that reduced count. A group with movie lengths 100, NULL, 120 gives <code>COUNT(movie_length)</code> 2, <code>SUM</code> 220, and \(\text{AVG} = 220 / 2 = 110\) — not \(220 / 3\), and not dragged down by the missing film at all. When a report genuinely means "no recorded values, treat as zero", say so explicitly with <code>COALESCE(SUM(salary), 0)</code> rather than expecting SUM to default to zero; the NULL is the engine's honest signal that the group contained nothing measurable.</p>
+</div>
 <p>Head-count-by-department reports with a labeled fallback keep people reports honest — missing assignments surface as "No department" instead of hiding inside a blank cell.</p>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> NULL grouping values form one group like any other value, and COALESCE relabels that group for human readers. That closes the concept arc — from splitting rows (16.1–16.2), through execution order and group filtering (16.3–16.6), to missing values (16.7).</p>

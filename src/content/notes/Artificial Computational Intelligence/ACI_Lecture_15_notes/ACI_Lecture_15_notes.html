@@ -579,6 +579,20 @@ graph BT
 <div class="important-note">
   <p><strong>Algorithm &amp; cost:</strong> Run the forward pass once over the whole sequence and store every \(f_{1:k}\); then run the backward pass from \(t\) down to 1, combining each stored \(f_{1:k}\) with the current \(b_{k+1:t}\). This is the <em>forward–backward algorithm</em>. Smoothing one slice costs \(O(t)\); naively repeating it for every slice costs \(O(t^2)\), but reusing the stored forward messages reduces the entire sequence to \(O(t)\).</p>
 </div>
+<h3 id="15.2.5-prediction-by-repeated-transition-propagation">15.2.5 Prediction by Repeated Transition Propagation</h3>
+<div class="key-concept">
+  <p><strong>Prediction is filtering without new evidence:</strong> Type 3 in Section 15.2.3 asks for \(P(X_{t+k} \mid e_{1:t})\), the distribution over a <em>future</em> state given evidence up to today. No sensor model is involved, because no future observation has been seen — only the transition model propagates the filtered belief forward:</p>
+  <p>\[ P(X_{t+k} \mid e_{1:t}) = \sum_{x_{t+k-1}} P(X_{t+k} \mid x_{t+k-1}) \, P(x_{t+k-1} \mid e_{1:t}) \]</p>
+  <p>In the matrix form of Section 15.3.9 this is simply \(p_{t+k} = T^{\top} p_{t+k-1}\): apply the transpose transition matrix repeatedly, <strong>without</strong> ever multiplying by an observation matrix \(O\). Each application is one step into the future, so a \(k\)-step prediction applies \(T^{\top}\) exactly \(k\) times to the filtered belief \(P(X_t \mid e_{1:t})\).</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Calculation (umbrella world, continuing Section 15.2.4):</strong> Filtering on day 1 gave \(P(R_1 \mid u_1) = \langle 0.818, 0.182 \rangle\) with \(A = \begin{bmatrix} 0.7 &amp; 0.3 \\ 0.3 &amp; 0.7 \end{bmatrix}\). One-step prediction for day 2:</p>
+  <p>\[ P(R_2 \mid u_1) = 0.7(0.818) + 0.3(0.182) = 0.627, \qquad P(\neg R_2 \mid u_1) = 0.373 \]</p>
+  <p>Two-step prediction applies the same step again: \(P(R_3 \mid u_1) = 0.7(0.627) + 0.3(0.373) = 0.551\). The deviation from \(\langle 0.5, 0.5 \rangle\) shrinks by a factor of \(0.7 - 0.3 = 0.4\) at every step (\(0.318 \to 0.127 \to 0.051\)), because evidence about today is progressively forgotten as the chain mixes.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Mixing time — how far prediction can reach:</strong> As \(k \to \infty\) the predicted distribution converges to the <em>stationary distribution</em> \(\pi^*\) satisfying \(\pi^* = T^{\top} \pi^*\) (here \(\langle 0.5, 0.5 \rangle\)), after which it stays constant forever. The number of steps needed to get close is the <em>mixing time</em>. Practical consequence: predicting more than a small fraction of the mixing time ahead is futile unless the stationary distribution is itself sharply peaked — the forecast then says little more than the base rates. More uncertain transitions mean a shorter mixing time and a more obscured future.</p>
+</div>
 
 <h2 id="15.3-forward-propagation-algorithm-detailed-worked-example">15.3 Forward Propagation Algorithm: Detailed Worked Example</h2>
 <h3 id="15.3.1-the-problem-setup">15.3.1 The Problem Setup</h3>
@@ -741,6 +755,67 @@ graph BT
   <p><strong>Worked Calculation (reproduces Section 15.3):</strong> Use the SSR model with \(T = \begin{bmatrix} 0.5 & 0.5 \\ 0.5 & 0.5 \end{bmatrix}\), \(O_{\text{sunny}} = \begin{bmatrix} 0.2 & 0 \\ 0 & 0.6 \end{bmatrix}\), \(O_{\text{rainy}} = \begin{bmatrix} 0.8 & 0 \\ 0 & 0.4 \end{bmatrix}\) and \(\pi = \begin{bmatrix} 0.5 \\ 0.5 \end{bmatrix}\). Then</p>
   <p>\[ f_1 = O_{\text{sunny}} T^{\top}\pi = \begin{bmatrix} 0.1 \\ 0.3 \end{bmatrix}, \quad f_2 = O_{\text{sunny}} T^{\top} f_1 = \begin{bmatrix} 0.04 \\ 0.12 \end{bmatrix}, \quad f_3 = O_{\text{rainy}} T^{\top} f_2 = \begin{bmatrix} 0.064 \\ 0.032 \end{bmatrix} \]</p>
   <p>These are exactly the day-1, day-2 and day-3 node values computed by hand in Sections 15.3.2–15.3.4; the final sum \(0.064 + 0.032 = 0.096\) again gives \(P(\text{SSR})\). The matrix form therefore packages the entire trellis computation into repeated matrix–vector products.</p>
+</div>
+<h3 id="15.3.10-scaled-forward-and-log-space-viterbi">15.3.10 Scaled Forward and Log-Space Viterbi: Underflow, Backpointers, and Complexity</h3>
+<div class="important-note">
+  <p><strong>Why the trellis breaks on long sequences:</strong> Every forward or Viterbi value is a product of one factor per time step, so after \(t\) steps the values are of order \(P(e_{1:t})\), which decays roughly exponentially. A sequence of a few hundred observations already underflows double precision (smallest positive normal \(\approx 10^{-308}\)) to zero — and \(0/0\) normalization then destroys the answer. Real speech and DNA sequences run to thousands or millions of steps, so production implementations never carry raw products.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Two standard fixes.</strong> (1) <em>Rescale at every step:</em> normalize the forward message so it sums to 1, remembering each step's normalizer \(\lambda_s\) (the sum <em>before</em> normalization, computed from the previous normalized message). Filtering beliefs are unchanged, and the evidence likelihood is recovered exactly as \(P(e_{1:t}) = \prod_{s=1}^{t} \lambda_s\) — or in log form, \(\log P(e_{1:t}) = \sum_s \log \lambda_s\). Rescaling is safe for Viterbi too because \(\max(cx, cy) = c \cdot \max(x, y)\) for any \(c &gt; 0\): it cannot change which path wins. (2) <em>Log-space Viterbi:</em> replace multiplication by addition and carry log-probabilities, valid because \(\log\) is monotonic so \(\max(\log x, \log y) = \log \max(x, y)\):</p>
+  <p>\[ \delta_1(j) = \log \pi(j) + \log B_j(e_1), \qquad \delta_t(j) = \max_i \left[ \delta_{t-1}(i) + \log A_{ij} \right] + \log B_j(e_t) \]</p>
+  <p>\[ \psi_t(j) = \arg\max_i \left[ \delta_{t-1}(i) + \log A_{ij} \right] \]</p>
+  <p>Here \(\delta_t(j)\) is the log-probability of the best path ending in state \(j\), and \(\psi_t(j)\) is the <em>backpointer</em>: the predecessor state on that best path. Zero probabilities become \(\log 0 = -\infty\), an automatic "forbidden path" marker.</p>
+</div>
+<div class="example-box">
+  <p><strong>Backpointer trace (SSR model of Sections 15.3–15.5):</strong> Day 2: \(\psi_2(L) = H\) (path value \(0.03\) from H beats \(0.01\) from L) and \(\psi_2(H) = H\) (\(0.09\) beats \(0.03\)). Day 3: \(\psi_3(L) = H\) (\(0.036\) beats \(0.012\)) and \(\psi_3(H) = H\) (\(0.009\) beats \(0.003\)). The full sequence is recovered by taking the best final state \(\arg\max_j \delta_3(j) = L\) and following backpointers: \(L_{3} \leftarrow H_{2} \leftarrow H_{1}\), i.e. <strong>HHL</strong> — the same answer as Section 15.5.3, obtained by backtracking from the final state rather than comparing days independently. Note the distinction from <em>posterior decoding</em> (argmax of the smoothed \(\gamma_t\) at each slice separately, Section 15.2.4), which can produce a sequence that no single path realizes; Viterbi guarantees one coherent, jointly most-likely path.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Method</th>
+      <th>Time</th>
+      <th>Extra space</th>
+      <th>Failure mode</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Brute-force enumeration of all \(N^t\) state paths</td>
+      <td>\(O(N^t)\) — infeasible beyond tiny \(t\)</td>
+      <td>\(O(Nt)\) for the best path</td>
+      <td>Exponential blow-up; dynamic programming exists precisely to avoid this</td>
+    </tr>
+    <tr>
+      <td>Forward / filtering step</td>
+      <td>\(O(S^2)\) per step, \(O(S^2 t)\) total</td>
+      <td>\(O(S)\) filtering; \(O(St)\) if all forward messages are stored for smoothing</td>
+      <td>Underflow without scaling (fix: normalize each step, track \(\lambda_s\))</td>
+    </tr>
+    <tr>
+      <td>Viterbi step</td>
+      <td>\(O(S^2)\) per step, \(O(S^2 t)\) total</td>
+      <td>\(O(St)\) for values plus backpointers \(\psi\)</td>
+      <td>Underflow without rescaling or log-space arithmetic</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfall — "optional" normalization has a hidden expiry date:</strong> Skipping normalization in forward propagation (Section 15.3) is arithmetically correct for short exam sequences, but the unnormalized values shrink toward zero as \(t\) grows. The moment normalization is switched on at any step, it must be applied at <em>every</em> step from the start — mixing normalized and unnormalized messages corrupts every downstream value.</p>
+</div>
+<h3 id="15.3.11-learning-hmm-parameters-baum-welch">15.3.11 Learning HMM Parameters: Baum–Welch (Expectation–Maximization)</h3>
+<div class="important-note">
+  <p><strong>The third HMM problem the lecture has assumed away:</strong> Every algorithm so far takes \(\lambda = (A, B, \pi)\) as given. Standard HMM theory poses three problems: <em>evaluation</em> (forward propagation: \(P(e_{1:t} \mid \lambda)\)), <em>decoding</em> (Viterbi: best state sequence), and <em>learning</em> (estimate \(\lambda\) from observed sequences alone). Because the states are hidden, there is no direct counting of transitions — the <strong>Baum–Welch algorithm</strong>, the EM algorithm specialized to HMMs, estimates the parameters from <em>expected</em> counts computed by forward–backward smoothing.</p>
+</div>
+<div class="key-concept">
+  <p><strong>E-step — expected counts from smoothing (not filtering):</strong> Run forward–backward (Section 15.2.4) under the current \(\lambda\) and compute, for each slice \(t\), the smoothed state posterior \(\gamma_t(i) = P(X_t = i \mid e_{1:t})\) and the pairwise posterior over consecutive states:</p>
+  <p>\[ \gamma_t(i) = \frac{f_{1:t}(i) \; b_{t+1:t}(i)}{\sum_j f_{1:t}(j) \; b_{t+1:t}(j)}, \qquad \xi_t(i, j) \propto f_{1:t}(i) \; A_{ij} \; B_j(e_{t+1}) \; b_{t+2:t}(j) \]</p>
+  <p>Smoothing is essential here: a transition at time \(t\) must be judged with <em>all</em> evidence, including what arrives after it — filtering alone would ignore evidence that disambiguates earlier states. (In the umbrella example of Section 15.2.4, \(\gamma_1 = \langle 0.883, 0.117 \rangle\) is exactly the smoothed posterior an E-step would produce.)</p>
+  <p><strong>M-step — re-estimation by expected proportions:</strong> Treat the expected counts as if they were observed counts. The transition probability is the expected fraction of visits to \(i\) that continue to \(j\), and analogously for emissions:</p>
+  <p>\[ \hat{A}_{ij} = \frac{\sum_{t=1}^{T-1} \xi_t(i, j)}{\sum_{t=1}^{T-1} \gamma_t(i)}, \qquad \hat{B}_j(o) = \frac{\sum_{t:\, e_t = o} \gamma_t(j)}{\sum_{t=1}^{T} \gamma_t(j)}, \qquad \hat{\pi}_i = \gamma_1(i) \]</p>
+  <p>Iterate E- and M-steps until the parameters stop changing. Each iteration is guaranteed not to decrease the likelihood \(P(e_{1:T} \mid \lambda)\).</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls — local optima and zero lock-in:</strong> EM climbs to a <em>local</em> likelihood maximum, so the result depends on the initial \(\lambda\): initialize with uniform probabilities and with several random restarts, keeping the run with the highest final likelihood. Also, a transition initialized to \(A_{ij} = 0\) can never revive — its expected count \(\xi_t(i, j)\) is identically zero, so the M-step keeps it at zero forever. Give every plausible transition a small nonzero start unless it is structurally impossible.</p>
 </div>
 
 <h2 id="15.4-filtering-algorithm">15.4 Filtering Algorithm</h2>
@@ -1235,6 +1310,49 @@ graph BT
     <li><strong>Finite state machines:</strong> For repeated games where history matters.</li>
   </ul>
 </div>
+<h3 id="15.8.4-a-fuller-taxonomy-of-games">15.8.4 A Fuller Taxonomy of Games: Timing, Information, and Horizon</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the remaining classification axes:</strong> Sections 15.8.1–15.8.2 fixed two axes (payoff sum, binding agreements). Standard game classification fixes several more, each orthogonal to the others — a single game occupies one value on <em>every</em> axis simultaneously:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Axis (missing values in bold)</th>
+      <th>Values</th>
+      <th>What it determines</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Payoff sum</td>
+      <td>Zero-sum (\(\sum_i u_i = 0\)); <strong>constant-sum</strong> (\(\sum_i u_i = c \neq 0\)); non-zero-sum / variable-sum</td>
+      <td>Constant-sum is strategically zero-sum in disguise: subtracting \(c/n\) from every payoff changes no player's preferences, so zero-sum methods (minimax) still apply</td>
+    </tr>
+    <tr>
+      <td>Timing</td>
+      <td><strong>Simultaneous</strong> (normal form); <strong>sequential</strong> (extensive form)</td>
+      <td>Whether later movers can react to earlier moves; simultaneous moves are modeled in extensive form by hiding earlier actions in information sets</td>
+    </tr>
+    <tr>
+      <td>Information</td>
+      <td><strong>Perfect vs imperfect</strong> (do players observe all previous moves?); complete vs incomplete (do players know the payoff structure and each other's options/types?)</td>
+      <td>Chess is perfect-information; poker is imperfect (hidden cards) and incomplete (unknown hands). Backward induction works under perfect information but not imperfect</td>
+    </tr>
+    <tr>
+      <td>Horizon</td>
+      <td>One-shot; <strong>finite repeated</strong>; <strong>indefinitely repeated</strong></td>
+      <td>Whether today's action can influence future play — the axis that decides if trust and punishment strategies (Section 15.12) can exist at all</td>
+    </tr>
+    <tr>
+      <td>Players &amp; symmetry</td>
+      <td><strong>Two-player vs \(n\)-player</strong>; <strong>symmetric vs asymmetric</strong> (same action sets and payoff structure for all?)</td>
+      <td>\(n\)-player asymmetric games (auction, traffic) need equilibrium concepts beyond pairwise matrix analysis</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Reading a game off all axes at once:</strong> Sequential + perfect-information + zero-sum + finite horizon = chess. Simultaneous + imperfect-information + non-zero-sum + one-shot = the Prisoner's Dilemma of Section 15.9. Simultaneous + imperfect + non-zero-sum + indefinitely repeated = the setting where tit-for-tat can sustain cooperation (Section 15.12). When analyzing any new multi-agent problem, stating all five coordinates first prevents the common error of importing a solution method whose assumptions the game violates.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap + Bridge:</strong> Games can be classified along two main dimensions: zero-sum vs non-zero-sum (payoff structure) and cooperative vs non-cooperative (agreement possibilities). Different game types require different solution concepts. The next section introduces the Prisoner's Dilemma, a classic non-zero-sum non-cooperative game that illustrates Nash equilibrium.</p>
 </div>
@@ -1327,6 +1445,28 @@ graph BT
     <li><strong>Pareto optimal:</strong> No player can be made better off without making another worse off</li>
     <li><strong>Dilemma:</strong> Individual rationality can lead to collective suboptimality</li>
   </ol>
+</div>
+<h3 id="15.9.5-finding-nash-equilibria-best-responses-and-multiple-equilibria">15.9.5 Finding Nash Equilibria: Best Responses and Multiple Equilibria</h3>
+<div class="key-concept">
+  <p><strong>From definition to procedure:</strong> Section 15.9.3 defined Nash equilibrium but only <em>recognized</em> one in the Prisoner's Dilemma. The computational form is the <em>best response</em>: \(\mathrm{BR}_i(s_{-i}) = \arg\max_{s_i} u_i(s_i, s_{-i})\) — player \(i\)'s optimal action given the others' actions. A profile is a Nash equilibrium exactly when every player is simultaneously best-responding, so in a payoff matrix you can <em>compute</em> equilibria by underlining each player's best response in every row/column: cells where all players' underlines meet are pure-strategy Nash equilibria.</p>
+  <p>Two related search procedures: <em>exhaustive check</em> (test every profile for a profitable deviation — correct, but \(m^n\) profiles for \(n\) players with \(m\) actions each is infeasible for large games) and <em>myopic best response</em> (start anywhere, repeatedly let a non-best-responding player switch to a best response; it converges iff it reaches a mutual best response, and it may cycle forever in some games). A dominant strategy, when one exists, is a best response to <em>everything</em>, which is why dominant-strategy equilibria are Nash equilibria — but most games have no dominant strategies at all.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Example — a coordination game with two equilibria:</strong> Two drivers simultaneously choose a side to pass on; both get \(10\) if they choose the same side and \(0\) if they differ, with a second convention worth only \(1\) each:</p>
+  <table>
+    <thead>
+      <tr><th></th><th>Bo: top</th><th>Bo: bottom</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Ali: left</strong></td><td>(10, 10)</td><td>(0, 0)</td></tr>
+      <tr><td><strong>Ali: right</strong></td><td>(0, 0)</td><td>(1, 1)</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Best responses:</strong> if Bo plays top, Ali best-responds left (\(10 &gt; 0\)); if Bo plays bottom, Ali best-responds right (\(1 &gt; 0\)); symmetrically for Bo. Neither player has a dominant strategy — the best action depends entirely on the other. Mutual best responses occur at <strong>(left, top)</strong> <em>and</em> <strong>(right, bottom)</strong>: two pure-strategy Nash equilibria with very different payoffs. Stability alone cannot choose between them.</p>
+  <p><strong>Final result:</strong> Equilibrium <em>selection</em> is a separate problem from equilibrium <em>existence</em>. Here (left, top) is the obvious <em>focal point</em> — players expect each other to expect it — which is how real coordination (which side of the road to drive on) actually gets resolved.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — "the Nash equilibrium" assumes uniqueness the theory never promised:</strong> The Prisoner's Dilemma has a unique equilibrium because confession dominates; that uniqueness is a property of that game, not of the concept. Before reporting "the" equilibrium of any game, check whether best-response underlining marks one cell or several — and if several, ask what selects among them (focal points, conventions, prior play) or whether mixing between them is required.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + Bridge:</strong> The Prisoner's Dilemma shows how individual rationality can lead to collectively suboptimal outcomes. Nash equilibrium is the "no regret" solution where no player can improve by changing only their own strategy. The next section explores a concrete game example (Mora) to illustrate these concepts.</p>
@@ -1487,6 +1627,47 @@ graph BT
     <li><strong>Repeated interactions with trust</strong>: Tit-for-tat</li>
     <li><strong>High-stakes, no second chances</strong>: Grim strategy</li>
   </ul>
+</div>
+<h3 id="15.12.3-when-cooperation-survives-discounting-and-robust-reciprocity">15.12.3 When Cooperation Survives: Discounting, the Folk-Theorem Condition, and Robust Reciprocity</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — strategies for noisy worlds:</strong> Section 15.12.2 listed strategy names but not the variants designed for imperfect execution, where an intended cooperation can be carried out as a defection by mistake. Three standard additions to the list:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Strategy</th>
+      <th>Rule</th>
+      <th>Why it exists</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Tit-for-Two-Tats</strong></td>
+      <td>Cooperate unless the opponent defected in <em>both</em> of the last two rounds</td>
+      <td>Ignores an isolated defection, so one mistaken defection does not trigger retaliation spirals</td>
+    </tr>
+    <tr>
+      <td><strong>Generous Tit-for-Tat</strong></td>
+      <td>Mirror the opponent's last move, but forgive a defection (cooperate anyway) with some probability</td>
+      <td>Breaks the alternating-defection "echo" that strict tit-for-tat falls into after a single error by either side</td>
+    </tr>
+    <tr>
+      <td><strong>Pavlov (Win-Stay, Lose-Shift)</strong></td>
+      <td>Repeat your previous action if the last outcome paid \(R\) or \(T\); switch action if it paid \(P\) or \(S\)</td>
+      <td>Each player individually repairs a mistaken defection in one round, restoring mutual cooperation without coordination</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>The discount condition for sustained cooperation:</strong> Indefinitely repeated play is valued with a discount factor \(\delta \in (0, 1)\) per round (equivalently, a fixed probability \(1 - \delta\) that the interaction ends after each round; \(\delta\) near 1 means patient players who weight the future heavily). Normalize discounted values as \(V = (1 - \delta) \sum_{t \geq 0} \delta^t u_t\), so perpetual cooperation under the Prisoner's Dilemma payoffs \(R\) (mutual cooperation), \(T\) (temptation), \(P\) (mutual defection), \(S\) (sucker) is worth \(R\). Against a Grim opponent, a one-round deviation gains \(T\) today but triggers punishment \(P\) forever after, worth \((1 - \delta)T + \delta P\). Cooperation is a best response iff:</p>
+  <p>\[ R \;\geq\; (1 - \delta) \, T + \delta \, P \qquad\Longleftrightarrow\qquad \delta \;\geq\; \frac{T - R}{T - P} \]</p>
+  <p>This is the folk-theorem logic in miniature: <em>any</em> feasible payoff better than a player's security value (here \(P\)) can be sustained as an equilibrium of the indefinitely repeated game, provided players are patient enough — the Nash folk theorems make this precise.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Calculation (Section 15.9 payoffs):</strong> Convert jail years to utilities \(u = -\text{years}\): mutual silence \(R = -1\), confessing against silence \(T = 0\), mutual confession \(P = -10\). The threshold is \(\delta \geq \frac{T - R}{T - P} = \frac{0 - (-1)}{0 - (-10)} = \frac{1}{10} = 0.1\). Any player who values tomorrow's payoff at more than \(10\%\) of today's finds Grim-versus-Grim cooperation rational; below \(\delta = 0.1\), the one-time gain from confessing outweighs all future punishment.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — a known final round destroys everything:</strong> The condition above assumes no known last round. If both players know the game ends after round \(K\), then in round \(K\) defection dominates (no future to protect), so round \(K-1\) cannot be disciplined either, and backward induction unravels cooperation all the way to round 1 — both players defect in every round despite repeated play. Repeated-game trust therefore needs an <em>indefinite</em> (or unknown) horizon; tit-for-tat and Grim earn their keep only when there is always a next round worth protecting.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + Bridge:</strong> Repeated games allow for strategies that build trust and punish defection. Hawk, dove, grim, and tit-for-tat are common strategies, each suited to different roles and game structures. The choice of strategy depends on whether the game is cooperative or adversarial, one-shot or repeated. This completes the game theory portion of the lecture. The next sections provide exam guidance and industry applications.</p>

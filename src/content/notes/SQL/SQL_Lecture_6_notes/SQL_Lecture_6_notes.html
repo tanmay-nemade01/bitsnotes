@@ -695,6 +695,16 @@ SELECT
 <h3 id="6.2.4-variable-length-storage-with-varchar-and-text">6.2.4 Variable-Length Storage with VARCHAR and TEXT</h3>
 <p><code>VARCHAR(n)</code> stores only the actual characters supplied without adding padding spaces. Storing <code>'Alice'</code> in a <code>VARCHAR(10)</code> column consumes only five characters of text. If you supply a string exceeding \(n\) characters, PostgreSQL raises an error unless the excess characters are spaces.</p>
 <p><code>TEXT</code> provides variable-length storage without requiring an artificial upper bound. In PostgreSQL, <code>VARCHAR</code> and <code>TEXT</code> use the exact same underlying storage structure (known internally as <code>varlena</code>, or variable-length attribute). There is <strong>zero performance difference</strong> between <code>VARCHAR(n)</code> and <code>TEXT</code> in PostgreSQL. The only purpose of the parameter \(n\) in <code>VARCHAR(n)</code> is data validation (rejecting strings longer than \(n\) at insertion time).</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Pattern-Matching Indexes (<code>text_pattern_ops</code> / <code>varchar_pattern_ops</code> / <code>bpchar_pattern_ops</code>):</strong> The storage equivalence of <code>VARCHAR</code> and <code>TEXT</code> does not extend to indexability of pattern predicates. A default B-tree orders values by the database collation, so under a non-C collation the planner generally cannot use it for an anchored prefix search such as <code>WHERE name LIKE 'Ab%'</code>. The three built-in pattern operator classes order values strictly byte by byte (C-collation order) instead, which makes them usable for <code>LIKE</code> and POSIX regular-expression patterns anchored at the start of the string:</p>
+  <pre><code>-- Prefix search support under a non-C collation
+CREATE INDEX idx_people_name_pat ON people (name varchar_pattern_ops);
+CREATE INDEX idx_people_code_pat ON people (code bpchar_pattern_ops); -- for CHAR(n) columns
+
+SELECT * FROM people WHERE name LIKE 'Ab%';   -- anchored prefix: can use the pattern index
+SELECT * FROM people WHERE name LIKE '%Ab';   -- leading wildcard: cannot use any B-tree prefix search</code></pre>
+  <p>Three limits matter. First, only constant patterns anchored to the beginning of the string qualify; a leading <code>%</code> defeats the prefix range entirely. Second, the pattern operator classes support equality (<code>=</code>) but not ordinary <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code> comparisons under collation ordering — keep a default-operator-class index as well if both query shapes are hot (PostgreSQL allows several indexes on the same column with different operator classes). Third, under the C locale the default operator class already compares byte by byte, so the <code>_pattern_ops</code> classes are unnecessary. Because <code>CHAR(n)</code> values carry blank padding (Section 6.2.2), <code>bpchar_pattern_ops</code> also interacts with trailing-space semantics in pattern matches; for general text, prefer the pattern class matching the column's declared type.</p>
+</div>
 <h3 id="6.2.5-comparative-storage-and-schema-design">6.2.5 Comparative Storage and Schema Design</h3>
 <pre><code>CREATE TABLE table_characters (
     col_char CHAR(10),
@@ -851,6 +861,41 @@ SELECT octet_length(sha256('abc'::bytea))             AS digest_bytes,  -- 32
 
 SELECT get_byte('\x1234567890'::bytea, 0) AS first_byte;  -- 18 (decimal)</code></pre>
   <p><em>Sense-check:</em> <code>sha256()</code> yields a 32-byte <code>bytea</code>; <code>decode(..., 'hex')</code> converts hex text to raw bytes and <code>encode(..., 'base64')</code> renders those bytes as text. Unlike the 1-based array subscripts of Section 6.9, <code>get_byte()</code> numbers the first octet as index 0 because it addresses raw bytes rather than array elements.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Bit-String Types: <code>bit(n)</code> and <code>bit varying(n)</code>:</strong> The binary-string family has a second sibling beside <code>bytea</code>: strings of individual bits, used for bit masks such as permission flags, feature sets, and compact flag vectors. A bit string of length \(n\) requires \(\lceil n / 8 \rceil\) payload bytes plus a 5- or 8-byte overhead, before any TOAST compression:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Type</th>
+        <th>Length Rule</th>
+        <th>Default When Length Omitted</th>
+        <th>Typical Use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>bit(n)</code></td>
+        <td>Exactly \(n\) bits; a shorter or longer value is an error</td>
+        <td><code>bit(1)</code></td>
+        <td>Fixed-width masks (e.g., 8 permission bits)</td>
+      </tr>
+      <tr>
+        <td><code>bit varying(n)</code> (<code>varbit(n)</code>)</td>
+        <td>Up to \(n\) bits, variable length</td>
+        <td>Unlimited length</td>
+        <td>Bit sequences whose length genuinely varies</td>
+      </tr>
+    </tbody>
+  </table>
+  <pre><code>CREATE TABLE test (a BIT(3), b BIT VARYING(5));
+INSERT INTO test VALUES (B'101', B'00');
+INSERT INTO test VALUES (B'10',  B'101');
+-- ERROR: bit string length 2 does not match type bit(3)
+
+INSERT INTO test VALUES (B'10'::bit(3), B'101');  -- explicit cast zero-pads on the right: 100
+SELECT a, b FROM test;</code></pre>
+  <p>Bit strings support bitwise operators <code>&amp;</code>, <code>|</code>, <code>#</code> (XOR), <code>~</code> (NOT), shifts <code>&lt;&lt;</code> / <code>&gt;&gt;</code> (length is preserved, bits shifted out are lost), and concatenation <code>||</code>. Binary <code>&amp;</code>, <code>|</code>, and <code>#</code> require equal-length inputs: <code>B'10001' &amp; B'01101'</code> yields <code>00001</code>. Useful functions include <code>get_bit(bits, n)</code> and <code>set_bit(bits, n, v)</code> — where bit 0 is the <em>leftmost</em> bit — plus <code>bit_count()</code> (population count), <code>position(sub IN bits)</code>, and <code>substring(bits FROM start FOR count)</code>. The cast trap mirrors <code>CHAR</code> padding but on the right with zeros: storing <code>B'10'</code> in <code>BIT(3)</code> fails, while <code>B'10'::bit(3)</code> silently becomes <code>100</code>. Casting an integer to <code>bit(n)</code> keeps its rightmost \(n\) bits (sign-extending on the left when widening), so <code>44::bit(3)</code> is <code>100</code>, not <code>110</code>.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap & Bridge:</strong> While character types manage arbitrary text, numeric data requires specialized representations to prevent rounding errors and optimize CPU arithmetic. Section 6.3 explores whole number types and auto-incrementing identity sequences.</p>
@@ -1284,6 +1329,11 @@ FROM table_numbers;</code></pre>
     <li>Use <code>REAL</code> or <code>DOUBLE PRECISION</code> for scientific computations, sensor readings, geographic coordinates (latitude/longitude), or machine learning feature vectors where fractional rounding does not invalidate the business logic and hardware-accelerated CPU floating-point instructions provide 10x–50x speedups.</li>
     <li>Never write equality predicates on floating-point columns (e.g., <code>WHERE col_real = 0.9</code>), because binary approximation differences often prevent equality matches. Use range checks instead: <code>WHERE ABS(col_real - 0.9) < 0.0001</code>.</li>
   </ul>
+</div>
+<div class="warning-box">
+  <p><strong>Beyond the Lecture — The <code>money</code> Type: Present, Locale-Bound, and Best Avoided:</strong> PostgreSQL's numeric family includes one further built-in type the hierarchy above omits: <code>money</code>, an 8-byte currency amount stored internally as a scaled 64-bit integer. With the usual two fractional digits its range is \(-92{,}233{,}720{,}368{,}547{,}758.08\) to \(+92{,}233{,}720{,}368{,}547{,}758.07\), mirroring the <code>BIGINT</code> range divided by \(10^{f}\), where \(f\) is the fractional-digit count:</p>
+  <p>\[ \text{money value} = \frac{I_{64}}{10^{f}}, \qquad f = \text{fractional digits fixed by } lc\_monetary \]</p>
+  <p>Unlike <code>NUMERIC(p, s)</code>, \(f\) is not declared per column — it is imposed by the database's <code>lc_monetary</code> locale setting, and input/output formatting (currency symbol, grouping separators, decimal point) follows that locale, accepting forms such as <code>'$1,000.00'</code>. This creates three practical traps. First, locale-sensitive output may fail to restore into a database configured with a different <code>lc_monetary</code>. Second, a <code>money</code> value carries no currency code, so amounts in different currencies are indistinguishable and silently addable. Third, division by an integer truncates the fractional part toward zero instead of rounding (divide by a float, or cast to <code>numeric</code>, divide, and cast back, to round correctly); dividing <code>money</code> by <code>money</code> returns a unitless <code>double precision</code> ratio. For these reasons production schemas should store amounts as <code>NUMERIC(p, 2)</code> or as integer minor units in <code>BIGINT</code> alongside an explicit currency code — the same pattern used by the payment platforms cited above.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap & Bridge:</strong> Understanding the difference between exact integers, arbitrary-precision decimals, and inexact floating-point numbers allows database architects to formulate structured selection strategies. Section 6.5 synthesizes these concepts into a rigorous Decision Framework for Numeric Data Types.</p>
@@ -1928,6 +1978,44 @@ SELECT ts_without, ts_with FROM table_time_tz;</code></pre>
 <blockquote>
   <p><strong>Built-in Alternative (PostgreSQL 13+):</strong> Modern PostgreSQL includes <code>gen_random_uuid()</code> natively in core without requiring the <code>uuid-ossp</code> extension: ``<code>sql SELECT gen_random_uuid(); </code>``</p>
 </blockquote>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Completing the Version Taxonomy: v6, v7, and v8 (RFC 9562):</strong> The current UUID standard, RFC 9562 (which obsoletes RFC 4122), defines eight versions. PostgreSQL stores any of them in its native 16-byte <code>uuid</code> type and, since PostgreSQL 18, generates version 7 natively alongside version 4. The three versions missing from the v1/v4 comparison above are:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Version</th>
+        <th>Layout</th>
+        <th>Ordering &amp; Locality</th>
+        <th>Leak / Caveat</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>v6</strong> (reordered v1)</td>
+        <td>The same 60-bit Gregorian timestamp, clock sequence, and node as v1, but timestamp bytes stored most-significant first</td>
+        <td>Bytewise-sortable by time, fixing v1's poor index locality; intended mainly where v1 is already deployed</td>
+        <td>Retains v1's MAC/node exposure if the legacy behaviour is kept</td>
+      </tr>
+      <tr>
+        <td><strong>v7</strong> (Unix-epoch time-based)</td>
+        <td>48-bit Unix timestamp in milliseconds (\(unix\_ts\_ms\)), 4 version bits, 12-bit <code>rand_a</code>, 2 variant bits, 62-bit <code>rand_b</code> — 74 random bits in total: \[ 48 + 4 + 12 + 2 + 62 = 128 \]</td>
+        <td>Lexicographic order follows millisecond generation time, so successive inserts append at the right edge of a B-tree instead of scattering like v4</td>
+        <td>Reveals creation millisecond (no MAC); strict monotonicity within one millisecond, across nodes, or under clock rollback is <em>not</em> guaranteed unless the generator uses RFC 9562 sub-millisecond-fraction/counter methods</td>
+      </tr>
+      <tr>
+        <td><strong>v8</strong> (custom)</td>
+        <td>122 implementation-defined bits with only version/variant bits fixed</td>
+        <td>Whatever the vendor scheme guarantees — must not be assumed</td>
+        <td>For experimental or embedded-data schemes (e.g., SHA-256 name-based IDs); not a v4 replacement</td>
+      </tr>
+    </tbody>
+  </table>
+  <pre><code>-- PostgreSQL 18+: native time-ordered generation and introspection
+SELECT uuidv7() AS v7_sample;
+SELECT uuid_extract_version('019535d9-3df7-79fb-b466-fa907fa17f9e'::uuid) AS version;      -- 7
+SELECT uuid_extract_timestamp('019535d9-3df7-79fb-b466-fa907fa17f9e'::uuid) AS embedded_ts; -- 2025-02-23 21:46:24.503-05</code></pre>
+  <p><em>Worked trace:</em> two v7 values generated a millisecond apart differ first in the leading \(unix\_ts\_ms\) field, so <code>ORDER BY product_id</code> on a v7 primary key returns rows in generation order with no separate timestamp column, and <code>uuid_extract_timestamp()</code> recovers the embedded millisecond (it returns <code>NULL</code> for versions other than 1 and 7, and the extracted time is only as accurate as the generating implementation). This is the mechanism behind the v7 recommendation in Sections 6.8.4–6.8.5: v7 keeps v4's coordinator-free, MAC-free generation while restoring the index locality quantified there.</p>
+</div>
 <h3 id="6.8.3-table-implementation-and-default-value-migration">6.8.3 Table Implementation and Default Value Migration</h3>
 <pre><code>CREATE TABLE table_uuid (
     product_id UUID DEFAULT uuid_generate_v1() PRIMARY KEY,
@@ -2389,6 +2477,15 @@ CREATE INDEX idx_table_json_docs ON table_json USING gin (docs jsonb_path_ops);<
     <li><code>?</code> (Key exists): <code>docs ? 'key'</code> returns <code>BOOLEAN</code> (<code>TRUE</code> if top-level key exists).</li>
   </ul>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — SQL/JSON Path Predicates: <code>@?</code> and <code>@@</code>:</strong> Containment (<code>@&gt;</code>) and top-level existence (<code>?</code>) cannot express "some nested element satisfies a comparison". For that, PostgreSQL provides the <code>jsonpath</code> language behind two operators: <code>docs @? 'path'</code> returns the <code>jsonb</code> items the path selects, while <code>docs @@ 'predicate'</code> returns a <code>BOOLEAN</code> indicating whether the predicate path evaluation is non-empty/true. Paths start at <code>$</code> (the document), use <code>.key</code> member access, <code>[index]</code> and <code>[*]</code> array access, <code>.*</code> and the PostgreSQL-extension recursive <code>.**</code> wildcard, and filters <code>?(@ == value)</code> where <code>@</code> is the current candidate item. Note that jsonpath array indexes are <strong>0-based</strong>, unlike PostgreSQL's 1-based arrays in Section 6.9:</p>
+  <pre><code>-- Document: {"publisher": "top", "price": 42, "tags": ["audio", "sale"]}
+SELECT docs @? '$.tags[*] ? (@ == "sale")' AS matched_items;  -- "sale"
+SELECT docs @@ '$.price &gt; 40'          AS price_ok;       -- true
+SELECT docs @@ '$.tags[*] == "audio"'    AS has_audio;      -- true
+SELECT docs @? '$.*'                      AS top_level;      -- wildcard member accessor</code></pre>
+  <p>Both operators work with GIN indexes. The planner extracts clauses of the form <code>accessors_chain == constant</code> from the path (chains may include <code>.key</code>, <code>[*]</code>, and <code>[index]</code>), so <code>WHERE docs @@ '$.price &gt; 40'</code>-style predicates over a GIN-indexed column need not scan every document. The default <code>jsonb_ops</code> class also supports <code>.*</code> and <code>.**</code> accessors; <code>jsonb_path_ops</code> supports <code>@?</code>/<code>@@</code> only for the narrower <code>.key</code>/<code>[*]</code>/<code>[index]</code> chains, a trade-off to weigh against its smaller index size in Section 6.10.4. Use <code>@&gt;</code> when the whole pattern must match structurally, and <code>@?</code>/<code>@@</code> when a <em>condition over nested values</em> decides the match.</p>
+</div>
 <p>#### Cross-Database Implementation Differences</p>
 <table>
   <thead>
@@ -2586,6 +2683,59 @@ FROM table_net_addresses;</code></pre>
   <li>Detect whether an incoming request originates from known malicious proxy subnets.</li>
   <li>Implement high-performance firewall whitelist rules directly in SQL using subnet containment operators (<code><<</code>, <code><<=</code>, <code>>></code>, <code>>>=</code>).</li>
 </ul>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Network Accessor Functions, IPv6 Prefixes, and Indexed Containment:</strong> Sections 6.11.2–6.11.3 use only <code>set_masklen()</code> and casts. The full accessor toolkit decomposes an <code>inet</code> value without string slicing:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Function</th>
+        <th>Returns</th>
+        <th>Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>host(inet)</code></td>
+        <td>Address as text, mask removed</td>
+        <td><code>host(inet '192.168.1.0/24')</code> → <code>192.168.1.0</code></td>
+      </tr>
+      <tr>
+        <td><code>network(inet)</code></td>
+        <td>Network part as <code>cidr</code> (host bits zeroed)</td>
+        <td><code>network(inet '192.168.1.5/24')</code> → <code>192.168.1.0/24</code></td>
+      </tr>
+      <tr>
+        <td><code>netmask(inet)</code> / <code>hostmask(inet)</code></td>
+        <td>Network mask / complementary host mask as <code>inet</code></td>
+        <td><code>netmask('192.168.1.5/24')</code> → <code>255.255.255.0</code>; <code>hostmask('192.168.23.20/30')</code> → <code>0.0.0.3</code></td>
+      </tr>
+      <tr>
+        <td><code>broadcast(inet)</code></td>
+        <td>Broadcast address of the network</td>
+        <td><code>broadcast(inet '192.168.1.5/24')</code> → <code>192.168.1.255/24</code></td>
+      </tr>
+      <tr>
+        <td><code>masklen(inet)</code> / <code>family(inet)</code></td>
+        <td>Prefix length in bits / address family (<code>4</code> or <code>6</code>)</td>
+        <td><code>masklen('192.168.1.5/24')</code> → <code>24</code>; <code>family(inet '::1')</code> → <code>6</code></td>
+      </tr>
+      <tr>
+        <td><code>inet_merge(inet, inet)</code></td>
+        <td>Smallest <code>cidr</code> network containing both inputs</td>
+        <td><code>inet_merge('192.168.1.5/24', '192.168.2.5/24')</code> → <code>192.168.0.0/22</code></td>
+      </tr>
+      <tr>
+        <td><code>abbrev(inet)</code> / <code>text(inet)</code></td>
+        <td>Display text without / with the netmask length</td>
+        <td><code>abbrev(inet '10.1.0.0/32')</code> → <code>10.1.0.0</code>; <code>text(...)</code> → <code>10.1.0.0/32</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The prefix arithmetic of Section 6.11.5 generalises unchanged to IPv6, whose addresses are 128 bits: for prefix length \(m \in [0, 128]\), host bits \(= 128 - m\) and total addresses \(= 2^{128 - m}\) — so a <code>/64</code> contains \(2^{64}\) addresses, and an IPv6 <code>inet</code> value entered without <code>/m</code> defaults to a single host at <code>/128</code>. Two edge behaviours follow from the type rules: omitting <code>/m</code> for <code>cidr</code> input assumes a classful mask (at least large enough to cover the octets written, e.g. <code>'192.168'::cidr</code> becomes <code>192.168.0.0/24</code>), and mixed-family comparisons never match — guard cross-family logic with <code>inet_same_family(a, b)</code>. Finally, containment predicates such as <code>client_ip &lt;&lt; '203.0.113.0/24'::cidr</code> are accelerated not by the default B-tree but by a GiST index, which must name its operator class explicitly because <code>inet_ops</code> is <em>not</em> the default GiST class for <code>inet</code>/<code>cidr</code>:</p>
+  <pre><code>CREATE INDEX idx_net_ip ON table_net_addresses USING gist (ip inet_ops);
+-- supports &lt;&lt;, &lt;&lt;=, &gt;&gt;, &gt;&gt;=, &amp;&amp;, =, &lt;&gt;, &lt;, &lt;=, &gt;, &gt;= on inet/cidr</code></pre>
+  <p>For MAC addresses the same pattern applies: <code>trunc(macaddr)</code> zeroes the last three bytes (manufacturer prefix extraction), and <code>macaddr8_set7bit()</code> converts EUI-48 to modified EUI-64 for embedding in an IPv6 host portion.</p>
+</div>
 <h3 id="6.11.5-mathematical-formulation">6.11.5 Mathematical Formulation</h3>
 <div class="key-concept">
   <p>An IPv4 address is mathematically a 32-bit unsigned integer \(I \in [0, 2^{32} - 1]\).</p>

@@ -384,6 +384,12 @@
   <p><strong>Pitfall:</strong> stacking too many views can hide heavy work. Two or three views that each hide a big join can turn one short outer query into a slow run. Keep nesting shallow for hot paths, and check run time when a view feeds another view.</p>
 </div>
 <p>Staff and payroll systems show the pattern in real life. They often expose a salary-free view of an employee table to developers, while a payroll group gets a wider view. The same base table serves both, with no copied data to drift out of sync. Marketing teams get masked email views in the same way, with the first two and last four characters kept and the middle hidden.</p>
+<div class="key-concept">
+  <p><strong>Whose privileges run the view — definer vs invoker:</strong> the salary-free view only works because, by default, the base-table rights checked are the <em>view owner's</em>, not the reader's. The reader needs rights on the view alone; the owner must hold rights on the base table. That owner-checked default is what lets a developer read names through the view while holding no rights on the pay table at all.</p>
+  <p><strong>Trace — default (owner) context:</strong> owner <code>hr_admin</code> creates <code>v_staff_public</code> over <code>employees</code> with no salary column and grants <code>SELECT</code> on the view to <code>dev</code>. User <code>dev</code> runs <code>SELECT first_name, last_name FROM v_staff_public;</code> — it succeeds even though <code>dev</code> has zero rights on <code>employees</code>, because the check runs as the owner.</p>
+  <p><strong>Trace — invoker context (opt-in):</strong> PostgreSQL flips the check with <code>CREATE VIEW v_staff_public WITH (security_invoker = true) AS ...</code>, and MySQL with <code>CREATE VIEW ... SQL SECURITY INVOKER AS ...</code> (its default is <code>SQL SECURITY DEFINER</code>, checked against the named <code>DEFINER</code> account, creator by default). Now the same read by <code>dev</code> fails with a permission error until <code>dev</code> is also granted base-table rights — the right pattern when row-level policies should apply per reader instead of per owner.</p>
+  <p><strong>Second leak the barrier closes:</strong> without PostgreSQL's <code>security_barrier</code> option (<code>WITH (security_barrier = true)</code>), a reader-supplied function in the outer <code>WHERE</code> clause can be evaluated <em>before</em> the view's own filter, letting a logging or error-raising function probe hidden rows one by one. The barrier forces every view condition to run first. Rule of thumb: owner-context views are a deliberate grant of access — pair row-hiding views that face untrusted readers with the barrier, and remember the owner account itself becomes the security boundary.</p>
+</div>
 
 <div class="example-box">
   <p><strong>Cross-engine depth — Snowflake secure views for row-level safety:</strong> a plain column-hiding view only drops columns. Snowflake's <code>SECURE</code> view goes further: it filters <em>rows</em> by the caller's identity and hides its own definition. This is the mechanism behind the "secure view form" noted earlier, and it answers a question a plain view cannot — how do two managers querying the same view see only their own staff?</p>
@@ -432,6 +438,37 @@ WHERE d.auth_username = CURRENT_USER();</code></pre>
 </div>
 <p>A naming habit used here is to start view names with <code>v_</code> or <code>v</code>, for example <code>v_movie_quick</code> or <code>v_movies_directors_all</code>. The prefix makes it easy to tell at a glance whether <code>FROM</code> points at a table or a view. Snowflake guides use a <code>_vw</code> suffix for the same reason. Either form works. Pick one form per project and keep it.</p>
 <p>Across databases the same pattern holds. MySQL also accepts <code>CREATE OR REPLACE VIEW</code> plus an optional <code>ALGORITHM</code> hint and a <code>WITH CHECK OPTION</code> tail. Snowflake accepts <code>CREATE VIEW</code> and <code>CREATE SECURE VIEW</code> with the same select body. Databricks accepts plain views plus <code>TEMP VIEW</code> forms that live only in the session. The lecture uses the shared core that all of them run.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how MySQL actually runs a view (<code>ALGORITHM</code>):</strong> the one-word "hint" above hides a real fork. MySQL processes each view reference one of two ways, and the choice changes speed, lock time, and even whether writes through the view are allowed at all:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Algorithm</th>
+        <th>Mechanism</th>
+        <th>Consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>MERGE</code></td>
+        <td>The view text is merged into your statement: your <code>WHERE</code> is AND-ed with the view <code>WHERE</code> and both run against the base table in one pass</td>
+        <td>Usually most efficient, and the only path that keeps a view updatable</td>
+      </tr>
+      <tr>
+        <td><code>TEMPTABLE</code></td>
+        <td>The view is first run into a temporary table, then your statement runs against that temp result</td>
+        <td>Pushdown is lost and the view cannot be updated — but locks on base tables release as soon as the temp table is built, so other clients block for less time</td>
+      </tr>
+      <tr>
+        <td><code>UNDEFINED</code> (default)</td>
+        <td>MySQL chooses per view, preferring <code>MERGE</code> when possible</td>
+        <td>Asking for <code>MERGE</code> on a view that can only use a temp table (for example one built with <code>DISTINCT</code> or <code>LIMIT</code>) raises a warning and quietly falls back to <code>UNDEFINED</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Trace it on the directors view: <code>CREATE ALGORITHM = TEMPTABLE VIEW v_temp AS SELECT first_name, last_name FROM directors;</code> then <code>SELECT * FROM v_temp WHERE first_name = 'dir_one';</code> runs the full view into a temp table first and filters afterwards, while the <code>MERGE</code> form rewrites to one scan of <code>directors</code> with both filters combined. PostgreSQL and Snowflake have no such clause — they always merge the view into the outer query — so <code>ALGORITHM</code> surprises are a MySQL-only trap: a view can silently stop accepting writes, or stop pushing your filter down, purely because of this setting.</p>
+</div>
 <h3 id="23.2.2-worked-examples">23.2.2 Worked Examples</h3>
 <p>Example 1: a narrow view on the movies table. The goal is to keep only movie name, movie length, and release date, because those three are checked again and again.</p>
 <div class="example-box">
@@ -489,6 +526,11 @@ FROM movies AS mv
 INNER JOIN directors AS d
 ON d.director_id = mv.director_id;</code></pre>
 <p>A side gain appears here. Table column order is fixed at table build time, but a view can list columns in any order wanted. If length should read before name, the select list can put it there. The view also renames for free with <code>AS</code>: <code>d.first_name AS director_first_name</code> would give readers a clearer label.</p>
+<div class="example-box">
+  <p><strong>Beyond the Lecture — temporary views and the session-end cliff:</strong> PostgreSQL also offers <code>CREATE TEMP VIEW</code> (alias <code>TEMPORARY</code>), stored in a special temp schema and <em>automatically dropped at the end of the current session</em>. Trace it: run <code>CREATE TEMP VIEW v_session_movies AS SELECT movie_name, release_date FROM movies;</code> then <code>SELECT * FROM v_session_movies;</code> — it works. Disconnect and reconnect, then repeat the read — it fails because the view no longer exists; nothing was dropped by hand.</p>
+  <p>Two traps ride along. First, a temp view shadows a permanent object of the same name for that session only, so unqualified reads hit the temp one until reconnect. Second, a view built over any temporary table becomes temporary itself, even without the <code>TEMP</code> keyword — so a "permanent" reporting view silently built on a temp staging table vanishes with the session too.</p>
+  <p>The engines split here: Databricks temp views are likewise session-scoped (as noted in §23.1.1), while MySQL forbids the form outright — its view definition cannot refer to a <code>TEMPORARY</code> table and <code>CREATE TEMPORARY VIEW</code> does not exist. Use temp views only for per-session scratch queries; anything a teammate, report, or cron job must find tomorrow belongs in the permanent schema.</p>
+</div>
 <h3 id="23.2.3-reading-data-through-a-view">23.2.3 Reading data through a view</h3>
 <p>Reading a view uses the same shape as reading a table, with the view name where the table name would go:</p>
 <pre><code>SELECT * FROM v_movie_quick;</code></pre>
@@ -545,6 +587,11 @@ ALTER VIEW v_movie_quick RENAME TO v_movie_quick_2;
 </div>
 <p>The query editor gives no are-you-sure prompt. It just runs. For that reason, many people prefer to delete through the visual tool, where right-click then delete opens a confirm prompt. That pause helps when the target might be a row, a column, a whole table, a schema, or a view. The rule of thumb is simple: use the prompt path for anything that deletes, and type <code>DROP</code> only when sure.</p>
 <p>Drops can be made safer in scripts with a guard clause. PostgreSQL accepts <code>DROP VIEW IF EXISTS v_movie_quick</code>, which skips the run with a notice instead of an error when the name is already gone. MySQL and Snowflake accept the same <code>IF EXISTS</code> tail. Use it in setup scripts that may run twice.</p>
+<div class="important-note">
+  <p><strong>The mechanism behind "check dependents first" — RESTRICT vs CASCADE:</strong> PostgreSQL tracks every view-on-view and view-on-table link as a dependency. <code>DROP VIEW</code> ends with one of two tails: <code>RESTRICT</code> (the default) refuses the drop while anything depends on the view, and <code>CASCADE</code> drops the view <em>plus every dependent, transitively</em>.</p>
+  <p>Trace the stack from §23.4: <code>v_movies_directors_all</code> reads the base tables, and a report view <code>v_director_report</code> reads <code>v_movies_directors_all</code>. Running <code>DROP VIEW v_movies_directors_all;</code> now stops with a dependent-objects error naming <code>v_director_report</code> — the <code>RESTRICT</code> default doing its job. Running <code>DROP VIEW v_movies_directors_all CASCADE;</code> succeeds, but silently removes <code>v_director_report</code> as well, and anything built on that report view in turn.</p>
+  <p>Safe order of work: drop dependents top-down (report view first, base view second), or rebuild bottom-up under new names. Reserve <code>CASCADE</code> for throwaway schemas where the full dependent list in the error output has been read first — it is a one-word way to delete views you never named.</p>
+</div>
 <h3 id="23.3.4-student-questions-and-answers">23.3.4 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> I am logged in but <code>ALTER VIEW</code> says I must be the owner. Why?</p>
@@ -886,6 +933,21 @@ WHERE first_name = 'dir_one';</code></pre>
   <p><strong>Pitfall:</strong> a derived column such as a masked email or a computed total is not writable even when the rest of the view is. Updates to that column stop with a not-updatable error. Worse, in MySQL a derived column can block inserts into the whole view even when the insert skips that column. Keep write views to raw columns only.</p>
 </div>
 <p>Help-desk tools show the value in real life. They often write through a narrow view that exposes only safe columns, so agents can fix names without touching pay or key fields.</p>
+<div class="example-box">
+  <p><strong>Beyond the Lecture — making a complex view writable with an INSTEAD OF trigger (PostgreSQL):</strong> the join view <code>v_movies_directors_all</code> from §23.2.2 is read-only by the five rules: two <code>FROM</code> entries close the auto-updatable path. PostgreSQL's escape hatch is an <code>INSTEAD OF</code> trigger — row-level only, defined only on views — that intercepts each write attempt and routes it to the right base table by hand:</p>
+  <pre><code>CREATE OR REPLACE FUNCTION fn_vmd_insert() RETURNS trigger
+LANGUAGE plpgsql AS '
+BEGIN
+  INSERT INTO movies (movie_name, director_id)
+  VALUES (NEW.movie_name, NEW.director_id);
+  RETURN NEW;
+END';
+CREATE TRIGGER trg_vmd_insert
+  INSTEAD OF INSERT ON v_movies_directors_all
+  FOR EACH ROW EXECUTE FUNCTION fn_vmd_insert();</code></pre>
+  <p>Now <code>INSERT INTO v_movies_directors_all (movie_name, director_id) VALUES ('New Film', 7);</code> succeeds: the trigger fires instead of the statement, the row lands in <code>movies</code>, and a later read through the view shows it joined to director 7. Separate <code>INSTEAD OF UPDATE</code> and <code>INSTEAD OF DELETE</code> triggers are needed for those verbs — one event per trigger.</p>
+  <p>Three limits matter. First, <code>WITH CHECK OPTION</code> does not apply to trigger-updatable views, so any row guard (for example "director must exist") has to be enforced inside the trigger function itself. Second, readers still see only what the view query returns, so a badly routed trigger value can land in the base yet stay invisible, exactly like the unguarded leak in §23.8.1. Third, this is PostgreSQL-specific help: MySQL cannot associate a trigger with a view at all, so the same join view stays read-only there and writes must target the base tables directly.</p>
+</div>
 <h3 id="23.7.4-student-questions-and-answers">23.7.4 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Can I put <code>COUNT</code> or <code>GROUP BY</code> in an updatable view?</p>
@@ -1274,6 +1336,24 @@ ORDER BY 1;</code></pre>
   <p><strong>Pitfall:</strong> a snapshot without a unique index still works, but only with locking refreshes. The gap stays silent until traffic peaks and readers start waiting. Run the missing-index scan before launch, not after complaints.</p>
 </div>
 <p>Platform teams show the fix in real life. They run the missing-index check on a schedule, so newly scripted snapshots get their unique keys before traffic needs concurrent refreshes.</p>
+<div class="example-box">
+  <p><strong>The runnable audit — snapshots that cannot refresh concurrently:</strong> PostgreSQL only allows <code>REFRESH … CONCURRENTLY</code> when a UNIQUE index exists that uses plain column names, covers all rows (no expression, no <code>WHERE</code> clause), and the snapshot is already populated. This catalog query lists every materialized view failing that test, so the fix happens before the nightly beat fails:</p>
+  <pre><code>SELECT c.relname AS snapshot_missing_unique_index
+FROM pg_class c
+WHERE c.relkind = 'm'
+  AND c.relispopulated
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_index i
+    WHERE i.indrelid = c.oid
+      AND i.indisunique
+      AND i.indisvalid
+      AND i.indpred IS NULL
+      AND i.indexprs IS NULL
+  )
+ORDER BY 1;</code></pre>
+  <p><strong>Failure trace — when the grain itself is wrong:</strong> suppose a click snapshot is defined without grouping, as <code>SELECT page, DATE(click_time) AS day, user_id FROM page_clicks</code>, but carries a unique index on <code>(day, page)</code>. The index covers only part of the grain the query actually returns, so two rows for the same day and page collide. A plain refresh happily rebuilds it, but the concurrent refresh stops with a duplicate-key error on that index while diffing old and new rows — the index is present, yet no refresh mode that diffs can untangle duplicate grain rows.</p>
+  <p>Diagnosis follows the same two checks: confirm the defining query returns exactly one row per indexed key (the <code>GROUP BY</code> day-plus-page shape from §23.11.1), then confirm the index is plain-column, unfiltered, and the snapshot populated. Fix the grain in the definition or widen the unique key to match it — adding more indexes never repairs a duplicated grain.</p>
+</div>
 <h3 id="23.11.3-student-questions-and-answers">23.11.3 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> My concurrent refresh asks for a unique index. What should I index?</p>

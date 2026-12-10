@@ -624,6 +624,16 @@
   <p><strong>What the lakehouse adds.</strong> Think of the lake as raw ingredients in a warehouse-sized storeroom; the lakehouse is the inventory system bolted onto it. It keeps the object-storage base of the lake (the raw files still live in cheap object storage) and adds the warehouse's control structures on top: a metadata catalog that knows what every table is, a governance layer that decides who can read and write, and — the big addition — <strong>ACID</strong> properties the way OLTP systems do: <em>atomicity</em> (a write either fully lands or fully does not), <em>consistency</em> (a transaction moves the data from one valid state to another), <em>durability</em> (once committed, the write survives failures), and <em>isolation</em> (concurrent readers and writers do not corrupt each other). In a plain lake, two people writing the same table at the same time can silently overwrite each other; ACID on the lakehouse stops that.</p>
 </div>
 
+<div class="key-concept">
+  <p><strong>How ACID is actually implemented on immutable files.</strong> Object storage does not support efficient in-place edits, so a lakehouse table format never modifies a data file in place. Instead, every commit follows the same three steps:</p>
+  <ol>
+    <li><strong>Write new files.</strong> The writer produces new, immutable data files (for example, new Parquet files in object storage) describing only the rows it adds or changes. Existing files are untouched, so in-flight readers keep reading consistent bytes.</li>
+    <li><strong>Publish a new table version atomically.</strong> The writer then commits a single metadata change — a new entry in the table's transaction log, or a new metadata snapshot that the catalog swaps in with one atomic pointer update. That one small, atomic step is the commit point: before it, the new files are invisible; after it, they are part of the table. Version \(v\) of the table is now replaced by version \(v+1\) as a whole.</li>
+    <li><strong>Readers pin a version.</strong> A reader resolves the table to one version (one snapshot of the file list) and reads exactly the files in that version for the whole query. A writer committing halfway through the query therefore cannot change what the query sees — the mechanism behind snapshot isolation. Pointing the current-version marker back at an older version gives table history and rollback for free, which is why old files are retained until a cleanup (vacuum) step proves no reader or rollback target still needs them.</li>
+  </ol>
+  <p><strong>Concurrent writers — optimistic concurrency.</strong> Two writers can both prepare new files against version \(v\). The first to publish wins and creates \(v+1\). The second detects at commit time that the version it based its work on is no longer current, so its commit would silently discard the first writer's rows; the format rejects it, and the writer must re-read \(v+1\) and re-apply its change on top. No update is lost, and no lock is held while files are being written — conflicts are detected at the atomic publish step, not prevented in advance. Updates and deletes follow the same pattern: affected rows are rewritten into new files (copy-on-write), or delete marks are layered over old files and applied at read time (merge-on-read), and the resulting file list is published as the next version.</p>
+</div>
+
 <div class="important-note">
   <p><strong>Storage detail — what "object storage" actually means.</strong> The lakehouse keeps its data in cheap object storage, so it helps to know how that differs from the other two cloud storage families. There are three types of cloud storage — object, file, and block — each ideal for a different workload.</p>
 </div>
@@ -970,6 +980,47 @@
   </ul>
   <p><strong>Where the choice is made.</strong> The storage engine sets the default, configuration parameters adjust it, and many systems let a single query pick. Amazon DynamoDB, for example, offers both <code>eventually consistent</code> (the default, cheaper) and <code>strongly consistent</code> reads through its <code>ConsistentRead</code> parameter — a strongly consistent read reflects all prior successful writes. An HDFS-style analytics store mostly serves immutable, append-once files, so stale reads during replication are less of a concern there; for a mutable table such as a feature store (4.9.3), the same choice decides whether training and serving see the same feature values.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — a second redundancy family: erasure coding.</strong> Replication is not the only way to survive disk failures. HDFS also supports <em>erasure coding</em> (EC): instead of storing whole extra copies, the data is split into \(k\) data cells plus \(m\) parity cells computed from them (the default policy is Reed–Solomon RS-6-3: 6 data + 3 parity). Any \(k\) of the \(k+m\) cells suffice to reconstruct the lost ones by decoding arithmetic, so the stripe tolerates any \(m\) simultaneous cell losses. The trade is storage paid once versus computation paid on every repair:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Property</th>
+      <th>Replication (default 3×)</th>
+      <th>Erasure coding RS-6-3</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Storage for 900 GB logical data</td>
+      <td>\(900 \times 3 = 2{,}700\) GB (200% overhead)</td>
+      <td>\(900 \times \frac{6+3}{6} = 1{,}350\) GB (50% overhead)</td>
+    </tr>
+    <tr>
+      <td>Failures tolerated</td>
+      <td>2 of the 3 copies of a block</td>
+      <td>Any 3 of the 9 cells in a stripe</td>
+    </tr>
+    <tr>
+      <td>Repair cost</td>
+      <td>Copy one surviving block over the network</td>
+      <td>Read \(k\) surviving cells from several nodes, decode (CPU), write replacements — heavier in CPU and network, mostly off-rack</td>
+    </tr>
+    <tr>
+      <td>Cluster minimum</td>
+      <td>Any cluster</td>
+      <td>At least \(k+m\) = 9 DataNodes for RS-6-3, spread over enough racks</td>
+    </tr>
+    <tr>
+      <td>Best for</td>
+      <td>Hot data read constantly and repaired urgently</td>
+      <td>Warm/cold data rarely read, where idle replicas would sit mostly unused</td>
+    </tr>
+  </tbody>
+</table>
+<p>The general overhead formula is \(\frac{k+m}{k}\) for EC versus the replication factor \(r\) for replication: RS-10-4 reaches \(\frac{14}{10} = 1.4\times\) while tolerating 4 losses, at the price of a 14-node minimum stripe. EC also has hard limits replication does not: erasure-coded files do not support append or truncate, and durability guarantees of the flush/sync kind do not apply the same way, so actively appended files stay replicated. The design lesson mirrors the replication-factor choice above: hot, mutable, urgent data pays for simple copies; cold, read-rarely data pays for parity arithmetic instead — same durability goal, roughly half the disks.</p>
 <h3 id="4.7.2-worked-example-five-blocks-across-a-five-node-cluster">4.7.2 Worked example: five blocks across a five-node cluster</h3>
 <div class="example-box">
   <p><strong>Worked example — five blocks, five nodes, three copies each.</strong> A data set is split into five blocks: block one through block five. It enters what looks like one big data system, but underneath it is a five-node cluster (Hadoop, AWS, or Azure — same idea). The nodes are physically spread out: node A may be in Mumbai, node B in Bengaluru, node C in Chennai, and so on. With the default three-fold replication, every block is copied to exactly three different nodes, and the copies are scattered so that no two copies of a block share one failure zone. For example:</p>
@@ -1011,6 +1062,16 @@
   </ol>
 </div>
 <p>The design is <em>stateless per step</em>: mappers never talk to each other, reducers never talk to each other, and the only coordination is the shuffle. That simplicity is what lets a thousand machines work without a central brain.</p>
+
+<div class="key-concept">
+  <p><strong>Mechanism — the combiner and the partitioner.</strong> Two framework components decide how much data the expensive shuffle (4.8.1) must move, and neither is visible in the three-step summary:</p>
+  <ul>
+    <li><strong>Combiner (local pre-aggregation).</strong> Before a mapper's output is shuffled, the framework may run a <em>combiner</em> on that mapper's own node: it groups the mapper's intermediate pairs by key and applies a partial reduction, so one combined pair per key per mapper crosses the network instead of every raw pair. For word count or transaction counting the combiner is literally the reducer code reused locally. The combiner is an optimization only — the framework is free to run it zero, one, or several times — so it is safe only for operations that combine associatively and commutatively: sum, count, min, and max qualify.</li>
+    <li><strong>Partitioner (who reduces what).</strong> A partitioner hashes each intermediate key to one of the \(R\) reducers (the default is a hash partitioner, partition \(= \mathrm{hash}(\mathrm{key}) \bmod R\)). Every record with the same key is guaranteed to land on the same reducer — which is exactly what makes the shuffle's grouping possible — but a skewed key distribution (one celebrity key) still overloads its single reducer, the bottleneck flagged in 4.8.3.</li>
+  </ul>
+  <p><strong>Worked trace — the token stream of 4.8.2 with a combiner.</strong> Split the nine tokens across two mappers: mapper A sees <code>deer, bear, river, car, car</code> and mapper B sees <code>river, deer, car, river</code>. Without a combiner, 9 pairs cross the shuffle. With one, mapper A locally combines to <code>(deer,1), (bear,1), (river,1), (car,2)</code> — 4 pairs — and mapper B to <code>(river,2), (deer,1), (car,1)</code> — 3 pairs: 7 pairs cross instead of 9, and the reducers sum the partials to the same totals (deer 2, river 3, car 3). Scale the same idea up: a mapper emitting 1,000,000 tokens over only 10,000 distinct words shuffles 10,000 combined pairs instead of 1,000,000 — a 100× reduction in the cluster's most expensive traffic, from one local step.</p>
+  <p><strong>Pitfall — the average that cannot be combined.</strong> Average is <em>not</em> combiner-safe: mapper A holds values 10 and 20 (average 15), mapper B holds 100 (average 100); averaging the averages gives 57.5, but the true mean of (10, 20, 100) is \(\frac{130}{3} \approx 43.3\). The fix is to combine on the pair \((\mathrm{sum}, \mathrm{count})\) — sums and counts are associative — and divide only in the final reducer. Any reduction you cannot re-express this way must skip the combiner entirely.</p>
+</div>
 <h3 id="4.8.2-worked-example-counting-words-in-a-stream-of-tokens">4.8.2 Worked example: counting words in a stream of tokens</h3>
 <div class="example-box">
   <p><strong>Worked example — word counting.</strong> This is the famous example, and the same shape as a real counting task. The input token stream is: <strong>deer, bear, river, car, car, river, deer, car, river</strong>. The input is split into multiple blocks by HDFS and processed in parallel.</p>
@@ -1185,6 +1246,57 @@
 <div class="example-box">
   <p><strong>Worked example — bag of words on two short messages.</strong> Vocabulary from two messages: "good price", "good quality". The vocabulary is {good, price, quality} — three columns. Message 1 "good price" becomes [1, 1, 0]; message 2 "good quality" becomes [1, 0, 1]. Each message is now a row of numbers the model can compute with. Sense-check: the shared word "good" produces the shared 1 in the first column — the encoding preserves which words appear, and the model can learn that "good" is the positive signal.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — encodings for categories too large to one-hot.</strong> Section 4.11 counts 2,041 distinct car <code>name</code> values — one-hot would add 2,041 columns for that one feature. Standard practice adds four more encodings to the toolkit, each trading fidelity for size:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Encoding</th>
+      <th>How It Works</th>
+      <th>Columns Added</th>
+      <th>Trade-Off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Frequency / count</strong></td>
+      <td>Replace the category by how often it occurs in the training data</td>
+      <td>1</td>
+      <td>Cheap and size-safe, but equates popular with similar — two unrelated rare categories both become small numbers</td>
+    </tr>
+    <tr>
+      <td><strong>Target / mean (smoothed)</strong></td>
+      <td>Replace the category by a shrunk average of the target for that category</td>
+      <td>1 (per target class)</td>
+      <td>Very strong for high-cardinality features, but supervised: statistics must be computed out-of-fold on training data, never on data being scored</td>
+    </tr>
+    <tr>
+      <td><strong>Hashing</strong></td>
+      <td>Hash the category into one of a fixed number \(B\) of buckets; each bucket is a column</td>
+      <td>\(B\), fixed in advance</td>
+      <td>Bounded size for unbounded vocabularies, but distinct categories collide into shared buckets and identity is lost</td>
+    </tr>
+    <tr>
+      <td><strong>TF-IDF weighting</strong> (text)</td>
+      <td>Bag-of-words counts reweighted so a word counts more when it appears in few documents: term frequency × inverse document frequency</td>
+      <td>Same as bag of words</td>
+      <td>Down-weights boilerplate words that appear everywhere ("the", form fields) without extra columns; weights must be fit on the training corpus only</td>
+    </tr>
+    <tr>
+      <td><strong>Learned embedding</strong></td>
+      <td>Each category becomes a short dense vector trained jointly with a neural model</td>
+      <td>Fixed width \(d\) per category</td>
+      <td>Similar categories end up with similar vectors, which no code above can express; needs a neural model to train it</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked example — smoothed target encoding of a city column.</strong> The smoothed encoding of category \(c\) mixes its own target mean with the global mean \(\bar{y}\), weighted by a smoothing constant \(m\):</p>
+  <p>\[ \mathrm{enc}(c) = \frac{n_c \cdot \bar{y}_c + m \cdot \bar{y}}{n_c + m} \]</p>
+  <p>Let the global conversion rate be \(\bar{y} = 0.20\) and \(m = 10\). City A was seen \(n_A = 10\) times with mean conversion \(\bar{y}_A = 0.40\), so \(\mathrm{enc}(A) = \frac{10 \times 0.40 + 10 \times 0.20}{10 + 10} = \frac{6}{20} = 0.30\). City B was seen only \(n_B = 2\) times, both converting, so its raw mean is 1.00 — but shrinkage pulls it hard toward the global rate: \(\mathrm{enc}(B) = \frac{2 \times 1.00 + 10 \times 0.20}{2 + 10} = \frac{4}{12} \approx 0.33\). Sense-check: the category with perfect-but-tiny evidence (B) ends up barely above the well-measured category (A) — exactly the protection smoothing exists to provide. An unseen category encodes to the global mean \(\bar{y} = 0.20\), and on training data the encoding must be cross-fitted (each fold encoded from statistics of the other folds) so a row's own target never leaks into its feature.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls of encoding</strong></p>
   <ul>
@@ -1227,6 +1339,21 @@
   <p><strong>Worked example — per-person income.</strong> Household income is ₹6,00,000; household size is 4. Construct the new feature:</p>
   <p>\[ \text{income\_per\_person} = \frac{\text{household income}}{\text{household size}} = \frac{6{,}00{,}000}{4} = 1{,}50{,}000 \]</p>
   <p>The model now sees "₹1.5 lakh per person" instead of the raw total — a feature that compares a single person's flat with a family home on the same scale. Sense-check: the derived column carries information the two originals did not express together.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Two more construction families: interactions and cyclic time.</strong> The ratio above is one pattern; two others cover most constructed columns in practice.</p>
+  <ul>
+    <li><strong>Interaction (polynomial) features.</strong> A product of two existing features, \(x_i \cdot x_j\), lets a linear model express "the effect of \(x_i\) depends on \(x_j\)" — for used cars, \(\text{age} \times \text{km\_driven}\): a 10-year-old car at 20,000 km and a 10-year-old car at 150,000 km are different machines, and the product separates them when neither column alone does. Expanding \(n\) numeric features to all terms of degree \(\le 2\) (including squares and a bias column) yields \(\frac{(n+1)(n+2)}{2}\) features. The count is the warning label:</li>
+  </ul>
+  <p>\[ \#\text{features} = \binom{n+2}{2} = \frac{(n+1)(n+2)}{2} \quad\Rightarrow\quad n=10 \to 66,\;\; n=50 \to 1{,}326 \]</p>
+  <p>Dropping the squares (<em>interaction-only</em> expansion) gives \(1 + n + \frac{n(n-1)}{2}\) — still 56 features from just 10 inputs. Growth is quadratic in \(n\), so interactions are constructed selectively, on the few feature pairs a domain reason nominates, never blindly on every column.</p>
+  <ul>
+    <li><strong>Date-part and cyclic features.</strong> Timestamps are mined into parts — hour, weekday, month, is-weekend — but a cyclic quantity must not enter as a raw integer: hour 23 and hour 0 are adjacent in time yet 23 apart numerically, farther than hour 0 and hour 12. The standard fix maps value \(v\) with period \(T\) onto the unit circle, \((\sin\frac{2\pi v}{T}, \cos\frac{2\pi v}{T})\), so distances wrap correctly.</li>
+  </ul>
+</div>
+<div class="example-box">
+  <p><strong>Worked example — hour of day on the circle (\(T = 24\)).</strong> Hour 0 maps to \((\sin 0, \cos 0) = (0,\ 1)\). Hour 23 maps to \((\sin\frac{2\pi \cdot 23}{24}, \cos\frac{2\pi \cdot 23}{24}) = (\sin 345^\circ, \cos 345^\circ) \approx (-0.259,\ 0.966)\). Their Euclidean distance is \(\sqrt{(0 - (-0.259))^2 + (1 - 0.966)^2} \approx 0.261\) — small, correctly reflecting that 23:00 and 00:00 are neighbours. Hour 12 maps to \((0, -1)\), at distance exactly \(2.0\) from hour 0 — the maximum the circle allows, correctly reflecting opposite phases. Sense-check: raw integers rank the pairs (23, 0) as farthest apart and (0, 12) as nearer; the circular embedding reverses that to match the clock. The same construction with \(T = 12\) encodes months for the seasonality that integer-year <code>car_age</code> (4.11.6) discards.</p>
 </div>
 <p><strong>Recap + bridge:</strong> The feature engineering toolkit has five drawers: bin (group values), encode (categories to numbers), impute (fill missing), normalize (make comparable), and construct (derive new columns). Next, all five get exercised on real data — the hands-on used-car session.</p>
 
@@ -1489,6 +1616,37 @@ files.upload()</code></pre>
 <div class="key-concept">
   <p><strong>Formalize — publish, queue, consume.</strong> The sender <em>publishes</em> a message into the queue and walks away; the queue holds it until the receiver is ready; the subscribed <em>consumer</em> pulls it when convenient. This is the pressure pump from 4.12 in service form: the queue buffers the flow, so no air gap (fragmentation) forms when the producer and consumer run at different speeds. Mainframe-era banks use this for exactly that reason — the mainframe emits batches of data, and MQ Series (with its adapter layers) moves and converts the messages into the formats downstream systems expect.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Delivery semantics — what the queue actually promises.</strong> Publish–queue–consume (above) silently assumes each message is processed exactly once, in order. Real queues promise something weaker, and the difference decides whether a duplicate payment posts twice:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Guarantee</th>
+      <th>Meaning</th>
+      <th>Failure It Risks</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>At-most-once</strong></td>
+      <td>Processed zero or one time; the message is removed once sent or acknowledged pre-processing</td>
+      <td>Silent loss — a crash after removal loses the message entirely</td>
+    </tr>
+    <tr>
+      <td><strong>At-least-once</strong></td>
+      <td>Processed one or more times; the broker redelivers until the consumer acknowledges</td>
+      <td>Duplicates — a consumer that finishes the work but crashes before acknowledging is redelivered the same message, and does the work again</td>
+    </tr>
+    <tr>
+      <td><strong>Exactly-once (effect)</strong></td>
+      <td>The <em>effect</em> of processing happens once — achieved by an idempotent consumer, not by the wire</td>
+      <td>Requires dedup state (below); a true exactly-once wire delivery over an unreliable network is impossible in principle (the two-generals problem)</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Ordering:</strong> do not assume messages arrive in send order unless the queue explicitly guarantees it (standard queues make only a best effort; dedicated FIFO queues buy order with extra overhead). Even then, ordering is typically per key or per partition, never global. <strong>Worked trace — the duplicate that must not double-post:</strong> a payment message <code>{id: M-881, account: A, amount: 500}</code> is delivered; the consumer debits A by 500, then crashes before sending its acknowledgement. At-least-once redelivery brings M-881 again. An <em>idempotent</em> consumer records the processed id <em>in the same atomic step</em> as the debit (for example, the dedup table and the balance update in one transaction); on redelivery it finds M-881 already recorded and acknowledges without debiting again — processing twice, effect once. A message that fails on every delivery (a <em>poison message</em>, e.g. permanently malformed) would otherwise block its queue forever; after a maximum delivery count the broker moves it to a <strong>dead-letter queue</strong> for inspection and replay, so the main flow keeps moving — the queue-level version of the pipeline pump from 4.12.</p>
 <p><strong>Recap + bridge:</strong> Services and messages complete the three modes of data flow: a call (REST, SOAP, RPC) or a queue (IBM MQ) moves data between systems that the shared database cannot connect. With pipelines, databases, services, and messages all in place, the lecture closes with exam guidance and the industry applications that tie every section together.</p>
 
 

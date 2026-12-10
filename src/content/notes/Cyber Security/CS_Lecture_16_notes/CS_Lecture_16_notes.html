@@ -498,6 +498,16 @@
   <p><strong>Sense-check:</strong> every step follows from one root cause — inserted code altering the behavior of a routine compression job. If no one had noticed the interrupted authentication, the backdoor could have stayed hidden for far longer.</p>
 </div>
 <p>Real-world: xz utils is a real, widely deployed open-source tool on Linux, which is exactly why a hidden backdoor inside it mattered — trust in the utility gave the attacker a foothold in many systems at once. The same pattern repeats across the industry: supply-chain poisoning of a trusted component (a library, a build tool, a package) converts ordinary maintenance into an attack vector.</p>
+<div class="important-note">
+  <p><strong>System detail — how the xz backdoor was actually planted and triggered.</strong> Post-disclosure analysis of the xz case (CVE-2024-3094) shows the backdoor was not simply a few visible lines in the source tree. It was split across two places, and that split is what let it survive ordinary code review:</p>
+  <ul>
+    <li><strong>Tarball-only build injection:</strong> a line in the distributed release tarballs called an obfuscated script at the end of the <code>configure</code> step. That line was absent from the git source, so reviewers reading the repository never saw it. The script ran only when its preconditions matched — x86-64 Linux, gcc with the GNU linker, and a Debian or RPM package build — and then rewrote the build so injected object code was linked into <code>liblzma</code>.</li>
+    <li><strong>Payload hidden as test data:</strong> two corrupt-looking test files (<code>bad-3-corrupt_lzma2.xz</code> and <code>good-large_compressed.lzma</code>) carried the obfuscated payload. Decoding them during the build produced the code that was injected; the files were not even exercised as tests in the affected releases.</li>
+    <li><strong>Runtime trigger in liblzma:</strong> the injected code replaced the <em>IFUNC resolvers</em> (<code>crc32_resolve()</code> and <code>crc64_resolve()</code>) inside liblzma. IFUNC resolvers run at program start-up to choose the fastest implementation, so the hook executed early in any process that loaded the library — before the main program had really begun.</li>
+    <li><strong>SSH hook:</strong> because distribution builds of OpenSSH link libsystemd, which depends on liblzma, the hook ran inside <code>sshd</code> too. It installed a dynamic-linker audit hook, waited for the <code>RSA_public_decrypt</code> symbol to be resolved during public-key authentication, and redirected that call to the backdoor code in the pre-authentication path. Environment checks (program name, variables such as <code>TERM</code> and <code>LANG</code>, absence of debugging traces) gated whether the hook proceeded.</li>
+  </ul>
+  <p><strong>Why the symptom was timing, not a crash:</strong> the hook's symbol-table parsing made SSH logins measurably slower (roughly half a second slower in the discoverer's measurements, alongside valgrind errors) rather than failing outright. The lesson beyond this case: a release tarball is a separate trust object from its git repository — verifying that the two match is itself a security control, because build-time injection lives exactly in the gap between them.</p>
+</div>
 <h3 id="16.1.2-backdoor-versus-malware">16.1.2 Backdoor versus Malware</h3>
 <div class="key-concept">
   <p><strong>Formalize — the two terms side by side.</strong> A <em>backdoor</em> (also called a <em>trapdoor</em> in older literature) is a hidden entry point into a system that bypasses the normal security checks — a way in that does not go through the usual authentication or authorization gates. It can be planted deliberately — malicious code slipped into a trusted utility, as in this case — or it can be an unintended flaw that someone finds and uses. <em>Malware</em> (malicious software) is the umbrella term for any software written to harm or compromise a system. The two concepts overlap: here, malware was the vehicle, and the backdoor was the result — hidden code that quietly opened the door.</p>
@@ -580,6 +590,49 @@
 </div>
 <div class="important-note">
   <p><strong>Q&A — the correction that kept both halves.</strong> The professor's answer shows the two-layer mental model: a <em>token's primary job</em> is authentication (proving the login happened), and <em>only a JWT specifically</em> can carry authorization as well, because its payload includes claims such as the user's role that the server reads to decide what the user may do. In the Slack case the stolen token was the single sign-on token from the authentication flow — so the theft defeated authentication, and authorization followed automatically because the employee's identity was accepted everywhere the token was accepted.</p>
+</div>
+<div class="key-concept">
+  <p><strong>System detail — JWT anatomy and validation.</strong> A JWT is a compact, URL-safe string of three base64url-encoded parts separated by periods:</p>
+  <pre><code>header.payload.signature</code></pre>
+  <ul>
+    <li><strong>Header</strong> — a JSON object declaring the token type and the signing algorithm, for example <code>{"typ":"JWT","alg":"HS256"}</code> (HMAC-SHA256) or an RSA/Elliptic-Curve variant such as RS256/ES256.</li>
+    <li><strong>Payload (claims set)</strong> — a JSON object of claims about the subject. The registered claim names are <code>iss</code> (issuer), <code>sub</code> (subject), <code>aud</code> (audience), <code>exp</code> (expiry), <code>nbf</code> (not-before), <code>iat</code> (issued-at), and <code>jti</code> (unique token ID). Application claims such as the user's role are added on top — that is the authorization layer described above.</li>
+    <li><strong>Signature</strong> — computed over the ASCII text <code>header.payload</code> with the issuer's key. The signature proves integrity and origin; in the common JWS form it does <em>not</em> hide the payload.</li>
+  </ul>
+  <p><strong>Validation, step by step:</strong></p>
+  <ol>
+    <li>Split the token at the two periods and base64url-decode the header.</li>
+    <li>Check the <code>alg</code> value against an allow-list fixed by the <em>verifier</em> — never trust whichever algorithm the token itself declares.</li>
+    <li>Recompute the signature over <code>header.payload</code> with the trusted issuer key, and reject on any mismatch.</li>
+    <li>Check the claims: issuer and audience match the expected values, and the current time lies between <code>nbf</code> and <code>exp</code>.</li>
+  </ol>
+  <table>
+    <thead>
+      <tr>
+        <th>Misuse</th>
+        <th>Why it works</th>
+        <th>Control</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Treating the payload as secret</td>
+        <td>Base64url encoding is reversible by anyone — a JWS payload is signed, not encrypted</td>
+        <td>Never place passwords or sensitive personal data in claims; encrypt (JWE) if confidentiality is required</td>
+      </tr>
+      <tr>
+        <td>Algorithm confusion (<code>none</code>, or RS256 key reused as HMAC secret)</td>
+        <td>A verifier that blindly follows the header <code>alg</code> can be tricked into skipping verification or using the public key as a symmetric secret</td>
+        <td>Fix the expected algorithm and key type server-side; reject unsigned tokens</td>
+      </tr>
+      <tr>
+        <td>Replay of a stolen bearer token</td>
+        <td>Whoever presents the token is accepted until <code>exp</code>; a stateless JWT cannot be individually revoked before expiry</td>
+        <td>Short lifetimes, <code>jti</code> denylists where instant revocation matters, and sender-constraining where feasible</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Link back to Slack and Okta:</strong> the token-theft cases are replay attacks against step 3's blind spot — the signature still verifies perfectly, because the <em>genuine</em> token was stolen rather than forged. Signature validation proves a token is authentic; it does nothing to prove the presenter is the legitimate owner, which is why token binding, short expiry, and MFA at login carry the rest of the defence.</p>
 </div>
 <h3 id="16.2.4-the-failed-control-brute-force-without-rate-limiting">16.2.4 The Failed Control: Brute Force without Rate Limiting</h3>
 <p><em>Brute force</em> means trying many password guesses over and over until one works. <em>Rate limiting</em> means capping how many login attempts are allowed in a given time window — the direct defense against brute force. A <em>security code audit</em> means reviewing the application code for weaknesses before it ships.</p>
@@ -894,6 +947,41 @@
   </table>
   <p>The one-line contrast: <strong>phishing is a net cast wide; spear phishing is a hook made for one specific person.</strong> Both are forms of social engineering, and both rely on the human clicking.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the binary table — the missing variants.</strong> The phishing-versus-spear-phishing table spans only one axis (broad versus narrow targeting). Standard references fill in the middle of that spectrum and add a second axis — the delivery channel. Only the uncovered variants are listed here:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>Where it sits</th>
+        <th>Distinguishing feature</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Loosely targeted phishing</strong></td>
+        <td>Between generic phishing and spear phishing on the targeting spectrum</td>
+        <td>Sent to a <em>group</em> sharing one characteristic — a role, an employer, an age band, parents of young children. More credible than a random blast, far cheaper to produce than a one-person spear phish</td>
+      </tr>
+      <tr>
+        <td><strong>Whaling</strong></td>
+        <td>Beyond spear phishing, at the extreme-narrow end</td>
+        <td>Aimed at a single senior official or influential individual — "phishing for a big target." The lure is sized to that person's authority (a board matter, a confidential payment) rather than to a generic account problem</td>
+      </tr>
+      <tr>
+        <td><strong>Smishing (text-message phishing)</strong></td>
+        <td>Channel variant: SMS/text instead of email</td>
+        <td>Arrives as a text with a link or a story urging immediate action (delivery problem, account alert). Official consumer guidance treats texts and emails as the same scam on different channels — the defence is to verify through a known number or site, never the link supplied in the message</td>
+      </tr>
+      <tr>
+        <td><strong>Voice-call phishing</strong></td>
+        <td>Channel variant: live phone conversation</td>
+        <td>Pretexting by telephone, per the classic pattern: harvest names and details from professional sites, then call an office impersonating a technician or IT expert and extract one more piece of information at a time. No link is clicked — credibility is built conversationally, so callback-to-a-known-number verification is the counter</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>How to read the two axes:</strong> targeting runs generic → loosely targeted → spear → whaling, while the channel runs email → text → voice. A whaling attack can arrive by any channel, and a generic blast can too — the two questions ("how tailored?" and "on what channel?") classify an incident independently, and controls differ by channel: mailbox filtering does nothing for a voice call, and caller-ID displays do nothing for a texted link.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls.</strong> (1) Treating social engineering as non-technical: the professor was explicit — social engineering is <em>done via technology itself</em> (emails, messages, links); the human is the target, the technology is the delivery vehicle. (2) Thinking phishing and spear phishing are different attack families: they are the same family (deception via messages), differing only in scope and tailoring. (3) Underestimating the privacy label: because the attacker receives the victim's own authentication, the incident is automatically both a security and a privacy breach — one never arrives without the other here.</p>
 </div>
@@ -1001,6 +1089,15 @@
 </div>
 <div class="important-note">
   <p><strong>Intuition — the shared hallway.</strong> SMB is the shared hallway Windows uses to pass files and printers between computers on a network. It is meant to be convenient — you can open a document stored on another machine as if it were local. But a shared hallway is also a spreading path: malicious code that learns to walk it (scan for other machines, connect to them via the same file-sharing channel) moves from room to room without knocking — which is exactly the mechanism WannaCry exploited to propagate at global scale.</p>
+</div>
+<div class="important-note">
+  <p><strong>System detail — it was SMBv1, not SMB in general.</strong> The generic hallway picture above needs one version-specific correction: WannaCry spread by exploiting remote-code-execution flaws in the <em>SMBv1</em> (Server Message Block 1.0) server, not in modern SMB versions. Microsoft's bulletin MS17-010 (14 March 2017, two months before WannaCry) patched a group of these flaws — including CVE-2017-0144 — noting that an <em>unauthenticated</em> attacker could send a specially crafted packet to an SMBv1 server and execute code on it. No user click and no valid credentials were required, which is precisely why the spread was worm-like and why already-infected machines became scanners for the next ones.</p>
+  <p><strong>Two consequences that the generic SMB story hides:</strong></p>
+  <ul>
+    <li><strong>Patching is version-targeted, not protocol-targeted.</strong> Moving from SMBv1 to SMBv2/3 removes the vulnerable code path, so "SMB is on" was never the full diagnosis — the diagnosis was "the legacy SMBv1 dialect is still enabled." MS17-010's own workaround for systems that could not be patched immediately was to <em>disable SMBv1</em> while leaving newer SMB dialects in place.</li>
+    <li><strong>Legacy systems are the residual risk.</strong> Section 16.6.4's legacy-system problem is exactly this: a system too old to patch, or too old to disable SMBv1 without breaking a dependent service, keeps the crafted-packet flaw permanently exposed. Segmentation and blocking inbound SMB at the perimeter are compensating controls for a flaw that cannot be removed from the host itself.</li>
+  </ul>
+  <p><strong>Edge case — the accidental brake.</strong> Early WannaCry samples first queried an unregistered domain, and their ransomware payload ran only if that query <em>failed</em>. When a UK security researcher registered the domain during the outbreak, the query began succeeding and new infections largely stopped. The episode is a reminder that worm propagation depends on reachability checks inside the malware — and that a defender's registration of a sinkhole-style domain can change what the malware decides to do, though it does nothing for machines already encrypted.</p>
 </div>
 <p>Patch cadence was probed as a follow-up, because patching failure was the root cause here.</p>
 <div class="important-note">
@@ -1130,6 +1227,37 @@
     <li><strong>Community action:</strong> organizations read the advisory and patch before attackers weaponize it.</li>
   </ol>
   <p><strong>Sense-check:</strong> the value chain is only as fast as its slowest step — a vulnerability is public knowledge before every organization patches, which is exactly the window attackers exploit. This is why the professor emphasized that the community patching is the point of publishing a CVE.</p>
+</div>
+<div class="key-concept">
+  <p><strong>System detail — CVE names the instance, CWE names the root-cause weakness.</strong> Sections 16.8.3 and 16.9.5 use CVE as if it were the whole identifier ecosystem. In practice two different enumerations are routinely confused, and a third role assigns the numbers:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Identifier / role</th>
+        <th>What it names</th>
+        <th>Example shape</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>CVE</strong> (Common Vulnerabilities and Exposures)</td>
+        <td>One specific vulnerability instance in a specific product — the canonical label every database and vendor advisory can cite</td>
+        <td>CVE-2023-34362 (the MOVEit flaw in §16.8)</td>
+      </tr>
+      <tr>
+        <td><strong>CWE</strong> (Common Weakness Enumeration)</td>
+        <td>A weakness <em>type</em> — a recurring mistake in software, firmware, or hardware design that can contribute to vulnerabilities of many different products</td>
+        <td>CWE-798, use of hard-coded credentials</td>
+      </tr>
+      <tr>
+        <td><strong>CNA</strong> (CVE Numbering Authority)</td>
+        <td>Not an identifier but the assigner: an organization authorized to assign CVE numbers for a distinct scope, usually its own products</td>
+        <td>A vendor CNA reserves an ID for its product flaw, then the record is published for community patching</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why the distinction matters operationally:</strong> a CVE tells a defender <em>what to patch now</em> (this product, this flaw); a CWE tells them <em>what mistake to stop repeating</em> (this class of weakness, wherever the same coding pattern appears) — which is why CWE entries carry mitigations, affected platforms, and demonstrative examples, and why code-analysis tools report findings in CWE terms rather than CVE terms. Many unlike CVEs can share one CWE root cause, and one CVE record may map to one primary CWE, so counting CVEs measures exposure while counting CWEs measures the underlying engineering fault.</p>
+  <p>The CNA point also sharpens the workflow in the example above: "assignment" is not an anonymous central act — a researcher reports to the relevant CNA (typically the vendor's), the CNA reserves the CVE identifier for its scope, and publication in the NVD and vendor advisories follows. The CVE Board exists to resolve overlaps — deciding whether two reports are the same vulnerability or two distinct ones — which is the governance step that keeps "one flaw, one canonical name" true across vendors.</p>
 </div>
 <h3 id="16.8.4-authentication-versus-authorization">16.8.4 Authentication versus Authorization</h3>
 <p><em>Authentication</em> is proving who you are — username and password, OTP. <em>Authorization</em> is what you are allowed to do once you are identified — the permissions granted to that identity.</p>
@@ -1526,6 +1654,56 @@
     <li><strong>Broken authentication</strong> — the API's authentication can be bypassed or does not exist.</li>
   </ul>
   <p>Remember: the OWASP API Top 10 is the reference list for APIs, just as the OWASP Top 10 is the reference list for web applications — an API endpoint that does not verify the caller's permission <em>is</em> the vulnerability.</p>
+</div>
+<div class="important-note">
+  <p><strong>Completing the list — the remaining OWASP API Security Top 10 (2023) risks.</strong> The four risks in the box above cover API1, API2, and API5 of the 2023 list, plus a sensitive-data-exposure idea that the 2023 edition folds into API3. The seven uncovered risks are:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Risk (2023)</th>
+        <th>What goes wrong</th>
+        <th>Link to the T-Mobile pattern</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>API3: Broken Object Property Level Authorization</strong></td>
+        <td>Authorization is checked (if at all) at the endpoint level but not per property, so callers can read or write object fields they should not — merging the older excessive-data-exposure and mass-assignment problems</td>
+        <td>The API returning full customer objects when only a few fields were needed is this risk, not merely a missing login check</td>
+      </tr>
+      <tr>
+        <td><strong>API4: Unrestricted Resource Consumption</strong></td>
+        <td>Requests consume bandwidth, CPU, memory, storage, or paid third-party calls; without limits this becomes denial of service or runaway cost</td>
+        <td>Rate limiting and quotas are the missing control — the same control whose absence enabled brute force in §16.2.4</td>
+      </tr>
+      <tr>
+        <td><strong>API6: Unrestricted Access to Sensitive Business Flows</strong></td>
+        <td>A business flow (buying, applying, posting) can be automated at harmful scale even though each individual call looks valid; no implementation bug is required</td>
+        <td>Bot-driven abuse of public flows continues after the misconfiguration is fixed, so flow-level throttling must be designed in</td>
+      </tr>
+      <tr>
+        <td><strong>API7: Server-Side Request Forgery (SSRF)</strong></td>
+        <td>The API fetches a user-supplied URI without validation, letting an attacker make the <em>server</em> send requests to internal destinations a firewall or VPN was meant to hide</td>
+        <td>A misconfigured URL-fetching endpoint turns the trusted server into the attacker's proxy into the internal network</td>
+      </tr>
+      <tr>
+        <td><strong>API8: Security Misconfiguration</strong></td>
+        <td>Complex API configurations are deployed without security best practice — the direct generalization of the T-Mobile case</td>
+        <td>This is the case's own root-cause category: fix configuration baselines, not just the one endpoint</td>
+      </tr>
+      <tr>
+        <td><strong>API9: Improper Inventory Management</strong></td>
+        <td>Hosts, versions, and endpoints are not inventoried, leaving deprecated versions and debug endpoints exposed and undocumented</td>
+        <td>Exactly what §16.12.2's asset register prevents — an API that is not in the inventory cannot be patch-managed or monitored</td>
+      </tr>
+      <tr>
+        <td><strong>API10: Unsafe Consumption of APIs</strong></td>
+        <td>Data received from third-party APIs is trusted more than user input, so a compromised upstream service injects poisoned data into the consumer</td>
+        <td>Supply-chain risk at the API layer — the Kaseya pattern of §16.10 reappearing through an integration instead of a vendor binary</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the completed list:</strong> API1–API3 are authorization failures at object, identity, and property granularity; API4 and API6 are abuse-at-scale failures where every call is individually legitimate; API7 turns the server into a confused deputy; API8 and API9 are the governance failures that produced the T-Mobile exposure; and API10 extends trust to integrated third parties. A runtime test that only checks "is authentication required?" covers a fraction of this surface.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap.</strong> T-Mobile: a misconfigured API leaked customer information for about two months — a vulnerability gap (fix: proper authorization) plus a detection gap (fix: intrusion detection systems and runtime testing). API security starts with visibility and governance: know your APIs, consumers, frequency, bandwidth, and auth. Test with VA scans plus runtime API testing; watch the OWASP API Top 10, where broken object and function level authorization dominate.</p>

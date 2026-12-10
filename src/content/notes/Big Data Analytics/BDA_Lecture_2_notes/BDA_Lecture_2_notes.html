@@ -535,6 +535,42 @@
   </ul>
 </div>
 
+<div class="important-note">
+  <p><strong>Cache Operation — Hit Ratio, Eviction, and Expiry:</strong> The diagram above omits the three mechanisms that decide whether a cache actually shields the database. First, effectiveness is measured by the <strong>hit ratio</strong> \(h = \frac{\text{hits}}{\text{hits} + \text{misses}}\), so the read load still reaching the persistent database is \(\lambda_{\text{DB,read}} = (1 - h)\,\lambda_{\text{read}}\). At \(h = 0.99\) against \(\lambda_{\text{read}} = 50{,}000\) queries/sec, only \(500\) reads/sec reach disk — hit ratio, not cache size alone, is the sizing variable. Second, when cached data exceeds the memory limit, an <strong>eviction policy</strong> chooses victims:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Cached-data mechanism</th>
+        <th>How it works</th>
+        <th>Best suited to</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>LRU (least-recently-used)</strong></td>
+        <td>Evicts the keys idle longest (implementations such as Redis approximate this by sampling candidates)</td>
+        <td>Hot subsets under shifting access patterns; the default when a small working set serves most reads</td>
+      </tr>
+      <tr>
+        <td><strong>LFU (least-frequently-used)</strong></td>
+        <td>Evicts keys with the lowest decayed access counters</td>
+        <td>Stable hot keys whose frequency matters more than recency</td>
+      </tr>
+      <tr>
+        <td><strong>Random / TTL-first eviction</strong></td>
+        <td>Evicts keys at random, or among keys carrying a time-to-live (TTL), the one expiring soonest</td>
+        <td>Uniform cyclic access, or keys already assigned short TTLs</td>
+      </tr>
+      <tr>
+        <td><strong>TTL expiry (active + passive)</strong></td>
+        <td>Keys carry an expiry timestamp; an expired key is deleted when accessed (passive) and by periodic sweeps (active)</td>
+        <td>Data whose staleness is tolerable for a bounded window without write-triggered invalidation</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Expiry and write-triggered invalidation are alternatives, not complements to stack blindly: TTL bounds staleness automatically but may serve a stale seat count until expiry, whereas invalidation on every write is exact but adds a write-path dependency. Diagnostics separate the failure modes — many <em>evictions</em> mean the policy or memory limit is wrong, while many <em>expiries</em> mean the TTL is too short for the reuse pattern. Finally, mass simultaneous expiry or eviction of one hot key converts a high hit ratio into a <strong>miss storm</strong>: thousands of concurrent misses for the same key all fall through to the database at once. The standard controls are single-flight coalescing (one miss loads the value, the rest wait for it) and jittered TTLs so keys do not expire in lock-step.</p>
+</div>
+
 <pre><code>[Client User] ---&gt; [CDN / Edge Node] ---&gt; [In-Memory Cache (RAM)]  (Satisfies 99.8% Read Queries)
                                                  |
                                          (Cache Miss / Write)
@@ -764,6 +800,42 @@
   <p>In a shared-nothing cluster a fault is confined to the single node where it occurs, and adding a node introduces no shared-controller contention — this is the precise mechanism that allows distributed storage and compute frameworks to expand across thousands of commodity machines. The price is that data must be explicitly partitioned across nodes, and operations spanning multiple nodes require distributed coordination protocols.</p>
 </div>
 
+<div class="key-concept">
+  <p><strong>Partitioning Schemes and Replication Topologies — How Shared-Nothing Data Is Placed:</strong> Horizontal scaling works only if a <em>partitioner</em> maps every key to a node deterministically — in Cassandra-style systems, a hash function computes the key's token on a ring, and every source of the same key must compute the same token. The scheme choice determines load balance and rebalancing cost:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>Key-to-node mapping</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Range partitioning</strong></td>
+        <td>Contiguous key ranges assigned to nodes, so range scans touch few nodes</td>
+        <td>Monotonic keys (timestamps, sequential IDs) pile onto the last range — a write hotspot</td>
+      </tr>
+      <tr>
+        <td><strong>Hash modulo \(N\)</strong></td>
+        <td>\(\text{node} = \text{hash}(\text{key}) \bmod N\)</td>
+        <td>Simple, but adding one node reassigns almost every key — prohibitive rebalancing</td>
+      </tr>
+      <tr>
+        <td><strong>Consistent hashing (token ring)</strong></td>
+        <td>Keys and nodes placed on a hash ring; a key is owned by the next node clockwise. Each physical node holds many tokens (<strong>virtual nodes</strong>), so load balances statistically and adding a node moves only about \(1/(N+1)\) of the keyspace</td>
+        <td>More tokens per node mean more neighbours affected by failures and more repair units to maintain</td>
+      </tr>
+      <tr>
+        <td><strong>Directory / lookup partitioning</strong></td>
+        <td>A lookup service maps key ranges or key hashes to nodes, decoupling placement from the hash itself</td>
+        <td>Flexible rebalancing, but the directory becomes a coordination component that must itself stay available</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Partitioning decides <em>where the first copy</em> lives; the <strong>replication topology</strong> decides how the remaining \(R - 1\) copies are written. In <strong>single-leader</strong> replication one primary accepts writes and followers copy them — synchronously (durable everywhere, but write latency and availability hang on the slowest follower) or asynchronously (fast writes, possible staleness and loss on failover). <strong>Multi-leader</strong> replication lets several primaries (e.g., one per region) accept writes concurrently, trading conflict-resolution work for local write latency. <strong>Leaderless (peer-to-peer)</strong> replication sends every write to all replicas and acknowledges after a quorum \(W\) responds — no election is needed, which is the topology Section 2.4's quorum arithmetic quantifies. Placement strategies such as Cassandra's rack-aware <code>NetworkTopologyStrategy</code> additionally spread replicas across failure domains so one rack loss cannot destroy every copy.</p>
+</div>
+
 <div class="warning-box">
   <p><strong>Assumptions &amp; Scope:</strong></p>
   <ul>
@@ -859,6 +931,56 @@
   <p><strong>Misconception Correction — Error Responses vs. Consistency:</strong></p>
   <p><em>Misconception:</em> "If a system returns an HTTP 500 error or a 'Service Unavailable' screen during a network drop, it has failed consistency."</p>
   <p><em>Correction:</em> Returning an explicit error code when latest data cannot be verified is the exact operational definition of <strong>Consistency</strong> under CAP. By rejecting the query rather than returning stale data, the system preserves linearizable state integrity.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Beyond the Binary — The Consistency Spectrum and Quorum Arithmetic:</strong> CAP's \(C\) is only the strongest point on a spectrum of guarantees. Production systems pick a point per operation:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Consistency model</th>
+        <th>Guarantee</th>
+        <th>Typical cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Linearizable (strong)</strong></td>
+        <td>Operations appear in real-time order; every read returns the latest committed write or an error</td>
+        <td>Cross-node coordination on the critical path; highest latency, lowest availability under partition</td>
+      </tr>
+      <tr>
+        <td><strong>Sequential</strong></td>
+        <td>All operations follow one global order respecting each client's own order, but concurrent operations may be reordered relative to real time</td>
+        <td>Agreement on the order, without real-time waiting</td>
+      </tr>
+      <tr>
+        <td><strong>Causal</strong></td>
+        <td>Causally related operations (a read of \(x\) followed by a write derived from it) stay ordered everywhere; concurrent operations may be seen in any order</td>
+        <td>Dependency tracking (version vectors); no global ordering needed</td>
+      </tr>
+      <tr>
+        <td><strong>Bounded staleness</strong></td>
+        <td>Replica lag is capped at \(K\) versions or \(T\) time units, whichever binds first</td>
+        <td>Writes throttle when a replica falls outside the bound</td>
+      </tr>
+      <tr>
+        <td><strong>Session guarantees</strong></td>
+        <td>Within one client session: read-your-writes, write-follows-reads, and monotonic reads (never regress to an older value than already seen)</td>
+        <td>Carries a session token consulted on reads; other clients get no such promise</td>
+      </tr>
+      <tr>
+        <td><strong>Eventual</strong></td>
+        <td>If updates stop, replicas converge; until then stale or regressed reads are possible</td>
+        <td>Cheapest and most available; application must tolerate or repair divergence</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Leaderless systems implement intermediate points with <strong>quorums</strong>. Let \(N\) be the replication factor, \(W\) the number of replicas that must acknowledge a write, and \(R\) the number that must respond to a read. By the pigeonhole principle the write-set and read-set overlap in at least \(W + R - N\) replicas, so every acknowledged write is visible to later reads exactly when:</p>
+  \[
+  R + W &gt; N
+  \]
+  <p><strong>Worked trace (\(N = 3\)):</strong> With \(W = R = 2\) (quorum reads and writes), \(2 + 2 &gt; 3\), so at least one replica lies in both quorums and returns the newest value; either operation still succeeds with any one replica down. With \(W = R = 1\), \(1 + 1 &lt; 3\): reads and writes can be served by disjoint replicas, stale reads are possible, but the system tolerates two failures. With \(W = 3, R = 1\), reads are current, yet a single unavailable replica blocks all writes. Raising \(R + W\) buys freshness with latency and failure sensitivity — the quantitative form of the PACELC <em>Else</em> branch.</p>
 </div>
 
 <h3 class="subsection-title">2.4.2 Brewer's CAP Theorem (\(C \cap A \cap P = \emptyset\))</h3>
@@ -1036,6 +1158,37 @@
   <p>Eventual consistency in PA/EL systems guarantees that if no new updates occur, all replicas will eventually converge to identical states. However, applications built on PA/EL systems must handle read-after-write anomalies and vector clock conflict resolutions in application code.</p>
 </div>
 
+<div class="important-note">
+  <p><strong>Conflict Resolution Mechanisms — What "Eventually Converges" Actually Requires:</strong> When two replicas accept concurrent writes to the same key (the AP side of the partition in Section 2.4.3), convergence needs a rule that picks or merges the surviving value. Three mechanism families are used:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>How concurrent versions are reconciled</th>
+        <th>Failure mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Vector clocks</strong></td>
+        <td>Each version carries a counter per replica, \(V = (v_1, \dots, v_k)\). \(V_a \le V_b\) iff \(v_{a,i} \le v_{b,i}\) for all \(i\); incomparable vectors prove concurrency, so both versions are kept as siblings for application-level merge</td>
+        <td>Metadata grows with replica count; the system can detect conflicts but cannot always resolve them itself</td>
+      </tr>
+      <tr>
+        <td><strong>Last-write-wins (LWW)</strong></td>
+        <td>Every mutation carries a timestamp; the largest timestamp wins and replicas converge silently</td>
+        <td>Correctness depends entirely on synchronized clocks: a skewed-ahead clock wins wrongly and can shadow legitimate later writes until real time catches up — NTP discipline is a correctness requirement, not an optimization</td>
+      </tr>
+      <tr>
+        <td><strong>CRDT merge</strong></td>
+        <td>Data types designed so concurrent updates merge commutatively (e.g., a last-write-wins element set, or an observed-remove set for carts), guaranteeing convergence without a leader</td>
+        <td>Only operations expressible in the CRDT's algebra merge safely; arbitrary read-modify-write logic still needs application handling</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — concurrent shopping-cart edits:</strong> Both replicas start from cart version \(V_0 = (0, 0)\). Replica \(A\) adds milk → \((1, 0)\); replica \(B\), unaware of \(A\), adds eggs → \((0, 1)\). Neither dominates the other (\(1 &gt; 0\) but \(0 &lt; 1\)), proving the edits are concurrent siblings. An observed-remove-set CRDT merges them to <em>milk + eggs</em> because each add carries a unique tag neither replica has seen removed. Had the key been a single price register instead, LWW would keep whichever edit has the larger timestamp — converging, but silently discarding the other price. Hinted handoff (Section 2.4.4's PACELC discussion) only delivers the missed write later; the choice among these three rules is what decides the merged result.</p>
+</div>
+
 <div class="key-takeaway">
   <p><strong>Recap &amp; Bridge:</strong></p>
   <p>CAP and PACELC define the consistency and availability limits of distributed storage. But when compute tasks are split across parallel nodes, how do we quantify speedup and computational efficiency? In Section 2.5, we evaluate Amdahl's Law versus Gustafson's Law.</p>
@@ -1173,6 +1326,22 @@ T_N = F \cdot T_1 + \frac{1 - F}{N} \cdot T_1 = T_1 \left( F + \frac{1 - F}{N} \
     <li><strong>Master Synchronization Locks:</strong> Wait times at barrier synchronization points (e.g., MapReduce shuffle phase).</li>
     <li><strong>Shared Resource Contention:</strong> CPU cache coherence thrashing and disk I/O channel blocking when multiple parallel processes request shared resources simultaneously.</li>
   </ol>
+</div>
+
+<div class="key-concept">
+  <p><strong>Efficiency, Overhead-Aware Amdahl, and the Karp–Flatt Diagnostic:</strong> The worked examples above invoke <em>parallel efficiency</em> without defining it. Efficiency normalizes speedup by the processors paid for:</p>
+  \[
+  E(N) = \frac{S(N)}{N}
+  \]
+  <p>\(E(N) = 1\) is perfect linear scaling; Worked Example 2.5.2 (\(S(10) \approx 1.818\)) gives \(E(10) \approx 0.18\) — 82% of the purchased parallelism is wasted. To model the degradation curve above, add an overhead term \(T_o(N)\) (communication, synchronization, startup) to Amdahl's execution time:</p>
+  \[
+  T_N = T_1\left(F + \frac{1 - F}{N}\right) + T_o(N), \qquad T_o(N)\ \text{grows with } N
+  \]
+  <p>Once \(T_o(N)\) grows faster than the parallel term shrinks, \(S(N)\) peaks and declines — retrograde scaling that neither ideal law can express. The <strong>Karp–Flatt metric</strong> (Karp and Flatt, 1990) turns a <em>measured</em> speedup into the experimentally determined serial fraction \(e\), solving Amdahl's equation for \(e\) instead of assuming it:</p>
+  \[
+  e = \frac{\frac{1}{S(N)} - \frac{1}{N}}{1 - \frac{1}{N}}
+  \]
+  <p><strong>Worked inversion:</strong> Measuring \(S(10) = 1.818\) in Worked Example 2.5.2 gives \(e = \frac{0.55 - 0.10}{0.90} = 0.50\), exactly recovering the assumed \(F = 0.50\) — a consistency check. The diagnostic power comes from repeating the measurement at several \(N\): if \(e\) stays constant, the bottleneck is a true serial fraction and code restructuring is the only remedy; if \(e\) <em>grows</em> with \(N\), overhead (\(T_o(N)\): shuffle, barriers, contention) is being misread as serial work, since \(e\) by construction bundles serial time <em>plus</em> parallel overhead. That single distinction — serial fraction versus overhead — decides whether to optimize the algorithm or the cluster communication.</p>
 </div>
 
 <div class="warning-box">
@@ -1389,6 +1558,42 @@ W_N = F \cdot W + N \cdot (1 - F) \cdot W
   <p>A data lake without cataloging, governance, and access controls degenerates into an untrustworthy <strong>"data swamp"</strong>; the two paradigms are complementary and commonly coexist within one architecture.</p>
 </div>
 
+<div class="important-note">
+  <p><strong>Completing the Taxonomy — OLTP vs OLAP vs HTAP, and the Lakehouse:</strong> The warehouse/lake contrast above presumes two workload classes that Section 2.6.2's comparison table uses without defining. <strong>OLTP</strong> (online transaction processing) serves short, index-driven point reads and writes at millisecond latency (row stores, ACID). <strong>OLAP</strong> (online analytical processing) scans and aggregates large column subsets (columnar stores, throughput-oriented). <strong>HTAP</strong> (hybrid transactional/analytical processing) runs both classes against one copy of the data, removing the extract-transform-load copy that separates an OLTP system from its warehouse. The modern repository form of that idea is the <strong>lakehouse</strong>: an open table format (Apache Iceberg, Delta Lake) layered over commodity object storage, adding warehouse guarantees the raw lake lacks:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Lakehouse mechanism</th>
+        <th>How it works</th>
+        <th>Gap closed vs raw lake / warehouse</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Snapshot metadata tree</strong></td>
+        <td>Each commit produces an immutable snapshot listing every data file; the current snapshot is referenced from one metadata file</td>
+        <td>Replaces directory listing (incomplete and slow on eventually-consistent object stores) with an exact table definition</td>
+      </tr>
+      <tr>
+        <td><strong>Atomic metadata swap</strong></td>
+        <td>Commits replace the current-metadata pointer in one atomic operation; a failed swap triggers optimistic retry on the new state</td>
+        <td>Serializable isolation for table changes on storage that offers no native multi-file transactions</td>
+      </tr>
+      <tr>
+        <td><strong>Schema + partition evolution</strong></td>
+        <td>Columns can be added, dropped, renamed, and partition schemes changed as metadata operations; partitioning is hidden from writers</td>
+        <td>Warehouse-grade schema control without rewriting the lake's files; prevents silent query errors from manual partition assumptions</td>
+      </tr>
+      <tr>
+        <td><strong>Time travel</strong></td>
+        <td>Queries can pin an older snapshot ID, reproducing results exactly as of that commit</td>
+        <td>Reproducible analytics and change auditing that neither raw lakes nor nightly warehouse loads provide</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>In short: warehouse = schema-on-write + managed execution; lake = cheap raw storage, schema-on-read; <strong>lakehouse = lake economics + snapshot-isolated table semantics</strong>, and HTAP is the same convergence applied to the OLTP/OLAP split.</p>
+</div>
+
 <h3 class="subsection-title">2.6.2 SQL vs. NoSQL Architectural Comparison: ACID vs. BASE</h3>
 
 <p>Enterprise data stores are broadly partitioned into traditional Relational Databases (SQL) and Non-Relational Databases (NoSQL).</p>
@@ -1581,6 +1786,42 @@ W_N = F \cdot W + N \cdot (1 - F) \cdot W
 <div class="important-note">
   <p><strong>Q:</strong> How do graph databases simplify social media data modeling compared to relational tables?</p>
   <p><strong>A:</strong> Relational tables require expensive multi-table JOIN operations and rigid foreign key schemas to map complex relationships. Graph databases store nodes and relationship edges directly, enabling instant traversal across friend and follower networks without schema migration overhead.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Storage Engines — Why Write-Heavy NoSQL Stores Are LSM-Trees, Not B-Trees:</strong> The four models above say <em>what</em> is stored, not how bytes reach disk. Relational engines maintain a <strong>B-tree</strong>: updates rewrite pages in place at sorted positions, giving predictable point reads after \(O(\log n)\) page touches, but random write locations and read-modify-write cycles. Horizontal, write-heavy stores (Cassandra, HBase-style engines) instead use a <strong>log-structured merge-tree (LSM-tree)</strong>:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>B-tree (in-place)</th>
+        <th>LSM-tree (append + merge)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Write path</strong></td>
+        <td>Locate page, update in place; random I/O on scattered updates</td>
+        <td>Append to a commit log (WAL), insert into an in-memory sorted memtable; sequential I/O only</td>
+      </tr>
+      <tr>
+        <td><strong>Flush / merge</strong></td>
+        <td>None — the tree is always current</td>
+        <td>Full memtable flushes to an immutable sorted SSTable; background <strong>compaction</strong> merge-sorts SSTables, applies updates/deletes, drops tombstones</td>
+      </tr>
+      <tr>
+        <td><strong>Point-read cost</strong></td>
+        <td>\(O(\log n)\) pages, predictable</td>
+        <td>Must probe memtable + each SSTable; Bloom filters per SSTable skip files that cannot contain the key</td>
+      </tr>
+      <tr>
+        <td><strong>Amplification cost</strong></td>
+        <td>Low write amplification; space fragmentation from page splits</td>
+        <td><strong>Write amplification</strong> (compaction rewrites data repeatedly) and space amplification (stale versions + tombstones awaiting compaction) traded for sequential writes</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked write trace:</strong> A sensor-frame insert (1) appends to the commit log, (2) enters the memtable sorted by key, and (3) survives a crash by log replay. When the memtable fills, it flushes as a new immutable SSTable sorted by partition token. A later update to the same key does <em>not</em> edit that file — it lands in a newer memtable/SSTable, and the read path merges newest-first. Compaction eventually merges both files, keeps the newest version, and reclaims the dead one. Deletes behave identically: a <em>tombstone</em> marker is written and only compaction against all older SSTables may finally drop the shadowed row — deleting too eagerly in one file would resurrect the value from another. This is why LSM stores excel at sustained high-rate ingestion (IoT streams, event logs) yet need tuning of compaction and Bloom-filter space to keep point reads and disk usage in bounds.</p>
 </div>
 
 <div class="warning-box">

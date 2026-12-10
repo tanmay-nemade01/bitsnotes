@@ -623,6 +623,30 @@ DROP SCHEMA demo CASCADE;
 <h3 id="19.4.3-moving-tables-in-the-graphical-tool">19.4.3 Moving Tables in the Graphical Tool</h3>
 <p>Open the table properties in pgAdmin, change the schema drop-down, and check the preview SQL before saving. The preview always shows the same <code>ALTER TABLE ... SET SCHEMA</code> statement the query editor would run, so the clicks teach the syntax while they do the work.</p>
 
+<h3 id="19.4.4-moving-more-than-one-object">19.4.4 Moving More Than One Object</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — SET SCHEMA per Object Kind:</strong> <code>SET SCHEMA</code> moves one named object. A table move carries its associated indexes, constraints, and sequences owned by its columns, but a view or a standalone sequence in the same source schema is a separate object and stays behind until it receives its own move statement:</p>
+  <table>
+    <thead>
+      <tr><th>Object Kind</th><th>Move Statement</th><th>Moves With It / Stays Behind</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Table</td><td><code>ALTER TABLE source.orders SET SCHEMA archive;</code></td><td>Indexes, constraints, and sequences owned by table columns move as well</td></tr>
+      <tr><td>View</td><td><code>ALTER VIEW source.order_summary SET SCHEMA archive;</code></td><td>Only the view; underlying tables stay unless moved separately. The mover must own the view and hold <code>CREATE</code> on the destination schema</td></tr>
+      <tr><td>Standalone sequence</td><td><code>ALTER SEQUENCE source.order_seq SET SCHEMA archive;</code></td><td>Not carried by a table move unless a table column owns it; the mover must own it and hold <code>CREATE</code> on the destination</td></tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Bulk Move — Generate, Review, Then Execute:</strong> a bulk move still runs one <code>SET SCHEMA</code> per table, but the statements can be generated from the catalog instead of typed by hand. This generator lists every table in the source schema as a ready-to-run statement for the destination:</p>
+  <pre><code>SELECT format('ALTER TABLE %I.%I SET SCHEMA %I;',
+                table_schema, table_name, 'archive')
+FROM information_schema.tables
+WHERE table_schema = 'human_resources'
+ORDER BY table_name;</code></pre>
+  <p>Review the generated list before executing any of it: each line moves exactly one table, a name that already exists in <code>archive</code> will be rejected when its turn comes, and views or standalone sequences from <code>human_resources</code> do not appear because this generator lists tables only. Run the reviewed statements (for example by saving the output and feeding it to <code>psql</code>), then refresh both schema folders as in the single-table move above.</p>
+</div>
+
 <h2 id="19.5-schema-search-path">19.5 Schema Search Path</h2>
 <p>In daily work, tables are named without any schema prefix. Queries say <code>SELECT * FROM orders</code> instead of spelling out the long database-dot-schema-dot-table form. That short style works because <code>public</code> sits in the schema search path. What happens when the short name could mean two different tables? The path order decides, silently.</p>
 <div class="important-note">
@@ -660,6 +684,38 @@ SHOW search_path;</code></pre>
 <p>Two tables both called <code>test1</code>, one per schema, prove that order is load-bearing. Login name, then <code>human_resources</code>, then <code>public</code> returns the empty <code>human_resources</code> copy. Login name, then <code>public</code>, then <code>human_resources</code> returns the public row. Same spelling, different answer, decided purely by which schema the path tries first.</p>
 <h3 id="19.5.5-always-keep-public-in-the-path">19.5.5 Always Keep Public in the Path</h3>
 <p>Drop <code>public</code> from the path and short queries against public-only tables fail with relation-does-not-exist errors. Any database that stores objects in the automatic <code>public</code> schema should list <code>public</code> in its path, or those objects stay reachable only through fully qualified names.</p>
+
+<h3 id="19.5.6-search-path-placeholders-creation-target-and-shadowing">19.5.6 Search-Path Placeholders, Creation Target, and Shadowing</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — What the Path Entries Really Mean:</strong> the demo described the first entry as "the login-name entry." Its exact spelling is the placeholder <code>"$user"</code> (shown quoted by <code>SHOW search_path</code>), and the path also contains entries the demo never displays. The full entry taxonomy is:</p>
+  <table>
+    <thead>
+      <tr><th>Path Entry</th><th>How It Resolves</th><th>Detail the Demo Misses</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>"$user"</code></td><td>Replaced by a schema named after the current user at lookup time</td><td>If no schema with that name exists, the entry is silently ignored and the next entry is tried — this is why the default <code>"$user", public</code> path works with no per-user schema at all</td></tr>
+      <tr><td>Temporary schema (<code>pg_temp</code>)</td><td>Per-session schema holding temporary tables; alias <code>pg_temp</code> (also appears as <code>pg_temp_N</code> in catalogs)</td><td>With the default search path it is searched first for relations, so a temporary table shadows a permanent table of the same name until dropped — see the trace below</td></tr>
+      <tr><td>Explicit schema names</td><td>Searched in listed order until a matching object is found</td><td>Entries naming schemas that do not exist are omitted from the effective path</td></tr>
+      <tr><td><code>pg_catalog</code></td><td>Implicitly searched before the listed schemas unless explicitly placed later in the path</td><td>Covered in Section 19.8; placing it last lets user objects override built-ins, which is a deliberate choice, not a default</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Lookup target versus creation target.</strong> Reading an unqualified name traverses the path until a match is found. Creating an unqualified object is different: it lands in the first <em>existing</em> schema on the path (the current schema), skipping entries such as a missing <code>"$user"</code> schema. Two functions report the effective path after those skips:</p>
+  <pre><code>SELECT current_schema;          -- first existing schema: the creation target
+SELECT current_schemas(true);   -- effective path, implicit schemas included</code></pre>
+  <p>Logged in as <code>adam</code> with no <code>adam</code> schema and the default path, <code>current_schema</code> answers <code>public</code>: the <code>"$user"</code> entry was skipped for creation exactly as it is skipped for lookup. The same ordered traversal governs data type names, function names, and operator names, not only table names.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace — Temporary Shadowing:</strong> with the default path, create a session-local table that reuses a permanent name:</p>
+  <pre><code>CREATE TEMPORARY TABLE test1 (note text);
+INSERT INTO test1 VALUES ('temporary copy');
+SELECT * FROM test1;   -- reads the temporary copy, its schema is searched first
+DROP TABLE test1;      -- drops the temporary table (first match wins again)
+SELECT * FROM test1;   -- now the permanent test1 answers by its short name</code></pre>
+  <p>Nothing about the permanent table changed; the temporary schema simply stood in front of it on the implicit part of the path. Qualifying the name (<code>public.test1</code>) bypasses the shadow at any moment.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — A Search Path Is a Trust List:</strong> adding a schema to <code>search_path</code> effectively trusts every user who holds <code>CREATE</code> privilege in that schema, because a look-alike function or operator planted there can be picked up by another user's unqualified call and executed with that user's rights. This is why the secure patterns in Section 19.10 pair a per-user <code>"$user"</code> schema with no public <code>CREATE</code> grants, and why qualifying security-sensitive names — tables, functions, and operators alike — is the safe habit in application code.</p>
+</div>
 
 <h2 id="19.6-altering-schema-ownership">19.6 Altering Schema Ownership</h2>
 <p>Every schema has an owner, and ownership can change hands with one statement. Who owns the folder decides who controls it by default, so handing a schema to a new owner is really handing over its front door.</p>
@@ -718,6 +774,48 @@ SHOW search_path;</code></pre>
 <h3 id="19.7.3-restoring-the-dump-with-psql">19.7.3 Restoring the Dump With psql</h3>
 <p>Run <code>psql</code> with host, user, database, and file flags pointing at <code>dump.sql</code>. Refresh the schema list and confirm both schemas exist, then query <code>songs</code> in each to confirm the rows match. Matching titles in both copies close out the proof.</p>
 
+<h3 id="19.7.4-pg-dump-formats-and-restore-pairings">19.7.4 pg_dump Formats and Restore Pairings</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Dump File Is One of Four Formats:</strong> the plain-text dump above is only the default. Each format pairs with exactly one restore tool, and feeding an archive to the wrong tool is the most common failure after choosing a format:</p>
+  <table>
+    <thead>
+      <tr><th>Format</th><th>Restore With</th><th>Key Properties</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Plain (<code>-Fp</code>, default)</td><td><code>psql -f file</code></td><td>Human-readable SQL script; editable in a text editor before replay; the format used by the dump-rename-restore sequence above</td></tr>
+      <tr><td>Custom (<code>-Fc</code>)</td><td><code>pg_restore</code></td><td>Compressed archive with a table of contents; restore can select or reorder individual items; the most flexible single-file format</td></tr>
+      <tr><td>Directory (<code>-Fd</code>)</td><td><code>pg_restore</code></td><td>One file per table plus a table-of-contents file; the only format that supports parallel dumps (<code>-j</code> with several worker jobs)</td></tr>
+      <tr><td>Tar (<code>-Ft</code>)</td><td><code>pg_restore</code></td><td>Archive compatible with the directory format, but never compressed, and table-data order cannot be changed during restore</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Content modes are a separate axis from format.</strong> Two flags that sound alike do opposite jobs, and confusing them dumps the wrong half of a schema:</p>
+  <table>
+    <thead>
+      <tr><th>Flag</th><th>Meaning</th><th>Use in a Schema Copy</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>-n pattern</code> (<code>--schema</code>)</td><td>Include only schemas matching the pattern (filters <em>which</em> schemas)</td><td>The selector used above: <code>-N public</code> named the one schema to copy</td></tr>
+      <tr><td><code>-s</code> (<code>--schema-only</code>)</td><td>Dump object definitions only, no data</td><td>Empty-structure copy: rebuild the skeleton, leave the rows behind</td></tr>
+      <tr><td><code>-a</code> (<code>--data-only</code>)</td><td>Dump data only, no definitions</td><td>Load rows into a target whose tables already exist</td></tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked Pairings:</strong> the same <code>test_schema</code> copy in each format, with its matching restore:</p>
+  <pre><code>-- Plain text (the lecture path): shell redirection, psql replay.
+pg_dump -d test_schema -U postgres -N public &gt; dump.sql
+psql -h localhost -U postgres -d test_schema -f dump.sql
+
+-- Custom archive: compressed file, pg_restore replay (never psql).
+pg_dump -d test_schema -U postgres -Fc -N public -f schema_backup.dump
+pg_restore -d test_schema schema_backup.dump
+
+-- Directory archive with a parallel dump (directory format only).
+pg_dump -d test_schema -U postgres -Fd -j 4 -N public -f schema_dir
+pg_restore -d test_schema schema_dir</code></pre>
+  <p>Prefer <code>-f file</code> over shell redirection when the script must run unattended: redirection depends on the operating-system shell, while <code>-f</code> is honored by <code>pg_dump</code> itself in every format, and is mandatory for the directory format (where it names the target directory). A partial dump also carries a standing caution: objects a selected table depends on outside the selection are not pulled in automatically, so a filtered dump is not guaranteed to restore alone into an empty database.</p>
+</div>
+
 <h2 id="19.8-system-catalog-schema">19.8 System Catalog Schema</h2>
 <p>Beyond <code>public</code> and every hand-built schema, each database holds a catalog schema that belongs to the system itself. PostgreSQL keeps metadata (data about data: what exists, how it is shaped, how it connects) about the database and the cluster inside that catalog. The engine reads and writes those records to track its own state, and outside tools and processes read the same records to learn what is going on inside the database.</p>
 <div class="key-concept">
@@ -754,6 +852,35 @@ ORDER BY 1;</code></pre>
 <p>The <code>information_schema</code> system schema presents database objects as views. Querying <code>information_schema.schemata</code> lists every schema, and the <code>pg_catalog</code> row in the answer confirms the catalog sits alongside <code>public</code> and the rest.</p>
 <h3 id="19.8.4-hands-off-the-catalog">19.8.4 Hands Off the Catalog</h3>
 <p>PostgreSQL owns the catalog tables and maintains them without help. Treat them as view-only. The <code>pg_</code> prefix stays reserved for the system, and user objects take other names so no conflict ever arises.</p>
+
+<h3 id="19.8.5-pg-namespace-the-catalog-table-behind-every-schema">19.8.5 pg_namespace: The Catalog Table Behind Every Schema</h3>
+<div class="key-concept">
+  <p><strong>Mechanism:</strong> a schema is not a folder the server invents on the fly; it is one row in the system catalog table <code>pg_namespace</code>, which stores namespaces — the structure underlying SQL schemas, each holding its own collection of relations, types, and other objects without name conflicts. Its four columns are the whole record:</p>
+  <table>
+    <thead>
+      <tr><th>Column</th><th>Meaning</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>oid</code></td><td>Row identifier of the namespace</td></tr>
+      <tr><td><code>nspname</code></td><td>Name of the namespace (the schema name)</td></tr>
+      <tr><td><code>nspowner</code></td><td>OID of the owning role in <code>pg_authid</code> — the field <code>ALTER SCHEMA ... OWNER TO</code> rewrites</td></tr>
+      <tr><td><code>nspacl</code></td><td>Access-privilege list for the schema (the <code>USAGE</code> and <code>CREATE</code> grants of Section 19.10, stored as ACL entries)</td></tr>
+    </tbody>
+  </table>
+  <p>Because the table lives in each database's own catalog, querying it always describes the connected database only — the same scope rule the <code>information_schema</code> queries in this section obey.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Read:</strong> list every schema with its owner in one catalog query, converting the owner OID to a role name with <code>pg_get_userbyid</code>:</p>
+  <pre><code>SELECT nspname,
+       pg_get_userbyid(nspowner) AS owner,
+       nspacl
+FROM pg_catalog.pg_namespace
+ORDER BY nspname;</code></pre>
+  <p>Rows for <code>public</code> and the hand-built schemas appear beside <code>information_schema</code> and <code>pg_catalog</code> themselves, and a session that has created temporary tables also shows its temporary namespace here (<code>pg_temp_N</code>) — the per-session schema behind the shadowing trace in Section 19.5.6. This is a read-only inspection, exactly like the <code>schemata</code> listing above; the row is the record the engine maintains, never a row to edit.</p>
+</div>
+<div class="important-note">
+  <p><strong>Same-Name Rules Inside One Namespace:</strong> within a single schema, tables, sequences, indexes, views, materialized views, and foreign tables share one namespace, so an index cannot reuse its own table's name in the same schema — the name clash is rejected even though the objects are different kinds. The same name in two different schemas never clashes, which is the property every duplicate-name demo in this lecture relies on. One further reservation completes the picture: schema names beginning with <code>pg_</code> are reserved for system purposes and cannot be created by users at all, extending the table-prefix rule from Section 19.8 to schema names themselves.</p>
+</div>
 
 <h2 id="19.9-comparing-tables-and-columns-across-two-schemas">19.9 Comparing Tables and Columns Across Two Schemas</h2>
 <p>Schemas drift. One team adds a column to its copy of <code>test1</code>, another renames one, and suddenly two same-named tables no longer match. A long but methodical query compares column names between two schemas and reports every column missing on either side, so drift becomes a readable list instead of a mystery.</p>
@@ -796,6 +923,36 @@ ORDER BY table_name;</code></pre>
 <h3 id="19.9.4-growing-the-demo-matching-and-mismatching-columns">19.9.4 Growing the Demo: Matching and Mismatching Columns</h3>
 <p>Identical <code>name</code> columns on both sides stay silent in the report, while a renamed <code>name_hr</code> on one side surfaces as a one-sided row. Each edit plus rerun sharpens the picture of which columns drifted and where, which is the day-to-day value of the query.</p>
 
+<h3 id="19.9.5-type-aware-drift-comparison">19.9.5 Type-Aware Drift Comparison</h3>
+<div class="example-box">
+  <p><strong>Beyond the Lecture — Catching the Drift the Name-Only Report Cannot See:</strong> the audit above joins halves on table plus column <em>name</em> only, so a column present on both sides is treated as agreement even when its type changed (the warning box in Section 19.9 flags exactly this scope limit). Extending the same <code>FULL JOIN</code> with a type signature turns those silent matches into reported rows. The signature compares, with null-safe <code>IS DISTINCT FROM</code> (so a length present on one side and absent on the other counts as drift):</p>
+  <pre><code>SELECT COALESCE(a.table_name, b.table_name) AS table_name,
+       COALESCE(a.column_name, b.column_name) AS column_name,
+       a.data_type AS type_public, b.data_type AS type_hr,
+       a.character_maximum_length AS len_public,
+       b.character_maximum_length AS len_hr
+FROM (SELECT * FROM information_schema.columns
+      WHERE table_schema = 'public') a
+FULL JOIN (SELECT * FROM information_schema.columns
+           WHERE table_schema = 'human_resources') b
+  ON a.table_name = b.table_name
+ AND a.column_name = b.column_name
+WHERE a.table_name IS NULL OR b.table_name IS NULL
+   OR a.data_type IS DISTINCT FROM b.data_type
+   OR a.udt_schema IS DISTINCT FROM b.udt_schema
+   OR a.udt_name IS DISTINCT FROM b.udt_name
+   OR a.character_maximum_length
+        IS DISTINCT FROM b.character_maximum_length
+   OR a.numeric_precision IS DISTINCT FROM b.numeric_precision
+   OR a.numeric_scale IS DISTINCT FROM b.numeric_scale
+   OR a.datetime_precision IS DISTINCT FROM b.datetime_precision
+   OR a.is_nullable IS DISTINCT FROM b.is_nullable
+   OR a.ordinal_position IS DISTINCT FROM b.ordinal_position
+ORDER BY table_name, column_name;</code></pre>
+  <p><strong>Worked Trace:</strong> suppose the <code>name</code> column added to both <code>test1</code> copies is <code>varchar(100)</code> in <code>public</code> but <code>varchar(50)</code> in <code>human_resources</code>, and the <code>id</code> column is <code>integer</code> on one side and <code>bigint</code> on the other. The name-only report stays silent on both columns, because each name exists twice. This report surfaces both: the <code>name</code> row with lengths 100 versus 50, and the <code>id</code> row with <code>integer</code> versus <code>bigint</code> — drift that would otherwise reach deployment checks undetected.</p>
+  <p>Two signature details matter. First, <code>data_type</code> alone is not the whole type: it reads <code>USER-DEFINED</code> for user-defined types and <code>ARRAY</code> for arrays (with the domain identified separately), so <code>udt_schema</code> and <code>udt_name</code> belong in the comparison, as shown above. Second, <code>column_default</code> is deliberately left out of the equality gate: default expressions are compared as stored text, so formatting differences can flag equivalent defaults — report default drift separately if it matters, instead of letting it drown genuine type changes.</p>
+</div>
+
 <h2 id="19.10-schemas-and-privileges">19.10 Schemas and Privileges</h2>
 <p>Schema rights decide who reaches what, and the model is strict: by default, users touch only objects in schemas they own. Opening someone else's schema takes two separate keys, and the demo turns each key alone to show it is not enough.</p>
 <div class="key-concept">
@@ -832,6 +989,24 @@ GRANT CREATE ON SCHEMA private TO adam;</code></pre>
 <p><code>CREATE TABLE private.abc</code> as <code>adam</code> fails until the schema-level <code>CREATE</code> right arrives. The fix is <code>GRANT CREATE ON SCHEMA private TO adam</code>, never a table-level <code>CREATE</code>, which the system rejects as invalid. With both <code>USAGE</code> and <code>CREATE</code> beside <code>adam</code> in the security view, the build succeeds and <code>adam</code> owns the new table.</p>
 <h3 id="19.10.4-default-rights-on-public">19.10.4 Default Rights on Public</h3>
 <p>Every user begins with <code>USAGE</code> and <code>CREATE</code> on <code>public</code>. That open default is convenient and risky at once, so access plans should review it on purpose rather than inherit it by accident.</p>
+
+<h3 id="19.10.5-default-privileges-for-future-objects">19.10.5 Default Privileges for Future Objects</h3>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Privileges for Tables That Do Not Exist Yet:</strong> Section 19.10.2 granted <code>SELECT</code> with <code>GRANT ... ON ALL TABLES IN SCHEMA</code>, which covers existing tables only — the scope warning there names the missing mechanism. <code>ALTER DEFAULT PRIVILEGES</code> is that mechanism: it sets the privileges applied to objects created <em>in the future</em>, and never touches objects that already exist:</p>
+  <pre><code>-- Future tables in private, created by postgres, become readable by adam.
+ALTER DEFAULT PRIVILEGES IN SCHEMA private
+  GRANT SELECT ON TABLES TO adam;
+-- Undo it the same way, with REVOKE:
+ALTER DEFAULT PRIVILEGES IN SCHEMA private
+  REVOKE SELECT ON TABLES FROM adam;</code></pre>
+  <p>Three scoping rules decide whether a rule actually fires. (1) <strong>Creator role:</strong> at creation time only the default privileges of the <em>current role</em> apply — privileges inherited through role membership do not count — so a rule meant for tables built by a deployment role needs <code>FOR ROLE</code> naming that creator: <code>ALTER DEFAULT PRIVILEGES FOR ROLE deploy IN SCHEMA private GRANT SELECT ON TABLES TO adam;</code> (2) <strong>Schema scope adds, never subtracts:</strong> per-schema defaults are added to the global defaults, so a per-schema <code>REVOKE</code> can only undo an earlier per-schema <code>GRANT</code>; it cannot remove a privilege granted globally or by built-in default. (3) <strong>Existing objects are untouched:</strong> <code>private.t1</code> keeps exactly the grants it already received in Section 19.10.2; the default rule governs only tables created after it. Existing assignments can be inspected with psql's <code>\ddp</code> readout.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Trace:</strong> set the rule above as <code>postgres</code>, then build a new table <code>private.abc</code> as <code>postgres</code>. Connecting as <code>adam</code> (who already holds <code>USAGE</code> and the Section 19.10.2 table grants) can now <code>SELECT</code> from <code>private.abc</code> with no fresh <code>GRANT</code> — the default rule stamped the privilege at creation. A table created <em>before</em> the rule was set would still have denied <code>adam</code>, which is the before/after test that proves which mechanism granted what.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Version Boundary — The <code>public</code> Default Changed in PostgreSQL 15:</strong> the open default described in Section 19.10.4 is the pre-15 behavior. In a fresh PostgreSQL 15-or-later database the <code>PUBLIC</code> pseudo-role (every user) holds <code>USAGE</code> on <code>public</code> but <strong>not</strong> <code>CREATE</code>; databases upgraded from PostgreSQL 14 or earlier keep the old <code>CREATE</code> grant until it is removed explicitly. Hardening an upgraded database therefore starts with <code>REVOKE CREATE ON SCHEMA public FROM PUBLIC;</code> (first <code>public</code> = the schema, second <code>PUBLIC</code> = every user), after which the secure pattern from Section 19.5.6 applies: one schema per user, named for its owner, reached through the <code>"$user"</code> path entry, with shared objects granted explicitly.</p>
+</div>
 
 
 <h2 id="key-industry-applications">Key Industry Applications</h2>

@@ -645,6 +645,26 @@ WITH NO DATA;</code></pre>
   </table>
   <p><strong>Contrast:</strong> <code>CREATE TABLE AS SELECT</code> copies names, types, and rows but no constraints; <code>CREATE TABLE (LIKE ... INCLUDING ALL)</code> copies the full definition but no rows. For a sandbox that behaves like the original, create with LIKE, then load it with <code>INSERT INTO ... SELECT ...</code>.</p>
 </div>
+<div class="important-note">
+  <p><strong>Persistence variants of the copy forms — TEMPORARY and UNLOGGED:</strong> The detailed variants above carry a permanence dimension the statements themselves do not show. Two prefixes change how long the copy lives and whether it survives a crash:</p>
+  <pre><code>CREATE TEMPORARY TABLE jobs_stage AS
+SELECT * FROM jobs
+ON COMMIT DROP;
+
+CREATE UNLOGGED TABLE jobs_scratch AS
+SELECT * FROM jobs;</code></pre>
+  <table>
+    <thead>
+      <tr><th>Form</th><th>Lifetime and crash behaviour</th><th>Best fit in this lecture's patterns</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Permanent (default)</strong></td><td>Survives sessions and crashes; changes are written to the write-ahead log</td><td>Reporting marts and kept structural copies such as <code>jobs2</code></td></tr>
+      <tr><td><strong><code>TEMP</code> / <code>TEMPORARY</code></strong></td><td>Session-scoped in a private temporary schema, dropped at session end; <code>ON COMMIT PRESERVE ROWS</code> (default) keeps rows across transactions, <code>DELETE ROWS</code> empties at each commit, <code>DROP</code> removes the table</td><td>The staging table of the CSV import pattern in 46.4: load, enrich, insert into the real table, never commit anything durable</td></tr>
+      <tr><td><strong><code>UNLOGGED</code></strong></td><td>Permanent name, but writes skip the write-ahead log, so it is faster and <strong>not crash-safe</strong>: after a crash or unclean shutdown the table is truncated, and its contents are not replicated to standbys</td><td>Rebuildable scratch copies (deduplication candidates, bulk-load buffers) whose loss costs only a re-run</td></tr>
+    </tbody>
+  </table>
+  <p>Two consequences follow. First, autovacuum cannot reach temporary tables at all, so a large temp staging table needs a hand-run <code>VACUUM</code> and <code>ANALYZE</code> in the same session before complex queries against it. Second, <code>IF NOT EXISTS</code> on <code>CREATE TABLE ... AS</code> converts the exists-error of 46.1 into a notice and leaves the existing table untouched — convenient for retryable setup scripts, but dangerous if the existing table is a stale copy from a failed earlier run.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> <code>WITH NO DATA</code> copies the shape but runs the query without moving rows, so it is cheap even on huge tables. <strong>Assumption:</strong> the target name is free, and constraints must be re-added by hand afterward if the copy needs them.</p>
 </div>
@@ -814,6 +834,25 @@ CSV HEADER;</code></pre>
 <div class="key-takeaway">
   <p>Export mirrors import: name the table or query, point <code>TO</code> a path, and set delimiter plus header. Next, attention turns to cleaning repeats out of tables.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond DELIMITER and HEADER — the rest of the COPY option set:</strong> Delimiter and header are only the two options this lecture needs for clean files. Real vendor files add quoted delimiters, empty-versus-missing values, shifted header lines, and occasional bad rows. The modern parenthesized option form controls each of those:</p>
+  <table>
+    <thead>
+      <tr><th>Option</th><th>Direction</th><th>What it controls</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>FORMAT csv</code> / <code>text</code> / <code>binary</code></td><td>Both</td><td>File dialect. CSV quotes values containing the delimiter, quote character, or a line break (embedded line breaks make rows span physical lines); plain text uses backslash escapes and the <code>\N</code> null marker; binary is fastest but version- and architecture-specific</td></tr>
+      <tr><td><code>QUOTE</code>, <code>ESCAPE</code></td><td>CSV only</td><td>The quote character (default double quote) and how a quote inside a quoted value is escaped — by default the quote character is doubled, so <code>"a ""b"" c"</code> loads as the single value <code>a "b" c</code></td></tr>
+      <tr><td><code>NULL 'string'</code></td><td>Both</td><td>Which string means missing. The CSV default is the unquoted empty string, and a non-NULL value equal to that string is written quoted (<code>""</code>) so empty text and missing stay distinguishable on a round trip</td></tr>
+      <tr><td><code>HEADER MATCH</code></td><td><code>FROM</code> only</td><td>Validation instead of blind discarding: the header line must contain exactly the target column names, in order, or the load fails before any row moves. Plain <code>HEADER</code> merely skips line one, so a reordered vendor file would silently load into the wrong columns</td></tr>
+      <tr><td><code>FORCE_QUOTE (cols | *)</code></td><td><code>TO</code> only</td><td>Quote every non-NULL value in the named columns even when no quote is needed</td></tr>
+      <tr><td><code>FORCE_NOT_NULL</code>, <code>FORCE_NULL</code></td><td><code>FROM</code> only</td><td>Per-column exceptions to the NULL rule: read empty as empty text, or read even a quoted null-string as NULL — the two can combine on one column</td></tr>
+      <tr><td><code>ON_ERROR stop | ignore</code> (named <code>set_null</code> in current releases), <code>REJECT_LIMIT n</code></td><td><code>FROM</code>, text/CSV</td><td>Best-effort loading. The default <code>stop</code> fails the whole command at the first conversion error and leaves already-inserted rows as dead tuples. <code>ignore</code> discards bad rows, reports the discarded count in a notice, and <code>REJECT_LIMIT</code> caps how many bad rows are tolerated before failing; <code>LOG_VERBOSITY verbose</code> reports the failing line and column per row. Use with a staging table, never against the live table, so discarded rows are inspected rather than silently gone</td></tr>
+      <tr><td><code>ENCODING 'name'</code></td><td>Both</td><td>File encoding; omitted, the client encoding is used, so a Latin-1 vendor file against a UTF-8 database fails or corrupts characters unless named</td></tr>
+    </tbody>
+  </table>
+  <p>One privilege refinement completes the server-side picture from 46.4: naming a server file is allowed not only to superusers but also to members of the dedicated roles <code>pg_read_server_files</code>, <code>pg_write_server_files</code>, and <code>pg_execute_server_program</code> (for <code>PROGRAM</code>). Granting one of those narrower roles replaces blanket superuser hand-outs for bulk-load jobs.</p>
+</div>
 <h3 id="46.5.2-worked-example-writing-249-country-rows-to-a-new-file">46.5.2 Worked Example Writing 249 Country Rows to a New File</h3>
 <div class="example-box">
   <p>Logged into the movies database from the terminal, the export of the full country table is run as above. The report says 249 rows copied out. Listing files shows <code>my_countries_iso_code.csv</code> now present. Opening it in an editor such as Vim shows the header line first, then comma-separated data rows from the table. <strong>Sense-check:</strong> the file's line count equals 249 data lines plus 1 header line, and the import count (249) matches the export count (249), closing the round trip exactly.</p>
@@ -900,6 +939,21 @@ WHERE dupes.dup_row &gt; 1;</code></pre>
 <div class="key-takeaway">
   <p>Duplicates fall to a fixed routine: prove with a count or a window listing, delete the extras, verify one survivor. Next, the lecture turns to why tables grow even when rows are removed.</p>
 </div>
+<div class="important-note">
+  <p><strong>Further keep-one methods and choosing the survivor:</strong> The self-join delete of 46.6.2 and the window lister of 46.6.3 are two members of a wider family. Three further forms cover tables the first two handle awkwardly — no surrogate key, huge row counts, or a survivor that must be the <em>best</em> row rather than merely the first:</p>
+  <table>
+    <thead>
+      <tr><th>Method</th><th>Form</th><th>When it wins</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Survivor-subquery delete</strong></td><td><code>DELETE FROM dupes WHERE id NOT IN (SELECT MIN(id) FROM dupes GROUP BY name);</code></td><td>One statement that keeps the smallest key per group with no self-join aliasing; the inner grouped query doubles as the proof list — run it first and confirm the survivor count, then delete</td></tr>
+      <tr><td><strong>Physical-row delete</strong></td><td><code>DELETE FROM dupes WHERE ctid NOT IN (SELECT MIN(ctid) FROM dupes GROUP BY name);</code></td><td>Tables with no usable key at all: <code>ctid</code>, the physical row address, always exists and is unique per stored image</td></tr>
+      <tr><td><strong>Rebuild by first-per-group</strong></td><td><code>CREATE TABLE dupes_clean AS SELECT DISTINCT ON (name) * FROM dupes ORDER BY name, id;</code> then swap names and rebuild indexes</td><td>Very large tables: one sequential pass replaces a delete that would leave a dead tuple per removed row (46.7), at the price of a rename swap that must be planned</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Choosing which copy survives is a business rule, not a default.</strong> Smallest identifier keeps the earliest row; flipping the comparison keeps the latest. A golden record usually ranks the group first by completeness (fewest NULLs among the payload columns), then by recency (latest <code>updated_at</code>), and only then by identifier — the <code>ORDER BY</code> inside <code>DISTINCT ON</code> or the window partition expresses exactly that ranking, and without an explicit ordering the survivor of <code>DISTINCT ON</code> is unpredictable.</p>
+  <p><strong>Two traps the earlier methods hide.</strong> First, the self-join condition <code>a.color = b.color</code> never matches when the duplicated value is NULL, because NULL never equals NULL — NULL duplicates survive that delete untouched, while <code>GROUP BY</code> and the window lister do group NULLs together; use <code>IS NOT DISTINCT FROM</code> in equality positions when missing values count as repeats. Second, cleaning without preventing recurrence only rents a clean table: after the delete verifies, add the uniqueness rule the business actually intends, for example <code>ALTER TABLE dupes ADD CONSTRAINT dupes_name_key UNIQUE (name);</code>, or with <code>UNIQUE NULLS NOT DISTINCT (name)</code> in PostgreSQL 15 and later if missing values must also be unique. The constraint then rejects the next duplicate at insert time instead of requiring another cleanup.</p>
+</div>
 
 <h2 id="46.7-how-inserts-updates-and-deletes-change-table-size">46.7 How Inserts, Updates, and Deletes Change Table Size</h2>
 <h3 id="46.7.1-three-operations-and-why-size-moves">46.7.1 Three Operations and Why Size Moves</h3>
@@ -913,6 +967,10 @@ WHERE dupes.dup_row &gt; 1;</code></pre>
 <p>The design reason is multi-version concurrency: readers must keep seeing a steady snapshot while writers change values. So PostgreSQL writes the new version beside the old one instead of overwriting in place. Old versions turn invisible to new readers the moment no running transaction can still see them, but their bytes wait for the cleaner.</p>
 <p>That is why a delete may not hand space back at once, and why a small logical change can still push physical size up. More dead rows mean a bigger footprint until cleanup runs.</p>
 <p>Other systems handle old versions differently, which explains why this story is PostgreSQL-flavored. MySQL's InnoDB keeps old versions in a rollback area and purges them with a background purge thread rather than leaving dead rows inside the table file. Snowflake stores data in immutable micro-partitions and rewrites them on change, with all cleanup automatic and invisible. Databricks Delta Lake writes new file versions on change and cleans old files with its own <code>VACUUM</code> retention command, which is a different command with the same name. The shared lesson holds everywhere: updates cost more storage than their new values suggest.</p>
+<div class="key-concept">
+  <p><strong>The exception that avoids the doubling — HOT updates:</strong> An update writes a new heap-only tuple (HOT) chain instead of a fresh indexed row when two conditions hold together: (1) no column referenced by any index changes value, and (2) the page holding the old row has enough free space for the new version. Because indexes always point at the first version's page slot, a HOT update needs <strong>no new index entries</strong>, and intermediate versions in the chain that no transaction can still see are removed during ordinary reads and writes — pruning — rather than waiting for vacuum. Updating an indexed column, or a page packed to 100% by bulk inserts like <code>table_vacuum</code> in 46.8, forces the ordinary path: new page, new index entries, dead tuple — which is why that example nearly doubles.</p>
+  <p><strong>fillfactor</strong> engineers condition (2) in advance: <code>WITH (fillfactor = 70)</code> on <code>CREATE TABLE</code>, or <code>ALTER TABLE ... SET (fillfactor = 70)</code>, leaves roughly 30% of every new page empty for arriving HOT versions. The trade is real: pages hold fewer fresh rows, so a mostly-append table grows about \(1/0.7 \approx 1.43\) times larger, and changing the setting affects only pages written afterwards — existing packed pages keep their density until a rewrite. Choose a lowered fillfactor for update-heavy rows whose indexed columns stay stable (status text, counters, notes); leave the default 100 for insert-mostly history tables. HOT and non-HOT counts per table are visible in <code>pg_stat_all_tables</code> as <code>n_tup_hot_upd</code> against <code>n_tup_upd</code>, which turns the choice into a measured tuning loop instead of a guess.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> dead-row buildup applies to write-heavy PostgreSQL tables; read-mostly lookup tables barely accumulate any. <strong>Assumption:</strong> concurrent transactions and rollback support stay on, which is the normal running state.</p>
 </div>
@@ -1033,6 +1091,19 @@ SELECT * FROM generate_series(1, 20000);</code></pre>
 <div class="key-takeaway">
   <p>Autovacuum plus auto-analyze run on their own about every minute, keeping space reusable and planner facts fresh. Next, its footprints show up in the statistics view.</p>
 </div>
+<div class="key-concept">
+  <p><strong>When exactly the cleaner fires — threshold formulas:</strong> "About every minute" is the launcher's nap (<code>autovacuum_naptime</code>, default 1 minute, at most 3 workers by default); eligibility is arithmetic. With \(R\) the planner's row-count estimate (<code>reltuples</code>) for the table, dead tuples trigger a vacuum once they exceed</p>
+  <p>\[50 + 0.2 \times R\]</p>
+  <p>and changed tuples trigger an auto-analyze once they exceed \(50 + 0.1 \times R\). The bases and scale factors are the defaults of <code>autovacuum_vacuum_threshold</code>/<code>autovacuum_vacuum_scale_factor</code> and their analyze counterparts, and a separate insert trigger (base 1000 plus \(0.2 \times R\) tuples scaled by the unfrozen fraction) vacuums insert-only tables so their pages can become all-visible and rows can freeze. A table whose oldest unfrozen transaction approaches the wraparound limit is vacuumed regardless of these counts.</p>
+  <p><strong>Worked trace on this lecture's tables:</strong> <code>table_vacuum</code> with \(R \approx 160000\) needs \(50 + 0.2 \times 160000 = 32050\) dead tuples before a routine vacuum is eligible — one full-table update creates about 160000, far past the line, so the next nap produces exactly the autovacuum pass and paired analyze observed in 46.9.2. The five-row <code>colors</code> table needs \(50 + 0.2 \times 5 = 51\) dead tuples, a count its whole-table rewrites can never reach, so small tables may show no autovacuum at all while still being perfectly healthy.</p>
+  <pre><code>ALTER TABLE table_vacuum SET (
+  autovacuum_vacuum_scale_factor = 0,
+  autovacuum_vacuum_threshold = 5000,
+  autovacuum_analyze_scale_factor = 0,
+  autovacuum_analyze_threshold = 5000
+);</code></pre>
+  <p>Per-table storage parameters like these replace the proportional rule with a fixed count — the standard fix for a very large hot table, where 20% of \(R\) would license enormous bloat before the first cleanup. Setting <code>autovacuum_enabled = false</code> per table is the supported opt-out when a loader or maintenance window owns cleanup instead; as 46.9.1 warned, disabling globally without that replacement plan lets dead tuples and transaction ages accumulate unchecked.</p>
+</div>
 <h3 id="46.9.2-worked-example-watching-autovacuum-on-the-test-table">46.9.2 Worked Example Watching Autovacuum on the Test Table</h3>
 <div class="example-box">
   <p>The view <code>pg_stat_all_tables</code> holds per-table facts across 168 tables in this database, including indexes, tuple counts, and storage notes. The columns of interest are the table name, last hand-run vacuum time, last autovacuum time, last hand-run analyze time, last auto analyze time, hand vacuum count, and auto vacuum count:</p>
@@ -1066,6 +1137,24 @@ WHERE relname = 'table_vacuum';</code></pre>
 </div>
 <p>Two guardrails matter. A role needs vacuum permission on the target; a superuser naturally has it, while narrower roles need grants. And vacuum cannot run inside a transaction block or function transaction. It must run as its own command.</p>
 <p>How does this map to other systems? MySQL has no <code>VACUUM</code>: routine InnoDB purge runs automatically, and <code>OPTIMIZE TABLE</code> rebuilds a table the way <code>VACUUM FULL</code> does, also locking it. Snowflake needs no vacuum at all: micro-partition maintenance is fully automatic. Databricks has a <code>VACUUM</code> command with a different meaning: it deletes old data files past a retention window (default seven days) and never touches live rows, so running it to "shrink after an update" would be a category error there.</p>
+<div class="important-note">
+  <p><strong>Completing the hand-run taxonomy — modern options and online rebuilds:</strong> The pre-9.0 order-fixed spelling <code>VACUUM [ FULL ] [ FREEZE ] [ VERBOSE ] [ ANALYZE ]</code> shown in 46.10.1 is still accepted, but current releases take a parenthesized option list, <code>VACUUM (VERBOSE, ANALYZE, PARALLEL n) table;</code>, with further members the lecture's syntax line omits:</p>
+  <table>
+    <thead>
+      <tr><th>Option / mechanism</th><th>What changes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>PARALLEL n</code></td><td>Index vacuuming and index cleanup run with up to <code>n</code> background workers (further capped by <code>max_parallel_maintenance_workers</code>); meaningless with <code>FULL</code></td></tr>
+      <tr><td><code>SKIP_LOCKED</code></td><td>Tables whose lock cannot be taken immediately are skipped instead of waited on — designed for fleet-wide maintenance sweeps that must never queue behind a long transaction</td></tr>
+      <tr><td><code>INDEX_CLEANUP AUTO | ON | OFF</code></td><td><code>AUTO</code> (default) skips index cleanup when dead tuples are few, because scanning every index costs more than the dead entries; <code>ON</code> forces it, <code>OFF</code> forbids it, and indexes neglected for long accumulate dead entries until a full cleanup</td></tr>
+      <tr><td><code>PROCESS_MAIN</code>, <code>PROCESS_TOAST</code>, <code>TRUNCATE</code></td><td>Restrict work to the main heap or its TOAST side-table, and control whether wholly-empty trailing pages are handed back to the operating system (the truncation step is the one place plain <code>VACUUM</code> needs a brief exclusive lock)</td></tr>
+      <tr><td><code>FREEZE</code> ages</td><td>Freezing marks rows inserted by sufficiently old transactions as visible to everyone forever, defeating 32-bit transaction-ID wraparound. Defaults: rows freeze after <code>vacuum_freeze_min_age</code> = 50 million transactions, an aggressive all-page scan runs past <code>vacuum_freeze_table_age</code> = 150 million, and autovacuum forces a pass at <code>autovacuum_freeze_max_age</code> = 200 million even when autovacuum is disabled</td></tr>
+      <tr><td>Online rebuild: <code>pg_repack</code> / built-in <code>REPACK</code></td><td>Instead of <code>VACUUM FULL</code>'s exclusive lock for the whole rewrite, the extension copies live rows into a new table while a trigger logs concurrent inserts, updates, and deletes, replays the log, then swaps files under a brief lock; the table needs a primary key or NOT NULL unique index, and needs roughly double its size in free disk. Built-in <code>REPACK ... CONCURRENTLY</code> in current releases follows the same swap-only locking idea</td></tr>
+      <tr><td><code>TRUNCATE</code> for whole-table turnover</td><td>When the entire contents expire on a schedule, <code>TRUNCATE</code> empties the table immediately with no dead-tuple cleanup at all — violating strict MVCC visibility, but faster than delete-plus-vacuum for audit-log-style tables</td></tr>
+    </tbody>
+  </table>
+  <p>The selection rule stays the lecture's: routine steady-state cleanup is plain <code>VACUUM</code> (automatic, via 46.9); <code>FULL</code> is the occasional shrink that costs an exclusive lock and double disk; an online rebuild is the same shrink when the lock itself is unaffordable.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> plain <code>VACUUM</code> is the safe routine pass with light locking; <code>VACUUM FULL</code> is the heavy rewrite with an exclusive lock that blocks writers. <strong>Assumption:</strong> no long-open transaction pins the dead rows, and the session runs the command outside any transaction block.</p>
 </div>
@@ -1170,6 +1259,19 @@ WHERE relname = 'table_vacuum';</code></pre>
   <li>In <strong>SQL Server</strong>, omitting <code>PERSISTED</code> keeps the column virtual; adding <code>PERSISTED</code> writes it to disk like PostgreSQL's <code>STORED</code>.</li>
   <li>In <strong>Databricks / Delta Lake</strong>, generated columns are routinely used as partition keys (e.g., deriving <code>event_date DATE GENERATED ALWAYS AS (CAST(event_time AS DATE))</code> to partition large data lakes). In contrast, <strong>PostgreSQL explicitly bars generated columns from being partition keys</strong> for partitioned tables.</li>
 </ul>
+<div class="important-note">
+  <p><strong>Version completion — PostgreSQL 18 adds VIRTUAL:</strong> The table above is exact for PostgreSQL 12 through 17, where <code>STORED</code> is the only permitted mode. PostgreSQL 18 extends the syntax to <code>GENERATED ALWAYS AS (expr) [ STORED | VIRTUAL ]</code>, with <code>VIRTUAL</code> as the default when neither keyword is written:</p>
+  <table>
+    <thead>
+      <tr><th>PostgreSQL mode</th><th>When computed</th><th>Cost profile and restrictions</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong><code>STORED</code></strong> (only mode, PG 12–17)</td><td>On write; bytes sit in the heap tuple as 46.11.1 shows</td><td>Pays storage and write cost once; reads are free, and B-tree/GIN indexes can be built directly on the column. The full range of immutable functions and user-defined types is available</td></tr>
+      <tr><td><strong><code>VIRTUAL</code></strong> (PG 18+)</td><td>On every read; nothing is stored in the tuple</td><td>Zero storage, and <code>LIKE ... INCLUDING GENERATED</code> copies the stored/virtual choice; in exchange the expression runs per read, the column type must be built-in, and the expression must not reference user-defined functions or types, directly or through operators and casts</td></tr>
+    </tbody>
+  </table>
+  <p>The selection rule mirrors the cross-engine defaults above: choose <code>STORED</code> when the value is filtered, joined, or aggregated constantly (pay once, index directly); choose <code>VIRTUAL</code> for a cheap derived display value on a wide table where recomputation is trivial. Finally, keep the two <code>GENERATED</code> families apart: <code>GENERATED ALWAYS AS (expr)</code> computes from sibling columns, while <code>GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY</code> draws sequence values and is the standards-based successor of <code>SERIAL</code> — same keyword, unrelated mechanism.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> In PostgreSQL, the value must persist with <code>STORED</code>. On-the-fly computation at read time (<code>VIRTUAL</code>) is not supported. <strong>Assumption:</strong> The generating expression must be strictly <code>IMMUTABLE</code>. It must always return the exact same output for the same input values. It cannot call volatile functions (such as <code>random()</code> or <code>clock_timestamp()</code>) or stable functions (such as <code>CURRENT_DATE</code> or <code>now()</code>), cannot execute subqueries, and cannot reach into adjacent rows using window functions or aggregate functions. Also, a generated column cannot reference another generated column, so chaining one generated result into another is barred.</p>
 </div>

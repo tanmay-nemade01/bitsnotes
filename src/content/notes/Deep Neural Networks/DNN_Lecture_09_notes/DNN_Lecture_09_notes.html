@@ -301,6 +301,41 @@
     <p><strong>Consequence.</strong> Because convolution is just a constrained matrix product, any learning algorithm built on matrix multiplication carries over in principle; only the \(k^2\) tied entries are learned, not the \(n^4\) slots. This is the linear-algebraic reason behind the trillion-versus-640 comparison in the example above.</p>
   </div>
 
+  <div class="important-note">
+    <p><strong>Beyond the Lecture — computing the same convolution faster.</strong> The formula above fixes <em>what</em> is computed; <em>how</em> it is computed is an algorithm choice, and the naive sliding dot product is often not the fastest option. Three standard strategies compute exactly the same feature map \(S\) for the same input and kernel:</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Algorithm</th>
+          <th>Mechanism</th>
+          <th>When It Wins</th>
+          <th>Trade-Off</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>FFT-based convolution</strong></td>
+          <td>Transform the input and the kernel to the frequency domain, multiply pointwise, and transform back: \(\widehat{S} = \widehat{I} \odot \widehat{K}\), where \(\widehat{\cdot}\) denotes the Fourier transform and \(\odot\) is pointwise multiplication (the convolution theorem).</td>
+          <td>Large kernels and large inputs, where the transforms are amortised over many kernel positions.</td>
+          <td>Transform overhead dominates for the small \(3 \times 3\) kernels used in modern networks; the direct method is usually faster there.</td>
+        </tr>
+        <tr>
+          <td><strong>Winograd minimal filtering</strong></td>
+          <td>Cut the input into small tiles (\(4 \times 4\) or \(6 \times 6\) patches for a \(3 \times 3\) kernel), transform each tile and the filter, multiply pointwise in the transform domain using the fewest multiplications possible (minimal filtering), then transform back.</td>
+          <td>Small filters (\(3 \times 3\)) and small batch sizes — precisely the regime where FFT convolution loses.</td>
+          <td>Every tile pays transform overhead, and larger tiles accumulate more floating-point rounding error.</td>
+        </tr>
+        <tr>
+          <td><strong>Separable factorisation</strong></td>
+          <td>If a \(d\)-dimensional kernel factorises as an outer product of one vector per dimension, \(K \approx u_1 \otimes \cdots \otimes u_d\), replace one \(d\)-dimensional convolution by \(d\) composed one-dimensional convolutions with those vectors.</td>
+          <td>Kernels that are (exactly or approximately) separable: storage falls from \(w^d\) weights to \(d \cdot w\), and the multiplies per output position fall from \(w^d\) to \(d \cdot w\) (for kernel width \(w\) per dimension).</td>
+          <td>Not every kernel is separable. Enforcing factorisation restricts the kernel family, so it is an architectural constraint, not a free speedup.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p><strong>Reading the table:</strong> the three rows are not competitors for the same job. FFT methods win when kernels are large, Winograd methods win when kernels are \(3 \times 3\), and separable methods win only when the learned kernel itself is constrained to factorise. Choosing wrongly can make the “fast” algorithm slower than the naive sliding dot product.</p>
+  </div>
+
   <p><strong>Symbol registry:</strong></p>
   <table class="symbol-registry">
     <thead>
@@ -348,8 +383,58 @@
     <p><strong>Sense-check:</strong> A CNN with a few hundred parameters can process a million-pixel image. A dense network would need terabytes of memory just to store the weight matrix. The difference is not incremental — it is categorical.</p>
   </div>
 
+  <div class="example-box">
+    <p><strong>Worked calculation — parameters are not operations.</strong> Parameter sharing cuts <em>storage</em> dramatically, but every shared weight is still applied at every position. For one output element, the number of multiply–accumulate operations (MACs) is the size of the patch it reads:</p>
+    <p>\[ \text{MACs per output} = k_h \cdot k_w \cdot C_{\text{in}}, \qquad \text{Total MACs} = H_{\text{out}} \cdot W_{\text{out}} \cdot C_{\text{out}} \cdot k_h \cdot k_w \cdot C_{\text{in}} \]</p>
+    <p>Apply this to the \(1000 \times 1000\) grayscale example above, with 64 filters of size \(3 \times 3\) and no padding. A \(3 \times 3\) kernel fits in \(1000 - 3 + 1 = 998\) positions along each side, so each filter produces a \(998 \times 998\) feature map:</p>
+    <ul>
+      <li><strong>Convolutional layer:</strong> \(998^2 = 996{,}004\) positions per filter, \(64\) filters, \(3 \times 3 = 9\) MACs per output: \(996{,}004 \times 64 \times 9 = 573{,}698{,}304 \approx 5.7 \times 10^8\) MACs — for only \(640\) learned parameters, roughly \(9 \times 10^5\) operations per parameter.</li>
+      <li><strong>Dense equivalent:</strong> \(10^{12}\) weights, each used exactly once per example: \(10^{12}\) MACs and \(10^{12}\) stored weights (about \(4\) TB in single precision) before any learning happens.</li>
+    </ul>
+    <p><strong>Takeaway:</strong> sparse connectivity reduces both parameters and operations relative to a dense layer — from \(O(mn)\) to \(O(kn)\) for \(m\) inputs, \(n\) outputs and \(k\) connections per output — but the compute remains large precisely <em>because</em> the same \(k^2\) weights are reused at every position. Small parameter count means cheap storage and better statistical efficiency, not cheap arithmetic.</p>
+  </div>
+
   <div class="warning-box">
     <p><strong>Scope: when the CNN assumption holds.</strong> CNNs assume your data has a grid-like topology: 1D (time series, audio), 2D (images), or 3D (video, CT scans). They also assume that local patterns are meaningful and that the same pattern can appear at different positions. If your data has no such structure, a CNN adds no benefit. Think of a spreadsheet. Column 3 and column 17 have no spatial relationship. Sliding a kernel across them makes no sense. Using a CNN on tabular data is like using a magnifying glass to read a spreadsheet. The sliding makes no sense because nearby cells are not meaningfully related.</p>
+  </div>
+
+  <div class="important-note">
+    <p><strong>Beyond the Lecture — variable-size inputs, and when sharing should be dropped.</strong> Two consequences of the matrix view above are easy to miss. First, convolution accepts inputs of <em>variable spatial extent</em>: the same kernel is simply applied a different number of times, and the same kernel induces a different-size doubly block-circulant matrix for each input size. A dense layer cannot do this, because its weight matrix has a fixed shape fixed at build time. Second, global sharing is itself an assumption — the <em>stationarity</em> assumption that the same pattern is worth detecting everywhere — and it can be the wrong prior:</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Layer</th>
+          <th>Weights Shared Across Positions?</th>
+          <th>Variable Input Size?</th>
+          <th>Translation Equivariant?</th>
+          <th>Use When</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Dense</strong></td>
+          <td>No — one weight per input–output pair</td>
+          <td>No — matrix shape is fixed</td>
+          <td>No</td>
+          <td>Inputs have no grid structure, or positions have fixed meanings.</td>
+        </tr>
+        <tr>
+          <td><strong>Convolution (shared)</strong></td>
+          <td>Yes — one kernel reused everywhere</td>
+          <td>Yes — output extent scales with input extent</td>
+          <td>Yes</td>
+          <td>Local patterns are meaningful and can occur anywhere (stationarity holds).</td>
+        </tr>
+        <tr>
+          <td><strong>Locally connected (unshared)</strong></td>
+          <td>No — separate kernel at each position</td>
+          <td>No — kernels are tied to absolute positions</td>
+          <td>No</td>
+          <td>Inputs are aligned so position carries meaning, e.g. centred face crops, where the top of the image should look for eyebrows and the bottom for a chin.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p><strong>Caveat on variable size:</strong> a larger input must mean <em>more observations of the same kind of thing</em> — a longer recording, a wider photograph. If the extra extent instead encodes different kinds of features (a column that is sometimes absent because a test was not taken), sliding the same kernel across it is meaningless for exactly the reason given in the scope warning above. Locally connected layers keep convolution's sparse local connectivity but abandon sharing, so they pay parameters proportional to the number of positions and give up both variable-size inputs and translation equivariance in exchange for location-specific features.</p>
   </div>
 
   <div class="diagram-container my-6 text-center">
@@ -396,6 +481,41 @@
     <p>so a shift of the input produces an identical shift of the feature map — the "shift the input, shift the output" claim above, stated exactly. The same substitution fails for a rotation \(r\):</p>
     <p>\[ [L_r f] * K = L_r\big[\,f * L_{r^{-1}} K\,\big] \neq L_r[f * K] \]</p>
     <p><strong>Boundary condition.</strong> Convolution is naturally equivariant to translation <em>only</em>. It is not equivariant to rotation, scale, or reflection: handling those requires the filter itself to be counter-transformed, or a dedicated architecture. This is why ordinary CNNs rely on data augmentation or specialized layers to cope with such changes.</p>
+  </div>
+
+  <div class="important-note">
+    <p><strong>Beyond the Lecture — the missing taxonomy of symmetry strategies.</strong> “Augmentation or specialized layers” compresses three distinct strategies with very different guarantees. They differ in whether equivariance is <em>exact by construction</em> or only <em>learned approximately</em>:</p>
+    <table>
+      <thead>
+        <tr>
+          <th>Strategy</th>
+          <th>How It Works</th>
+          <th>Guarantee</th>
+          <th>Cost</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Data augmentation</strong></td>
+          <td>Train on rotated, reflected or rescaled copies of each example so the network learns to respond similarly to transformed inputs.</td>
+          <td>Approximate and empirical only — the learned invariance extends no further than the transforms and angles seen in training.</td>
+          <td>More data and more epochs; no architectural change.</td>
+        </tr>
+        <tr>
+          <td><strong>Discrete group-equivariant CNNs (\(p4\), \(p4m\))</strong></td>
+          <td>Replicate each filter over a discrete symmetry group — the four rotations by multiples of \(90^\circ\) (\(p4\)), or those rotations plus reflections (\(p4m\), 8 elements) — and index feature maps by group element, so a rotated input produces correspondingly permuted feature maps.</td>
+          <td>Exact equivariance to those discrete transformations, by construction, at every layer.</td>
+          <td>Channels and compute grow with the group size (4 or 8 copies of each filter's activations).</td>
+        </tr>
+        <tr>
+          <td><strong>Steerable \(E(2)\)-CNNs</strong></td>
+          <td>For continuous rotations and reflections, constrain the kernel to a steerable basis: the kernel space is restricted by representation theory to exactly those kernels whose rotated versions are linear combinations of basis kernels, dictated by how the input and output feature fields transform.</td>
+          <td>Exact equivariance to the full Euclidean group \(E(2)\) — translations, continuous rotations and reflections jointly.</td>
+          <td>A restricted kernel space and substantially more complex implementation.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p><strong>Scope note:</strong> none of the three rows gives scale equivariance — \(E(2)\) covers translation, rotation and reflection only, so changes of scale still rely on augmentation over scales or on dedicated scale-equivariant constructions. The practical choice is a guarantee-versus-cost trade: augmentation is free to implement but proves nothing, discrete group networks buy an exact guarantee for a small finite group at a \(4\times\)–\(8\times\) channel cost, and steerable networks buy the exact continuous guarantee at the price of constraining every kernel.</p>
   </div>
 
   <div class="key-takeaway">

@@ -647,6 +647,22 @@ H = -\sum_{i} p_i \log_2 p_i
 <p>Set a minimum threshold on information gain. If the best possible split at a node yields information gain below the threshold, stop splitting. The node becomes a leaf, and its class is the <strong>majority class</strong> of the training records that reach it. This directly encodes "don't split unless you're learning something meaningful."</p>
 </div>
 
+<div class="important-note">
+<p><strong>Beyond the Four — Extended Pre-pruning Controls:</strong> The four techniques above are the core stopping rules, but production tree implementations expose three further controls that complete the family. They matter because the four above are all <em>local, depth-first</em> rules: each node is judged on its own, in the order growth reaches it.</p>
+<table>
+<thead>
+<tr><th>Additional Control</th><th>How It Works</th><th>Strength</th><th>Trade-Off / Cost</th></tr>
+</thead>
+<tbody>
+<tr><td><strong><code>max_leaf_nodes</code> (best-first growth)</strong></td><td>Caps the total number of leaves instead of depth. A priority queue repeatedly expands the current leaf whose split gives the <em>largest relative impurity reduction</em>, until the leaf budget is spent</td><td>Spends the split budget where the gain is largest, rather than growing every branch to the same depth</td><td>The resulting tree is usually unbalanced; depth must still be capped separately with <code>max_depth</code> if a shallow tree is required for interpretation</td></tr>
+<tr><td><strong><code>min_impurity_decrease</code> (weighted threshold)</strong></td><td>A node is split only if the <em>weighted</em> impurity decrease reaches the threshold: \(\frac{N_t}{N}\left(\text{impurity} - \frac{N_{t_L}}{N_t}\text{imp}_L - \frac{N_{t_R}}{N_t}\text{imp}_R\right)\), where \(N_t\) is the node's sample count and \(N\) the total</td><td>Unlike a raw information-gain threshold, the \(N_t/N\) factor means a deep node holding few records must show a proportionally larger purity gain to split — sample size is built into the rule</td><td>Thresholds are not comparable across datasets of different sizes; the same numeric value is stricter on a large dataset</td></tr>
+<tr><td><strong><code>min_weight_fraction_leaf</code></strong></td><td>Weighted analogue of <code>min_samples_leaf</code>: every leaf must hold at least a given <em>fraction of total sample weight</em> (weights from <code>sample_weight</code> or <code>class_weight</code>)</td><td>Controls leaf size correctly when records carry unequal weights or classes are rebalanced — a raw record count would mislead</td><td>Only meaningful when weights are actually used; with uniform weights it duplicates <code>min_samples_leaf</code></td></tr>
+<tr><td><strong>Fractional <code>min_samples_split</code> / <code>min_samples_leaf</code></strong></td><td>Both parameters also accept a float in \((0,1]\), converted to \(\lceil \text{fraction} \times n_{\text{samples}} \rceil\) — so the required count scales with dataset size</td><td>A setting tuned on 1,000 records transfers to 1,000,000 records without retuning the absolute count</td><td><code>ceil</code> rounding can silently raise the effective minimum above the intended fraction on small datasets</td></tr>
+</tbody>
+</table>
+<p><strong>Practical reading:</strong> <code>max_depth</code> and <code>min_samples_leaf</code> are the usual first line of defence; <code>max_leaf_nodes</code> is the right tool when the constraint is genuinely "the tree may have at most \(L\) leaves", and the weighted/fractional variants are the right tool when sample weights or dataset scale make raw counts meaningless. All of them remain <em>guesses made before seeing validation evidence</em> — which is exactly the limitation post-pruning removes.</p>
+</div>
+
 <h3 class="subsection-title">9.4.3 Worked Example — Information Gain Threshold</h3>
 
 <div class="example-box">
@@ -763,6 +779,12 @@ Shape = Oval → Reject (pruned — IG &lt; 0.85)
 <p>But it usually produces better-generalized trees because the pruning decision is <strong>data-driven</strong> (on held-out data) rather than based on arbitrary thresholds like pre-pruning.</p>
 
 <strong>Why post-pruning often beats pre-pruning:</strong> A split that looks weak in isolation (low information gain) might enable a very strong split below it. Pre-pruning kills that branch early. Post-pruning lets both splits grow, then evaluates the whole subtree — it can see the combined effect.
+</div>
+
+<div class="important-note">
+<p><strong>The Second Post-pruning Operation — Subtree Raising:</strong> Everything above describes only one of the two ways a subtree can be trimmed. <em>Subtree replacement</em> discards the whole subtree and leaves a majority-class leaf. <em>Subtree raising</em> instead promotes the subtree's most-used branch — the child branch taken by the largest number of training records reaching that node — into the node's position, and discards the node's own test (records that would have taken the other branches now traverse the promoted test instead). Raising keeps real structure that replacement would throw away, at the cost of re-routing those minority-branch records through a test they were never partitioned by during growth. A pruning pass may apply either operation per node, whichever validates better.</p>
+<p><strong>Named Diagnostic — The Horizon Effect:</strong> The weak-first-split failure has a standard name: pre-pruning is <em>myopic</em> (greedy algorithms judge a split only by immediate gain, with a one-step "horizon"), so interacting attributes whose value appears only <em>in combination</em> are invisible to it. Minimal trace — binary attributes \(A,B\) with class \(y = A \oplus B\) (XOR), four records \((0,0)\to0,\ (0,1)\to1,\ (1,0)\to1,\ (1,1)\to0\): the parent is 50–50 (\(H=1\)), and <em>both</em> single splits give zero gain — each child is still 50–50, so \(\text{IG}(A)=\text{IG}(B)=0\). Any positive information-gain threshold therefore stops at the root and returns the majority tie. Yet split on \(A\) <em>then</em> \(B\) and all four leaves are pure. The first split is worthless alone and indispensable jointly — no local stopping rule can see this; only growing first and judging afterwards (post-pruning), or explicit lookahead, can.</p>
+<p><strong>Edge Case — Tiny Validation Sets:</strong> Reduced-error pruning is only as reliable as its validation set, and a 2–3 record validation set (as in the worked examples above, chosen for legibility) makes each prune/keep decision a near coin-flip: one atypical record can delete a subtree that generalizes perfectly. The standard safeguard is that the validation set must be large enough to be a statistically significant sample — the classic heuristic withholds roughly one-third of the data for pruning (two-thirds for training) — and when data is too limited for that split, the remedies are the validation-free criteria below (pessimistic pruning, §9.5.6) and repeated partitioning: prune against several different train/validation splits and average the decisions rather than trusting one small hold-out.</p>
 </div>
 
 <h3 class="subsection-title">9.5.2 Worked Example — Error Rate Based Post-pruning</h3>
@@ -934,6 +956,28 @@ THEN PlayTennis = No
 
 <div class="key-takeaway">
 <p><strong>Why the detour through rules?</strong> Three advantages (Mitchell 1997, §3.7.1.2): (1) each distinct root-to-leaf path yields a distinct rule, so the same attribute test can be pruned on one path but kept on another — tree-level pruning can only keep or drop the whole node; (2) root and leaf tests become indistinguishable, eliminating the bookkeeping of reorganizing a tree when an upper node is removed; (3) if–then rules are easier for humans to read. In practice C4.5 (and its Weka implementation J48) pairs this rule/collapse generation with a confidence-factor "pessimistic" error estimate and optional subtree raising, which is why J48 exposes a pruning-confidence parameter rather than relying only on a held-out validation set.</p>
+</div>
+
+<h3 id="9.5.6-pessimistic-tree-pruning" class="subsection-title">9.5.6 Tree-Level Pessimistic Pruning (Validation-Free)</h3>
+
+<div class="key-concept">
+<p><strong>Tree-level pessimistic pruning</strong> answers the same keep-or-prune question as reduced-error pruning but <em>without holding out a validation set</em>: it estimates each subtree's generalization error from the training data alone, correcting the optimistic resubstitution error upward by a complexity penalty. It compares three distinct quantities that are easily conflated, so keep them separate:</p>
+<ul>
+<li><strong>Resubstitution error</strong> \(e(T)/N_t\) — errors on the very records used to grow the tree. Always optimistic, because the tree was built to fit exactly those records.</li>
+<li><strong>Penalty-form pessimistic error</strong> — training errors plus a flat per-leaf penalty \(\Omega\): \(e_g(T) = \frac{\sum_{i=1}^{k}\left[e(t_i) + \Omega(t_i)\right]}{\sum_{i=1}^{k} n(t_i)} = \frac{e(T) + \Omega(T)}{N_t}\), where leaves \(t_i\) hold \(n(t_i)\) records with \(e(t_i)\) errors, for \(k\) leaves total.</li>
+<li><strong>Binomial upper-bound error</strong> — a confidence bound on the true error rate of a node, replacing the flat penalty with a statistically derived correction that shrinks as the node's sample count grows (the tree-level counterpart of the rule-level bound in §9.5.5).</li>
+</ul>
+<p>The penalty value is a real modelling choice, not a detail. With \(\Omega(t_i)=0.5\) per leaf, expanding a leaf into two children costs \(0.5\) extra penalty, so a split is kept whenever it fixes at least one training record. With \(\Omega(t_i)=1\), the same expansion costs \(1.0\), so a split must fix <em>more than one</em> record to survive. The flat penalty is crude — it ignores how many records support each leaf — which is what the binomial bound repairs.</p>
+</div>
+
+<div class="example-box">
+<p><strong>Worked calculation — binomial upper bound (Tan et al.).</strong> Assume a node's errors follow a binomial distribution. Approximating with the normal-based upper bound at confidence level \(\alpha\) (with \(z_{\alpha/2}\) the standard-normal critical value), the estimated generalization error rate of a node covering \(N\) records with observed error rate \(e\) is</p>
+\[
+e_{\text{upper}}(N, e, \alpha) = \frac{e + \frac{z_{\alpha/2}^{2}}{2N} + z_{\alpha/2}\sqrt{\frac{e(1-e)}{N} + \frac{z_{\alpha/2}^{2}}{4N^{2}}}}{1 + \frac{z_{\alpha/2}^{2}}{N}}
+\]
+<p><strong>Step 1 — the node as a leaf.</strong> A node covering \(N=7\) records with \(e=2/7\approx0.286\) errors, at \(\alpha=25\%\) (\(z_{\alpha/2}\approx1.15\)): \(e_{\text{upper}}(7,\,2/7,\,0.25)\approx0.503\), i.e. an estimated \(7\times0.503\approx3.521\) generalization errors — the raw count of 2 grows by more than half once small-sample uncertainty is charged.</p>
+<p><strong>Step 2 — the node expanded into two children.</strong> Child 1 covers 4 records with error rate \(1/4\): \(e_{\text{upper}}(4,\,1/4,\,0.25)\approx0.537\). Child 2 covers 3 records with error rate \(1/3\): \(e_{\text{upper}}(3,\,1/3,\,0.25)\approx0.650\). Combined estimated error: \(4(0.537)+3(0.650)\approx4.098\) errors.</p>
+<p><strong>Decision:</strong> \(4.098 > 3.521\) — the expanded form is estimated to generalize <em>worse</em> than the single leaf, despite fitting the training records better. <strong>Do not expand (equivalently: prune back to the leaf).</strong> Note the mechanism: the split was rejected not because its raw error was high, but because each child now rests on only 3–4 records, so the confidence correction per child is large. As \(N\) grows for both children, the corrections vanish and the raw training comparison reasserts itself — the same protection against small-sample leaves as the rule-level bound in §9.5.5, applied to whole subtrees instead of single rules.</p>
 </div>
 
 <div class="key-takeaway">
@@ -1133,6 +1177,21 @@ N < 16
 <strong>In practice today:</strong> MDL is less commonly used directly. Modern libraries (scikit-learn, C4.5) use <em>cost-complexity pruning</em> (CCP) or <em>pessimistic error pruning</em>, which are computationally simpler approximations of the same idea. But the principle behind MDL — balancing complexity against fit — underpins every pruning method and every model selection criterion (AIC, BIC, cross-validation).
 </div>
 
+<div class="important-note">
+<p><strong>Refinement — What the §9.6.4 Code Charges, and What It Omits:</strong> The worked MDL calculation above uses a deliberately simple code: 4 bits per internal node, 2 bits per leaf, and \(\log_2 N\) bits per error. A complete two-part code must charge for three further items, and recognizing them shows both how to sharpen the accounting and why MDL conclusions are <em>code-relative</em>:</p>
+<table>
+<thead>
+<tr><th>Encoding Item</th><th>Cost in a Full Code</th><th>Effect on the Comparison</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Correct class per error</strong></td><td>Identifying <em>which</em> record is misclassified costs at most \(\log_2 N\) bits, but the receiver is then told the correct class among the \(K\) classes — at most \(\log_2 K\) bits, or \(\log_2(K-1)\) if the code excludes the predicted (wrong) class. Per-error cost is \(\log_2 N + \log_2 K\), not \(\log_2 N\) alone</td><td>Raises the marginal price of every error, favouring the more accurate tree sooner. <em>Recomputed trace:</em> with \(K=3\), \(\log_2(K-1)=1\), so \(L_A = 14+7(\log_2N+1)\) and \(L_B = 26+4(\log_2N+1)\); setting them equal gives \(3\log_2N=9\), i.e. the crossover moves from \(N=16\) in the simplified code to \(N=8\) — Tree A wins only below 8 records</td></tr>
+<tr><td><strong>Tree topology</strong></td><td>The receiver must also be told <em>which</em> nodes are internal and which are leaves (the shape/edge structure), growing with the number of nodes and edges — a per-node structural charge on top of the attribute-choice bits</td><td>Penalizes many-node trees beyond the §9.6.4 accounting, shifting the balance further toward smaller trees</td></tr>
+<tr><td><strong>Threshold choice (continuous attributes)</strong></td><td>For a continuous attribute tested at a node, the split threshold must be specified among the candidate midpoints between sorted values — up to \(\log_2(N-1)\) bits per continuous test</td><td>Continuous splits are not free beyond naming the attribute; deep trees with many numeric tests pay repeatedly, one reason MDL-style tree codes favour shallower numeric trees</td></tr>
+</tbody>
+</table>
+<p><strong>Critical caveat:</strong> §9.6.3 proved MDL ≡ MAP Bayesian model selection — but only under the condition that the code length of a hypothesis equals \(-\log_2 P(H)\), i.e. the code <em>is</em> the prior. For arbitrary hand-chosen codes \(C_1, C_2\), there is no guarantee that the MDL winner is the preferred hypothesis; the crossover moving from 16 to 8 under a defensible refinement is exactly this phenomenon in miniature. In practice, therefore, an MDL argument is only as convincing as its justification for the particular encodings chosen — which is why MDL survives today less as a literal bit-counting pruning algorithm than as the principle behind AIC, BIC, and cross-validation, where the complexity penalty is fixed by the criterion rather than negotiated per problem.</p>
+</div>
+
 <div class="key-takeaway">
 <p>MDL says: the best tree is the one that compresses the data most. It's Occam's Razor made mathematical — you count bits instead of assumptions. And it's provably equivalent to Bayesian model selection. Every pruning method, from pre-pruning thresholds to CCP alpha, is an approximation of this fundamental trade-off: simple enough to generalize, complex enough to be accurate. Now let's see how these ideas translate into actual code.</p>
 </div>
@@ -1161,6 +1220,10 @@ N < 16
 <li>"Gender" with values Male/Female becomes two columns: <code>Gender_M</code> and <code>Gender_F</code>, with 1 in the relevant column and 0 in the other.</li>
 <li>No artificial ordering. But can create many columns if a feature has many categories.</li>
 </ul>
+</div>
+
+<div class="important-note">
+<p><strong>Edge Case — Missing Values Are Routed, Not Just Imputed:</strong> Real datasets reach §9.7 with missing entries, and the two encodings above say nothing about them — yet scikit-learn's trees (non-sparse input) handle missing values <em>natively</em>, which changes the workflow: do not reflexively impute before fitting. The mechanism is learned per split. For <em>each candidate threshold</em>, the splitter evaluates the split twice — once with all missing values at that node sent left, once with them all sent right — and keeps whichever assignment gives the better impurity. The winning direction is stored with the split, so at prediction time a record with a missing value in the tested feature simply follows that learned default direction, exactly like a record on that side of the threshold. Two boundary rules complete the picture: if both directions score identically, the prediction-time tie is broken toward the <strong>right</strong> child; and if a feature had <em>no</em> missing values during training, a missing value at prediction time is sent to the child containing the <strong>most samples</strong>. Contrast this with C4.5 (named in §9.10 for its missing-value support): C4.5 propagates a record with an unknown attribute <em>fractionally</em> down every branch, weighted by the branch proportions observed in training — a softer treatment that splits one record across leaves, versus scikit-learn's single learned hard direction per split. The practical consequence: with scikit-learn trees, a missing value is itself weak evidence handled by the split, whereas mean/mode imputation before fitting would silently move that record to a possibly wrong side of every threshold on that feature.</p>
 </div>
 
 <h3 class="subsection-title">9.7.2 Building the Full Tree (No Pruning) — Overfitting Visible</h3>
@@ -1250,6 +1313,39 @@ ccp_alphas = path.ccp_alphas  # list of effective alpha values
 
 <div class="key-takeaway">
 <p>Scikit-learn makes pruning straightforward: <code>max_depth</code> for pre-pruning, <code>ccp_alpha</code> for post-pruning. The code is simple; the art is in choosing the right values. Plot the accuracy curves, watch for the training-test gap, and remember: you're looking for the point where the tree is complex enough to capture real patterns but simple enough to ignore noise.</p>
+</div>
+
+<h3 id="9.7.5-weakest-link-cost-complexity-pruning" class="subsection-title">9.7.5 Weakest-Link Cost-Complexity Pruning — How the Alpha Path Is Generated</h3>
+
+<div class="key-concept">
+<p><strong>Weakest-link pruning</strong> is the algorithm that actually generates the sequence of trees behind <code>ccp_alpha</code> (§9.7.4 gave only the scoring rule \(R_\alpha(T)=R(T)+\alpha|T|\)). For any internal node \(t\), let \(T_t\) be the branch rooted at \(t\), \(|T_t|\) its number of leaves, \(R(t)\) the resubstitution error if \(t\) were collapsed to a leaf, and \(R(T_t)\) the error of the branch as grown. The branch and the collapsed leaf tie under \(R_\alpha\) exactly when</p>
+\[
+\alpha_{\text{eff}}(t) = \frac{R(t) - R(T_t)}{|T_t| - 1}
+\]
+<p>Read \(\alpha_{\text{eff}}(t)\) as <em>the error reduction bought per extra leaf</em> in branch \(T_t\). The algorithm is then:</p>
+<ol>
+<li>Compute \(\alpha_{\text{eff}}(t)\) for every internal node \(t\) of the fully grown tree.</li>
+<li>Prune the node with the <strong>smallest</strong> \(\alpha_{\text{eff}}\) — the "weakest link", whose leaves earn their keep least — collapsing it to a leaf.</li>
+<li><strong>Recompute</strong> \(\alpha_{\text{eff}}\) on the pruned tree (neighbouring branches' values change, because their leaf counts and errors changed), and repeat.</li>
+<li>Stop when the pruned tree's minimum \(\alpha_{\text{eff}}\) exceeds the chosen <code>ccp_alpha</code>.</li>
+</ol>
+<p>Two properties follow. First, the procedure generates a <em>nested</em> sequence of subtrees \(T_{\max}=T^{(0)}\supset T^{(1)}\supset\cdots\supset\{\text{root}\}\), each obtained from the previous by collapsing one branch, with effective alphas that are non-decreasing along the sequence — this sequence is exactly what <code>cost_complexity_pruning_path</code> reports as <code>ccp_alphas</code>. Second, setting <code>ccp_alpha</code> does not re-decide anything: the implementation returns the largest subtree in this fixed sequence whose cost complexity is smaller than <code>ccp_alpha</code>. The remaining problem is only <em>where to stop</em> in the sequence, which is a validation question: repeat the path on training folds, score each candidate subtree on held-out folds, and stop at the subtree with the lowest validation error — optionally preferring the smallest tree whose validation error is within noise of that minimum, since simpler trees in the sequence are nested simplifications of the same evidence.</p>
+<p><strong>Implementation note:</strong> in scikit-learn, \(R(T)\) is the total sample-weighted impurity of the leaves (impurity depends on the chosen criterion), not a raw misclassification count — so effective-alpha values inherit the impurity scale and remain dataset-specific, reinforcing §9.7.4's warning that an optimal alpha does not transfer between problems.</p>
+</div>
+
+<div class="example-box">
+<p><strong>Worked trace — weakest-link sequence.</strong> A fully grown tree has internal nodes: root, left child \(L\), and right child \(M\) (which has an internal child \(N\)). It has 5 leaves. Errors below are resubstitution counts \(R(\cdot)\) (divide by \(N\) throughout and every \(\alpha_{\text{eff}}\) scales identically): subtree \(L\): \(R(T_L)=2\), \(R(L)=7\); subtree \(N\): \(R(T_N)=1\), \(R(N)=3\); subtree \(M\) (3 leaves: one direct leaf with 1 error, plus \(T_N\)): \(R(T_M)=2\), \(R(M)=8\); whole tree: \(R(T)=4\), \(R(\text{root})=30\).</p>
+\[
+\alpha_{\text{eff}}(L)=\frac{7-2}{2-1}=5,\quad \alpha_{\text{eff}}(N)=\frac{3-1}{2-1}=2,\quad \alpha_{\text{eff}}(M)=\frac{8-2}{3-1}=3,\quad \alpha_{\text{eff}}(\text{root})=\frac{30-4}{5-1}=6.5
+\]
+<p><strong>Step 1:</strong> smallest is \(N\) (\(\alpha_{\text{eff}}=2\)) — prune \(N\) to a leaf. <strong>Recompute:</strong> \(M\)'s branch now has 2 leaves with \(R(T_M)=1+3=4\), so \(\alpha_{\text{eff}}(M)=(8-4)/1=4\) (risen from 3 — pruning changes the neighbours, which is why step 3 exists); \(\alpha_{\text{eff}}(\text{root})=(30-6)/3=8\); \(L\) unchanged at 5.</p>
+<p><strong>Step 2:</strong> smallest is \(M\) (\(\alpha_{\text{eff}}=4\)) — prune \(M\). Tree now has 3 leaves, \(R=2+8=10\). Recompute: \(\alpha_{\text{eff}}(L)=5\), \(\alpha_{\text{eff}}(\text{root})=(30-10)/2=10\).</p>
+<p><strong>Step 3:</strong> smallest is \(L\) (\(\alpha_{\text{eff}}=5\)) — prune \(L\). Two leaves remain (\(R=7+8=15\)), and \(\alpha_{\text{eff}}(\text{root})=(30-15)/1=15\).</p>
+<p><strong>Step 4:</strong> prune the root at \(\alpha_{\text{eff}}=15\), leaving the stump. The effective-alpha sequence \(2 \to 4 \to 5 \to 15\) is strictly increasing, as the theory requires. Reading it backwards gives the practical rule: <code>ccp_alpha</code> in \([0,2)\) keeps the full 5-leaf tree; \([2,4)\) keeps 4 leaves; \([4,5)\) keeps 3; \([5,15)\) keeps 2; \(\ge15\) keeps only the root — and cross-validation selects which interval to stop in.</p>
+</div>
+
+<div class="key-takeaway">
+<p><strong>Takeaway:</strong> \(R_\alpha(T)\) (§9.7.4) is the <em>scoring rule</em>; weakest-link pruning is the <em>search</em> that enumerates every tree the score can prefer, in order of increasing alpha. That separation is the design's strength: the expensive bottom-up pass runs once, and choosing a tree afterwards is a one-dimensional validation problem over the generated sequence — no re-growing, no test-set peeking.</p>
 </div>
 
 <h2 class="section-title">9.10 Key Industry Applications and Connections</h2>

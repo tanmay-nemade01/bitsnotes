@@ -594,6 +594,41 @@
   <p><strong>Trade-off / pitfall:</strong> dynamic loading is not free. Every call pays for a residency check, and the first call to a routine pays its disk-transfer and relocation cost. The technique pays off when a large body of code serves infrequent cases (error handlers, rarely used features); when nearly every routine is exercised, the overhead dominates and almost nothing is saved. It is also opt-in by the programmer — the operating system need not provide special support, so an ordinary program gains no automatic benefit.</p>
 </div>
 
+<h3 id="11.3.7-dynamic-linking-lazy-binding" class="subsection-title">11.3.7 Dynamic Linking: Lazy Binding Through Stubs</h3>
+<div class="key-concept">
+  <p><strong>Dynamic linking — linking postponed to execution time:</strong> dynamic loading (11.3.6) postpones <em>loading</em> a routine; dynamic linking postpones <em>linking</em> — resolving which copy of a shared-library routine a call should reach — until execution time. Instead of copying library code into every executable (static linking), the executable carries, for each library call, a small <strong>stub</strong>: a few instructions that know how to find the shared routine. The first time the stub runs, the dynamic linker resolves the symbol, patches the call site (in ELF terms, the Procedure Linkage Table entry backed by the Global Offset Table) to point straight at the routine, and transfers control. Every later call jumps directly, with no resolution cost at all.</p>
+  <p>The per-call sequence is therefore: <strong>stub → check whether the real address is already patched in → resolve once if not → patch → call</strong>. Because all processes using the library execute the <em>same</em> memory-resident copy, dynamic linking also cuts both disk space and main memory versus one private copy per program — the sharing requirement of 11.5 applied to code.</p>
+</div>
+<table>
+  <thead>
+    <tr><th>Linking mode</th><th>When the symbol is resolved</th><th>Cost profile</th><th>Behaviour on library update</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Static linking</strong></td>
+      <td>At link time, before the program exists; library code copied into the executable</td>
+      <td>Zero runtime cost; largest executable, one copy per program</td>
+      <td>Programs keep the old code until relinked</td>
+    </tr>
+    <tr>
+      <td><strong>Dynamic, eager (bind-now)</strong></td>
+      <td>At program startup, before <code>main</code> runs — every referenced symbol resolved up front</td>
+      <td>Slow startup; predictable per-call cost; failures surface immediately</td>
+      <td>New library version picked up on next launch (subject to version checks)</td>
+    </tr>
+    <tr>
+      <td><strong>Dynamic, lazy (bind-on-first-call)</strong></td>
+      <td>On the first call to each routine, via its stub; then patched in place</td>
+      <td>Fast startup; one resolution cost per routine, paid only if actually called</td>
+      <td>Same as eager, but a routine never called is never resolved — a broken library symbol can stay hidden until used</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Trade-offs and pitfalls:</strong> lazy binding is the default on most systems precisely because startup is fast and unused routines cost nothing — but it defers <em>errors</em> as well as work: a missing or incompatible library symbol may be discovered only mid-run, at the first call site, rather than at startup. Eager binding (force-resolve everything at startup) trades startup time for fail-fast behaviour and a flat runtime profile, which is why latency-sensitive and security-audited programs often request it. Version information carried in both program and library decides which compatible copy each program binds to, so several library versions can coexist in memory. Note also the protection consequence: several processes mapping the same library addresses requires the operating system to permit that sharing deliberately — dynamic linking is not something a protected process can arrange entirely by itself.</p>
+  <p><strong>Worked scenario:</strong> a program calls 200 distinct library routines but a typical run exercises only 30 of them. Static/lazy accounting: eager binding resolves all 200 before the first instruction; lazy binding resolves 30, saving 170 symbol lookups at startup — and if the run never reaches the other 170 call sites, those resolutions are never needed at all. The remaining 30 each pay the stub check exactly once; after patching, stub overhead drops to zero.</p>
+</div>
+
 <h2 id="11.4-protection-with-base-and-limit-registers">11.4 Protection with Base and Limit Registers</h2>
 <h3 id="11.4.1-the-idea-every-process-must-be-safe">11.4.1 The Idea: Every Process Must Be Safe</h3>
 <div class="important-note">
@@ -693,6 +728,21 @@
   <p><strong>Recap + bridge:</strong> sharing is the third requirement: several processes access the same portion of memory, with the shared portion resident in main memory and references carried in the programs. The memory manager sets the shared region up; the synchronization module supplies the protocols that make concurrent access safe. This completes the story of sharing — next comes how programs are structured in memory: logical organization.</p>
 </div>
 <p>Real-world: this is precisely how threads in a real program share global variables (one copy of the data in the process's memory, every thread referencing it), and how memory-mapped files let different processes read the same file region without copying it. It is also exactly how shared libraries work: one copy of a DLL or a .so file sits in main memory, and dozens of processes map their references onto that single copy — saving the memory that separate copies would waste.</p>
+<div class="important-note">
+  <p><strong>How sharing is implemented without copying — copy-on-write (COW) and re-entrant code:</strong> the requirement above says the shared portion must be resident with only references carried by each process. Two mechanisms make that concrete. First, <strong>re-entrancy for shared code:</strong> a shared library or shared code segment can serve many processes from one copy only if the code never modifies itself or any static state — every call must work purely from its arguments, stack, and registers, so concurrent callers cannot corrupt each other's execution. Code that writes to its own static variables is <em>not</em> shareable this way and must be copied per process. Second, <strong>copy-on-write for shared data:</strong> when a process is created by duplicating another (the Unix <code>fork</code>), parent and child initially share every page read-only with a per-page reference count; no bytes are copied at creation. The first write to a shared page faults, the kernel allocates a private copy of that one page, copies the contents, and redirects the writer — reads keep sharing, writes diverge, and untouched pages are never duplicated at all.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked scenario — fork with COW:</strong> a \(64 \text{ MB}\) parent forks a child.</p>
+  <ul>
+    <li>Eager copying: \(64 \text{ MB}\) copied immediately, before the child runs a single instruction.</li>
+    <li>Copy-on-write at fork: only the page tables are duplicated; resident data copied \(= 0 \text{ MB}\). If the child then writes to just \(2 \text{ MB}\) of pages before calling <code>exec</code>, exactly those \(2 \text{ MB}\) are copied on write — total copied \(= 2 \text{ MB}\), a \(62 \text{ MB}\) saving.</li>
+    <li>The shared-library case is the limiting form: code pages marked read-only and re-entrant are <em>never</em> written, so the COW copy never triggers and dozens of processes run genuinely one copy for the life of the system.</li>
+  </ul>
+  <p><strong>Result:</strong> copy-on-write turns "share everything, then diverge only where written" into the default cost model — fork becomes cheap, and shared code costs one copy total, provided the shared code is re-entrant.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — sharing non-re-entrant code or mutable static state:</strong> mapping one copy of a library into many processes is only safe if that copy holds no per-process mutable state. A library routine that updates a global counter, a static buffer, or its own instructions will race or silently corrupt sibling processes. The fix is architectural, not a lock around every call: keep shared code re-entrant (per-call state on the stack), and keep mutable per-process data in each process's private pages — COW then copies a page only when its owner actually writes it.</p>
+</div>
 
 <h2 id="11.6-logical-organization-of-memory">11.6 Logical Organization of Memory</h2>
 <h3 id="11.6.1-programs-as-modules">11.6.1 Programs as Modules</h3>
@@ -918,6 +968,40 @@
 <p>Compaction is not an easy job. It is a complex, time-consuming process — time is wasted while the memory is being reorganized. Every moved process must have its relocation register (its base address) updated to its new position, and all that copying occupies the processor. The system also has to maintain two things: the spaces already allocated (the occupied partitions) and the free partitions, which we call holes. Because of the shuffling cost, dynamic partitioning is not a very best choice for memory management, and it is one reason the course moves on to paging later.</p>
 <h3 id="11.9.5-maintaining-the-hole-list">11.9.5 Maintaining the Hole List</h3>
 <p>Whenever a process needs memory, the system searches for a hole large enough. If the hole is large enough, one part of the hole is allocated to the arriving process and the rest of the hole is returned to the set of holes — the leftover keeps its status as free memory, ready for the next request. The set of holes — the free partitions — has to be maintained by the operating system. When a process terminates, its block of memory becomes free and is also returned to the free partitions. If a returned block sits next to an already-free partition, the two can be combined into one big hole for the next process. The reference text states this merging rule explicitly: "If the new hole is adjacent to other holes, these adjacent holes are merged to form one larger hole."</p>
+<div class="key-concept">
+  <p><strong>How the hole list actually finds neighbours — boundary tags and coalescing policy:</strong> merging adjacent holes (above) needs to answer one question fast: "is the block <em>before</em> this freed block also free?" Real allocators store a small <strong>header tag</strong> at the start of every block — its size and an allocated/free bit — and mirror it as a <strong>footer tag</strong> at the end of the block. To coalesce on free, the allocator reads the footer of the preceding block in constant time to learn the previous block's size and status, then checks the next block's header — so neighbour discovery is \(O(1)\) instead of a scan of the whole list.</p>
+  <p>Two coalescing policies build on this. <strong>Immediate coalescing</strong> merges with any free neighbours at the moment of freeing, so the hole list always holds maximal holes; the cost is tag maintenance on every free. <strong>Deferred coalescing</strong> leaves freed blocks unmerged and merges only when an allocation fails to find a hole — frees stay cheap, but a failed allocation pays a merge pass before concluding that no hole fits. A third knob is the <strong>split threshold</strong>: when a hole is allocated, it is split only if the leftover is at least a minimum block size (enough for a header plus a smallest usable payload); otherwise the whole hole is handed over and the sliver becomes internal fragmentation inside the allocation.</p>
+</div>
+<table>
+  <thead>
+    <tr><th>Mechanism</th><th>What it optimises</th><th>What it costs</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Boundary tags (header + footer)</strong></td>
+      <td>Locating and merging the previous neighbour in \(O(1)\) on every free</td>
+      <td>Two tag words of overhead per block, paid even when no merge ever happens</td>
+    </tr>
+    <tr>
+      <td><strong>Immediate coalescing</strong></td>
+      <td>Hole list always maximal; allocation searches stay short and predictable</td>
+      <td>Tag checks and list surgery on every single <code>free</code></td>
+    </tr>
+    <tr>
+      <td><strong>Deferred coalescing</strong></td>
+      <td><code>free</code> is nearly free; hot allocation paths stay fast</td>
+      <td>A failed allocation must pay a full merge pass before it can report failure</td>
+    </tr>
+    <tr>
+      <td><strong>Split threshold (minimum remainder)</strong></td>
+      <td>Prevents unusable sliver holes littering the free list</td>
+      <td>The absorbed sliver is wasted as internal fragmentation in the allocation</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked scenario — the sliver hole:</strong> a hole of \(18{,}464\) bytes is available and the next process requests \(18{,}462\) bytes. Splitting exactly would leave a \(2\)-byte hole whose own bookkeeping header costs several bytes — the metadata is larger than the hole it tracks, and the \(2\)-byte hole can never satisfy any future request. With a minimum-remainder threshold (say, leftover must be at least \(32\) bytes), the allocator hands over the whole \(18{,}464\)-byte block: the process wastes \(2\) bytes internally, and no useless hole is created. Sense-check: a \(2\)-byte saving bought at the price of a permanent unusable entry on the hole list is a loss, not a gain — which is why every production allocator has a split threshold.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> dynamic partitioning carves memory exactly per process — no internal fragmentation — but leaves scattered holes, producing external fragmentation (16 MB free but unusable in the example). Compaction shuffles processes to one side to re-collect the holes, at the price of costly copying; the OS maintains the hole list, splitting holes on allocation and merging neighbors on release. The next question is which hole the system should pick — the allocation schemes of the next section.</p>
 </div>
@@ -1018,6 +1102,31 @@
   </table>
   <p>The professor's closing point: no scheme is universally best — the winner depends on the exact sequence of process sizes and swappings, which is why problems give you a fixed configuration and ask for each scheme's placements.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the four schemes — quick fit and segregated free lists:</strong> the four policies above all search one shared hole list. A fifth classic policy sidesteps the search entirely: <strong>quick fit</strong> keeps <em>separate free lists for the most common request sizes</em> (for example, lists for \(16\), \(32\), and \(64\) byte blocks). A request consults exactly one list — its own size class — and takes a block \(O(1)\) with no scanning; freeing a block simply pushes it back onto its size list, with <strong>no coalescing with neighbours</strong> at free time. Periodic compaction of each size list (merging adjacent blocks of that class) reclaims the fragmentation this laziness creates. Production allocators use the same idea in hardened form: segregated size-class caches often called <strong>fastbins</strong>, where deallocated blocks of exactly the same size are held without merging neighbours, so reallocation of that size is immediate. The trade is explicit in the allocator literature: fastbin-style allocation is very fast, but "memory fragmentation and the overall memory footprint can increase," because unmerged neighbours cannot combine into a larger free block.</p>
+</div>
+<table>
+  <thead>
+    <tr><th>Policy family</th><th>Search on allocate</th><th>Work on free</th><th>Fragmentation character</th></tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Single-list fits (first / best / next / worst)</strong></td>
+      <td>Scan the shared hole list — \(O(n)\) worst case, \(O(1)\) average only for lucky first-fit hits</td>
+      <td>Coalesce with free neighbours immediately (or deferred, per 11.9.5)</td>
+      <td>Holes merge freely, so large requests can be satisfied; search cost grows with fragmentation</td>
+    </tr>
+    <tr>
+      <td><strong>Quick fit / segregated lists (fastbins)</strong></td>
+      <td>Direct index into the request's own size-class list — \(O(1)\), no scan</td>
+      <td>Push onto the size list only; no neighbour merging</td>
+      <td>Unmerged neighbours waste space and a large request cannot borrow from small-size lists; needs a periodic merge/compaction pass</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>When quick fit wins and when it loses:</strong> quick fit is unbeatable when the workload's request sizes are few and stable — kernel objects, fixed-size network buffers, fixed-size heap records — because allocation becomes a list pop. It loses badly when sizes vary widely or drift over time: freed blocks stranded on size lists cannot merge into the large hole a big new request needs, so the allocator reports out-of-memory while memory sits idle in the wrong size classes. That is why real allocators hybridise: small common sizes via segregated fast paths, everything else via a general coalescing list.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -1043,6 +1152,22 @@
   <li><strong>Internal fragmentation:</strong> the allocated memory is slightly larger than the requested memory; the difference in size is internal to the partition and is never used. The 4 MB process in the 8 MB fixed partition of section 11.8 wasted 4 MB this way.</li>
 </ul>
 <p>The reference text quantifies how bad external fragmentation can get: statistical analysis of first fit shows that, given N allocated blocks, another 0.5N blocks are lost to fragmentation — meaning roughly one-third of memory may be unusable. This result is known as the 50-percent rule. So fragmentation is not a cosmetic problem; it can silently waste a large fraction of the machine's memory.</p>
+<div class="key-concept">
+  <p><strong>The 50-percent rule — what it says, where it comes from, and when it applies:</strong> the rule is a <em>statistical steady-state</em> result, not a theorem about any single moment. Under first-fit allocation with process sizes arriving and departing in a long-running, well-mixed workload, analysis of the hole population shows that the number of holes stabilises at roughly half the number of allocated blocks:</p>
+  <p>\[ H \approx 0.5\,N \qquad\text{(holes lost to fragmentation, with \(N\) allocated blocks)} \]</p>
+  <p>Counting blocks rather than bytes, the fraction of memory rendered unusable follows directly:</p>
+  <p>\[ \frac{H}{N + H} \approx \frac{0.5N}{N + 0.5N} = \frac{0.5}{1.5} = \frac{1}{3} \]</p>
+  <p>The intuition: each allocation and each departure tends to create or expose roughly half a hole on average in steady state — holes are born when a block is freed between two allocated neighbours, and die when they merge or are filled — so the equilibrium hole count tracks \(0.5N\) rather than growing without bound. This is the sense of the reference statement "given \(N\) allocated blocks, another \(0.5N\) blocks will be lost to fragmentation… one-third of memory may be unusable."</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked numbers:</strong> a dynamic-partitioning system in steady state holds \(N = 120\) allocated blocks.</p>
+  <ul>
+    <li>Expected holes lost: \(H \approx 0.5 \times 120 = 60\) blocks.</li>
+    <li>Total blocks accounted for: \(120 + 60 = 180\); unusable share \(= 60/180 = 1/3 \approx 33\%\).</li>
+    <li>If total memory is \(512 \text{ MB}\) and block sizes were uniform, that is roughly \(512/3 \approx 171 \text{ MB}\) expected to be stranded in holes too small or too scattered to use — even though the allocator is working exactly as designed.</li>
+  </ul>
+  <p><strong>Assumptions and limits:</strong> the rule assumes first fit, steady long-run operation, and a mixed arrival/departure stream; it is a statement about <em>block counts</em> in equilibrium, so with wildly skewed block sizes the <em>byte</em> fraction can differ from one-third. Its real lesson is directional: no placement policy eliminates external fragmentation, and the loss is a substantial constant fraction, not a rare accident — which is precisely why compaction (next subsection) and later non-contiguous allocation exist.</p>
+</div>
 <h3 id="11.11.2-when-compaction-is-possible">11.11.2 When Compaction Is Possible</h3>
 <p>To reduce external fragmentation, go for compaction: shuffle the contents, place all the allocated contents on one side and the free memory together on the other side. The simplest compaction algorithm is to move all processes toward one end of memory; all holes move in the other direction, producing one large hole of available memory.</p>
 <p>But compaction is possible only if the relocation is dynamic — that is, if binding happens at execution time. If the binding is static — for example compile-time binding, where the code has absolute addresses — compaction is not possible, because moving the process would break its absolute addresses. Recall the three bindings from section 11.3: compile-time binding bakes absolute addresses into the binary, so shifting the process invalidates every reference; load-time binding is fixed at load and also cannot survive a move. Only execution-time binding, where the base/relocation register holds the current starting address, can track a moved process — after the move, the system simply loads the new base into the register and every address still resolves correctly.</p>
@@ -1050,6 +1175,17 @@
   <p><strong>Pitfall — the professor's exam flag:</strong> "compaction is possible only with dynamic relocation; static binding blocks it" is a direct question favourite. If a problem says the binding is compile-time, the answer is: compaction cannot be applied — the process has absolute addresses and cannot be moved.</p>
 </div>
 <p>The reference text confirms the same condition and adds the cost side: "If relocation is static and is done at assembly or load time, compaction cannot be done; compaction is possible only if relocation is dynamic and is done at execution time... This scheme can be expensive." When compaction is possible, its cost must be weighed: every moved byte is copied, every moved process's base register must be updated, and the processor is busy reorganizing memory instead of running processes — which is exactly why the course moves on to paging, where no such reorganization is ever needed.</p>
+<div class="example-box">
+  <p><strong>Cost model — putting a number on "expensive":</strong> compaction cost is dominated by bytes copied, plus a fixed update per moved process:</p>
+  <p>\[ T_{\text{compact}} \;\approx\; \frac{M_{\text{moved}}}{B_{\text{copy}}} \;+\; k \cdot t_{\text{update}} \]</p>
+  <p>where \(M_{\text{moved}}\) is the total size of processes that must move, \(B_{\text{copy}}\) is the memory-copy bandwidth, \(k\) is the number of moved processes, and \(t_{\text{update}}\) is the per-process cost of updating its base register and hole-list links. Worked example: \(40 \text{ MB}\) must move to merge the holes, copy bandwidth is \(1 \text{ GB/s}\), and \(5\) processes move with \(0.1 \text{ ms}\) update cost each:</p>
+  <ul>
+    <li>Copy time: \(40 \text{ MB} / 1 \text{ GB/s} = 40 \text{ ms}\).</li>
+    <li>Update time: \(5 \times 0.1 \text{ ms} = 0.5 \text{ ms}\) — negligible beside copying.</li>
+    <li>Total stall: \(\approx 40.5 \text{ ms}\) during which the processor does compaction work instead of running processes.</li>
+  </ul>
+  <p>Sense-check: copying dominates whenever moved bytes are large, so the practical lever is <em>moving fewer bytes</em>, not faster register updates. Two policies follow. <strong>Deferred compaction:</strong> compact only when an allocation actually fails for lack of a contiguous hole — if holes meanwhile merge or fill naturally, the \(40 \text{ ms}\) stall is never paid. <strong>Incremental compaction:</strong> move a few processes per scheduling cycle, spreading the same total copy work over many cycles so no single stall is large; total cost is unchanged, but worst-case latency collapses. Both exist because full stop-the-world compaction of a busy system is exactly the "time-consuming procedure, wasteful of processor time" the reference warns about — and why a scheme that never needs it (paging) wins.</p>
+</div>
 <p>This discussion of fragmentation leads directly into the extra topic of paging, covered in the next session.</p>
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> fragmentation is inefficient use of storage — external when free space is non-contiguous (scattered holes), internal when the allocation is larger than the request (waste inside the partition). Compaction shuffles processes to one side to re-collect free memory, but it works only with dynamic (execution-time) relocation; static binding makes it impossible. Fragmentation's unacceptability is what pushes memory management into paging — the next session's topic.</p>

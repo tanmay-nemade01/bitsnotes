@@ -529,6 +529,27 @@ flowchart TD
   <p>Walk a temperature reading of negative one hundred through both timings. With <code>BEFORE INSERT</code>, the function sees <code>NEW.temperature = -100</code>, rewrites it to <code>0</code>, returns <code>NEW</code>, and the table stores <strong>0</strong>. With <code>AFTER INSERT</code>, the table already stores <strong>-100</strong> before the function runs, so the function can only log it, raise an error, or write elsewhere — it cannot silently reshape the stored value. Timing is the whole difference.</p>
 </div>
 <p>Dialect note worth keeping: MySQL supports <code>BEFORE</code> and <code>AFTER</code> but not <code>INSTEAD OF</code>; SQL Server supports <code>AFTER</code> and <code>INSTEAD OF</code> but not <code>BEFORE</code>. PostgreSQL is the system in this lecture that offers all three.</p>
+<div class="important-note">
+  <p><strong>Worked Build — <code>INSTEAD OF INSERT</code> on a Join View:</strong> Timing stops being abstract once a write has no single home. <code>INSTEAD OF</code> triggers may only be defined on views, always at row level, and they do not support a <code>WHEN</code> condition — so the splitting decision lives inside the function. Suppose <code>teams(team_id, team_name)</code> and <code>players(player_id, name, team_id)</code> are joined by <code>v_player_view AS SELECT p.player_id, p.name AS player_name, p.team_id, t.team_name FROM players p JOIN teams t ON t.team_id = p.team_id</code>. The view is not automatically updatable (it spans two tables), so an <code>INSERT</code> into it needs this trigger:</p>
+  <pre><code>CREATE FUNCTION fn_player_view_insert()
+RETURNS trigger LANGUAGE plpgsql AS
+-- BEGIN
+--   INSERT INTO teams(team_id, team_name)
+--     VALUES (NEW.team_id, NEW.team_name)
+--     ON CONFLICT (team_id) DO NOTHING;
+--   INSERT INTO players(player_id, name, team_id)
+--     VALUES (NEW.player_id, NEW.player_name, NEW.team_id);
+--   RETURN NEW;
+-- END;</code></pre>
+  <pre><code>CREATE TRIGGER trg_player_view_insert
+INSTEAD OF INSERT ON v_player_view
+FOR EACH ROW
+EXECUTE FUNCTION fn_player_view_insert();</code></pre>
+  <p>The worker first guarantees the team row exists, then writes the player row with the foreign key — one view-row becomes two base-table writes. <code>RETURN NEW</code> is load-bearing: a non-null return signals that the trigger performed the modification, so the statement counts the row as affected and <code>INSERT … RETURNING</code> shows the view row. Returning <code>NULL</code> would report "nothing changed" even though the base tables were written.</p>
+</div>
+<div class="example-box">
+  <p><strong>Trace:</strong> <code>INSERT INTO v_player_view VALUES (7, 'Asha', 3, 'Reds') RETURNING *;</code> with no team 3 yet → the function inserts team <code>(3, 'Reds')</code>, inserts player <code>(7, 'Asha', 3)</code>, returns <code>NEW</code>, and the caller sees one affected row. Repeating the insert for player 8 on team 3 hits <code>ON CONFLICT DO NOTHING</code> on the team insert and still adds the player. Sense-check: the view never stores anything itself — every write lands in exactly the base tables, once per view row.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> <code>BEFORE</code> is the only timing that can modify <code>NEW</code> and have the change land. <strong>Assumption:</strong> the trigger runs inside the same transaction as the firing statement, so raising an exception rolls the statement back. What breaks if ignored: putting repair logic in an <code>AFTER</code> trigger and wondering why stored values never change.</p>
 </div>
@@ -620,6 +641,28 @@ flowchart TD
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Statement level runs once per statement for batch and clock rules; row level runs per row for value rules. The cost and visibility trade is the bridge into the reference table of what is allowed where.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Transition Tables — Set Access from a Statement Trigger:</strong> "No row images at statement level" has a named remedy. An <code>AFTER</code> trigger may declare <code>REFERENCING OLD TABLE AS oldtab NEW TABLE AS newtab</code>, after which those names are queryable relations inside the trigger function holding <em>every</em> row the firing statement inserted, updated, or deleted. <code>OLD TABLE</code> holds before-images (only for <code>UPDATE</code>/<code>DELETE</code> triggers); <code>NEW TABLE</code> holds after-images (only for <code>INSERT</code>/<code>UPDATE</code>). The trigger still runs once per statement — it just reads the whole statement's effect as one set.</p>
+</div>
+<pre><code>CREATE FUNCTION fn_check_transfer_zero()
+RETURNS trigger LANGUAGE plpgsql AS
+-- BEGIN
+--   IF (SELECT SUM(amount) FROM inserted) &lt;&gt; 0 THEN
+--     RAISE EXCEPTION 'transfer rows must net to zero';
+--   END IF;
+--   RETURN NULL;
+-- END;</code></pre>
+<pre><code>CREATE TRIGGER trg_transfer_insert
+AFTER INSERT ON transfer
+REFERENCING NEW TABLE AS inserted
+FOR EACH STATEMENT
+EXECUTE FUNCTION fn_check_transfer_zero();</code></pre>
+<div class="example-box">
+  <p><strong>Worked Trace:</strong> <code>INSERT INTO transfer VALUES (1, 2, 100), (2, 1, -100);</code> fires the statement trigger <strong>once</strong>. The <code>inserted</code> transition table holds both rows, <code>SUM(amount) = 0</code>, and the statement commits. A single-row <code>INSERT … VALUES (1, 2, 50)</code> gives <code>SUM = 50</code>, the exception fires, and the whole statement rolls back — no partial row survives. The same shape validates a batch that row triggers would have to re-derive row by row. For <code>AFTER UPDATE</code>, declaring both <code>OLD TABLE</code> and <code>NEW TABLE</code> lets one statement-level call join before- and after-images on the key to audit exactly which rows a multi-row update touched.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls:</strong> Requesting transition tables on a <code>BEFORE</code> or <code>INSTEAD OF</code> trigger — only <code>AFTER</code> on a plain (non-foreign) table qualifies. Combining <code>REFERENCING</code> with a constraint trigger, or with an <code>UPDATE OF column</code> list — both are rejected. Naming the same transition relation twice, or asking for <code>OLD TABLE</code> on an <code>INSERT</code> trigger where no before-images exist. Expecting transition tables outside the trigger function — the names exist only for that one firing.</p>
 </div>
 
 <h2 id="35.3-trigger-reference-table">35.3 Trigger Reference Table</h2>
@@ -784,6 +827,17 @@ EXECUTE PROCEDURE trigger_function_name();</code></pre>
 <p>Column-scoped and conditional variants reuse the same shape: <code>AFTER UPDATE OF id ON pk_table</code> narrows the event to one column, <code>WHEN (condition)</code> narrows firing to matching rows, and <code>EXECUTE PROCEDURE fn_cancel_with_message('...')</code> passes a fixed literal into <code>TG_ARGV[0]</code>.</p>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> Binding before the function exists — create the worker first. Putting the trigger name where the function name belongs in the last line. Choosing <code>AFTER</code> when the job needs to reshape <code>NEW</code> — only <code>BEFORE</code> can do that. Forgetting <code>FOR EACH ROW</code> versus <code>FOR EACH STATEMENT</code> and then wondering why row images are missing.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Constraint Triggers — Firing Deferred to COMMIT:</strong> Regular <code>AFTER</code> triggers fire at end of statement. A <em>constraint trigger</em> (<code>CREATE CONSTRAINT TRIGGER</code>) adds one timing option: the firing can be queued to the end of the <em>transaction</em> with <code>DEFERRABLE INITIALLY DEFERRED</code>, so the check sees the final state rather than a half-built intermediate state. Constraint triggers must be <code>AFTER … FOR EACH ROW</code> on plain tables, are expected to raise an exception when the rule they implement is violated, and their <code>WHEN</code> condition is still evaluated immediately — only the function call is deferred. <code>SET CONSTRAINTS trigger_name IMMEDIATE</code> forces any queued firings to run mid-transaction on demand.</p>
+</div>
+<pre><code>CREATE CONSTRAINT TRIGGER trg_order_total_matches
+AFTER INSERT OR UPDATE OR DELETE ON order_lines
+DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW
+EXECUTE FUNCTION fn_check_order_total();</code></pre>
+<div class="example-box">
+  <p><strong>Worked Trace:</strong> Rule: an order header's stored total must equal the sum of its lines, but the header is written first. <code>BEGIN;</code> insert header <code>total = 300</code>; insert line <code>120</code> — an immediate check would fail here (<code>120 &lt;&gt; 300</code>), but the deferred trigger only queues. Insert line <code>180</code>; <code>COMMIT;</code> now the queued firings run against the finished state: <code>SUM(lines) = 300 = header.total</code>, so the transaction commits. The variant that commits after only the <code>120</code> line raises the worker's exception <em>at COMMIT</em> and the entire transaction — header included — rolls back. Sense-check: deferral judges the last state, never the intermediate ones; the cost is that callers learn of violations at commit time, not at statement time.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Worker first, wiring second, five answers in the binding. With the pattern memorized, the players audit is the first full build.</p>
@@ -1230,6 +1284,52 @@ EXECUTE PROCEDURE generic_cancel_op();</code></pre>
   <p><strong>Canonical Fix:</strong> Wrap the pair in a labeled <code>&lt;&lt;insert_update&gt;&gt; LOOP</code> inside the worker: attempt the <code>UPDATE</code> and <code>EXIT</code> when <code>FOUND</code>; otherwise try the <code>INSERT</code> and <code>EXIT</code> on success; catch <code>WHEN UNIQUE_VIOLATION THEN</code> with an empty handler so the loop retries. The retry re-runs the update, which now finds the row the competing transaction committed, so each event is counted exactly once. The same trigger also serializes every writer onto one hot row, which is why the lean write path below prefers handing the work outside.</p>
   <p><strong>Takeaway:</strong> Correctness and cost are separate: the retry fixes lost/duplicate counts, but a single hot counter row still caps throughput. Sense-check: without the retry, the second transaction of a new day is the one that fails.</p>
 </div>
+<div class="important-note">
+  <p><strong>Trigger Lifecycle — Enabling, Disabling, and Replication Modes:</strong> Dropping a trigger to pause it destroys the definition; PostgreSQL instead keeps the trigger in the catalog with a firing mode set by <code>ALTER TABLE … ENABLE/DISABLE [REPLICA|ALWAYS] TRIGGER</code>. Which sessions a trigger fires in is decided jointly by that mode and the session's <code>session_replication_role</code> (<code>origin</code> for normal sessions, <code>replica</code> for apply workers):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Coding in <code>pg_trigger.tgenabled</code></th>
+        <th>Syntax</th>
+        <th>Fires when</th>
+        <th>Purpose / Risk</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>O</code> (origin, default)</td>
+        <td><code>ENABLE TRIGGER name</code></td>
+        <td>Replication role is <code>origin</code> or <code>local</code></td>
+        <td>Normal application writes; replicated origins do not re-fire on subscribers</td>
+      </tr>
+      <tr>
+        <td><code>D</code> (disabled)</td>
+        <td><code>DISABLE TRIGGER name | USER | ALL</code></td>
+        <td>Never</td>
+        <td>Bulk-load pause; a disabled trigger still exists and can be re-enabled in place</td>
+      </tr>
+      <tr>
+        <td><code>R</code> (replica)</td>
+        <td><code>ENABLE REPLICA TRIGGER name</code></td>
+        <td>Only when the role is <code>replica</code></td>
+        <td>Subscriber-side follow-on work runs exactly once, during replication apply</td>
+      </tr>
+      <tr>
+        <td><code>A</code> (always)</td>
+        <td><code>ENABLE ALWAYS TRIGGER name</code></td>
+        <td>Every replication role</td>
+        <td>External alerts that must fire on replicas too — duplicate alerts are the known risk</td>
+      </tr>
+    </tbody>
+  </table>
+  <pre><code>ALTER TABLE audit DISABLE TRIGGER trg_audit_trigger;
+COPY audit FROM '/data/load.csv';
+ALTER TABLE audit ENABLE TRIGGER trg_audit_trigger;</code></pre>
+  <p>Prefer disabling one named trigger: <code>DISABLE TRIGGER USER</code> leaves internally generated constraint triggers (foreign keys, deferrable uniqueness) untouched, while <code>DISABLE TRIGGER ALL</code> needs superuser when such internal triggers exist and silently suspends integrity enforcement with them. On a partitioned table, altering the parent updates clone triggers on its partitions unless <code>ONLY</code> is specified. Verify state any time with <code>SELECT tgname, tgenabled FROM pg_trigger WHERE tgrelid = 'audit'::regclass AND NOT tgisinternal;</code> — the <code>O</code>/<code>D</code>/<code>R</code>/<code>A</code> letter is the live mode.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls:</strong> Bulk-loading with auditing disabled and forgetting the window in the audit trail — every row loaded while <code>D</code> is loaded is, by design, unlogged; record the window. Setting <code>ENABLE ALWAYS</code> on a trigger that already propagated its effects on the origin, so subscribers double-apply summaries. Assuming default (<code>O</code>) triggers fire on a logical-replication subscriber — they do not; that is precisely what <code>R</code> mode exists for. Disabling <code>ALL</code> to pause one audit trigger and accidentally suspending foreign-key enforcement.</p>
+</div>
 
 <h3 id="35.15.2-asynchronous-notification-with-pg-notify-and-listen" class="subsection-title">35.15.2 Asynchronous Notification with pg_notify and LISTEN</h3>
 <div class="important-note">
@@ -1307,6 +1407,53 @@ EXECUTE PROCEDURE twcache.tg_notify_counters('tweet.activity');</code></pre>
 <p>Two variables carry the facts functions need. The tag variable holds the command tag only, such as create table, drop table, or alter table, never the full command text. The event variable holds the event name: command start, command end, drop, or table rewrite. Later builds test the tag to limit a trigger to create-table work and log the event name for the trail. In code these arrive as <code>tg_tag</code> and <code>tg_event</code>, and the <code>WHEN TAG IN ('CREATE TABLE')</code> clause tests the tag before the function even runs.</p>
 <div class="example-box">
   <p><code>CREATE TABLE t1 (id INT)</code> with a start watcher scoped to <code>CREATE TABLE</code>: the tag reads <code>CREATE TABLE</code>, the event reads <code>ddl_command_start</code>, the function logs both plus the user and the moment. An <code>ALTER TABLE</code> in the same session does not wake this watcher — wrong tag, no fire. That tag test is what keeps the audit log focused instead of noisy.</p>
+</div>
+<div class="important-note">
+  <p><strong>Completing the Event List — <code>login</code> and Object-Detail Functions:</strong> The four events above are not the whole taxonomy. Current PostgreSQL supports a fifth: <code>login</code>, fired when an authenticated user logs into the database (it also fires on standby servers). And while <code>tg_tag</code> never carries the full command text, end- and drop-stage event triggers can retrieve the actual objects affected through set-returning helper functions — calling any helper outside its own event raises an error:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Event</th>
+        <th>Helper function usable inside the trigger</th>
+        <th>What it returns per row</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>ddl_command_end</code></td>
+        <td><code>pg_event_trigger_ddl_commands()</code></td>
+        <td>One row per base command: <code>command_tag</code>, <code>object_type</code>, <code>schema_name</code>, <code>object_identity</code>, <code>objid</code>/<code>objsubid</code>, <code>in_extension</code></td>
+      </tr>
+      <tr>
+        <td><code>sql_drop</code></td>
+        <td><code>pg_event_trigger_dropped_objects()</code></td>
+        <td>Every dropped object: <code>original</code> and <code>normal</code> dependency flags, <code>object_type</code>, <code>schema_name</code>, <code>object_name</code>, <code>object_identity</code>, <code>is_temporary</code></td>
+      </tr>
+      <tr>
+        <td><code>table_rewrite</code></td>
+        <td><code>pg_event_trigger_table_rewrite_oid()</code>, <code>pg_event_trigger_table_rewrite_reason()</code></td>
+        <td>The table about to be rewritten, plus a reason bitmap: 1 persistence changed, 2 column default changed, 4 column type changed, 8 access method changed</td>
+      </tr>
+      <tr>
+        <td><code>login</code></td>
+        <td>None — use <code>session_user</code> / <code>current_database()</code></td>
+        <td>Authentication-time facts only; no DDL has occurred</td>
+      </tr>
+    </tbody>
+  </table>
+  <pre><code>CREATE FUNCTION fn_event_drop_audit()
+RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER AS
+-- BEGIN
+--   FOR obj IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP
+--     INSERT INTO audit_ddl(username, event, ddl_command, ddl_add_time)
+--     VALUES (session_user, tg_event,
+--             obj.object_type || ' ' || obj.object_identity, now());
+--   END LOOP;
+-- END;</code></pre>
+  <p>Two timing facts make the helpers usable: <code>ddl_command_end</code> fires after the actions landed but before commit, so catalogs already show the new objects; <code>sql_drop</code> fires after the objects were deleted from the catalogs, which is exactly why the helper must hand back their identities — they cannot be looked up anymore.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls — the <code>login</code> Event:</strong> A buggy <code>login</code> trigger can block <em>every</em> subsequent login, including rescue attempts; recovery is restarting with <code>event_triggers = off</code> or in single-user mode, then dropping the faulty trigger. <code>login</code> triggers must avoid writing to the database when running on a standby, avoid long-running queries, and cannot be cancelled by cancelling in <code>psql</code> while the trigger runs. Reserve <code>login</code> for cheap session facts; heavy work belongs in the first real statement.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Start, end, rewrite, drop; tag plus event name.</p>

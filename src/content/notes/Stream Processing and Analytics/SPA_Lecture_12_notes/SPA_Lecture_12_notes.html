@@ -516,6 +516,17 @@
 <h3 id="12.3.3-overlapping-events">12.3.3 Overlapping Events</h3>
 <p>Can you expect overlapping events in a sliding window? Yes. Overlap means some events are processed more than once — they are reprocessed across micro-batches. In the example, E4 and E5 appear in the 12:10 run and again in the 12:15 run; E6 appears in both the 12:10 and 12:15 runs. That is the whole contrast with the tumbling window: in the tumbling case there are no common events between batches, while in the sliding case common events are normal and expected.</p>
 <p><strong>The overlap is deliberate, not wasteful.</strong> Because each run covers \(B\) minutes of data but the slides advance only \(S\) minutes, the older \(B - S\) minutes of any run are exactly the newest \(B - S\) minutes of the run before it. In the example, \(B - S = 5\) minutes of every window repeat in the next one. The repetitions are what make a moving average smooth: the 12:15 average still reflects E4–E6, so the output changes gradually instead of restarting from scratch. The same property explains the memory cost: the engine must keep up to \(B\) minutes of events alive between triggers.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how an engine avoids reprocessing every event in every window: panes.</strong> The naive reading of the overlap above is expensive: because each run covers \(B\) minutes but slides only \(S\), one event is assigned to multiple windows. The exact replication factor is</p>
+  <p>\[ \text{windows per event} = \left\lceil \frac{B}{S} \right\rceil \qquad (\text{exactly } B/S \text{ when } S \text{ divides } B) \]</p>
+  <p>so \(S = 5\), \(B = 10\) processes each event twice, while \(S = 1\), \(B = 60\) processes it sixty times. Engines claw most of that cost back by splitting the timeline into <em>panes</em> — tumbling slices of length \(S\) aligned to the slide boundaries — pre-aggregating each pane once, and combining the \(B/S\) pane partials that make up a firing window. This is the standard implementation behind what several frameworks call a <em>hopping window</em>: same fixed boundaries and overlap as this lecture's sliding window, different name, implemented by first computing the small tumbling panes and then aggregating adjacent ones. The same assigner family also contains the <em>global window</em>, which assigns every element of a key to a single window with no natural time end at all; it computes nothing by time alone and is only useful together with a custom firing rule, so it is an assigner's extreme case rather than a fourth timing pattern.</p>
+  <p><strong>Invertible vs non-invertible aggregates decide what "combine" costs.</strong> A pane partial for sum, count, or average (stored as sum + count) is <em>invertible</em>: when a pane expires, subtract it — \(\text{new total} = \text{old total} - \text{expired pane} + \text{new pane}\) — and the window is updated in \(O(1)\) pane operations. A partial for maximum, minimum, top-\(K\), median, or distinct count is <em>non-invertible</em>: there is no subtraction that undoes an expired pane's contribution (if the expired pane held the maximum, the new maximum is unknowable from the old maximum alone), so the engine must retain per-pane partials and re-combine them at firing time. Pane combining still avoids per-event reprocessing — it touches \(B/S\) partials instead of every event again — but it cannot be reduced to a single running value.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked pane trace.</strong> \(S = 5\) minutes, \(B = 10\) minutes, so every window is two panes. Suppose the pane partials are: pane [12:00, 12:05) — sum 30, count 3, max 12; pane [12:05, 12:10) — sum 20, count 2, max 11; pane [12:10, 12:15) — sum 15, count 2, max 8.</p>
+  <p><em>Window firing at 12:10</em> = panes 1 + 2: sum \(= 30 + 20 = 50\), count \(= 5\), average \(= 50/5 = 10\), max \(= \max(12, 11) = 12\).</p>
+  <p><em>Window firing at 12:15</em> = panes 2 + 3: sum \(= 20 + 15 = 35\) (invertible shortcut: \(50 - 30 + 15 = 35\)), count \(= 4\), average \(= 35/4 = 8.75\), but max \(= \max(11, 8) = 11\) — obtained by re-combining the retained pane maximums, because "subtract pane 1" does not exist for a maximum. Sense-check: each event was aggregated exactly once into its own pane; the repeated work across firings is only over two pane partials, never over the raw events.</p>
+</div>
 <table>
   <thead>
     <tr>
@@ -592,6 +603,20 @@
   <p>Everything seen before that gap is one session; a later event after the gap opens a brand-new session. Unlike \(B\) and \(S\), the value \(\Delta\) is not a computation schedule at all — it is a patience threshold: how long you wait before declaring a user gone.</p>
 </div>
 <p><strong>Intuition: the group photo.</strong> A photographer asks everyone to hold still for the picture. People keep arriving; each new arrival resets the countdown. If someone arrives within \(\Delta\) seconds of the last arrival, they join the current photo. If the doorway stays empty for more than \(\Delta\) seconds, the photographer closes this photo and will start a new one for whoever shows up later. The photo — not the clock — ends when the arrivals stop coming. A session window is the same: it ends when the <em>events</em> stop coming, and only they can end it.</p>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — sessions as merging windows.</strong> The consecutive-gap rule above is the observable behaviour; the mechanism production assigners use to implement it is interval merging. Every event at time \(t\) first claims the interval \([t,\; t + \Delta)\). Intervals of the same key that overlap or touch are merged into one session window, and the merged window's end is the end of its latest interval:</p>
+  <p>\[ [a_1, b_1) \cup [a_2, b_2) \;\text{merge when intervals overlap or touch} \;\Longrightarrow\; [\min(a_1,a_2),\; \max(b_1,b_2)) \]</p>
+  <p>Two consequences follow that the in-order gap rule hides. First, sessions are <em>merging windows</em>: their state (and any partial aggregate) must be mergeable when two sessions fuse, unlike tumbling windows whose state is simply discarded at the boundary. Second, the gap \(\Delta\) need not be one global constant — assigners such as Flink's also accept a <em>dynamic gap</em> extracted per element, so a paid user's session can be given a longer patience threshold than a casual visitor's, event by event. The static \(\Delta\) of §12.4.1 is the special case where the extractor returns the same value for every element.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked bridging trace.</strong> One user, \(\Delta = 10\) minutes, events timestamped 12:00, 12:08, 12:20, 12:28.</p>
+  <ul>
+    <li>12:00 claims [12:00, 12:10); 12:08 claims [12:08, 12:18). The intervals overlap, so they merge into session [12:00, 12:18).</li>
+    <li>12:20 claims [12:20, 12:30); 12:28 claims [12:28, 12:38). They merge into a second session [12:20, 12:38). Gap check: 12:20 − 12:08 = 12 &gt; \(\Delta\), so two sessions exist — exactly as the gap rule predicts.</li>
+    <li>Now an event timestamped 12:14 is processed (it arrived late, after the 12:28 event). It claims [12:14, 12:24), which overlaps <em>both</em> existing sessions, so all three intervals fuse into a single session [12:00, 12:38) containing all five events.</li>
+  </ul>
+  <p>Sense-check: no single consecutive gap in the final timestamp order exceeds \(\Delta = 10\) (gaps are 8, 6, 6, 8 minutes), so one session is the correct answer — but only the merging mechanism produces it when arrivals are out of timestamp order. A purely forward scan that closes a session the moment \(\Delta\) elapses would have wrongly split this visit in two.</p>
+</div>
 <h3 id="12.4.2-the-session-timeline-example">12.4.2 The Session Timeline Example</h3>
 <p>The timeline example in class: a user logs into a website at 12:00 and does nothing until 12:10 — no actions at all, just the page open. Then some activity happens, a few actions, and then silence again. Between the last activity and the next activity there is a stretch with no activity at all — the user has not generated any digital event in that stretch. That whole stretch, from the first activity to the inactivity gap, is one session. When the session ends, the window processing starts: you take all the events that were produced during that session and run your analysis on them as one unit.</p>
 <div class="example-box">
@@ -759,6 +784,41 @@
   <p>\[ D_k \neq D_{k-1} \]</p>
   <p>— the distribution the stream is drawn from changes over time. Consequences: a model or threshold tuned to window 1's statistics (say, "normal traffic looks like this") silently mismatches window 2's data; counts, hot lists, and alerts built from old statistics drift away from reality. Continuous analytics must treat every statistic as provisional and rebuild it as the stream moves — which is exactly why the lecture stresses that counts are "a moving thing".</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — drift has a rate and a shape, and both decide the response.</strong> Writing the joint distribution at time \(t\) as \(P_t(x, y) = P_t(y \mid x)\,P_t(x)\), the literature separates four patterns of change, plus one structural distinction:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Drift pattern</th>
+        <th>How \(P_t\) changes</th>
+        <th>Streaming consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Sudden (abrupt)</strong></td>
+        <td>\(P_t\) switches to a new distribution at one instant</td>
+        <td>Old statistics are invalid immediately; the summary must be reset, not nudged — e.g. a fraud rule change overnight</td>
+      </tr>
+      <tr>
+        <td><strong>Gradual</strong></td>
+        <td>A mixture shifts over a transition interval: \(P_t = (1 - \alpha_t) P_{\text{old}} + \alpha_t P_{\text{new}}\), with \(\alpha_t\) rising from 0 to 1</td>
+        <td>Both regimes coexist during the transition; any single-window statistic is a blend of two behaviours</td>
+      </tr>
+      <tr>
+        <td><strong>Incremental</strong></td>
+        <td>\(P_t\) moves in small steps through intermediate concepts that are never the final one</td>
+        <td>No single "new" distribution to converge to; tracking must be continuous, e.g. slow sensor recalibration</td>
+      </tr>
+      <tr>
+        <td><strong>Recurring</strong></td>
+        <td>Concepts cycle back: \(P_{t_1} = P_{t_2}\) after a different regime intervenes</td>
+        <td>Discarding the old model loses value — retaining per-regime summaries pays off when the regime returns, e.g. weekday/weekend traffic</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Virtual vs real drift.</strong> If only the input distribution changes (\(P_t(x)\) shifts) while the conditional \(P_t(y \mid x)\) stays fixed, the change is <em>virtual</em> drift: decision rules may remain valid, but counts, hot lists, and sampling-based estimates still go stale because they describe \(P_t(x)\). If \(P_t(y \mid x)\) itself changes, the drift is <em>real</em>: the mapping from inputs to correct outputs has moved, and any model or threshold fitted earlier is wrong, not merely old. The lecture's \(D_k \neq D_{k-1}\) test detects that <em>something</em> moved; the pattern in this table decides whether the correct reaction is to reset, to blend, to track continuously, or to remember.</p>
+</div>
 <p>Beyond concept drift, there are resource constraints and domain constraints on streaming algorithms: memory and time budgets that force the sampling and approximation in the first place. The memory budget is the fundamental one — a finite machine cannot hold an unbounded stream, so every streaming algorithm must compress what it sees into a bounded summary. Time budgets matter too: an event arrives, and the algorithm has only the instant between arrivals to update its summary. Domain constraints are the business ones — for example, a regulator may require certain records kept for months, which shapes what can be summarized versus what must be stored whole.</p>
 <div class="warning-box">
   <p><strong>Pitfalls.</strong> (1) Treating a streaming answer as exact: because the data is sampled, a reported count or top list is an estimate with randomness around the true value. (2) Tuning parameters on one window and never re-checking: concept drift makes static tuning age badly — a fraud threshold tuned on January's stream misreads February's. (3) Confusing "the algorithm is deterministic" with "the answer is exact": determinism of \(f\) does nothing about the randomness of the sample \(S\). (4) Ignoring the time budget: an algorithm that cannot finish between two consecutive arrivals falls behind forever, since the stream does not wait.</p>
@@ -821,6 +881,17 @@
   <p><strong>Worked example.</strong> A window holds \(n = 5\) events: E1, E2, E3, E4, E5. Each event's chance of being the pick is</p>
   <p>\[ P(E_i) = \frac{1}{5} = 0.2 \quad (i = 1, \dots, 5) \]</p>
   <p>If the window later grows to \(n = 10\) events, every chance drops to \(1/10 = 0.1\). Sense-check: the five individual probabilities add up to \(5 \times 0.2 = 1\), as a proper probability spread over five candidates must. The bigger the window, the smaller each equal share — that is the honest trade of random sampling.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — "probably right" has a price tag: the \((\varepsilon, \delta)\) guarantee.</strong> Section 12.6.2 concluded \(\hat\theta = f(S)\) is a random variable because \(S\) is random. Streaming theory turns that into a contract: an estimator is an <em>\((\varepsilon, \delta)\)-approximation</em> if</p>
+  <p>\[ \Pr\bigl[\, |\hat\theta - \theta| \le \varepsilon \,\bigr] \;\ge\; 1 - \delta \]</p>
+  <p>— error at most \(\varepsilon\), with probability at least \(1 - \delta\). For the sampling contract of this section, estimate a proportion \(p\) (say, the fraction of events with some property) by the sample proportion \(\hat p\) from a sample of size \(n\). The estimator is unbiased, \(E[\hat p] = p\), and its variance obeys \(\mathrm{Var}(\hat p) = p(1-p)/n \le 1/(4n)\), so the standard error satisfies \(\mathrm{SE}(\hat p) \le 1/(2\sqrt n)\): error shrinks like \(1/\sqrt n\), which is why quadrupling a reservoir only halves the error. Hoeffding's inequality sharpens the tail bound to exponential form, \(\Pr[|\hat p - p| \ge \varepsilon] \le 2e^{-2n\varepsilon^2}\) (valid also for sampling without replacement), and inverting it gives the sample size a guarantee costs:</p>
+  <p>\[ n \;\ge\; \frac{\ln(2/\delta)}{2\varepsilon^2} \]</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation.</strong> Requirement: estimate a proportion to within \(\varepsilon = 0.02\), with confidence \(1 - \delta = 95\%\) (so \(\delta = 0.05\)).</p>
+  <p>\[ n \ge \frac{\ln(2/0.05)}{2 \times 0.02^2} = \frac{\ln 40}{0.0008} \approx \frac{3.689}{0.0008} \approx 4612 \]</p>
+  <p>So a reservoir of about \(K = 4612\) samples buys "\( \pm 0.02 \) at 95% confidence" — and loosening to \(\varepsilon = 0.05\) drops the requirement to \(n \ge \ln 40 / (2 \times 0.05^2) \approx 738\). Sense-check: tightening the tolerated error from 0.05 to 0.02 (a factor of 2.5) multiplies the sample by \(2.5^2 = 6.25\) (\(738 \times 6.25 \approx 4612\)) — the \(\varepsilon^{-2}\) law in action. This is the quantitative content behind §12.6's warning that a streaming answer is an estimate: \(\varepsilon\) and \(\delta\) are chosen by the designer, and \(K\) is the memory bill paid to achieve them.</p>
 </div>
 <div class="warning-box">
   <p><strong>Assumptions & scope.</strong> The \(1/n\) contract holds only while three conditions hold:</p>
@@ -975,6 +1046,21 @@
 <p>The professor accepted any transformation that keeps the index within the reservoir size — a student suggested an alias-style condition, and the reply was that any transformation is fine. The only caution: look at the variant carefully, especially when the reservoir size is small; with a large reservoir the plain algorithm already works.</p>
 <div class="key-concept">
   <p><strong>Why the remainder is always in range.</strong> The modulo operation divides \(M\) by \(K\) and keeps the remainder: \(M \bmod K\) lies in \(\{0, 1, \dots, K-1\}\), and mapping the 0 remainder back to \(K\) (or treating the reservoir as 0-indexed, as the class example does by calling \(4 \bmod 3 = 1\) the first slot) guarantees a valid position. The transformation's only job is to turn an out-of-range draw into an in-range one so that the algorithm always has a chance to update. Any other mapping with the same guarantee — the student's alias-style condition included — is equally acceptable to the professor; what matters is that the variant is checked carefully, because the remap can change the sampling's fairness when the reservoir is small.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the canonical reservoir family has two more members, and neither is the modulo remap.</strong> Algorithm R (§12.8.1) spends one random draw on <em>every</em> stream element, including the long stretches where rejection is almost certain. The literature's standard replacements keep the exact uniformity invariant \(\Pr[R_i = T] = 1/\binom{i}{K}\) proved above while removing that waste:</p>
+  <ul>
+    <li><strong>Algorithm L (skip-ahead, Li 1994; optimal in the sense of Vitter 1985).</strong> Between successive reservoir entries, the number of skipped elements follows a geometric distribution whose parameter is tracked in a single value \(W\), initialised as \(W \leftarrow \exp(\ln U / K)\) for \(U \sim \mathrm{Uniform}(0,1)\). Each step draws the skip count directly, \(S \leftarrow 1 + \lfloor \ln U' / \ln(1 - W) \rfloor\), jumps \(S\) positions forward without examining them, replaces one uniformly chosen slot, and updates \(W \leftarrow W \cdot \exp(\ln U'' / K)\). The algorithm makes random decisions only \(O\bigl(K(1 + \log(n/K))\bigr)\) times in expectation — Algorithm R's expected number of <em>replacements</em> is \(K(H_n - H_K) \approx K \ln(n/K)\) (about 921 for \(K = 100\), \(n = 10^6\)), yet R still draws a random number for all \(10^6\) elements, while L draws only around its replacement points.</li>
+    <li><strong>Algorithm A-ES (weighted reservoir, Efraimidis &amp; Spirakis).</strong> When element \(i\) carries a positive weight \(w_i\), draw \(u_i \sim \mathrm{Uniform}(0,1)\) and compute the key \(k_i = u_i^{1/w_i}\); keep the \(K\) largest keys in a min-heap (the heap minimum is the current threshold). Heavier items get systematically larger keys — this is weighting by the item's own importance, a different axis from recency-biased sampling, which belongs with the decaying-window material later in the course. With all weights equal, \(k_i = u_i\) and A-ES collapses to keeping the \(K\) largest uniform keys, a uniform sample.</li>
+  </ul>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — the modulo remap breaks the invariant of §12.8.1.</strong> Forcing every out-of-range draw back into \(1..K\) feels like fixing the small-reservoir stall, but it destroys the rejection probability \(1 - K/i\) on which the uniformity proof depends. The \(K = 1\) case exposes it completely: \(M \bmod 1 = 0\) for every draw, so the single slot is replaced by <em>every</em> element and the reservoir always holds the most recent element — \(\Pr[\text{latest element held}] = 1\), not \(1/n\). For general \(K\), recent elements are similarly over-represented and old survivors under-represented. The correct reading of the stall (§12.8.3) is that rare updates as \(i\) grows are <em>required</em> by uniformity: \(\Pr[M \le K] = K/i\) is not an inefficiency to patch, it is the mechanism that keeps every \(K\)-subset equiprobable. Algorithm L is the legitimate remedy — it preserves that probability while skipping the draws that would be rejected anyway.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked A-ES keys.</strong> Reservoir size \(K = 2\); four weighted items arrive with draws \(u\) and weights \(w\): A (\(w = 1\), \(u = 0.8\)), B (\(w = 4\), \(u = 0.8\)), C (\(w = 1\), \(u = 0.5\)), D (\(w = 2\), \(u = 0.9\)).</p>
+  <p>\[ k_A = 0.8^{1/1} = 0.800, \quad k_B = 0.8^{1/4} \approx 0.946, \quad k_C = 0.5^{1/1} = 0.500, \quad k_D = 0.9^{1/2} \approx 0.949 \]</p>
+  <p>Keeping the two largest keys leaves the reservoir holding <strong>B and D</strong>. Sense-check: A and B drew the <em>same</em> \(u = 0.8\), yet B's key is far larger purely because its weight is 4 — weighting bends the key distribution toward important items without any per-item coin flips. C, with the smallest key, is discarded even though it arrived; in A-ES a low key is a permanent rejection once the heap holds \(K\) larger keys.</p>
 </div>
 <h3 id="12.8.5-student-questions-and-answers">12.8.5 Student Questions and Answers</h3>
 <div class="important-note">

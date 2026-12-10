@@ -393,6 +393,18 @@
 <tr><td><strong>Summary Query Speed</strong></td><td>Slow (Heavy runtime aggregation)</td><td>Near-instantaneous (Pre-aggregated)</td></tr>
 </table>
 
+<div class="important-note">
+<p><strong>Beyond the Binary Choice — The Lightly Summarized Level:</strong> The high/low table above is a simplification. In the architected warehouse environment a third, intermediate level is common: <em>lightly summarized data</em> held on disk between atomic detail and highly summarized executive aggregates. It is summarized only to the grain at which downstream marts and DSS applications actually consume data — for example, account activity summarized to one row per account per month, or part activity summarized by day by part. The business definitions at the lightly summarized level are the same data, in terms of definition, as at the detailed level; what changes is only the row count. Queries and mart feeds that would otherwise scan every transaction then read the lightly summarized rows instead.</p>
+<table>
+<tr><th>Missing Level / Case</th><th>What It Holds</th><th>Failure It Prevents</th></tr>
+<tr><td><strong>Lightly summarized level (on disk)</strong></td><td>Detail summarized to the consumption grain of marts and DSS applications, under the same business definitions as the atomic level</td><td>Every mart feed and DSS query re-scanning atomic detail when a far smaller, definition-identical relation would serve</td></tr>
+<tr><td><strong>Too-fine sources raised at ingestion</strong></td><td>Manufacturing process-control (analog) data and web clickstream logs, edited, cleansed, resequenced, and summarized before landing</td><td>Storing deep-grain by-product data that is voluminous and unusable for warehouse analysis as recorded</td></tr>
+</table>
+<p><strong>Irreversibility Principle — Store Fine Enough for the Most Detailed Consumer:</strong> Fine-grained data can always be summarized later; data that is not fine enough cannot be broken back down. If the warehouse level is too coarse for a downstream architectural entity, that entity's required detail is unrecoverable from the warehouse. The detailed level must therefore sit at the lowest common denominator: fine enough for every consumer it feeds, with coarser levels derived above it — which is the asymmetry the dual-level design in Section 2.1.3 exploits.</p>
+<p><strong>Setting the Level Iteratively, Not A Priori:</strong> Granularity cannot be fixed correctly on paper alone, because the DSS analyst often cannot envision what is really needed until the data is actually seen. The textbook process is: (1) make a raw row-count estimate on 1-year and 5-year horizons (Section 2.1.6); (2) make an educated first-cut choice of disk-resident levels — too fine wastes processing resources, too coarse forces analysis onto overflow data; (3) build a very small first slice quickly, put it in front of users, carefully listen to feedback (prototyping, joint application design sessions with simulated output, and learning from similar builds all serve this loop), and adjust; (4) repeat. Designing all levels a priori and only then building is identified as the worst stance: if roughly 50% of the first iteration's design proves correct, the iteration has succeeded, because the feedback loop — not the initial guess — is what fixes the granularity.</p>
+<p><strong>How Granularity Is Raised at Ingestion:</strong> Data can be summarized as it moves from source to target, averaged or otherwise calculated during the move, reduced to highest/lowest set values, filtered by conditional logic to only obviously needed records, or — for the too-fine exceptions in the table above — edited, cleansed, resequenced, and summarized during ingestion. The ways data may be summarized are effectively limitless, so the choice must be driven by the downstream grain each consumer requires.</p>
+</div>
+
 <h3 class="subsection-title">2.1.3 Dual Granularity Strategy</h3>
 
 <div class="key-concept">
@@ -473,6 +485,20 @@
 - <strong>Linear Scaling Assumption:</strong> Assumes uniform daily transaction volume \(N_d\). Seasonal spikes (e.g., Black Friday) require buffer multipliers.
 - <strong>Index Space Overhead:</strong> This formula computes net raw table storage. Production physical database design must add a 20% to 30% storage overhead for indexes, b-trees, and database logs.
 - <strong>Retention Scope:</strong> Atomic records beyond \(T_{\text{atomic}}\) must be systematically purged or offloaded to cold tape/object storage (overflow storage).</p>
+</div>
+
+<div class="key-concept">
+<p><strong>Extended Physical Sizing — Growth, Compression, and Overhead:</strong> The equation derived above is a logical, constant-volume estimate. It assumes the same \(N_d\) every day, uncompressed record width \(S_{\text{rec}}\), and table bytes only. Physical capacity planning must extend it in three places:</p>
+<p>1. <strong>Volume growth.</strong> Let daily volume grow at rate \(g\) per day, \(N_d(d) = N_{d,0}(1+g)^d\). The atomic logical footprint over \(T_{\text{atomic}}\) days is then the geometric sum:
+\[S_{\text{atomic,logical}} = S_{\text{rec}} \sum_{d=0}^{T_{\text{atomic}}-1} N_{d,0}(1+g)^d = S_{\text{rec}} \cdot N_{d,0} \cdot \frac{(1+g)^{T_{\text{atomic}}} - 1}{g} \quad (g > 0)\]
+which reduces to \(N_d \cdot S_{\text{rec}} \cdot T_{\text{atomic}}\) as \(g \to 0\). The uniform-volume model therefore under-provisions by the factor:
+\[\frac{S_{\text{with growth}}}{S_{\text{uniform}}} = \frac{(1+g)^{T} - 1}{gT} > 1\]
+For illustration, \(g = 0.001\) per day over \(T = 365\) days gives \((1.001^{365} - 1) / 0.365 \approx 1.21\): the real atomic footprint is about 21% larger than the constant-volume estimate, before any index or log space is added. The same growth term belongs in the aggregate sum only when the summarization counts themselves scale with transaction volume; if \(G_i\) is a per-account or per-product summarization, growth enters through the account/product count instead — the model's growth driver must match the summarization grain.</p>
+<p>2. <strong>Compression.</strong> Physical bytes equal \(c \times\) logical bytes, with \(0 &lt; c \le 1\). The factor \(c\) is platform- and data-dependent, not a textbook constant: an uncompressed row store sits near \(c \approx 1\), whereas modern cloud warehouses reorganize data on load into an internally optimized, compressed, columnar format (for example, Snowflake reorganizes loaded data into compressed columnar micro-partitions), so the same logical rows occupy far fewer physical bytes. Never reuse a compression ratio measured on one platform or data distribution to size another.</p>
+<p>3. <strong>Physical overhead.</strong> Per level \(\ell\), \(S_{\text{phys},\ell} = S_{\text{logical},\ell} \cdot c_\ell \cdot (1 + o_\ell)\), where \(o_\ell\) covers indexes, logs, partition free space, and replication allowances for that level. The assumptions box above uses \(o \approx 0.20\)–\(0.30\) as a planning allowance; the correct value is measured per platform and per level, because summaries and atomic tables index and compress differently.</p>
+<p>Combining the three extensions, the physical plan is a per-level sum rather than the single logical equation:
+\[S_{\text{total,phys}} = \sum_{\ell} (1 + o_\ell) \cdot c_\ell \cdot S_{\text{logical},\ell}\]
+with \(S_{\text{logical},\ell}\) growth-adjusted as in (1). <strong>Pitfall:</strong> applying one shared \(c\) and \(o\) to every level hides exactly the levels whose storage behaviour differs most — highly compressible summaries versus wide, index-heavy atomic detail.</p>
 </div>
 
 <div class="important-note">
@@ -702,6 +728,18 @@ Metadata is universally defined as "data about data." Think of metadata as an en
 
 <p>Metadata is characterized as the "architectural glue" because it binds operational source schemas, staging transformation rules, target warehouse tables, and front-end BI reporting metrics into a unified, traceable system.</p>
 
+<div class="important-note">
+<p><strong>Repository Architectures — Centralized, Decentralized, and Federated:</strong> Section 2.3 names one central repository, but how that repository is implemented is a contested design decision. The textbook records conflicting claims on a centralized repository versus fragmented stores, and three implementable architectures result:</p>
+<table>
+<tr><th>Repository Architecture</th><th>Mechanism</th><th>Strength</th><th>Trade-Off</th></tr>
+<tr><td><strong>Centralized</strong></td><td>One repository, accessible from all parts of the warehouse by end-users, developers, and administrators; business and technical metadata may be two logical directories inside one physical store</td><td>Shared definitions, one versioning and synchronization point, consistent naming conventions</td><td>Hard to administer in a large warehouse; constrains the autonomy of individual tools and processes; must simultaneously satisfy flexible organization, historical versioning, integration, synchronization, and openness requirements</td></tr>
+<tr><td><strong>Decentralized (fragmented)</strong></td><td>Metadata spread across the architecture in several private, tool-specific stores, each in its vendor's proprietary format</td><td>Each tool keeps the metadata format and autonomy it wants; no central bottleneck</td><td>Metadata interchange between processes becomes the core problem: formats, names, definitions, and units conflict across stores and must be reconciled by hand</td></tr>
+<tr><td><strong>Federated / hybrid (modern)</strong></td><td>Distributed capture with logical centralization: collectors instrument each tool and push standardized metadata events into a shared catalog — the OpenLineage standard, for example, models lineage as <em>dataset–job–run</em> events emitted by the executing pipeline</td><td>Discovery, lineage, and impact analysis in one place without rewriting every tool's native store</td><td>Requires a shared event model and consistent naming/object identity across sources; the catalog is only as complete as the instrumentation coverage</td></tr>
+</table>
+<p><strong>The Information Navigator:</strong> A repository is not a passive store. Its navigator component provides the interface from query tools (so tool metadata and warehouse definitions appear side by side), drill-down from a table definition to its attributes and then to individual attribute detail, and review-and-launch access to predefined queries and reports with their parameters. Repository products are therefore evaluated on flexible organization, historical (versioned) content, integration of business and technical views, synchronization with external systems, and open, standards-based exchange — not on storage alone.</p>
+<p><strong>Worked Impact Trace — What Lineage Metadata Buys:</strong> Suppose the CRM source renames its amount column, or changes its currency code set. A repository holding source-to-staging and staging-to-target mappings, cleansing rules, and transformation definitions supports impact analysis before the change is made: (1) transformation metadata identifies every cleansing rule, mapping, and aggregate formula that reads the changed source column; (2) warehouse structural metadata identifies the target columns and summary tables those rules populate; (3) business metadata identifies the semantic-layer metrics, certified reports, and accountable owners downstream of those columns; (4) lineage — which sources and transformations produced the current warehouse values, and in which run — confirms the blast radius against actual execution history, not just design intent. Without the repository, the same trace is reconstructed by interviewing developers and reading pipeline code while the change window is already running.</p>
+</div>
+
 <h3 class="subsection-title">2.3.2 Three Functional Categories of Metadata</h3>
 
 <div class="key-concept">
@@ -717,6 +755,17 @@ Metadata is universally defined as "data about data." Think of metadata as an en
 - <strong>Scope & Audience:</strong> Consumed by business managers, financial analysts, and executive decision-makers.
 - <strong>Core Contents:</strong> Plain-language metric definitions (e.g., explicit business rules defining "Active Account" or "Gross Margin"), table and column business descriptions, reporting dimension ownership, data refresh schedules, and data security classification flags.
 - <strong>Primary Function:</strong> Enables self-service Business Intelligence (BI), allowing non-technical decision-makers to construct ad-hoc queries without IT assistance.</p>
+</div>
+
+<div class="key-concept">
+<p><strong>Reconciling the Two Taxonomies — Functional Categories vs. Business/Technical:</strong> Students will meet a second, competing classification of the same artifacts. The three categories above classify metadata by warehouse <em>function</em> (operational, transformation/structural, business). The textbook's alternative classification cuts by audience and format: <em>business metadata</em> and <em>technical metadata</em>, on the grounds that the nature and format of the two groups are markedly different — business metadata is a plain-language roadmap for executives and analysts, while technical metadata serves the IT staff responsible for development and administration. The mapping is:</p>
+<table>
+<tr><th>Functional Category (above)</th><th>Business / Technical Class</th><th>Deciding Factor</th></tr>
+<tr><td>Operational metadata</td><td>Technical (process)</td><td>Consumed by engineers/DBAs to monitor and recover pipelines</td></tr>
+<tr><td>Transformation and structural metadata</td><td>Technical (design)</td><td>Mappings, rules, and type conversions executed by ETL, not read by business users</td></tr>
+<tr><td>End-user business metadata</td><td>Business</td><td>Plain-language definitions, ownership, and terms for managers and executives</td></tr>
+</table>
+<p><strong>Cross-Cutting Warning:</strong> The two cuts cross-cut, so classify each artifact copy by its consumer, not by its topic. A data refresh schedule, for example, is an operational record for the engineer who loads the table and simultaneously business metadata for the manager deciding whether yesterday's numbers are safe to quote — the textbook repository contents list refresh schedules on the business side for exactly this reason. When a catalog or certification rubric says "technical metadata," expect operational plus transformation/structural content inside it; when it says "business metadata," expect the third category above, including plain-language metric definitions such as "Active Account" and "Gross Margin".</p>
 </div>
 
 <div class="warning-box">
@@ -871,6 +920,18 @@ Operational DBs ──&gt; Central ETL ──&gt; [ Enterprise DW ] ──&gt; [
 <tr><td><strong>Query Performance</strong></td><td>Slower direct reporting; relies on dependent marts</td><td>Optimized for rapid ad-hoc analytical OLAP queries</td></tr>
 <tr><td><strong>Business User Intuition</strong></td><td>Abstract and complex for non-technical users</td><td>Highly intuitive and accessible for business managers</td></tr>
 </table>
+
+<div class="important-note">
+<p><strong>A Third Methodology Family — Data Vault:</strong> The matrix above covers the two founding methodologies. A third canonical integration methodology is missing from it: <strong>Data Vault</strong> (Dan Linstedt; current editions 2.0/2.1), a System of Information Management whose Raw Vault is organized around business identity and relationships, not around the originating application schema. Its three constructs are:</p>
+<table>
+<tr><th>Data Vault Component</th><th>Mechanism</th><th>Grain / History Rule</th></tr>
+<tr><td><strong>Hubs</strong></td><td>One per core business concept (for example, Customer, Order). Each stores business-key identity — the governed business key plus a hash surrogate — with load audit fields</td><td>One row per distinct business key at the hub's grain; hubs establish business-key identity at an appropriate grain</td></tr>
+<tr><td><strong>Links</strong></td><td>Record relationships between hubs, including many-to-many and multi-entity relationships, by combining the participating hub keys</td><td>One row per asserted relationship occurrence; descriptive content beyond keys and load lineage does not belong in the link core</td></tr>
+<tr><td><strong>Satellites</strong></td><td>Retain descriptive context and history attached to a hub or link (addresses, statuses, attributes), loaded per source assertion</td><td>A new row for each descriptive change, load-stamped; conflicting source descriptions (one system says RED, another MAROON) coexist side by side, each attributable to its origin</td></tr>
+</table>
+<p><strong>Positioning Against the Two Founders:</strong> Against Inmon, the Raw Vault is not a 3NF entity-relationship enterprise model, and against Kimball it is not a mart-first dimensional build — dimensional, star-schema delivery structures are derived <em>on top of</em> the vault for reporting, separating soft business interpretation from raw integration. This separation is called <em>passive integration</em>: source assertions are integrated structurally (shared business keys and relationships) without the raw layer adjudicating which source is right. The approach becomes compelling when multiple sources must be integrated, applications change or are replaced, historical source evidence must be retained and replayed, and the same business relationships must be reused across consumers.</p>
+<p><strong>Prerequisites and Costs:</strong> Passive integration is not master-data resolution. Business keys must first be semantically compatible, scoped, and governed — the same real-world entity under different identifiers across systems still requires explicit identity resolution, and a valid vault model does not by itself prove the chosen identities correct. The model also multiplies governed structures (many hubs, links, and satellites, each versioned per source), so modeling and loading at vault scale depend on disciplined, largely automated load patterns; and because the Raw Vault is an integration layer rather than a reporting schema, a delivery layer must still be built and maintained before business users query it. Teams that adopt the hub/link/satellite shapes without governed keys and load automation get the structure count without the integration benefit.</p>
+</div>
 
 <div class="warning-box">
 <p><strong>Common Pitfalls in Methodology Selection:</strong>
@@ -1066,6 +1127,22 @@ Expectations      (No Business Driving Force)     Complexity          (Rigid Gov
 - <strong>Consistency:</strong> Enforcing identical customer attributes, currency standards, and product categorizations across all data marts.
 - <strong>Accuracy:</strong> Validating extracted operational values against business sanity checks before loading target fact tables.
 - <strong>User Acceptance & Continuous Pipeline Maintenance:</strong> Data warehousing is an ongoing operational commitment, not a static software product with a single launch date. Pipelines must continuously adapt to evolving operational systems.</p>
+</div>
+
+<div class="important-note">
+<p><strong>Completing the Data-Quality Dimensions — Beyond Accuracy and Consistency:</strong> Accuracy and Consistency above are only two of the textbook dimensions of data quality; data quality implies accuracy but is much more than accuracy alone. Each remaining dimension converts into a measurable staging/load-audit check, which is how "data quality" becomes an acceptance gate rather than a slogan:</p>
+<table>
+<tr><th>Dimension</th><th>Meaning</th><th>Measurable Warehouse Check</th></tr>
+<tr><td><strong>Domain integrity</strong></td><td>The value falls in the range of allowable, defined values (for example, only the defined codes for a status or gender field)</td><td>Out-of-domain rate per coded attribute, by source system</td></tr>
+<tr><td><strong>Data type &amp; structural definiteness</strong></td><td>Values are stored as the defined data type, and naturally composite items (a name) are stored in their defined components (first, middle, last)</td><td>Type-cast failure rate at load; rate of unstructured composite fields</td></tr>
+<tr><td><strong>Completeness</strong></td><td>No missing values for a given attribute, and detail records are completely filled (every order-detail record present and populated)</td><td>Null rate on required attributes; required detail rows missing per header</td></tr>
+<tr><td><strong>Duplication &amp; redundancy</strong></td><td>Duplicate records are resolved or cross-referenced; any intentional redundancy for efficiency is clearly identified</td><td>Duplicate-candidate rate after matching; count of unflagged redundant copies</td></tr>
+<tr><td><strong>Conformance to business rules</strong></td><td>Values obey prescribed rules — for example, a hammer/sale price is never below the reserve price, and a loan balance is never negative</td><td>Violation count and rate per named business rule</td></tr>
+<tr><td><strong>Adherence to integrity rules</strong></td><td>Entity integrity (no null or duplicate primary keys) and referential integrity (every foreign key's parent exists, so an order's customer is present)</td><td>Null/duplicate primary-key rate; orphan foreign-key rate at load</td></tr>
+<tr><td><strong>Timely</strong></td><td>Freshness is whatever the users require — if users expect customer data no older than one day, source changes must reach the warehouse daily</td><td>Source-to-warehouse lag measured against the stated freshness expectation per subject area</td></tr>
+<tr><td><strong>Clarity &amp; usefulness</strong></td><td>The element's meaning is clear to users (proper naming conventions), and every element satisfies some requirement of a collection of users</td><td>Share of warehouse columns carrying business definitions; elements with no owning requirement or usage flagged for removal review</td></tr>
+</table>
+<p><strong>Diagnostic Consequence:</strong> A load can pass accuracy and consistency yet still fail the warehouse — complete but stale (timeliness), consistent but undecodable (clarity), or referentially sound but rule-violating (conformance). Auditing only the two dimensions named first in this section therefore certifies loads that business users will still reject, which is one mechanism behind the project-failure factors in Section 2.7.2.</p>
 </div>
 
 <div class="warning-box">

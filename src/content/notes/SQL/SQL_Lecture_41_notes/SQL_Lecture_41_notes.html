@@ -436,6 +436,19 @@
     <li><strong>Referential Integrity:</strong> A foreign key must either match an existing primary key value in the parent table or be <code>NULL</code>. Setting <code>manager_id</code> to <code>NULL</code> represents the top of the reporting hierarchy (the president).</li>
   </ul>
 </div>
+<div class="warning-box">
+  <p><strong>Beyond the Lecture — Join Fan-Out: Aggregate at the Right Grain.</strong> The schema above contains a hidden aggregation trap: <code>employees</code> has one row per person, but <code>job_history</code> has one row per person <em>per assignment stint</em> (its composite key is <code>(employee_id, start_date)</code>). Joining the two tables therefore multiplies each employee row once per stint, and any aggregate computed <em>after</em> that join inherits the multiplication.</p>
+  <p><strong>Worked Trace (illustrative mini-slice):</strong> Employee A earns \(S_A = 9000\) USD and has \(m_A = 2\) history rows; Employee B earns \(S_B = 6000\) USD and has \(m_B = 1\) history row.</p>
+  <pre><code>SELECT COUNT(*) AS joined_rows, SUM(e.salary) AS joined_payroll
+FROM employees e
+JOIN job_history jh ON jh.employee_id = e.employee_id;</code></pre>
+  <ul>
+    <li><strong>Joined row count:</strong> \(m_A + m_B = 2 + 1 = 3\) rows — this counts <em>stints</em>, not people. The true headcount is 2.</li>
+    <li><strong>Joined payroll:</strong> \( \sum_e m_e S_e = 2 \times 9000 + 1 \times 6000 = 24000\) USD, overstating the true payroll \(9000 + 6000 = 15000\) USD by 9,000 USD.</li>
+    <li><strong>Safe fixes:</strong> aggregate <code>employees</code> at its own grain <em>before</em> joining (aggregate first, then join the summary), or use <code>COUNT(DISTINCT e.employee_id)</code> when only headcount is needed.</li>
+  </ul>
+  <p><strong>Why <code>SUM(DISTINCT salary)</code> is not a safe fix:</strong> it collapses two <em>different</em> employees who happen to share the same salary into one contribution. Deduplication by value is not deduplication by person — always deduplicate by the primary key (<code>employee_id</code>) or pre-aggregate per employee.</p>
+</div>
 <h3 id="41.1.3-inspecting-job-history-and-employee-transactions">41.1.3 Inspecting Job History and Employee Transactions</h3>
 <p>To inspect table installations, queries select records and sort them chronologically.</p>
 <div class="example-box">
@@ -587,6 +600,25 @@ ORDER BY 4 DESC;</code></pre>
     ROUND(salary / 12.0, 2) AS monthly_salary 
 FROM employees;</code></pre>
   <p>For the company president earning \(S_{\text{annual}} = 24000 \text{ USD}\): \[ S_{\text{monthly}} = \text{round}\left(\frac{24000}{12}, 2\right) = \mathbf{2000.00 \text{ USD}} \] For an employee earning \(S_{\text{annual}} = 17000 \text{ USD}\): \[ S_{\text{monthly}} = \text{round}\left(\frac{17000}{12}, 2\right) = \text{round}(1416.6666..., 2) = \mathbf{1416.67 \text{ USD}} \] <em>Sense Check:</em> Multiplying 1,416.67 USD by 12 gives 17,000.04 USD, confirming precision to within four cents before payroll ledger reconciliation.</p>
+</div>
+<div class="example-box">
+  <p><strong>Beyond the Lecture — NULL Propagation in Total Compensation:</strong> In the HR schema, <code>commission_pct</code> is populated only for sales roles; for every other employee it is <code>NULL</code>, meaning "no commission plan" rather than "unknown salary". Ordinary arithmetic propagates that <code>NULL</code>: any expression of the form \(x + y\) with a <code>NULL</code> operand evaluates to <code>NULL</code>, so a naïve total-compensation projection silently blanks out most of the workforce.</p>
+  <pre><code>-- WRONG for non-sales staff: NULL commission_pct poisons the whole expression
+SELECT first_name, salary,
+       salary + salary * commission_pct AS total_comp
+FROM employees;
+
+-- CORRECT: substitute 0% commission where no plan exists
+SELECT first_name, salary,
+       salary + salary * COALESCE(commission_pct, 0) AS total_comp
+FROM employees;</code></pre>
+  <p><strong>Row Trace:</strong></p>
+  <ul>
+    <li>Sales representative, \(S = 10000\), commission \(= 0.15\): both forms give \(10000 + 10000 \times 0.15 = \mathbf{11500}\) USD.</li>
+    <li>President, \(S = 24000\), commission \(= \text{NULL}\): the unguarded form gives <code>NULL</code>; the guarded form gives \(24000 + 24000 \times 0 = \mathbf{24000}\) USD.</li>
+    <li>Programmer, \(S = 4800\), commission \(= \text{NULL}\): <code>NULL</code> unguarded, but \(\mathbf{4800}\) USD guarded.</li>
+  </ul>
+  <p><code>COALESCE(value, fallback)</code> returns its first non-null argument, so <code>COALESCE(commission_pct, 0)</code> encodes an explicit business assumption — "no plan means 0%" — rather than recovering a missing value. State that assumption wherever the substituted default affects pay; equivalent guards in other engines are <code>NVL</code> (Oracle/Snowflake) and <code>IFNULL</code> (MySQL).</p>
 </div>
 <h3 id="41.2.4-positional-ordering-in-queries">41.2.4 Positional Ordering in Queries</h3>
 <p>SQL allows ordering query outputs by referencing the numeric ordinal position of selected expressions rather than repeating full column names or alias strings. For example, to sort employees by the 15% bonus calculation in descending order, we can reference column position 4:</p>
@@ -828,6 +860,50 @@ FROM employees
 WHERE LENGTH(last_name) = 6;</code></pre>
   <p>Both queries return employees such as Austin. To find eight-character names, we expand the pattern to eight underscores or specify <code>LENGTH(last_name) = 8</code>.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Missing Pattern Family: Regular Expressions.</strong> Section 41.3.6 teaches only the traditional <code>LIKE</code> approach. PostgreSQL provides three pattern-matching approaches, and the third — POSIX regular expressions — expresses character classes, repetition counts, and alternation that <code>LIKE</code> cannot:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Approach</th>
+        <th>Matching Rule</th>
+        <th>Notable Expressive Power</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>LIKE</code> / <code>ILIKE</code></strong></td>
+        <td>Whole-string match; <code>%</code> = any run, <code>_</code> = exactly one character</td>
+        <td>Prefix/suffix/contains tests; a leading-prefix pattern such as <code>'A%'</code> is the cheapest form to evaluate</td>
+      </tr>
+      <tr>
+        <td><strong><code>SIMILAR TO</code></strong></td>
+        <td>Whole-string match, like <code>LIKE</code></td>
+        <td>Adds <code>|</code>, <code>*</code>, <code>+</code>, <code>{m,n}</code>, and <code>[...]</code> classes; the dot is <em>not</em> special here</td>
+      </tr>
+      <tr>
+        <td><strong>POSIX regex: <code>~</code>, <code>~*</code>, <code>!~</code>, <code>!~*</code></strong></td>
+        <td>Matches <em>anywhere</em> in the string unless anchored with <code>^</code> (start) and <code>$</code> (end)</td>
+        <td><code>.</code>, <code>*</code>, <code>+</code>, <code>{m,n}</code>, <code>[A-Z]</code>, <code>\d</code>, and <code>(a|b)</code> alternation; <code>~*</code> is case-insensitive</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked HR Examples:</strong></p>
+  <pre><code>-- Employees whose email has a plausible corporate shape (case-insensitive)
+SELECT first_name, email FROM employees
+WHERE email ~* '^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$';
+
+-- Surnames beginning Mc followed by a capital (matches McCain)
+SELECT last_name FROM employees
+WHERE last_name ~ '^Mc[A-Z]';
+
+-- Strip phone punctuation such as 515.123.4567 down to bare digits
+SELECT phone_number,
+       regexp_replace(phone_number, '[^0-9]', '', 'g') AS digits_only
+FROM employees;</code></pre>
+  <p>The <code>'g'</code> flag in the last query is essential: without it, <code>regexp_replace</code> substitutes only the <em>first</em> match and leaves the remaining dots in place. Oracle, Snowflake, and MySQL 8 provide the equivalent test as a <code>REGEXP_LIKE(text, pattern)</code> function (with a case-insensitive option), and Spark SQL offers the <code>RLIKE</code> operator.</p>
+  <p><strong>Caution:</strong> a general regex predicate normally evaluates per row and cannot exploit a plain ordered index the way a prefix <code>LIKE 'A%'</code> can, and contrived patterns can consume arbitrary time and memory — never accept a regex pattern from untrusted input without a statement timeout.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope & Assumptions:</strong></p>
   <ul>
@@ -983,6 +1059,34 @@ WHERE manager_id IS NOT NULL
   AND manager_id != 0;</code></pre>
   <p>This condition guarantees that subsequent managerial analyses evaluate only valid supervisor-subordinate relationships, filtering out both unset nulls and legacy dummy sentinel zero values.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Null-Safe Comparison with <code>IS DISTINCT FROM</code>.</strong> Ordinary equality follows three-valued logic: any comparison touching <code>NULL</code> yields <code>UNKNOWN</code>, and <code>WHERE</code> discards <code>UNKNOWN</code> rows. The predicates <code>a IS DISTINCT FROM b</code> and <code>a IS NOT DISTINCT FROM b</code> instead treat <code>NULL</code> as a comparable value, so they always return <code>TRUE</code> or <code>FALSE</code> — exactly what is needed when <em>both sides of a comparison can be null</em>, as with two HR columns:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>\(a\)</th>
+        <th>\(b\)</th>
+        <th><code>a = b</code></th>
+        <th><code>a IS DISTINCT FROM b</code></th>
+        <th><code>a IS NOT DISTINCT FROM b</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>50</td><td>50</td><td>TRUE</td><td>FALSE</td><td>TRUE</td></tr>
+      <tr><td>50</td><td>60</td><td>FALSE</td><td>TRUE</td><td>FALSE</td></tr>
+      <tr><td>NULL</td><td>50</td><td>UNKNOWN</td><td>TRUE</td><td>FALSE</td></tr>
+      <tr><td>NULL</td><td>NULL</td><td>UNKNOWN</td><td>FALSE</td><td>TRUE</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked HR Example — Detecting a Department Change:</strong> to find employees whose current department differs from a recorded <code>job_history</code> department, the ordinary <code>&lt;&gt;</code> test silently drops every row where either side is <code>NULL</code>:</p>
+  <pre><code>SELECT e.employee_id,
+       e.department_id AS current_dept,
+       jh.department_id AS history_dept
+FROM employees e
+JOIN job_history jh ON jh.employee_id = e.employee_id
+WHERE e.department_id IS DISTINCT FROM jh.department_id;</code></pre>
+  <p>With <code>IS DISTINCT FROM</code>, a move into or out of an unassigned (<code>NULL</code>) department still surfaces instead of vanishing as <code>UNKNOWN</code>. (The predicate fixes null semantics only — you must still choose <em>which</em> stint row in <code>job_history</code> to compare against.) MySQL's <code>&lt;=&gt;</code> operator and Snowflake's <code>EQUAL_NULL</code> are the same idea under other names. A related PostgreSQL spelling, <code>x BETWEEN SYMMETRIC a AND b</code>, sorts the two endpoints first, so <code>salary BETWEEN SYMMETRIC 20000 AND 10000</code> tests the interval \([10000, 20000]\) instead of silently matching nothing when the bounds are written in the wrong order.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope & Assumptions:</strong></p>
   <ul>
@@ -1115,6 +1219,24 @@ FROM employees
 WHERE department_id = 60;</code></pre>
   <p>Applying the two denominators: \[ \sigma^2_{\text{pop}} = \frac{10\,000\,000}{5} = 2\,000\,000, \qquad s^2 = \frac{10\,000\,000}{4} = 2\,500\,000 \] \[ \sigma_{\text{pop}} = \sqrt{2\,000\,000} \approx \mathbf{1414.21\ \text{USD}}, \qquad s = \sqrt{2\,500\,000} \approx \mathbf{1581.14\ \text{USD}} \] The sample figures are always larger because dividing by \(N-1\) inflates the estimate to make it unbiased.</p>
   <p><strong>Cross-engine alias trap:</strong> the short legacy names are <em>not</em> portable. In PostgreSQL, <code>stddev()</code> and <code>variance()</code> are historical aliases for the <em>sample</em> functions (<code>stddev_samp</code>, <code>var_samp</code>); in MySQL, <code>STDDEV()</code>/<code>STD()</code> and <code>VARIANCE()</code> are synonyms for the <em>population</em> functions (<code>STDDEV_POP</code>, <code>VAR_POP</code>). Snowflake and Databricks follow the PostgreSQL convention for the bare <code>STDDEV()</code> name. Always write the explicit <code>_POP</code> or <code>_SAMP</code> suffix when dispersion figures must agree across engines.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Ordered-Set Aggregates: Median, Percentiles, and Mode.</strong> The aggregate list in 41.5.1 locates the <em>mean</em> and its dispersion, but payroll distributions are skewed by outliers such as the president's 24,000 USD salary, which drags <code>AVG</code> upward. PostgreSQL's ordered-set aggregates answer a different question — "what is the middle value?" — via <code>percentile_cont(fraction) WITHIN GROUP (ORDER BY salary)</code>, <code>percentile_disc(fraction) WITHIN GROUP (ORDER BY salary)</code>, and <code>mode() WITHIN GROUP (ORDER BY job_id)</code>. For sorted non-null salaries \(x_{(1)} \le \dots \le x_{(N)}\) and fraction \(p = 0.5\):</p>
+  <p><strong>Continuous median</strong> (\(N\) odd) is the middle observation \(x_{((N+1)/2)}\); for \(N\) even it interpolates the two middle observations: \[ \text{median}_{\text{cont}} = \frac{x_{(N/2)} + x_{(N/2+1)}}{2} \] The <strong>discrete</strong> percentile never interpolates — it returns the first actual observation at or after the requested fraction — and <code>mode()</code> returns the most frequent value (ties are resolved arbitrarily). All of these ignore <code>NULL</code> inputs, and the fraction must lie in \([0, 1]\). PostgreSQL has no built-in <code>median()</code> function, so <code>percentile_cont(0.5)</code> is the idiom (Oracle and Snowflake, by contrast, offer a native <code>MEDIAN</code>, as listed in 41.5.5).</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Calculation — Median Versus Mean on a Skewed Pay Slice:</strong> Consider an illustrative six-person slice with sorted annual salaries \(S = \{4200, 4800, 5400, 6000, 6900, 24000\}\) USD, where 24,000 is an executive outlier:</p>
+  <pre><code>SELECT
+    ROUND(AVG(salary), 2) AS mean_salary,
+    percentile_cont(0.5) WITHIN GROUP (ORDER BY salary) AS median_cont,
+    percentile_disc(0.5) WITHIN GROUP (ORDER BY salary) AS median_disc
+FROM employees;</code></pre>
+  <ul>
+    <li><strong>Mean:</strong> \((4200 + 4800 + 5400 + 6000 + 6900 + 24000) / 6 = 51300 / 6 = \mathbf{8550}\) USD — no employee actually earns this.</li>
+    <li><strong>Continuous median:</strong> \(N = 6\) is even, so average the 3rd and 4th observations: \((5400 + 6000) / 2 = \mathbf{5700}\) USD.</li>
+    <li><strong>Discrete median:</strong> first observation at or past the halfway position — the 3rd value, \(\mathbf{5400}\) USD, an actual salary from the slice.</li>
+  </ul>
+  <p>The mean exceeds the median by 2,850 USD purely because of one outlier; the median describes the typical employee. The same family yields a department's dominant job with <code>mode() WITHIN GROUP (ORDER BY job_id)</code> grouped by <code>department_id</code>, and passing an array such as <code>ARRAY[0.25, 0.5, 0.75]</code> to <code>percentile_cont</code> returns quartiles in one pass.</p>
 </div>
 <h3 id="41.5.2-precision-rounding-of-monetary-averages">41.5.2 Precision Rounding of Monetary Averages</h3>
 <p>Computing an average over monetary data often produces values with extended fractional digits. The raw average salary in the HR database produces about 6461.68224 USD. To format this figure for financial ledgers, we apply the <code>ROUND</code> function with a precision of two decimal places:</p>
@@ -1337,6 +1459,17 @@ GROUP BY job_id;</code></pre>
  SA_REP    | {150,151,152,153,154,155,...}
  AD_PRES   | {100}</code></pre>
   <p>This structured representation simplifies client-side entity deserialization and avoids duplicate key transmissions over API layers.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Making Collection Order Deterministic.</strong> The <code>ARRAY_AGG</code> example above collects values in whatever order the execution plan happens to visit rows — <code>GROUP BY</code> implementation (sorting, hashing, parallelism) can change that order between runs, engines, or statistics updates, so the array <code>{103,104,105,...}</code> is <em>not guaranteed</em> to be sorted even when it looks sorted in sample output. Collection aggregates such as <code>ARRAY_AGG</code> and <code>STRING_AGG</code> produce meaningfully different results depending on input order, and that order is unspecified unless you impose one with an <code>ORDER BY</code> <em>inside</em> the aggregate call:</p>
+  <pre><code>SELECT
+    job_id,
+    ARRAY_AGG(employee_id ORDER BY hire_date) AS ids_by_hire_date,
+    STRING_AGG(last_name, ', ' ORDER BY last_name) AS surnames_alpha
+FROM employees
+GROUP BY job_id;</code></pre>
+  <p>Now <code>ids_by_hire_date</code> is reproducible run-over-run (earliest hire first) and <code>surnames_alpha</code> is a deterministic comma-separated roster per job. Adding <code>DISTINCT</code> inside the call — <code>ARRAY_AGG(DISTINCT department_id ORDER BY department_id)</code> — deduplicates while keeping the stated order. Do not rely on feeding the aggregate from a sorted subquery instead: PostgreSQL warns that a sorted subquery's order can be lost when the outer query adds processing such as a join, whereas the in-aggregate <code>ORDER BY</code> is part of the aggregate's contract.</p>
+  <p>The same ordering clause exists under other names elsewhere: MySQL writes <code>GROUP_CONCAT(last_name ORDER BY last_name SEPARATOR ', ')</code>, and Oracle/Snowflake write <code>LISTAGG(last_name, ', ') WITHIN GROUP (ORDER BY last_name)</code> — the per-group ordering is the portable idea; only the spelling changes.</p>
 </div>
 <div class="warning-box">
   <p><strong>Scope & Assumptions:</strong></p>

@@ -854,6 +854,23 @@
             human-initiated</em> action — not automatic.</p>
       </div>
 
+      <div class="important-note">
+        <p><strong>How the Pointer Moves: Aliases.</strong> The stage table above describes <em>where</em> a version
+          sits; serving additionally needs a stable name to load. Current MLflow registries resolve that name through
+          an <em>alias</em> — a movable, named pointer attached to one registered version, such as
+          <code>@champion</code> (the production role) or <code>@challenger</code> (the staging candidate). The
+          serving layer loads the model by alias, e.g.
+          <code>models:/COVID discharge RF model@champion</code>, and never by hard-coded version number.
+          Promotion is then a pure pointer operation: repoint <code>@champion</code> from version 3 to the validated
+          version 5, and the next load fetches v5 while v3 remains intact for instant rollback by repointing back.
+          Because <code>@challenger</code> can coexist pointing at the staging candidate while
+          <code>@champion</code> keeps serving production, the two roles can be compared under real traffic before
+          the pointer flips — this is the concrete mechanism behind the version-pointer swap of §7.4.1. Tags
+          complement aliases with queryable metadata on a version (training dataset version, owning team, approval
+          ticket), while the alias itself answers the single runtime question: <em>which version loads right
+            now?</em></p>
+      </div>
+
       <div class="example-box">
         <p><strong>Worked Example — COVID-19 Discharge Prediction in MLflow.</strong> A concrete demonstration used a
           COVID-19 patient discharge dataset (<code>covid_data.csv</code>) with a random forest classifier. The pipeline
@@ -1331,6 +1348,57 @@
       <p>The <em>offline store</em> holds historical feature values for training (batch queries, no latency constraint).
         The <em>online store</em> holds the latest feature values for serving (millisecond retrieval). Critically,
         <em>the same feature computation code</em> populates both stores — this is how skew is prevented.</p>
+
+      <div class="key-concept">
+        <p><strong>Beyond Same Code — Temporal Correctness (Point-in-Time Joins).</strong> Running the same computation
+          code in both stores guarantees the same <em>logic</em>, but not the same <em>time semantics</em>. A training
+          example must be joined with feature values as they existed at that example's event time, not with the values
+          that happened to be latest when the training set was assembled. Feature stores solve this with
+          <em>point-in-time joins</em>: for each entity row, the store scans backward from the row's timestamp —
+          up to a per-feature TTL (time-to-live) — and joins the most recent feature record available at that moment.
+          Rows that fall outside the TTL window, or before the earliest feature record, cannot be joined and must be
+          dropped rather than filled with newer values.</p>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Entity event (driver D7)</th>
+              <th>Available feature records</th>
+              <th>Point-in-time join result</th>
+              <th>Naive "latest value" join</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>09:00 — trip outcome label recorded</td>
+              <td>08:00 row: <code>trips_today = 3</code>; 14:00 row: <code>trips_today = 11</code></td>
+              <td><code>3</code> — the value known at 09:00</td>
+              <td><code>11</code> — leaks five hours of future activity into the example</td>
+            </tr>
+            <tr>
+              <td>15:00 — trip outcome label recorded</td>
+              <td>14:00 row: <code>trips_today = 11</code></td>
+              <td><code>11</code> — the value known at 15:00</td>
+              <td><code>11</code> — coincidentally correct</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <p>The naive join trains the model on information that did not exist at prediction time (<em>label
+            leakage</em>): offline metrics look strong because the model appears to "see the future," then performance
+          collapses online where that future is unavailable. A second, subtler leak comes from <em>backfills</em>: if a
+          feature record for 08:00 was corrected and re-written at 20:00, a correct join must also require the record's
+          creation time to be no later than the entity timestamp, so training reproduces exactly what the online store
+          would have served at that moment.</p>
+
+        <p><strong>Where a transformation runs</strong> is the companion design choice. Transformations applied
+          <em>during materialization</em> — in a batch pipeline or a stream processor — write pre-computed values into
+          both stores (including windowed aggregations such as hourly sums), so serving is a pure lookup.
+          Transformations applied <em>at retrieval time</em> (on-demand, inside the feature server) compute derived
+          values from online inputs on each request: no pre-computation cost and always fresh, but they add serving
+          latency and must be cheap. Materialize what is expensive or windowed; compute on demand only what is cheap
+          and request-dependent.</p>
+      </div>
 
       <h3 id="7.5.4" class="subsection-title">7.5.4 Connection to the Registry</h3>
 
@@ -2622,6 +2690,45 @@
         universally supported, and human-readable. Every major cloud provider — AWS, Google Cloud, Azure — uses JSON for
         policy documents and API payloads.</p>
 
+      <div class="important-note">
+        <p><strong>The Tool-Calling Contract.</strong> A tool reaches the agent as a <em>contract</em>, not a hint: a
+          name, a description, and a JSON Schema describing its parameters — which fields are required, which values
+          are allowed (enums), and whether extra fields are forbidden. In strict mode the schema is enforced as
+          written (<code>additionalProperties: false</code>, every field required), so an ill-formed call is rejected
+          rather than silently mis-executed:</p>
+
+        <pre><code>{
+  "name": "book_flight",
+  "description": "Book a flight. Use only when the user has confirmed the itinerary.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "origin":      { "type": "string", "description": "Departure city code, e.g. BLR" },
+      "destination": { "type": "string", "description": "Arrival city code, e.g. DEL" },
+      "cabin_class": { "type": "string", "enum": ["economy", "business"] }
+    },
+    "required": ["origin", "destination", "cabin_class"],
+    "additionalProperties": false
+  }
+}</code></pre>
+
+        <p>The execution flow has five steps, and the model never executes anything itself: (1) the application sends
+          the request together with the tool definitions; (2) the model replies with a <em>tool call</em> — a tool
+          name plus JSON arguments conforming to the schema; (3) the <em>application</em> validates the arguments and
+          executes the real function; (4) the application returns the tool's output — or its error message — as an
+          observation tied to that call; (5) the model continues from the observation, typically ending in a final
+          answer. Step 4 is where the loop self-corrects: a validation failure returned as a tool output lets the
+          agent's <em>Reflect</em> phase (§7.11.3) repair its next call instead of crashing the workflow.</p>
+
+        <p>Two design rules follow from the mechanism. First, <em>offload known values from the model</em>: if the
+          application already holds an <code>order_id</code> or a session's user ID, do not make the model guess it
+          as a parameter — bind it in application code. Every unnecessary parameter is an unnecessary hallucination
+          surface. Second, <em>tool definitions are prompt tokens</em>: every schema is re-sent on every call and
+          billed as input, so a large tool surface taxes the context window and dilutes the model's choice accuracy.
+          Keep the initially available tool set small and well-described — the description is effectively the tool's
+          documentation, and ambiguous descriptions are the leading cause of wrong-tool selection.</p>
+      </div>
+
       <div class="example-box">
         <p><strong>Tool Selection — Choosing the Right Tool for the Job</strong></p>
 
@@ -2697,6 +2804,69 @@
           planning breaks complex goals into manageable steps. Understanding this architecture lets you evaluate any
           agent framework (LangChain, CrewAI, OpenAI Agent Builder) by mapping its abstractions to these five
           components.</p>
+      </div>
+
+      <h3 id="7.11.6" class="subsection-title">7.11.6 Control-Flow Patterns: From O-TAR Loops to Plan-and-Execute</h3>
+
+      <div class="important-note">
+        <p><strong>Workflows vs. agents.</strong> Not every system built from the five components lets the model drive.
+          In a <em>workflow</em>, LLMs and tools are orchestrated through predefined code paths — the control flow is
+          written by the developer. In an <em>agent</em>, the LLM dynamically directs its own process and tool usage.
+          The O-TAR loop of §7.11.3 is the canonical agent pattern — it is the loop formalised in the literature as
+          <em>ReAct</em>, which interleaves reasoning traces with task-specific actions so that reasoning can track
+          and revise the plan while actions ground each step in fresh observations from the environment. Naming it
+          matters less than recognising the design space around it: the component architecture is fixed, but
+          <em>who decides the next step, and when</em> admits several distinct patterns.</p>
+      </div>
+
+      <div class="key-concept">
+        <p><strong>Control-Flow Patterns Around the Action Loop.</strong></p>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Pattern</th>
+              <th>Who decides the next step, and when</th>
+              <th>Best fit</th>
+              <th>Characteristic failure</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><em>ReAct loop (§7.11.3 O-TAR)</em></td>
+              <td>The model re-decides after every observation: reasoning trace → action → tool result → repeat</td>
+              <td>Open-ended tasks where the path cannot be predicted in advance</td>
+              <td>Compounding drift: an early misreading steers all later observations</td>
+            </tr>
+            <tr>
+              <td><em>Plan-and-execute</em></td>
+              <td>A planner commits to a full plan upfront; an executor runs the steps; a replanner revises the plan
+                only when a step fails or observations contradict the plan</td>
+              <td>Tasks with a stable structure that is expensive to re-derive at every step (many files, long
+                checklists)</td>
+              <td>A stale plan executed faithfully — replanning triggers tuned too loosely</td>
+            </tr>
+            <tr>
+              <td><em>Evaluator-optimizer</em></td>
+              <td>One call generates, a separate evaluator call critiques against explicit criteria, and the loop
+                repeats until the criteria are met or a budget runs out</td>
+              <td>Work where quality is judgeable but hard to produce in one pass (drafts, translations, code fixes)</td>
+              <td>Evaluator and generator share a blind spot, so critique converges on a polished wrong answer</td>
+            </tr>
+            <tr>
+              <td><em>Routing-by-category</em></td>
+              <td>A classifier (model-based or a traditional classifier) assigns each input to a specialised
+                downstream prompt, tool set, or model before any substantive work begins</td>
+              <td>Intake systems whose categories need genuinely different handling (refunds vs. technical support)</td>
+              <td>Misrouted inputs receive specialised-but-wrong handling downstream</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <p>The choice is a closed-loop vs. open-loop decision. ReAct re-plans continuously and pays for it in tokens
+          and drift risk; plan-and-execute pays a replanning cost only on surprise; evaluator-optimizer spends its
+          budget on critique rather than exploration. Routing is the odd one out: it decides <em>before</em> the loop
+          runs, which is why it composes with all three others instead of competing with them.</p>
       </div>
 
       <h2 id="7.12" class="section-title">7.12 Agentic AI Applications in Production Today</h2>
@@ -3071,6 +3241,43 @@
         that Doctor A is excellent at cardiac cases but unreliable for neurological ones, and weighs their opinions
         accordingly.</p>
 
+      <div class="key-concept">
+        <p><strong>The Combining Rules, Formalized.</strong> Let \(f_1(x), \dots, f_M(x)\) be the outputs of \(M\) base
+          models on input \(x\). Three combining rules cover most practice:</p>
+
+        <p><em>Hard voting</em> (classification): each model casts one label vote and the majority wins,
+          \(\hat{y} = \arg\max_c \sum_{m=1}^{M} \mathbb{1}[f_m(x) = c]\). <em>Soft voting</em>: models output class
+          probabilities \(p_m(y \mid x)\) and the ensemble averages them, optionally with weights \(w_m\) summing to
+          1:</p>
+
+        \[
+        \bar{p}(y \mid x) = \sum_{m=1}^{M} w_m \, p_m(y \mid x), \qquad \sum_{m=1}^{M} w_m = 1
+        \]
+
+        <p><em>Stacking</em> replaces fixed weights with a learned meta-model \(g\): the base outputs form a new
+          feature vector \(z(x) = (f_1(x), \dots, f_M(x))\) and the final prediction is \(\hat{y} = g(z(x))\). For
+          regression the same rules apply with predicted values averaged instead of probabilities.</p>
+
+        <p><strong>The protocol that makes stacking valid — out-of-fold predictions.</strong> The meta-model must be
+          trained on base-model predictions for data the base models did <em>not</em> train on. The standard protocol:
+          (1) split the training set into \(K\) folds; (2) for each fold, train every base model on the other
+          \(K-1\) folds and predict the held-out fold, assembling an <em>out-of-fold</em> prediction matrix;
+          (3) train \(g\) on that matrix; (4) refit the base models on the full training set for serving, keeping
+          \(g\) fixed. Training \(g\) instead on the base models' in-sample predictions is a leakage bug: base models
+          have memorised their own training data, so their in-sample outputs are optimistically accurate and \(g\)
+          learns weights for a regime that serving will never see.</p>
+      </div>
+
+      <div class="example-box">
+        <p><strong>Worked Trace — Voting vs. Weighted Combining.</strong> Three spam classifiers score one borderline
+          email: model A gives \(p(\text{spam}) = 0.90\), model B gives \(0.40\), model C gives \(0.70\). Equal-weight
+          soft voting yields \((0.90 + 0.40 + 0.70) / 3 = 0.667\). If held-out validation showed A and C more reliable,
+          weights \(w = (0.5, 0.2, 0.3)\) give \(0.5(0.90) + 0.2(0.40) + 0.3(0.70) = 0.74\). Both exceed the 0.5
+          threshold, so both classify the email as spam — but the weighted rule's stronger margin reflects evidence
+          that B's dissent is less trustworthy here. A stacking meta-model would learn exactly such weights from
+          out-of-fold data rather than from intuition.</p>
+      </div>
+
       <div class="example-box">
         <p><strong>Ensemble in Practice — Random Forest</strong></p>
 
@@ -3212,6 +3419,33 @@
         <p><strong>Result:</strong> 90–95% of emails are classified in milliseconds by the rule-based filter. Only 5–10%
           (borderline cases) reach the expensive deep learning model. Total cost is a fraction of running the deep model
           on every email.</p>
+      </div>
+
+      <div class="key-concept">
+        <p><strong>The Cascade Cost Model.</strong> Let the fast model cost \(c_1\) per input and the slow model cost
+          \(c_2 \gg c_1\), and let \(p_{esc}\) be the fraction of inputs escalated to the slow model. Every input pays
+          \(c_1\); only escalated inputs additionally pay \(c_2\). The expected cost per input is therefore:</p>
+
+        \[
+        E[C_{cascade}] = c_1 + p_{esc} \cdot c_2
+        \]
+
+        <p>Compare the two single-model extremes: always-fast costs \(c_1\) but caps accuracy at the fast model's
+          level, while always-slow costs \(c_2\) for every input. Escalation is normally driven by the fast model's
+          uncertainty: escalate when its confidence \(\max_y p_1(y \mid x)\) falls below a threshold \(\tau\). Raising
+          \(\tau\) escalates more inputs — \(p_{esc}\) grows, cost approaches \(c_2\), and accuracy approaches the
+          slow model's. Lowering \(\tau\) does the reverse. The threshold, not the models, is the cost–accuracy
+          dial.</p>
+
+        <p><strong>Worked trace.</strong> Suppose \(c_1 = 1\) cost unit, \(c_2 = 20\) units, and the threshold escalates
+          10% of inputs. Then \(E[C_{cascade}] = 1 + 0.10 \times 20 = 3\) units per input — an 85% saving over
+          always-slow (20 units) while the uncertain 10% still receive the accurate model's verdict. If traffic
+          shifts so that 50% of inputs now fall below \(\tau\), expected cost rises to \(1 + 0.50 \times 20 = 11\)
+          units: the cascade still beats always-slow, but most of the saving has evaporated. Because the accepted
+          inputs are exactly the ones the fast model finds easy, using the escalated fraction \(p_{esc}\) as a
+          production health signal — and re-tuning \(\tau\) when it drifts — is what keeps a cascade cheap in
+          practice. The same arithmetic governs LLM cascades, where a cheap model answers most queries and an
+          expensive frontier model handles only the queries the cheap one cannot.</p>
       </div>
 
       <h3 id="7.14.4" class="subsection-title">7.14.4 From Predictive Composition to Agent Composition</h3>
@@ -4238,6 +4472,59 @@ Current system state:
           <li><strong>Consistent state reached:</strong> All services now reflect the state as if the saga never started
           </li>
         </ol>
+      </div>
+
+      <div class="key-concept">
+        <p><strong>Classifying the Steps: Compensable, Pivot, Retriable.</strong> Not every step in a saga plays the
+          same role. The forward chain falls into three classes, and the class of each step decides what failure
+          handling is even possible:</p>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Class</th>
+              <th>Property</th>
+              <th>Food-delivery mapping</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><em>Compensable</em></td>
+              <td>Can be undone by a compensating transaction with the opposite effect; runs before the point of no
+                return</td>
+              <td>T₁ create order (C₁ cancel), T₂ charge payment (C₂ refund), T₃ decrement inventory (C₃ restore)</td>
+            </tr>
+            <tr>
+              <td><em>Pivot</em></td>
+              <td>The point of no return: once it succeeds, compensation is off the table and every remaining step
+                <em>must</em> be driven to completion</td>
+              <td>T₄ assign and complete delivery — food physically handed over cannot be un-happened, which is why the
+                table above marks it "no compensation — terminal"</td>
+            </tr>
+            <tr>
+              <td><em>Retriable</em></td>
+              <td>Follows the pivot; must be idempotent and is simply retried until it succeeds, because abandoning it
+                would leave a committed saga unfinished</td>
+              <td>Post-delivery steps such as sending the receipt or notifying the restaurant — annoying to retry,
+                impermissible to skip</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <p>The failure rule follows directly: if a <em>compensable</em> step fails or any step before the pivot
+          fails, compensate backwards; once the pivot has committed, there is no backward path left — forward recovery
+          (retry the retriable steps, possibly with a substitute delivery partner) is the only option. Designing a
+          saga therefore starts by identifying its pivot: everything after it must be retriable, and everything
+          before it must be compensable.</p>
+
+        <p><strong>The isolation cost.</strong> A saga holds no locks across participants, so other transactions can
+          observe its intermediate states: a compensable step's effects are visible before the saga commits
+          (<em>dirty reads</em>), two sagas can overwrite each other's updates (<em>lost updates</em>), and repeated
+          reads within one saga can return different values (<em>fuzzy reads</em>). The standard countermeasure is a
+          <em>semantic lock</em> — an application-level flag on the record (e.g., "order 4521: saga in progress")
+          that makes other participants defer or reject access until the saga reaches a consistent state. Saga trades
+          the database's isolation guarantee for availability; the semantic lock buys back just enough isolation at
+          the application layer to stay safe.</p>
       </div>
 
       <div class="example-box">

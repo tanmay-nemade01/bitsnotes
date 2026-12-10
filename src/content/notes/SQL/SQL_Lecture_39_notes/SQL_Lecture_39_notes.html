@@ -508,6 +508,37 @@
   <p>Track the two paths through one block. Normal path: <code>BEGIN</code> opens, <code>INSERT</code> and <code>UPDATE</code> run, <code>COMMIT</code> arrives, and every change lands at once. Crash path: <code>BEGIN</code> opens, <code>INSERT</code> and <code>UPDATE</code> run, and then a crash lands before <code>COMMIT</code> is reached. The crash can be a software glitch, a hardware glitch, an accidental mistake, an intentional attack, or two users colliding on the same record. Anything that interrupts counts. The system reads that interruption, understands that the transaction did not finish, and refuses to commit. The transaction simply ends without applying anything, and the session then issues <code>ROLLBACK</code> to restore the original state. Nothing half-written survives. Sense-check: a block with no <code>COMMIT</code> must leave the tables exactly as they were, no matter how much work ran inside it.</p>
 </div>
 <p>A cross-database note, kept secondary to the session's PostgreSQL flow: MySQL and SQL Server spell the opener as <code>START TRANSACTION</code> or <code>BEGIN TRANSACTION</code>, Snowflake accepts <code>BEGIN TRANSACTION</code>, and Oracle opens a transaction implicitly with the first statement. Different spellings, same block: open, work, then one joint close.</p>
+
+<div class="important-note">
+  <p><strong>Beyond bare <code>BEGIN</code> — transaction characteristics:</strong> In PostgreSQL a block opener can declare its characteristics directly, or <code>SET TRANSACTION</code> can set them at the start of an already-open block. The full mode list is <code>BEGIN [ WORK | TRANSACTION ] [ transaction_mode [, ...] ]</code>, where each mode is one of the three rows below. <code>START TRANSACTION</code> is the exact synonym of <code>BEGIN</code>. Issuing <code>BEGIN</code> inside an open block only warns and changes nothing — savepoints, not nested <code>BEGIN</code>, are the nesting mechanism.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Characteristic</th>
+        <th>Choices and default</th>
+        <th>Effect and timing rule</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>ISOLATION LEVEL</code></td>
+        <td><code>SERIALIZABLE</code>, <code>REPEATABLE READ</code>, <code>READ COMMITTED</code> (default), <code>READ UNCOMMITTED</code> (treated as read committed in PostgreSQL)</td>
+        <td>Controls which committed snapshot each statement sees. It cannot be changed after the first query or data-modification statement of the block has run, so it must be declared on <code>BEGIN</code> or by an immediate <code>SET TRANSACTION</code></td>
+      </tr>
+      <tr>
+        <td><code>READ ONLY</code> / <code>READ WRITE</code></td>
+        <td>Default is <code>READ WRITE</code></td>
+        <td>A read-only block rejects <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>MERGE</code>, <code>COPY FROM</code> into permanent tables, and DDL such as <code>CREATE</code>, <code>ALTER</code>, <code>DROP</code>, <code>GRANT</code>, <code>TRUNCATE</code>, with a read-only error. This is a high-level guard, not a freeze on all disk writes</td>
+      </tr>
+      <tr>
+        <td><code>[ NOT ] DEFERRABLE</code></td>
+        <td>Default is <code>NOT DEFERRABLE</code>; a PostgreSQL extension</td>
+        <td>Has effect only together with <code>SERIALIZABLE</code> <em>and</em> <code>READ ONLY</code>: snapshot acquisition may then wait until the first real query, after which the transaction runs without normal serializable overhead and without risk of a serialization failure. Built for long-running reports and backups</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> <code>BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY DEFERRABLE;</code> opens a deferrable reporting block. A following <code>UPDATE accounts SET balance = 0</code> is rejected as a read-only transaction, while repeated reads keep one consistent snapshot. Declaring the modes on <code>BEGIN</code> is equivalent to running them through <code>SET TRANSACTION</code> as the block's first action; <code>SET SESSION CHARACTERISTICS AS TRANSACTION</code> instead sets <em>defaults for later blocks</em> of the same session, and <code>SET TRANSACTION</code> without a preceding <code>BEGIN</code> only warns and does nothing.</p>
+</div>
 <h3 id="39.2.3-rollback-works-the-log-in-reverse">39.2.3 Rollback Works the Log in Reverse</h3>
 <p>ROLLBACK knows the way home because of the log file from 39.2.1. Since SQL recorded every operation during the transaction, the rollback process walks that log in reverse, undoing each action in turn: it undoes the <code>INSERT</code>, it undoes the <code>UPDATE</code>, and it undoes whatever else the block contains. Step by step, the reversal returns the database to the state it held before <code>BEGIN</code>.</p>
 <p>Picture rewinding a recorded tape. The last action recorded is the first one erased, then the one before it, until the tape sits exactly where <code>BEGIN</code> pressed record. So the protection rule fits in one paragraph. SQL guards the database by insisting on a clean run up to the end of <code>COMMIT</code>: with no interruption, <code>COMMIT</code> writes everything. With a problem anywhere before <code>COMMIT</code> finishes, <code>ROLLBACK</code> returns the system to its original state. <code>COMMIT</code> writes, <code>ROLLBACK</code> restores, and the log file is the map that makes restoration exact.</p>
@@ -600,6 +631,46 @@
 <div class="warning-box">
   <p>Two confusions recur. First, durability does not mean "written to disk the instant <code>COMMIT</code> returns"; it means the committed state can always be rebuilt on recovery, even from the log. Second, rolling back to the original state is also a settled, durable outcome: durability protects the agreed state, whichever way the transaction settled.</p>
 </div>
+<div class="key-concept">
+  <p><strong>How durability is actually kept — the write-ahead rule:</strong> PostgreSQL never writes a changed data page to disk before the write-ahead log (WAL) record describing that change has been flushed to permanent storage. Commit therefore needs to sync only the small, sequential WAL stream, not every touched table page; one WAL flush can make many small concurrent commits durable at once (group commit). Data pages are written later, lazily, by checkpoints: at a checkpoint the server flushes dirty pages and writes a checkpoint record, bounding how much WAL must be replayed after a crash. Recovery then replays (REDOes) WAL forward from the last checkpoint, restoring committed changes that never reached the data pages, while transactions with no commit record are rolled back. The first change to a page after a checkpoint also logs the full-page image (<code>full_page_writes</code>, on by default), because a crash mid-page-write can leave a torn page that row-level records alone could not repair.</p>
+  <table>
+    <thead>
+      <tr>
+        <th><code>synchronous_commit</code> setting</th>
+        <th>Must finish before <code>COMMIT</code> reports success</th>
+        <th>Crash consequence and typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>on</code> (default)</td>
+        <td>Local WAL flush, and (with synchronous standbys configured) WAL flushed to durable storage on a standby</td>
+        <td>Full local durability guarantee; the correct setting for money movements such as the accounts transfer</td>
+      </tr>
+      <tr>
+        <td><code>off</code> (asynchronous commit)</td>
+        <td>Nothing — success is reported when the transaction is logically complete, before its WAL reaches disk</td>
+        <td>The last few transactions may be <em>lost</em> on crash, never corrupted: recovery replays to the last flushed record, in commit order, to a self-consistent state. The risk window is bounded by the WAL writer (at most three times <code>wal_writer_delay</code>, default 200 ms). Suits event logging whose loss is acceptable; never suits dispensing cash or recording a payment</td>
+      </tr>
+      <tr>
+        <td><code>local</code></td>
+        <td>Local WAL flush only, no standby wait</td>
+        <td>Same local guarantee as <code>on</code> without replication latency; provided for completeness when synchronous replication is in use</td>
+      </tr>
+      <tr>
+        <td><code>remote_write</code></td>
+        <td>Local flush plus the standby's WAL written to its file system</td>
+        <td>Survives a standby process crash, but an operating-system crash on the standby may still lose the commit, because the data may not have reached durable storage there</td>
+      </tr>
+      <tr>
+        <td><code>remote_apply</code></td>
+        <td>Local flush plus the standby has received <em>and applied</em> the commit record, making it visible to queries there</td>
+        <td>Strongest level, including standby query consistency, at the largest commit latency</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Two settings that must not be confused:</strong> <code>synchronous_commit = off</code> risks losing recent commits but keeps the database consistent. Server-wide <code>fsync = off</code> disables all synchronization logic and risks <em>unrecoverable corruption</em> after a power or operating-system crash; it is defensible only when the whole cluster can be recreated from external data. The per-transaction mode is read from <code>synchronous_commit</code> at the moment commit begins, so <code>SET LOCAL synchronous_commit TO OFF</code> inside one block relaxes only that block. Utility commands such as <code>DROP TABLE</code> and two-phase-commit commands are forced synchronous regardless of the setting.</p>
+</div>
 <p>Atomicity decides the unit, consistency guards the books, isolation guards the neighbors, and durability guards tomorrow. The next section builds the small banking table every later proof will run against.</p>
 
 <h2 id="39.4-transaction-setup-the-accounts-table">39.4 Transaction Setup: the Accounts Table</h2>
@@ -652,6 +723,47 @@
 <div class="example-box">
   <p>Read the table now from inside connection one: Adam shows <strong>50</strong>. That is the read-your-own-write effect: the open transaction sees its own uncommitted work. Switch to connection two and read the same table: Adam still shows <strong>100</strong>, the original state. Without <code>COMMIT</code>, every other connection keeps seeing the old data. Run <code>COMMIT</code> in connection one to write the block to the table, and a fresh read in connection two now shows Adam at <strong>50</strong>. Sense-check: own window sees the new value, other windows see the old value, and after <code>COMMIT</code> both windows agree.</p>
 </div>
+<div class="important-note">
+  <p><strong>The mechanism behind the two windows — explicit row locking:</strong> A plain <code>SELECT</code> takes no row lock and reads the last committed version, which is why connection two saw 100 above. To stop another transaction from changing a row between reading it and acting on the read, a transaction first locks the row with a locking clause, <code>FOR UPDATE</code>, <code>FOR NO KEY UPDATE</code>, <code>FOR SHARE</code>, or <code>FOR KEY SHARE</code>. Row locks are held until transaction end (or released early if a savepoint established before the lock is rolled back), and they block only writers and lockers of the <em>same row</em> — plain readers are never blocked by them. Lock strengths form a hierarchy from strongest to weakest:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Locking clause</th>
+        <th>Blocks</th>
+        <th>Does not block</th>
+        <th>Typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>FOR UPDATE</code></td>
+        <td>Every other locker or writer of the row, including <code>FOR KEY SHARE</code></td>
+        <td>Plain <code>SELECT</code> readers, who keep reading the committed version</td>
+        <td>Read a balance, decide, then update it — the debit-and-check pattern, where no other writer may interleave</td>
+      </tr>
+      <tr>
+        <td><code>FOR NO KEY UPDATE</code></td>
+        <td><code>FOR SHARE</code>, <code>FOR NO KEY UPDATE</code>, <code>FOR UPDATE</code></td>
+        <td><code>FOR KEY SHARE</code></td>
+        <td>An ordinary <code>UPDATE</code> that does not change key columns (this is the mode a non-key <code>UPDATE</code> acquires automatically)</td>
+      </tr>
+      <tr>
+        <td><code>FOR SHARE</code></td>
+        <td><code>FOR NO KEY UPDATE</code> and <code>FOR UPDATE</code></td>
+        <td>Other <code>FOR SHARE</code> and <code>FOR KEY SHARE</code> lockers</td>
+        <td>Several transactions pinning the same rows against change while each does its own work</td>
+      </tr>
+      <tr>
+        <td><code>FOR KEY SHARE</code></td>
+        <td><code>FOR UPDATE</code>, <code>DELETE</code>, and updates that change key values</td>
+        <td><code>FOR NO KEY UPDATE</code>, <code>FOR SHARE</code>, <code>FOR KEY SHARE</code>, and non-key updates</td>
+        <td>Foreign-key referencing rows: the referenced key must stay put, but it may otherwise change</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Wait policy — <code>NOWAIT</code> and <code>SKIP LOCKED</code>:</strong> By default a locking statement waits indefinitely for a conflicting lock. Appending <code>NOWAIT</code> makes it fail at once with an error if any selected row is already locked; appending <code>SKIP LOCKED</code> silently omits locked rows from the result. Skipping gives an inconsistent view of the table, so it suits only queue-like work where several workers claim independent jobs, never a balance check.</p>
+  <p><strong>Worked trace on the accounts stage:</strong> Connection one runs <code>BEGIN</code>, then <code>SELECT balance FROM accounts WHERE name = 'Adam' FOR UPDATE</code>, holds Adam's row lock, and debits 50 in the same block. Connection two now runs <code>UPDATE accounts SET balance = balance - 30 WHERE name = 'Adam'</code>: it waits, because the lock conflicts, instead of computing from the stale 100 and silently overwriting connection one's debit (the lost update of 39.1.5). When connection one commits, connection two proceeds against the fresh 50. With <code>FOR UPDATE NOWAIT</code> connection two would error immediately and must retry; with <code>SKIP LOCKED</code> its <code>SELECT ... FOR UPDATE</code> would simply return no Adam row. Cross-engine note: MySQL InnoDB offers <code>SELECT ... FOR UPDATE</code> and <code>LOCK IN SHARE MODE</code> for the shared form, on InnoDB tables only.</p>
+</div>
 <p>The full cycle is this: open with <code>BEGIN</code>, send the statements that form the block, close with <code>COMMIT</code> so all changes land in the accounts table. Between <code>BEGIN</code> and <code>COMMIT</code>, one transaction never disturbs another because each connection lives in its own separate world.</p>
 <p>Two windows, two views, one <code>COMMIT</code> that merges them. The next section isolates the aborted-block rule and drills the contrast between errors inside and outside a block.</p>
 
@@ -698,6 +810,31 @@
 <div class="key-takeaway">
   <p>Deleted sessions prove the crash rule: PostgreSQL performs the rollback automatically, and the uncommitted 150 vanishes while the settled 200 holds. Manual <code>COMMIT</code> writes when the writer chooses, manual <code>ROLLBACK</code> undoes when the writer chooses, and crash recovery chooses rollback on the writer's behalf.</p>
 </div>
+<div class="key-concept">
+  <p><strong>When one <code>COMMIT</code> is not enough — two-phase commit:</strong> The crash exercise above assumed a single database deciding alone. Across several databases or resources, an external transaction manager (following standards such as X/Open XA) first asks every participant to <em>prepare</em>, then tells them all to commit or all to roll back. PostgreSQL supports that protocol with <code>PREPARE TRANSACTION</code>, <code>COMMIT PREPARED</code>, and <code>ROLLBACK PREPARED</code>. None of the three is for interactive use; they exist so a transaction manager can drive global atomicity.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Phase</th>
+        <th>Statement and effect</th>
+        <th>State afterwards</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Phase 1 — prepare</td>
+        <td><code>BEGIN</code>, do the work, then <code>PREPARE TRANSACTION 'transfer-1'</code>. The identifier is a string literal under 200 bytes, unique among prepared transactions, and the state is written durably to disk. If prepare itself fails, it degenerates into a <code>ROLLBACK</code></td>
+        <td>The transaction leaves the session: no active block remains, its effects are invisible, and it survives even a database crash. Locks it holds are <em>kept</em></td>
+      </tr>
+      <tr>
+        <td>Phase 2 — decide</td>
+        <td>Once every participant reports prepared, the manager issues <code>COMMIT PREPARED 'transfer-1'</code> (or <code>ROLLBACK PREPARED 'transfer-1'</code> to abort everywhere). Either command may run from <em>any</em> session, not the one that prepared</td>
+        <td>Commit makes the effects visible everywhere at once; rollback discards them everywhere at once</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> A payment spans two PostgreSQL databases. Database A debits the customer's account in a block ending <code>PREPARE TRANSACTION 'pay-42'</code>; database B credits the merchant and prepares as <code>'pay-42'</code>. Both are now in-doubt but durable. The manager collects both prepare confirmations, then issues <code>COMMIT PREPARED 'pay-42'</code> on each, so the debit and credit land together or — if either prepare failed — <code>ROLLBACK PREPARED</code> discards both. <strong>Caution:</strong> prepared transactions hold their locks and block storage reclamation for as long as they linger, so they must be resolved promptly; the feature is disabled unless <code>max_prepared_transactions</code> is raised above its default of zero, and a deployment without a manager that tracks them should keep it at zero. Prepared transactions also cannot involve temporary tables, <code>WITH HOLD</code> cursors, or <code>LISTEN</code>/<code>NOTIFY</code>, and prepare always commits synchronously regardless of <code>synchronous_commit</code>.</p>
+</div>
 <p>Crashes cannot create half-states: uncommitted work vanishes, settled work holds. The next section softens the all-or-nothing edge for long transactions that need to keep part of their work.</p>
 
 <h2 id="39.8-partial-rollback-with-savepoints">39.8 Partial Rollback with Savepoints</h2>
@@ -717,6 +854,38 @@
   <p>The name must be unique within the transaction so the system knows precisely which stage is meant. The spoken syntax taught in the session was "savepoint, then the savepoint name" for planting and "rollback to, then the savepoint name" for returning, and the two statements above are the direct rendering of those spoken forms.</p>
 </div>
 <p>Dialect notes, kept brief so the PostgreSQL form stays primary: standard SQL and MySQL use <code>SAVEPOINT name</code> with <code>ROLLBACK TO SAVEPOINT name</code>, Snowflake and Databricks follow the same <code>SAVEPOINT</code> / <code>ROLLBACK TO SAVEPOINT</code> shape, and SQL Server spells the pair as <code>SAVE TRANSACTION name</code> with <code>ROLLBACK TRANSACTION name</code>. One engine family, small spelling shifts.</p>
+
+<div class="key-concept">
+  <p><strong>The complete savepoint lifecycle — <code>RELEASE</code> and destruction rules:</strong> Savepoints form a stack, and three different endings act on that stack differently. Only the first two below keep the outer transaction alive:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Ending</th>
+        <th>What happens to work done after the mark</th>
+        <th>What happens to the mark stack</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>ROLLBACK TO SAVEPOINT s</code></td>
+        <td>Discarded; the block resumes at the state held when <code>s</code> was planted, in a fresh subtransaction at the same level</td>
+        <td><code>s</code> itself <em>stays valid</em> and can be rolled back to again later; every savepoint established <em>after</em> <code>s</code> is implicitly destroyed</td>
+      </tr>
+      <tr>
+        <td><code>RELEASE SAVEPOINT s</code></td>
+        <td>Kept; the work merges into the transaction (or enclosing savepoint) that was active when <code>s</code> was created</td>
+        <td><code>s</code> and every savepoint established after it are destroyed and their resources freed — there is no longer any way to retreat past this point</td>
+      </tr>
+      <tr>
+        <td>Bare <code>ROLLBACK</code></td>
+        <td>Everything since <code>BEGIN</code> is discarded</td>
+        <td>All savepoints are ignored and destroyed with the block; naming no mark always means the whole unit</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace on the accounts stage:</strong> Adam starts at 200. <code>BEGIN</code>; debit 50 (150); <code>SAVEPOINT sp1</code>; debit 50 (100); <code>SAVEPOINT sp2</code>; debit 40 (60). <code>ROLLBACK TO sp1</code> erases both later debits and destroys <code>sp2</code>, but <code>sp1</code> survives, so the read shows 150 and a second retreat to <code>sp1</code> would still work. Instead, suppose the trace continues with <code>RELEASE sp1</code>: the 150 state is merged into the outer transaction and the mark is gone, so only a bare <code>ROLLBACK</code> or the final <code>COMMIT</code> can end the block from there. Releasing a mark is therefore the point of no return for the work above it, while rolling back to it costs nothing.</p>
+  <p><strong>Reusing a name — a PostgreSQL difference from the standard:</strong> If the same name is planted twice, PostgreSQL keeps both marks but only the newest is reachable by <code>ROLLBACK TO</code> or <code>RELEASE</code>; releasing the newest re-exposes the older one. The SQL standard instead destroys the older savepoint automatically when a same-named replacement is established. Either way, naming an undefined or already-destroyed savepoint is an error, and <code>RELEASE</code> merges work without committing anything — only the final <code>COMMIT</code> makes the block permanent.</p>
+</div>
 <h3 id="39.8.3-anatomy-of-a-block-with-a-savepoint">39.8.3 Anatomy of a Block with a Savepoint</h3>
 <div class="key-concept">
   <p>A full block using a savepoint reads as a fixed skeleton. <code>BEGIN</code> opens the block. A valid statement, a read, an update, an insert, anything legal, does the first piece of work. Then <code>SAVEPOINT</code> marks the spot, for instance under the name savepoint one, and everything achieved so far is captured under that name. A later statement follows, possibly a mistaken one, as the next section's exercise will show, and when the mistake surfaces the session issues <code>ROLLBACK TO</code> that savepoint name. Everything below the mark is discarded while everything above it survives, all still inside the uncommitted block. That skeleton, <code>BEGIN</code>, work, <code>SAVEPOINT</code>, more work, targeted <code>ROLLBACK TO</code>, is the pattern to recognize in every savepoint exercise.</p>

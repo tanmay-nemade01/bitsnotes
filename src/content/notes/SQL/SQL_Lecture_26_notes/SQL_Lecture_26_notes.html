@@ -330,6 +330,44 @@
 <div class="warning-box">
   <p><strong>Scope:</strong> GROUP BY plus SUM fits additive measures such as units sold, quantity, or sales value. It does not fit medians or distinct counts in the same simple way. Subtotals of ratios need care, since the ratio of sums is not the sum of ratios.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Which Aggregates Can Be Rebuilt From Subtotal Rows?</strong> The warning above is one row of a standard three-way classification for aggregates over grouped data. A <em>distributive</em> aggregate can be recomputed at a higher level by applying the same function to the lower-level results:</p>
+  <p>\[ F(S_1 \cup S_2) = F\big(F(S_1),\, F(S_2)\big) \qquad (S_1 \cap S_2 = \varnothing) \]</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Candidate class</th>
+        <th>Examples</th>
+        <th>Rebuilt from printed subtotals alone?</th>
+        <th>What must be carried instead</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Distributive</strong></td>
+        <td><code>SUM</code>, <code>COUNT(*)</code>, <code>COUNT(x)</code>, <code>MIN</code>, <code>MAX</code></td>
+        <td>Yes — sum of sums, min of mins, max of maxes</td>
+        <td>Nothing extra; the subtotal column is sufficient</td>
+      </tr>
+      <tr>
+        <td><strong>Algebraic</strong></td>
+        <td><code>AVG</code>; variance and standard deviation</td>
+        <td>No — not from the average column alone</td>
+        <td>A fixed-size helper tuple: \((SUM, COUNT)\); for variance also \(\sum x^2\)</td>
+      </tr>
+      <tr>
+        <td><strong>Holistic</strong></td>
+        <td>Median and other percentiles, mode, <code>COUNT(DISTINCT x)</code>, rank</td>
+        <td>No fixed-size summary of subresults suffices</td>
+        <td>The base rows, the distinct-value sets, or a set-carrying sketch</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — the average-of-averages error:</strong> suppose one group holds values \(10, 20\) (SUM \(=30\), COUNT \(=2\), AVG \(=15\)) and a second holds \(30, 40, 50\) (SUM \(=120\), COUNT \(=3\), AVG \(=40\)). Averaging the two printed averages gives \((15 + 40)/2 = 27.5\), which is wrong because the groups have different sizes. The grand average must weight each group by its count:</p>
+  <p>\[ \text{AVG}_{\text{grand}} = \frac{\sum_g \text{SUM}_g}{\sum_g \text{COUNT}_g} = \frac{30 + 120}{2 + 3} = \frac{150}{5} = 30 \]</p>
+  <p><strong>Worked trace — distinct counts do not add:</strong> if furniture buyers are \(\{1, 2, 3\}\) and equipment buyers are \(\{3, 4\}\), the per-group distinct counts are \(3\) and \(2\), but the grand distinct count is \(|\{1, 2, 3, 4\}| = 4\), not \(5\), because buyer \(3\) sits in both groups. This is the same overlap reason a sum of per-group unique-visitor counts double-counts people.</p>
+  <p><strong>Practical rule:</strong> inside the ROLLUP query itself, selecting <code>AVG(x)</code> or <code>COUNT(DISTINCT x)</code> alongside <code>SUM(x)</code> is safe — the engine aggregates base rows separately for every grouping set, so each subtotal and grand-total row gets its own correct average. The error only appears when a spreadsheet or application rebuilds a higher level from the printed subtotal column. Carry <code>SUM</code> and <code>COUNT</code> alongside any average you print if downstream code must recombine levels.</p>
+</div>
 <p>A chart helps. Picture bars for each category. The x-axis lists categories such as furniture and equipment. The y-axis shows summed quantity. Detail bars show each subcategory. A wider bar behind them shows the category subtotal. One full-width bar shows the grand total. Takeaway: detail bars add up to their subtotal bar, and subtotal bars add up to the grand total bar.</p>
 <h3 id="26.1.3-rollup-as-a-shorthand-for-multiple-grouping-sets">26.1.3 ROLLUP as a Shorthand for Multiple Grouping Sets</h3>
 <div class="key-concept">
@@ -453,6 +491,40 @@ GROUP BY ROLLUP(course_level, course_name);</code></pre>
 <p>Sort behavior needs care. When ORDER BY is omitted, the grand total can appear first, followed by the per-level rows, since the system returns grouping sets in its own processing order. When ORDER BY course level and course name is added, the output reads in a more natural report order: basic detail rows, then basic subtotal, then premium detail rows, then premium subtotal, then the final grand total row. NULL keys sort last in PostgreSQL by default, which pushes the grand total to the end under ORDER BY.</p>
 <div class="example-box">
   <p>Worked trace on the anchor data: detail rows give 100, 200, 100, 250. Full ROLLUP emits those four detail rows, then basic subtotal <strong>200</strong>, then premium subtotal <strong>450</strong>, then grand total <strong>650</strong>. Count the added rows: 2 subtotals plus 1 grand total equals <strong>3 extra rows</strong>. Sense-check: 200 plus 450 equals 650, so subtotals reconcile to the grand total.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Edge Case — ROLLUP on an Empty Input Still Prints the Grand Total Row:</strong> the \(()\) grouping set means “all selected rows form a single group.” A single group exists even when the selection is empty, so a grand-total row is output even if no input rows were present. Non-empty grouping sets behave differently: with no input rows there are no groups to emit. On an empty selection (for example, <code>WHERE false</code>, or a filter that matches nothing yet):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Query on empty input</th>
+        <th>Rows returned</th>
+        <th><code>SUM(sold)</code></th>
+        <th><code>COUNT(*)</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>GROUP BY course_level</code></td>
+        <td>0</td>
+        <td>— (no row)</td>
+        <td>— (no row)</td>
+      </tr>
+      <tr>
+        <td><code>GROUP BY ROLLUP(course_level, course_name)</code></td>
+        <td>1 — the grand-total row, both keys NULL</td>
+        <td>NULL</td>
+        <td>0</td>
+      </tr>
+      <tr>
+        <td><code>GROUP BY ()</code></td>
+        <td>1 — the grand-total row</td>
+        <td>NULL</td>
+        <td>0</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two consequences matter in reports. First, the empty-input <code>SUM</code> is NULL, not zero: except for <code>COUNT</code>, aggregates over no rows return NULL in PostgreSQL, so a dashboard filtered down to “no sales” shows a blank total cell unless you write <code>COALESCE(SUM(sold), 0)</code>. Second, code that assumes “no input rows means no output rows” breaks here — a ROLLUP report on an empty period still emits its grand-total line and must be handled as a real row, not filtered away as if it were missing data.</p>
 </div>
 <p>Picture the output as a receipt. Item lines are detail. A bold line after each level is the subtotal. The last bold line is the grand total. Takeaway: one query prints the whole receipt, not just the item lines.</p>
 <p>Dialect extras: PostgreSQL and Oracle use <code>GROUP BY ROLLUP(course_level, course_name)</code>. Snowflake and Databricks accept the same spelling. SQL Server accepts both <code>GROUP BY ROLLUP(course_level, course_name)</code> and the older <code>GROUP BY course_level, course_name WITH ROLLUP</code>. MySQL uses <code>GROUP BY course_level, course_name WITH ROLLUP</code>. Same rows come back, only the keywords move.</p>
@@ -720,6 +792,20 @@ ORDER BY category, subcategory;</code></pre>
 <div class="warning-box">
   <p><strong>Scope:</strong> GROUPING only has meaning with ROLLUP, CUBE, or GROUPING SETS in the same GROUP BY. Used with a plain GROUP BY it always returns 0. Also pass the exact grouping column, not an alias or expression, or the flag misfires.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked Trace — Summing a ROLLUP Result Counts Every Sale Three Times:</strong> each grouping set is aggregated independently from the same base rows, so the detail rows, the subtotal rows, and the grand-total row in one result are three overlapping views of one dataset — called <em>super-aggregate</em> rows. On the courses anchor data, the detail rows sum to \(100 + 200 + 100 + 250 = 650\). The subtotal rows add another \(200 + 450 = 650\), and the grand-total row adds \(650\) again. A naive <code>SUM("total sold")</code> over the whole ROLLUP output therefore returns:</p>
+  <p>\[ 650 + (200 + 450) + 650 = 1950 = 3 \times 650 \]</p>
+  <p>Every base row was counted once per level it feeds. The same trap in a spreadsheet is summing the quantity column of the inventory report, subtotal lines included, and getting \(50 + 50 + 50 = 150\) instead of \(50\).</p>
+  <p><strong>Safe pattern — filter to one level with HAVING on the grouping flags:</strong> GROUPING is evaluated per output row, so it can select exactly the rows of one level before any downstream summing happens. On the two-column ROLLUP, code \(0\) keeps detail only and code \(3\) keeps the grand total only:</p>
+  <pre><code>SELECT course_level, course_name, SUM(sold) AS "total sold",
+       GROUPING(course_level, course_name) AS grp
+FROM courses
+GROUP BY ROLLUP(course_level, course_name)
+HAVING GROUPING(course_level, course_name) = 0;   -- detail rows only
+-- HAVING GROUPING(course_level, course_name) = 3; -- grand total only
+-- HAVING GROUPING(course_level, course_name) &lt;&gt; 0; -- super-aggregates only</code></pre>
+  <p>On systems with <code>GROUPING_ID(course_level, course_name)</code> (SQL Server, Oracle, Snowflake, Databricks) the same three filters read <code>GROUPING_ID(...) = 0</code>, <code>= 3</code>, and <code>&lt;&gt; 0</code>. Two placement rules follow from how the flags are produced: test them in <code>SELECT</code>, <code>HAVING</code>, or <code>ORDER BY</code>, where the level of each row is known — a <code>WHERE</code> clause runs before grouping and cannot see super-aggregate markers, so <code>WHERE course_name IS NULL</code> does not isolate subtotal rows. If a later query stage must sum one level only, carry the grouping code out of the ROLLUP query as a column and filter on that code in the outer stage.</p>
+</div>
 <div class="diagram-container my-6 text-center">
   <table class="mx-auto text-sm">
     <thead>
@@ -804,6 +890,58 @@ ORDER BY category, subcategory;</code></pre>
   <p>Common traps: using double quotes for labels, which turns <code>'subtotal'</code> into <code>"subtotal"</code> identifier and repeats or errors; swapping CASE branch order so grand total prints as subtotal; wrapping the GROUPING column in COALESCE before testing, which hides the 1 flag; forgetting ELSE so detail rows turn NULL.</p>
 </div>
 <p>Cross-system recipe card: PostgreSQL uses <code>GROUP BY ROLLUP(a)</code> plus <code>COALESCE(a, 'TOTAL')</code> or <code>CASE WHEN GROUPING(a)=1</code>. Oracle and DB2 use <code>GROUP BY ROLLUP(a)</code> plus <code>CASE WHEN GROUPING(a)=0</code>. SQL Server and MySQL with <code>WITH ROLLUP</code> use <code>COALESCE(a, 'TOTAL')</code>, with <code>GROUPING(a)</code> as the safer test when NULLs exist. Snowflake and Databricks use <code>GROUP BY ROLLUP(a, b)</code> plus <code>GROUPING(a)</code> or <code>GROUPING_ID(a, b)</code>. Keep the lecture pattern as the base, swap only the ROLLUP spelling per system.</p>
+<div class="important-note">
+  <p><strong>Consolidated Dialect Matrix — ROLLUP Spelling and Packed Level Codes:</strong> the scattered notes above compress into one table. The logic is identical everywhere; only two spellings move: how ROLLUP is written after <code>GROUP BY</code>, and whether the packed multi-column level code is the multi-argument <code>GROUPING(...)</code> or a separate <code>GROUPING_ID(...)</code> function.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Engine</th>
+        <th>ROLLUP spelling</th>
+        <th>Packed level code for \((a, b)\)</th>
+        <th>Engine-specific extra</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>PostgreSQL</strong></td>
+        <td><code>GROUP BY ROLLUP(a, b)</code></td>
+        <td><code>GROUPING(a, b)</code> — multi-argument form returns the bitmask directly (\(0, 1, 3\) on this ROLLUP)</td>
+        <td>No separate <code>GROUPING_ID</code> function; the rightmost argument is the least-significant bit</td>
+      </tr>
+      <tr>
+        <td><strong>MySQL 8.4</strong></td>
+        <td><code>GROUP BY a, b WITH ROLLUP</code>, or alternatively <code>GROUP BY ROLLUP(a, b)</code></td>
+        <td><code>GROUPING(a, b)</code> — multi-argument form is a bitmask, rightmost argument lowest bit</td>
+        <td><code>GROUPING()</code> is usable in <code>SELECT</code>, <code>HAVING</code>, and <code>ORDER BY</code>; super-aggregate NULLs cannot be tested in <code>WHERE</code></td>
+      </tr>
+      <tr>
+        <td><strong>SQL Server</strong></td>
+        <td><code>GROUP BY ROLLUP(a, b)</code> (ISO form preferred)</td>
+        <td><code>GROUPING_ID(a, b)</code></td>
+        <td>Trailing <code>WITH ROLLUP</code> is legacy syntax kept for backward compatibility only</td>
+      </tr>
+      <tr>
+        <td><strong>Oracle</strong></td>
+        <td><code>GROUP BY ROLLUP(a, b)</code></td>
+        <td><code>GROUPING_ID(a, b)</code></td>
+        <td>Argument order sets bit significance: <code>GROUPING_ID(channel, promo)</code> and the reversed call differ (\(1\) vs \(2\) on the same row)</td>
+      </tr>
+      <tr>
+        <td><strong>Snowflake</strong></td>
+        <td><code>GROUP BY ROLLUP(a, b)</code></td>
+        <td><code>GROUPING_ID(a, b)</code></td>
+        <td><code>GROUPING_ID</code> is an alias of <code>GROUPING</code>; single-argument calls of either name agree</td>
+      </tr>
+      <tr>
+        <td><strong>Databricks (Spark SQL)</strong></td>
+        <td><code>GROUP BY ROLLUP(a, b)</code></td>
+        <td><code>GROUPING_ID(a, b)</code></td>
+        <td><code>GROUPING_ID()</code> with no argument packs all ROLLUP/CUBE/GROUPING SETS columns; first argument is the highest-order bit</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the table:</strong> on every engine named here, the single-column test is <code>GROUPING(a) = 1</code>, and <code>GROUPING_ID(a)</code> gives the same \(0\) or \(1\) where it exists. Porting code therefore means swapping only the packed-code column: replace <code>GROUPING_ID(a, b)</code> with <code>GROUPING(a, b)</code> when moving SQL Server, Oracle, Snowflake, or Databricks code to PostgreSQL or MySQL, and reverse the swap going the other way. Keep the argument order identical to the <code>GROUP BY</code> list in both forms, because the first argument always carries the highest-significance bit.</p>
+</div>
 <p>Real use: sales summary pages where each section ends with a subtotal line and the page ends with a grand total line, stock reports where each category closes with a category total, course dashboards where each level closes with a level total.</p>
 <div class="key-takeaway">
   <p>Recap: GROUPING returns 0 for detail and 1 for summary. CASE turns 1 into grand total or subtotal text. COALESCE fills plain values. Bridge: worked cases next lock the 20, 30, 50 mapping so the flags can be read at speed.</p>

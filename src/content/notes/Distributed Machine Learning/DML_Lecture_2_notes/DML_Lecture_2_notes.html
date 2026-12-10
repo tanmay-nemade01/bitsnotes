@@ -651,6 +651,14 @@
 <p>\[W_{new} = W_{old} - \eta G_{avg}\]</p>
 <p>Here \(W_{old}\) is the synced weight vector before the step, \(\eta\) is step size, and \(W_{new}\) is the synced vector after. Both copies receive \(W_{new}\), so they remain identical at the step boundary. Dimensional check: if \(X \in \mathbb{R}^{n \times d}\) and \(w \in \mathbb{R}^{d}\) then \(Xw \in \mathbb{R}^{n}\); here each \(G\) matches its \(W\) slot in shape, so the subtraction is shape-valid. Numerical spot-check: with scalar \(G_{1} = 0.06\), \(G_{2} = 0.02\), the mean is \(0.04\), and with \(\eta = 0.01\) and \(W_{old} = 0.5\) the update gives \(0.4996\) on both copies.</p>
 <p>Epoch loss was described as a mix of loss from model one and model two combined for the epoch. One workable reading kept alongside is mean batch loss across both workers for the epoch, not a new loss type. Average the per-batch losses from both lanes and report that single number per epoch.</p>
+
+<div class="key-concept">
+  <p><strong>Scaling the data-parallel step: global batch, learning rate, accumulation:</strong> §2.4.3 fixed two workers at \(b = 100\) each, so the <em>global batch</em> — samples consumed per shared update — is \(B_{global} = N_{workers} \times b_{per\_device} = 2 \times 100 = 200\). Scaling workers without touching \(b\) or \(\eta\) silently multiplies \(B_{global}\), and the update \(W_{new} = W_{old} - \eta G_{avg}\) then sees far fewer, far larger steps per epoch. Three coupled controls keep scaled runs equivalent to the single-device baseline:</p>
+  <p>\[B_{global} = N \cdot b, \qquad \eta_{global} \approx \eta_{base} \cdot \frac{B_{global}}{B_{base}}, \qquad B_{global} = b \cdot K_{acc}\]</p>
+  <p>Here \(N\) is worker count, \(b\) is per-device batch, \(K_{acc}\) is the gradient-accumulation count (micro-steps averaged locally before one all-reduce and update), and \(\eta_{base}\) is the learning rate tuned at base global batch \(B_{base}\). The middle rule is <em>linear learning-rate scaling</em> (Goyal et al., large-minibatch SGD): when global batch grows \(k\)-fold, scale \(\eta\) by \(k\) so step size per sample seen stays comparable. It is paired with <em>warmup</em>: ramp \(\eta\) linearly from a small value to \(\eta_{global}\) over the first few epochs, because early gradients at large batch are high-variance and a full-size first step can overshoot into a poor basin (the companion input-splitting chapter names the same warmup stage).</p>
+  <p><strong>Worked trace:</strong> baseline single device \(b = 128\), \(\eta_{base} = 0.01\). Scale to \(N = 8\) workers: \(B_{global} = 8 \times 128 = 1024\), so \(\eta_{global} = 0.01 \times (1024/128) = 0.08\), warmed up over the first \(5\%\) of steps. If per-device memory instead caps \(b = 32\), restore the same global batch by accumulation: \(K_{acc} = 1024/(8 \times 32) = 4\) — each worker runs 4 micro-batches, averages their gradients locally, then one all-reduce and one update fire. Accumulation reproduces the large-batch update direction exactly (up to floating-point order) while trading step count for memory; it does not reproduce batches-per-second, because the all-reduce is amortized over \(K_{acc}\times\) more samples.</p>
+  <p><strong>Failure boundary:</strong> linear scaling is validated only up to a critical global batch (the reference study trains to \(8192\) on ImageNet); beyond it, generalization degrades even with warmup, and gentler rules (\(\eta \propto \sqrt{k}\)) or longer training must replace it. Diagnostic: if scaled accuracy trails the baseline while training loss matches, suspect the critical-batch ceiling; if training loss itself diverges in epoch one, suspect missing warmup before suspecting the merge.</p>
+</div>
 <h3 id="2.4.3-worked-walkthrough-on-two-workers">2.4.3 Worked Walkthrough on Two Workers</h3>
 <p>Setup: \(x\) holds 2000 normalized MNIST images, \(y\) holds 2000 labels. Shard zero is \((x^{(0)}, y^{(0)})\) for rows 0 to 999. Shard one is \((x^{(1)}, y^{(1)})\) for rows 1000 to 1999. Two model copies \(M_{0}\) and \(M_{1}\) are built from the same builder and seeded with the same weights, so \(W^{(0)} = W^{(1)}\) at start. Each has its own optimizer object with the same settings. This is the data parallel demo with two workers on rows 0 to 999 and 1000 to 1999 whose gradients are averaged into a shared update.</p>
 <div class="example-box">
@@ -705,6 +713,42 @@
 </div>
 <p>Think of three friends who study the same pages alone, then vote on each question by averaging their confidence. Even with the same pages, their notes differ, so the vote can beat any single friend. The vote steadies shaky single answers without any gradient exchange.</p>
 <p>Comparison with data parallelism, placed here because the lecture contrasts the two: data parallelism copies the model, splits the data, and averages gradients during training; ensembling fixes the data, keeps models separate, and averages predictions only at scoring time. Pick gradient-averaging when one model must serve everywhere; pick prediction-averaging when diverse members plus a vote give steadier choices. The one-line rule is gradients-during-training versus votes-after-training.</p>
+
+<div class="important-note">
+  <p><strong>Aggregation rules beyond the unweighted soft mean:</strong> §2.5.1 used one merge rule — arithmetic mean of soft scores. The standard taxonomy of ensemble combination (bagging / voting / stacking families) offers four further rules, distinguished by what each member emits and how the final decision is formed. Let \(\hat{p}^{(k)}_c\) be member \(k\)'s score for class \(c\), \(\hat{y}^{(k)}\) its hard label, and \(w_k \ge 0\) a member weight with \(\sum_k w_k = 1\):</p>
+  <table>
+    <thead>
+      <tr><th>Rule</th><th>Formula</th><th>When it wins</th><th>Failure mode</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Hard (majority) voting</strong></td>
+        <td>\[\hat{y} = \arg\max_c \sum_{k=1}^{K} \mathbb{1}[\hat{y}^{(k)} = c]\]</td>
+        <td>Members emit labels only, or their scores are uncalibrated and incomparable</td>
+        <td>Discards confidence; ties and near-ties resolve arbitrarily</td>
+      </tr>
+      <tr>
+        <td><strong>Weighted soft mean</strong></td>
+        <td>\[\hat{p}_{avg,c} = \sum_{k=1}^{K} w_k \hat{p}^{(k)}_c\]</td>
+        <td>Members differ in validation quality; weights set from held-out accuracy or log-loss</td>
+        <td>Weights fitted on training scores overfit; use out-of-fold predictions</td>
+      </tr>
+      <tr>
+        <td><strong>Geometric mean (product of experts)</strong></td>
+        <td>\[\hat{p}_{geo,c} \propto \exp\Big(\frac{1}{K}\sum_{k=1}^{K} \log \hat{p}^{(k)}_c\Big)\]</td>
+        <td>Rewards classes every member supports; punishes any member's near-zero veto</td>
+        <td>One overconfident zero collapses the class; sensitive to miscalibration</td>
+      </tr>
+      <tr>
+        <td><strong>Stacking (meta-learner)</strong></td>
+        <td>\[\hat{y} = g\big(\hat{p}^{(1)}, \ldots, \hat{p}^{(K)}\big)\]</td>
+        <td>A trained meta-model \(g\) (logistic regression, small MLP) learns per-class, per-member trust from out-of-fold predictions</td>
+        <td>Meta-learner trained on in-sample scores leaks and overfits; requires nested cross-validation discipline</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Diversity source the lecture only half-named:</strong> §2.5 sourced diversity from random initialization on identical data. Classical <em>bagging</em> instead sources it from bootstrap resampling: member \(k\) trains on \(n\) samples drawn <em>with replacement</em> from the training set (about \(1 - 1/e \approx 63\%\) unique rows per member), so members literally see different datasets. The two sources compose — bootstrap plus random init plus feature subsampling — and the governing quantity is error covariance: for squared loss, ensemble error decomposes into average member bias/variance terms minus a diversity (covariance) bonus, so decorrelated member errors cancel in the mean while correlated errors pass through unchanged. Practical check before averaging: compute pairwise disagreement of member predictions on held-out data; near-zero disagreement predicts near-zero ensemble gain regardless of member count.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> This form assumes members are diverse enough that errors do not line up. With different random starts that holds; with identical starts and identical order it fails and the vote adds nothing. It also assumes scoring cost of \(K\) forward passes is affordable — fine for \(K = 3\) on MNIST, heavy for giant models.</p>
 </div>
@@ -791,6 +835,37 @@
 </div>
 
 <div class="important-note">
+  <p><strong>Missing variant — tensor (intra-layer) parallelism:</strong> The pipeline cut above is <em>inter-layer</em>: whole layers move to different devices. A second, distinct way to split one model is <em>intra-layer</em> (tensor) parallelism: cut a single layer's weight matrix across devices that work on the <em>same</em> layer at the <em>same</em> time, then combine partial results with a collective before the next operation. The companion Megatron-LM case study derives exactly this split, and shows it is orthogonal to, and composable with, the pipeline cut.</p>
+  <table>
+    <thead>
+      <tr><th>Split</th><th>What is cut</th><th>Combination point</th><th>Typical placement</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Pipeline (inter-layer)</strong></td>
+        <td>Layer boundaries: stage 1 holds layers \(1\ldots k\), stage 2 holds \(k{+}1\ldots L\)</td>
+        <td>One activation handoff \(f_b\) per micro-batch, forward then backward</td>
+        <td>Across nodes; tolerates slower links, pays a pipeline bubble (next supplement)</td>
+      </tr>
+      <tr>
+        <td><strong>Tensor (intra-layer), column-parallel</strong></td>
+        <td>Weight matrix along output dimension: \(Y = XG\) becomes \(Y_i = X G_i\) with \(G = [G_1 \mid G_2]\)</td>
+        <td>Elementwise nonlinearity applies locally to each \(Y_i\); no collective needed until the following layer</td>
+        <td>Inside one node over fast links (e.g. NVLink), because collectives fire every layer</td>
+      </tr>
+      <tr>
+        <td><strong>Tensor (intra-layer), row-parallel</strong></td>
+        <td>Weight matrix along input dimension: \(Y = XG\) becomes \(Y = \sum_i X_i G_i\)</td>
+        <td>All-reduce sums the partial outputs \(X_i G_i\) so every device holds the full \(Y\)</td>
+        <td>Paired after a column-parallel layer, so the pair costs one all-reduce per two layers</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — why the pairing works:</strong> Take the Megatron two-linear-layer pattern \(Y = X A B\), where \(A\) is column-parallel and \(B\) is row-parallel, split over two devices. Device 1 holds \(A_1\) (first columns of \(A\)) and \(B_1\) (first rows of \(B\)); device 2 holds \(A_2, B_2\). Forward: each device computes \(\mathrm{ReLU}(X A_i) B_i\), a partial contribution; one all-reduce sums them to the exact uncut \(Y\). Backward is the mirror image: the all-reduce in forward becomes a broadcast of the incoming gradient, and each device's local gradients are exact for its shard. A Megatron-LM-style transformer block places one all-reduce after the attention output projection and one after the MLP second layer — two collectives per block, in exchange for halving every weight matrix per device. Contrast with pipeline: tensor parallelism never waits for a predecessor stage, but it cannot fix a layer that is itself too large for the link budget, and its collectives make cross-node placement of the tensor group prohibitively slow.</p>
+  <p><strong>Composition:</strong> Production large-model training composes all three axes — data parallelism across replicas, tensor parallelism inside a node, pipeline parallelism across nodes — so total devices factor as \(N_{devices} = N_{data} \times N_{tensor} \times N_{pipeline}\). The hybrid demo in §2.7 (data × pipeline only) is the \(N_{tensor} = 1\) special case of this 3D grid.</p>
+</div>
+
+<div class="important-note">
   <p><strong>System Detail — activation recomputation (gradient checkpointing):</strong> Splitting stages lowers the <em>weight</em> footprint per device, but each stage still stores its intermediate activations for backward, and those feature maps can be orders of magnitude larger than the input image. When even a cut stage overflows device memory, the complementary lever is to trade compute for memory: keep only selected tensors from the forward pass, discard the rest, and recompute the discarded ones during backward from the saved stage input.</p>
   <p><strong>Lifetime asymmetry:</strong> in an \(L\)-layer stack let \(A_i\) be the activation produced by layer \(i\). Backward needs \(A_L\) first and \(A_1\) last, yet forward creates \(A_1\) first and holds it longest. In a plain tape, peak activation memory is \(M_{naive} = \sum_{i=1}^{L} |A_i|\). Checkpointing a segment keeps its input \(X\) live and drops its internal activations; they are re-derived by re-running the same function just before their gradient is needed, so peak memory for that segment falls to roughly the largest single saved interval plus the boundary inputs — the lossless analogue of the size-weighted trade-offs seen for merges.</p>
   <p><strong>Worked three-layer trace:</strong> forward produces \(A_1, A_2, A_3\) and the loss. Normally \(A_3\) is used immediately for \(G_3\) and freed, \(A_2\) next for \(G_2\), but \(A_1\) sits idle until the final \(G_1\). The recomputation schedule instead: (1) delete \(A_1\) right after \(A_2\) is produced; (2) while computing \(G_2\), re-run layer 1 on the stored batch to rebuild \(A_1\); (3) use the rebuilt \(A_1\) together with \(G_2\) to obtain \(G_1\). Applied to every segment, the gradients are numerically the same as plain backpropagation.</p>
@@ -843,6 +918,38 @@
   <p><strong>Pitfalls:</strong> The top bug is opening two separate tapes, one per stage — then \(S_{1}\) never sees the error from \(S_{2}\) and features stop learning. Forgetting to flatten \(16 \times 7 \times 7\) to 784 before the dense stage is the second bug and shows up as a shape error. A third trap is placing both stages on the same device and claiming a speedup; the memory win needs real placement, otherwise the handoff is pure overhead.</p>
 </div>
 <p>Real-world: large networks are often cut so early layers live on one accelerator and later layers live on another when one card cannot hold the full model. Language-model and vision-transformer serving uses the same stage-cut idea at far larger scale.</p>
+
+<div class="key-concept">
+  <p><strong>Pipeline bubble and schedules — pricing the idle slots:</strong> §2.6.4 noted that batches can overlap across stages, but overlap is never free: at the start of the first micro-batch, downstream stages sit idle waiting for their first handoff, and at the end, early stages sit idle waiting for the last backward pass. That idle triangle is the <em>pipeline bubble</em>. The companion chapter's three-stage, three-item trace makes it concrete: without pipelining, forward needs \(9\) slots; pipelined, it needs \(5\) — but slots \(1\)-\(2\) still leave GPU3 idle. Generalizing with \(p\) stages and \(m\) micro-batches of equal cost, one all-forward-all-backward pass takes proportionally \(m + p - 1\) forward slots, of which \(p - 1\) are bubble, giving bubble fraction</p>
+  <p>\[\text{bubble fraction} = \frac{p - 1}{m + p - 1}\]</p>
+  <p>Worked numbers: a 4-stage pipeline (\(p = 4\)) with \(m = 8\) micro-batches wastes \(3/11 \approx 27\%\) of slots; raising to \(m = 32\) micro-batches cuts the waste to \(3/35 \approx 9\%\) at the cost of smaller micro-batches (more handoff messages, worse kernel efficiency below a size threshold). This is the quantitative form of the §2.6.1 trade-off: more micro-batches shrink the bubble but multiply communication frequency. Three standard schedules manage the same bubble differently:</p>
+  <table>
+    <thead>
+      <tr><th>Schedule</th><th>Order per micro-batch</th><th>Bubble</th><th>Activation memory</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>GPipe (all-forward, all-backward)</strong></td>
+        <td>All \(m\) forwards for every stage, then all \(m\) backwards</td>
+        <td>\((p-1)/(m+p-1)\)</td>
+        <td>Highest: every micro-batch activation stays live until the backward sweep</td>
+      </tr>
+      <tr>
+        <td><strong>1F1B (one-forward-one-backward)</strong></td>
+        <td>Warm up \(p - i\) forwards on stage \(i\), then alternate 1 forward / 1 backward</td>
+        <td>Same \((p-1)/(m+p-1)\) bubble</td>
+        <td>Lower: at most \(p - i\) micro-batches in flight per stage, so early stages hold the most</td>
+      </tr>
+      <tr>
+        <td><strong>Interleaved 1F1B (virtual pipeline)</strong></td>
+        <td>Each device holds \(v\) non-contiguous chunks (e.g. layers 1-2 and 9-10) and interleaves them</td>
+        <td>Reduced by factor \(v\): effective stages \(p \cdot v\), bubble \((pv - 1)/(m + pv - 1)\) amortized over more, smaller chunks</td>
+        <td>Comparable to 1F1B at \(v\times\) communication volume; reported to improve throughput by over \(10\%\) in the Megatron-LM system study</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Diagnostic rule:</strong> measure achieved throughput against the bubble-free bound \(m/(m+p-1)\) of ideal usage. If utilization trails that bound by more than a few points, the loss is not the bubble geometry but load imbalance across stages (uneven layer costs), straggler links, or micro-batches too small to saturate kernels — rebalancing stage boundaries fixes those, while adding micro-batches only fixes the geometric bubble.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> One model cut into a feature stage plus a choice stage still trains end to end through one shared tape. The bridge is hybrid parallelism, which copies this whole pipeline per worker and adds a cross-worker merge.</p>
 </div>
@@ -971,6 +1078,43 @@
   <p><strong>Worked cache math with the demo numbers:</strong> With \(B = 128\) and full-train \(|D| = 60000\), one epoch needs \(\lceil 60000/128 \rceil = 469\) batches. Suppose disk-plus-preprocess costs 8 ms per batch and RAM-hit costs 1 ms. Without cache, 10 epochs pay \(10 \times 469 \times 8 = 37520\) ms on input. With cache, epoch one pays \(469 \times 8 = 3752\) ms to fill \(C\), and epochs two through ten pay \(9 \times 469 \times 1 = 4221\) ms, for <strong>7973 ms total — about a 4.7-fold input saving</strong>. With prefetch depth \(P = 2\), up to two future batches prepare during current compute, so GPU idle gaps shrink further. Sense-check: savings grow with epoch count; for one epoch only, cache adds no win.</p>
 </div>
 <p>Real-world: input pipelines with cache plus prefetch are standard for image training, where disk stalls would otherwise hide GPU speed. Fashion-MNIST and MNIST pipelines in the companion project chapters use the same from-tensor-slices plus cache plus prefetch chain before handing batches to the model.</p>
+
+<div class="important-note">
+  <p><strong>Scale-out mechanics the demos left implicit — sharding, parallel map, shuffle buffer:</strong> The cache demo ran one host's pipeline. At multi-worker scale (§2.8), four additional <code>tf.data</code> mechanisms decide whether workers duplicate work or starve, and each has a sharp correctness edge:</p>
+  <table>
+    <thead>
+      <tr><th>Mechanism</th><th>Contract</th><th>Edge case / diagnostic</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong><code>shard(num_shards, index)</code></strong></td>
+        <td>Worker \(i\) keeps elements \(i, i + N, i + 2N, \ldots\) (element-wise) so shards are disjoint and union to the full set; file-based sources should shard by file, not element, to avoid re-reading</td>
+        <td>Sharding <em>after</em> <code>repeat()</code> duplicates epochs across workers; shard first, then repeat per worker. Verify \(\sum_i |\text{shard}_i| = |D|\) once before training</td>
+      </tr>
+      <tr>
+        <td><strong><code>map(fn, num_parallel_calls=AUTOTUNE)</code></strong></td>
+        <td>Per-element preprocessing (decode, resize, normalize) runs on a CPU thread pool sized to available cores; <code>AUTOTUNE</code> lets the runtime grow/shrink parallelism and overlap it with <code>prefetch(AUTOTUNE)</code></td>
+        <td>Fixed small parallelism serializes decode and re-creates the disk stall §2.9.1 removed; profile CPU utilization — under \(50\%\) during feeding means parallelism or prefetch depth is the bottleneck, not the model</td>
+      </tr>
+      <tr>
+        <td><strong><code>shuffle(buffer_size)</code></strong></td>
+        <td>Maintains a fixed-size buffer and emits a uniformly random element from it, refilling per emission; true global shuffle needs <code>buffer_size</code> \(\ge |D|\), smaller buffers give only local randomness</td>
+        <td>Bound check: with buffer \(B_s\) and batch \(b\), early batches contain only indices drawn from roughly the first \(B_s + \text{consumed}\) stream positions. Ordering vs <code>repeat()</code> matters: <code>shuffle().batch().repeat()</code> preserves epoch boundaries; <code>repeat().shuffle()</code> mixes them</td>
+      </tr>
+      <tr>
+        <td><strong><code>batch(B, drop_remainder=True)</code></strong></td>
+        <td>Drops the final partial batch so every step has shape \((B, \ldots)\); required for fixed global-batch sharding in §2.4 scaling arithmetic</td>
+        <td>Without it, the last step per epoch has a smaller global batch, silently changing \(\eta_{global}\) equivalence for that step; with it, \(|D| \bmod B\) samples are skipped each epoch — rotate the start offset to cover them across epochs</td>
+      </tr>
+      <tr>
+        <td><strong>Cache placement</strong></td>
+        <td><code>cache()</code> before <code>shuffle()</code> caches elements once and reshuffles per epoch; <code>cache()</code> after <code>batch()</code> caches frozen batches and freezes their order</td>
+        <td>This is the mechanism behind the §2.9.1 pitfall: cache-after-batch plus no reshuffle memorizes order. A filename argument persists the cache to disk for sharing across workers/restarts</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked shard trace:</strong> \(|D| = 60000\), \(B = 128\), \(N = 4\) workers. <code>shard(4, i)</code> gives each worker \(15000\) elements \(= 118\) full batches with <code>drop_remainder=True</code> (\(15000 / 128 = 117.18\)), covering \(4 \times 117 \times 128 = 59904\) samples per global epoch (\(96\) dropped, rotated next epoch). Per-worker steps per epoch fall from \(469\) to \(117\) — the \(\approx 4\times\) step-count reduction that only materializes if sharding precedes cache/shuffle, so no worker pays another's preprocessing fill.</p>
+</div>
 <h3 id="2.9.3-student-questions-and-answers">2.9.3 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> How does cache make data continuous so element zero fetch already has the rest ready through temporal locality?</p>
@@ -1008,6 +1152,27 @@
 <p>Several candidate reasons were tested in discussion. Data skew across splits was one: with 30000 rows per side some classes can be thin or missing on one side, so each model leans a different way and a plain mean lands between leans. Overfitting alone was rejected as the full story, because solo scores stayed high while the mean fell.</p>
 <div class="key-concept">
   <p><strong>Geometry of the failure:</strong> Each solo model settles into its own low-loss pocket (its shard optimum). The plain mean lands on the straight line between pockets. In high-dimensional weight space that midpoint often sits on a high-loss ridge — good on neither shard and worse on the joint set. Averaging once after full local training is the risky schedule; averaging every step (as in data parallelism) or weighting by data would have kept the shared point closer to the joint optimum. Companion analysis of federated averaging makes the same point: one-shot averaging of fully trained locals generalizes poorly, while frequent aggregation tracks the joint target.</p>
+</div>
+
+<div class="example-box">
+  <p><strong>Worked trace — permutation misalignment breaks the mean even with identical data:</strong> Skew (§2.10.2) is one cause of the 99-to-93 drop, but a second, purely structural cause needs no skew at all: hidden units are interchangeable. Consider a two-unit hidden layer with input weights \(u_1, u_2\), output weights \(v_1, v_2\), computing \(f(x) = v_1 \sigma(u_1^\top x) + v_2 \sigma(u_2^\top x)\). Model A stores units in order \((u_1, u_2; v_1, v_2)\). Model B learned <em>the same function</em> but stores them swapped: \((u_2, u_1; v_2, v_1)\) — a permutation \(\pi\) applied consistently to incoming and outgoing weights, so B is functionally identical to A. The naive slot-wise mean \(W_{global} = (W_A + W_B)/2\) pairs \(u_1\) with \(u_2\) and \(v_1\) with \(v_2\), producing two averaged units \(\bar{u} = (u_1 + u_2)/2\) that resemble neither feature — the merged network computes a blurred function neither parent had, and loss spikes exactly as on the §2.10 ridge, despite both parents being perfect and trained on identical data.</p>
+  <p><strong>Fix — align before averaging:</strong> find the permutation \(\pi^*\) of B's hidden units that best matches A's (by activation correlation on a calibration batch, or by weight-space matching), apply \(\pi^*\) to B — a transformation that provably leaves B's function unchanged — and only then average slot-wise. After alignment, the two models occupy the same basin coordinates and the straight-line midpoint stays low-loss; this is the <em>linear mode connectivity</em> phenomenon: post-alignment, loss along the segment \(W(\lambda) = (1-\lambda)W_A + \lambda W_B^{\pi^*}\) stays low for all \(\lambda \in [0,1]\), whereas pre-alignment it barriers upward in the middle. Git Re-Basin formalizes this: after accounting for permutation symmetries, independently trained models often lie in a single basin, and three alignment algorithms (weight matching, activation matching, and their combination) recover mergeable coordinates.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>When blind averaging <em>does</em> work — the shared-basin condition:</strong> Permutation alignment explains why §2.10's independently initialized solo models fail, and also why other weight averages succeed. <em>Model soups</em> average many models fine-tuned from a <em>shared pretrained initialization</em> with different hyperparameters (learning rate, seed, augmentation): because all ingredients descend from one common ancestor, their hidden units remain in correspondence (no permutation drift) and they stay in one low-loss basin, so the plain mean often beats the best ingredient — with zero extra inference cost versus the §2.5 ensemble, which pays \(K\) forward passes. The contrast is the diagnostic:</p>
+  <table>
+    <thead>
+      <tr><th>Regime</th><th>Shared ancestor?</th><th>Unit correspondence</th><th>Plain mean outcome</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>§2.10 solo models, independent random starts, disjoint/skewed shards</td><td>No</td><td>Lost — permutations and basins differ</td><td>High-loss ridge; 99 \(\to\) 93 (or worse)</td></tr>
+      <tr><td>§2.4 data parallelism, identical start, per-step gradient mean</td><td>Yes — identical \(W_0\), synced every step</td><td>Preserved by construction</td><td>Exact joint training trajectory; no ridge</td></tr>
+      <tr><td>Model soup, shared pretrained \(W_0\), independent fine-tunes</td><td>Yes — same basin lineage</td><td>Preserved approximately</td><td>Often beats best ingredient; greedy variant keeps only ingredients that improve held-out score</td></tr>
+      <tr><td>Independently trained, then permutation-aligned (Git Re-Basin)</td><td>No, but alignment restores correspondence</td><td>Restored by \(\pi^*\)</td><td>Low-loss merge when single-basin hypothesis holds for the architecture/width</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Pre-merge checklist:</strong> before any one-shot weight mean, (1) confirm shared initialization or apply alignment; (2) evaluate the midpoint model on held-out data <em>before</em> deployment — interpolation barrier check at \(\lambda = 0.5\) costs one evaluation and predicts the §2.10 drop; (3) if the barrier is high and alignment fails (narrow networks, very long independent training), fall back to prediction averaging (§2.5) or per-step gradient averaging (§2.4), which never need unit correspondence.</p>
 </div>
 <p>The accepted lesson was: mere blind use of weights is not going to work, a simple average is not going to work here. FedAvg as a simple mean was named as failing on this split, so newer merging rules are needed that weigh sides by sample counts, class mix, and update quality. Names heard included FedAvg plus follow-ups such as FedProx style, Krum style filtering, and optimization-based federated variants. Those families are documented aggregation methods: FedProx adds a proximal term on the client side so uneven local work stays near the shared model, and Krum uses pairwise distance scoring to pick or trim updates and resist faulty or skewed contributions. The session used them as named directions beyond plain means, not as code run that day.</p>
 <p>The session stressed tolerance thinking for splits: without splitting near 99, with careful splits 95 to 97 can be fine, but a fall to 75 signals a broken merge or bad split plan. After shape is fixed, the merge rule is where quality is won or lost, so study must focus on averaging rules that respect class spread. The near-99 ceiling with a 95-to-97 tolerance band is the working intuition for this course: small gaps are the price of splitting, large gaps are a bug in the split or the merge.</p>

@@ -643,6 +643,36 @@
   <p><strong>Recap + Bridge:</strong> Embed for one-to-one and bounded one-to-few with single-query reads and atomic writes; reference for unbounded one-to-many, many-to-many, and 16 MB pressure; and back-reference for one-to-millions. This decision framework is the heart of MongoDB data modeling — and it returns in section 9.5 when we decide <em>how strongly</em> a write must be confirmed across machines.</p>
 </div>
 <p><strong>Real-world domain connection:</strong> This modeling decision appears daily in production. Product catalogs embed variant attributes; order systems reference product and customer documents; social platforms back-reference posts from user documents; and review platforms embed a bounded recent-review list in a product document while archiving older reviews by reference. Getting the embed/reference split right is the difference between a service that renders in milliseconds and one that burns joins on every request.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Bucket and Extended-Reference Patterns:</strong> Embedding-vs-referencing is a false binary for high-frequency series data. Two production patterns sit between them:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Mechanism</th>
+        <th>Why It Beats Pure Embed / Pure Reference</th>
+        <th>Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Bucket Pattern</strong></td><td>Group many small readings into one document per fixed window (e.g., one sensor-hour), instead of one document per reading. Store pre-aggregates beside the array: <code>count</code> and <code>sum</code>, so the bucket average is <code>sum / count</code> with no aggregation scan.</td><td>Indexes the bucket key once per hour, not once per reading; a one-doc-per-reading collection pays an index entry and a document header for every minute of sensor data.</td><td>Writes to the open bucket contend on one document; a runaway bucket must still be capped well under 16 MB.</td></tr>
+      <tr><td><strong>Extended Reference</strong></td><td>Store the reference <em>plus</em> the few hot fields of the target (e.g., a review's author name and avatar URL beside the author <code>_id</code>), so the common screen needs no second lookup.</td><td>One query for the hot path, without embedding the whole referenced document or duplicating data nobody displays.</td><td>The copied fields can go stale; when the author renames, every extended copy must be updated or tolerated as display-only cache.</td></tr>
+      <tr><td><strong>Subset Pattern</strong> (working-set variant)</td><td>Keep only the hottest \(N\) items embedded (e.g., the latest 10 reviews on the product) and archive the remainder in their own collection.</td><td>Documents and the RAM working set stay small even as total history grows without bound.</td><td>Showing item \(N{+}1\) costs the extra trip the subset was designed to avoid.</td></tr>
+    </tbody>
+  </table>
+  <pre><code>// Bucket: one document per sensor per hour, not per reading
+{
+  "sensor_id": 12345,
+  "start_date": ISODate("2019-01-31T10:00:00.000Z"),
+  "measurements": [
+    { "timestamp": ISODate("2019-01-31T10:00:00.000Z"), "temperature": 40 },
+    { "timestamp": ISODate("2019-01-31T10:01:00.000Z"), "temperature": 40 }
+  ],
+  "transaction_count": 42,
+  "sum_temperature": 1722
+}</code></pre>
+  <p><strong>Worked check:</strong> the filter <code>{ "sensor_id": 12345 }</code> fetches one bucket document whose average is \(1722 / 42 = 41\) — computed at write time, in the bucket, not by scanning 42 reading documents at read time. <strong>Sense-check:</strong> bucketing converts an unbounded one-to-many (one reading per minute, forever) into a bounded one-to-few <em>per bucket</em>, which is exactly the shape embedding is safe for.</p>
+</div>
 <h3 id="9.1.4-mongodb-sharding-architectural-trade-offs-and-enterprise-scaling-debate">9.1.4 MongoDB Sharding, Architectural Trade-Offs, and Enterprise Scaling Debate</h3>
 <p>MongoDB handles massive horizontal scaling through a mechanism called <strong>Sharding</strong>. Sharding distributes datasets across multiple physical database servers (shards), enabling the system to scale storage capacity and throughput linearly beyond the hardware limits of a single machine.</p>
 <div class="important-note">
@@ -662,6 +692,25 @@
   <p>Adding 90 more nodes (100 total) redistributes the dataset so that each machine holds only 10 GB:</p>
   <p>\[ \text{Storage per Node} = \frac{1000 \text{ GB}}{100 \text{ Nodes}} = 10 \text{ GB/node} \]</p>
   <p>The per-node storage falls linearly as nodes are added — this is <em>horizontal scaling</em>: you grow by adding machines, not by making one machine bigger (vertical scaling). <strong>Sense-check:</strong> total storage stayed 1,000 GB; only the distribution changed, so each node's disk pressure (and the read/write traffic it must serve) dropped tenfold.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Shard-Key Strategy — Ranged vs Hashed, and Why Keys Go Bad:</strong> The scaling arithmetic above assumes data spreads evenly. Whether it does is decided entirely by the shard key, in two families:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>Placement Rule</th>
+        <th>Good When</th>
+        <th>Failure Mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Range-based</strong> (default)</td><td>Contiguous key ranges form chunks; “close” values live together, so a range query targets few shards.</td><td>High cardinality, low frequency per value, non-monotonic values (e.g., <code>user_id</code> drawn from a wide space).</td><td>A monotonic key (timestamps, auto-incrementing IDs) sends every new insert to the chunk bounded by <code>MaxKey</code> — one shard absorbs all writes while the rest idle.</td></tr>
+      <tr><td><strong>Hashed</strong></td><td>The hash of the key value decides placement; nearby values scatter across shards. Equality queries still target one shard, but range queries become broadcast (scatter-gather) operations.</td><td>Monotonic keys such as <code>ObjectId</code> or timestamps, where write spread matters more than range locality.</td><td>Loses range locality: “all events in January” must be asked of every shard and merged.</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Three measurable key properties</strong> predict trouble before deployment. <em>Cardinality:</em> distinct values cap the chunk count — sharding on <code>continent</code> (7 values) can never form more than 7 chunks, so an 8th shard adds nothing. <em>Frequency:</em> if one value dominates, its chunk grows until it cannot split at an index boundary and becomes an indivisible <strong>jumbo chunk</strong> the balancer cannot move — load (and storage) stuck on one shard no matter how many are added. <em>Monotonicity:</em> always-increasing keys funnel inserts to the <code>MaxKey</code> chunk (always-decreasing, to <code>MinKey</code>).</p>
+  <p><strong>Worked distribution trace:</strong> shard sensor readings by <code>timestamp</code> (1 minute apart) over 10 shards, ranged. Every new reading exceeds all previous values, so 100% of inserts land in the single <code>MaxKey</code>-bounded chunk; nine shards store old, cold ranges and serve no writes. Switching the same key to <code>hashed</code> hashes successive minutes to unrelated ranges, restoring roughly \(1/10\) of inserts per shard — at the cost that a one-hour range scan now broadcasts to all 10 shards. <strong>Sense-check:</strong> the fix for a monotonic key is not more shards; it is changing the placement function (hashed, or a compound key prefixing the monotonic field with a high-cardinality one).</p>
 </div>
 <p><strong>Industry Debate: Sharding Complexity, Staging vs Single Source of Truth</strong></p>
 <p>An in-depth debate highlights real-world industry experiences with MongoDB sharding and its architectural positioning:</p>
@@ -852,6 +901,10 @@ db.people.insertOne([
   <li><strong>Auto-Generation:</strong> If an inserted document omits the <code>_id</code> field, MongoDB automatically generates a 12-byte BSON <code>ObjectId</code> (combining timestamp, machine identifier, process ID, and incrementing counter).</li>
 </ul>
 <p>The 12 bytes break down as: 4 bytes of timestamp, 3 bytes of machine identifier, 2 bytes of process ID, and 3 bytes of an incrementing counter. This composite layout guarantees uniqueness across processes and machines without any central coordinator — essential in a distributed cluster where two servers must never generate the same <code>_id</code>. The reference book's figure shows exactly this: <code>Timestamp | MachineID | ProcessID | Counter</code>.</p>
+<div class="important-note">
+  <p><strong>Version note — how current drivers actually generate an <code>ObjectId</code>:</strong> The machine/process layout above is the historical (pre-4.0) design. Current drivers generate the same 12 bytes as <strong>4-byte timestamp</strong> (seconds since the Unix epoch) <strong>+ 5-byte random value</strong> fixed for the lifetime of one client process <strong>+ 3-byte counter</strong> seeded at random and incremented per ID. The random segment replaced machine-ID/process-ID because containers and cloud hosts routinely share hostnames and small PIDs, which made the old segments collide-prone and leaky; a per-process random value needs no coordination at all.</p>
+  <p><strong>What the layout buys — and what it does not:</strong> IDs from one process are unique without any central allocator, and sorting on <code>_id</code> is <em>approximately</em> sorting by creation time, because the timestamp is the most significant segment. It is <strong>not</strong> a strict total order across the cluster: resolution is one second (IDs minted in the same second have no guaranteed order), and client clocks disagree. So <code>sort({ "_id": -1 }).limit(20)</code> — the “latest posts” query in 9.1.3 — is a sound “most recent first” approximation within a second's skew, but never a correctness mechanism (use an explicit timestamp field when order inside one second matters).</p>
+</div>
 <ul>
   <li><strong>User-Defined <code>_id</code>:</strong> Developers can supply custom <code>_id</code> values (such as integer employee IDs or string UUIDs). However, duplicate <code>_id</code> values within the same collection trigger a duplicate key error (<code>E11000 duplicate key error collection</code>).</li>
 </ul>
@@ -981,6 +1034,33 @@ db.employees.find(
   </ul>
   <p><strong>Sense-check:</strong> the filter is identical; only the scope of the update differs. <code>updateOne</code> exists so a broad filter cannot accidentally rewrite a thousand documents.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond <code>\$set</code> — the Field-Update Operator Family and Atomic Read-Modify-Write:</strong> Section 9.3.2–9.3.3 used <code>\$set</code> (and <code>\$unset</code> for null-vs-missing). Production updates need operators that compute <em>from the current value</em>, server-side, in the same atomic step:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Operator</th>
+        <th>Server-Side Effect</th>
+        <th>Typical Use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><code>\$inc</code> / <code>\$mul</code></td><td>Add to / multiply the current numeric value; a missing field is created at the increment (for <code>\$inc</code>).</td><td>Counters, balances, view counts — no client read first.</td></tr>
+      <tr><td><code>\$min</code> / <code>\$max</code></td><td>Replace only if the candidate is smaller / larger than the stored value.</td><td>“Lowest price seen”, “latest <code>updated_at</code>” watermarks that only move one way.</td></tr>
+      <tr><td><code>\$currentDate</code></td><td>Stamp the field with server time (Date or internal Timestamp form).</td><td>Audit fields that client clocks must not forge.</td></tr>
+      <tr><td><code>\$rename</code></td><td>Rename a field in place, preserving its value.</td><td>Schema evolution without pulling documents into the application.</td></tr>
+      <tr><td><code>\$setOnInsert</code></td><td>Set a field only when an upsert inserts; a no-op on existing documents.</td><td><code>created_at</code> that survives every later upsert.</td></tr>
+      <tr><td><code>\$[]</code>, <code>\$[elem]</code> + <code>arrayFilters</code></td><td><code>\$[]</code> patches <em>every</em> array element; <code>\$[elem]</code> patches every element matching an <code>arrayFilters</code> predicate — the multi-element generalisations of positional <code>\$</code> (9.3.7).</td><td>Discount every line item; reprice only elements above a threshold.</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Why atomicity matters — the guarded-decrement trace.</strong> Decrementing stock in application code is two operations: read <code>stock</code>, check it, write back. Two concurrent buyers can both read <code>stock: 1</code>, both pass the check, and both write <code>0</code> — one seat oversold, exactly the double-booking the 9.5.5 ticket case forbids. The single server-side form folds filter and mutation into one atomic step:</p>
+  <pre><code>db.inventory.findOneAndUpdate(
+  { "_id": "SKU-1", "stock": { "\$gt": 0 } },   // guard inside the filter
+  { "\$inc": { "stock": -1 } },                // mutation in the same operation
+  { "returnDocument": "after" }
+);</code></pre>
+  <p><code>findOneAndUpdate()</code> applies the update to the first filter match (optionally after a <code>sort</code>) and returns the document before by default, or after with <code>returnDocument: "after"</code>; a <strong>null</strong> return means the guard failed — sold out — with no separate existence check needed. <strong>Sense-check:</strong> the second buyer’s filter no longer matches (<code>stock</code> is now 0), so the server itself, not application timing, enforces “never below zero”.</p>
+</div>
 <h3 id="9.3.4-document-deletion-remove">9.3.4 Document Deletion: <code>remove()</code></h3>
 <p>To delete documents matching a filter predicate:</p>
 <pre><code>db.people.remove({ "_id": 1 });</code></pre>
@@ -1052,6 +1132,32 @@ db.employees.find(
   </table>
   <p><strong>Sense-check:</strong> unlike <code>\$lookup</code>, which emits an array field, <code>\$group</code> emits <em>one document per distinct key</em> and does not order its output — add a <code>\$sort</code> stage if order matters. <code>\$group</code> is a blocking stage: it must see all input before emitting, so a leading <code>\$match</code> is both a correctness and a performance habit.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Completing the Pipeline Vocabulary:</strong> The stages so far (<code>\$match</code>, <code>\$group</code>, <code>\$lookup</code>) filter, summarise, and join. Three more stages do the reshaping and ordering real pipelines need:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>Effect on the Document Stream</th>
+        <th>Key Rule</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><code>\$project</code> / <code>\$addFields</code></td><td><code>\$project</code> reshapes each document (include, suppress <code>_id</code>, compute new fields from expressions); <code>\$addFields</code> (alias <code>\$set</code> as a stage) only adds/overwrites fields and keeps the rest.</td><td>In <code>\$project</code>, excluding a field other than <code>_id</code> cannot be mixed with inclusions/computations in the same stage — use <code>\$unset</code> or <code>\$addFields</code> for that shape.</td></tr>
+      <tr><td><code>\$unwind</code></td><td>Deconstructs one array field into one output document <em>per element</em>, the element replacing the array.</td><td>By default, missing / <code>null</code> / empty arrays emit <strong>no</strong> document; <code>preserveNullAndEmptyArrays: true</code> keeps one copy. Output cardinality is \(\sum_{d} |\text{array}_d|\) over kept documents — arrays explode document counts.</td></tr>
+      <tr><td><code>\$sort</code>, then <code>\$limit</code> / <code>\$skip</code></td><td>Orders the stream (a blocking stage), then keeps the first <code>\$limit</code> documents (after skipping <code>\$skip</code>).</td><td>Without <code>\$sort</code>, <code>\$limit</code> keeps an <em>arbitrary</em> subset — “top 5” requires sort-then-limit, never limit alone.</td></tr>
+    </tbody>
+  </table>
+  <pre><code>db.orders.aggregate([
+  { \$match: { "status": "shipped" } },
+  { \$unwind: "\$tags" },                                   // 1 order with 3 tags -> 3 documents
+  { \$group: { _id: "\$tags", n: { \$sum: 1 } } },          // count orders per tag
+  { \$sort: { "n": -1 } },                                  // most frequent tag first
+  { \$project: { _id: 0, "tag": "\$_id", "orders": "\$n" } },
+  { \$limit: 5 }
+]);</code></pre>
+  <p><strong>Worked trace:</strong> three shipped orders carry tag arrays <code>["gift", "priority"]</code>, <code>["gift"]</code>, and <code>[]</code>. <code>\$unwind</code> expands them to \(\sum |\text{tags}| = 2 + 1 + 0 = 3\) documents (the empty-array order vanishes by default — the classic silent-drop bug of this stage). <code>\$group</code> emits <code>{ _id: "gift", n: 2 }</code> and <code>{ _id: "priority", n: 1 }</code>; <code>\$sort</code> + <code>\$project</code> + <code>\$limit</code> then return the renamed, ranked top tags. <strong>Sense-check:</strong> counting tags <em>before</em> unwinding would need array accumulators per order; unwinding first turns “count memberships” into an ordinary <code>\$group</code> over a flat stream — at the price of the expanded cardinality above.</p>
+</div>
 
 <h3 id="9.3.6-indexes-explain-plans-and-covered-queries">9.3.6 Indexes, Explain Plans, and Covered Queries</h3>
 <p>Every query in 9.3.1–9.3.5 was treated as if MongoDB walked the collection looking for matches. <strong>Indexes</strong> are the structure that removes that full scan. They are a separate concern from CRUD syntax, but they explain why <code>find()</code> stays fast after a collection grows from hundreds to millions of documents.</p>
@@ -1067,6 +1173,28 @@ db.employees.find(
          .hint({ "Category": 1 }).explain()</code></pre>
   <p>Because <code>Category</code> is the only projected field and <code>_id</code> is suppressed, the answer comes entirely from the index keys — a <strong>covered query</strong>. The plan flips to <code>indexonly: true</code> (an <code>IXSCAN</code> with no <code>FETCH</code> stage on modern servers) and document examinations drop to <code>0</code>.</p>
   <p><strong>Sense-check:</strong> the index satisfied both the filter and the projection, so no collection document had to be read — the fastest read path available.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the Index Taxonomy and Compound-Index Ordering (ESR):</strong> Section 9.3.6 built a single-field B-tree. MongoDB offers a family of index <em>types</em>, each matching a data shape:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Index Type</th>
+        <th>Data Shape It Serves</th>
+        <th>Notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Compound</strong></td><td>Multi-field equality / sort / range predicates.</td><td>Usable only on a <em>prefix</em> of its fields, in order — see ESR below. Up to 32 fields.</td></tr>
+      <tr><td><strong>Multikey</strong></td><td>Values inside arrays (automatic): one index entry per array element.</td><td>Indexes embedded arrays such as <code>hobbies</code> or <code>tags</code> from 9.1.3 with no extra option.</td></tr>
+      <tr><td><strong>Text</strong></td><td><code>\$text</code> search over string content.</td><td>Word-level relevance scoring, not substring matching.</td></tr>
+      <tr><td><strong>Hashed</strong></td><td>Hashed index on one field — equality lookups and hashed sharding (9.1.4).</td><td>Stores the value’s hash; no range or sort support.</td></tr>
+      <tr><td><strong>Geospatial</strong> (<code>2dsphere</code>)</td><td>Coordinates / shapes within-or-near queries.</td><td>The taxi-dispatch “nearby drivers” pattern of 9.5.5 is this index at work.</td></tr>
+      <tr><td><strong>Wildcard</strong></td><td>Arbitrary, unknown field names in flexible-schema documents.</td><td>Indexes every field, so queries need not name fields in advance.</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Index properties</strong> (orthogonal to type) further constrain entries: <code>unique</code> (reject duplicates — the <code>_id</code> index of 9.3.1), <code>sparse</code>/<code>partial</code> (index only documents where the field exists / a filter holds, shrinking the index), and <code>TTL</code> (expire documents after a time — natural fit for the ephemeral telemetry of 9.5.5).</p>
+  <p><strong>The ESR rule for compound order — Equality, then Sort, then Range.</strong> Equality fields first (they pin the scan to one contiguous block and keep later fields sorted inside it); then the sort field(s), so the index itself delivers query order without an in-memory sort; then range fields, which bound the scan loosely. Worked trace: books queried as <code>{ "Category": "web Mining", "Price": { "\$gte": 500 } }</code> sorted by <code>Year</code> descending want <code>createIndex({ "Category": 1, "Year": -1, "Price": 1 })</code>. Reversing to <code>{ "Price": 1, "Year": -1, "Category": 1 }</code> breaks both promises: the scan starts at a range instead of an equality block, and <code>Year</code> order is only sorted <em>within</em> each price — the server examines far more keys and must sort in memory. The same prefix logic explains a measured failure mode: a compound index <code>{ item, location, stock }</code> asked for <code>{ item, stock }</code> (skipping the middle field) must scan every key for that item — 10,000 keys examined to return the 100 whose <code>stock</code> also matches. <strong>Sense-check:</strong> if the range predicate is extremely selective and no sort is required, the ERS variant (range before sort) can win — ESR is the default, not a law.</p>
 </div>
 
 <p><strong>Real-world domain connection:</strong> The CRUD vocabulary here is the same one used by every driver — <code>pymongo</code>'s <code>insert_one</code>/<code>find</code>/<code>update_one</code>/<code>delete_one</code> mirror these shell methods one-for-one. <code>\$lookup</code> powers denormalized read models in microservices, and the <code>insertOne</code>/<code>insertMany</code> distinction directly informs bulk-ingestion pipelines for log and sensor data (batch writes via <code>insertMany</code>, single control records via <code>insertOne</code>).</p>
@@ -1137,6 +1265,26 @@ db.employees.find(
     <li>The winner steps up as the new primary; the remaining nodes become its secondaries.</li>
   </ol>
   <p>Majority-based voting is the key detail: with 3 nodes you need 2 votes, with 5 nodes you need 3. This is the same majority rule that reappears in section 9.5 as <code>w: majority</code> — it is the mechanism that guarantees "no two primaries can ever both believe they are primary" (split-brain prevention). Because a minority partition can never elect a leader by itself, only one side of a network split can ever accept writes.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Beyond Primary/Secondary — the Remaining Replica-Set Member Types:</strong> A replica set counts <em>voting members</em> (at most 7), not just machines — a set may hold up to 50 members, most of them non-voting. Four configured roles extend the primary/secondary pair:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Member Type</th>
+        <th>Holds Data?</th>
+        <th>Votes?</th>
+        <th>Purpose</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Arbiter</strong></td><td>No</td><td>Yes — exactly 1</td><td>Breaks an even voter tie at minimal cost (below). Can never become primary.</td></tr>
+      <tr><td><strong>Hidden</strong></td><td>Yes</td><td>Yes, but priority 0</td><td>Replicates normally but applications are never routed to it — a backup / reporting / analytics copy insulated from production traffic.</td></tr>
+      <tr><td><strong>Delayed</strong></td><td>Yes</td><td>Yes, but priority 0</td><td>A hidden secondary held back by a fixed delay (e.g., 24 h): when a bad delete/drop replicates, this member still holds the pre-disaster state for point-in-time recovery.</td></tr>
+      <tr><td><strong>Priority-0 / non-voting</strong></td><td>Yes</td><td>Priority-0: yes, never primary. Non-voting: no</td><td>Extra data-bearing copies (remote region, cold standby) without enlarging the election quorum.</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked tie-break trace:</strong> two data-bearing members alone (primary + one secondary) form a set of 2 voters needing \(\lfloor 2/2 \rfloor + 1 = 2\) votes — lose either machine and no election can ever reach quorum, so the survivor cannot promote itself; availability is <em>worse</em> with the second node than with one. Adding a cheap arbiter (no disk copy) makes 3 voters needing 2: primary fails, secondary + arbiter elect the secondary. <strong>Warning — the sharded exception:</strong> inside a sharded cluster each shard is its own replica set whose writes need <code>w: majority</code>; in a primary–secondary–arbiter (PSA) shard the arbiter cannot acknowledge writes, so losing the one secondary stalls <em>all</em> majority writes on that shard. The arbiter that rescues a standalone set can therefore reduce availability in a sharded one.</p>
 </div>
 <h3 id="9.4.2-failure-scenarios-and-rollback-file-mechanics">9.4.2 Failure Scenarios and Rollback File Mechanics</h3>
 <p>When network partitions or primary node crashes occur in a replica set, un-replicated write operations can cause data divergence.</p>
@@ -1274,6 +1422,15 @@ db.employees.find(
 </div>
 <div class="warning-box">
   <p><strong>Assumptions & Scope:</strong> <code>majority</code> read concern requires the majority of nodes to have the data <em>available</em>; during a partition that can delay reads. <code>linearizable</code> incurs real latency (a majority round-trip per read) and is only justified where stale reads are genuinely harmful — financial confirmations, not news feeds. <code>snapshot</code> only applies inside multi-document transactions; it is meaningless for a single <code>find()</code> outside one.</p>
+</div>
+<div class="key-concept">
+  <p><strong>The Mechanism Behind <code>snapshot</code> — Multi-Document ACID Transactions:</strong> MongoDB operations on a <em>single</em> document are always atomic (9.1.3) — that is why embedding exists. When an invariant spans documents, collections, or even shards, a transaction groups the operations into one all-or-nothing unit:</p>
+  <ol>
+    <li><strong>Start a session and transaction.</strong> Every operation inside must be handed the same session object; an operation without it executes <em>outside</em> the transaction — the most common silent bug.</li>
+    <li><strong>Execute the operations.</strong> Their effects are visible to the transaction itself, invisible to everyone else (read concern <code>snapshot</code> reads one consistent point-in-time view of the data as of transaction start).</li>
+    <li><strong>Commit or abort.</strong> Commit applies all operations atomically; any error (duplicate key, write conflict) aborts and <em>none</em> of them apply. The driver callback API retries the whole transaction on transient errors; commit-outcome-unknown errors are retried too, because the commit may already have succeeded remotely.</li>
+  </ol>
+  <p><strong>Worked trace — transfer \$100 from account A to account B:</strong> the transaction decrements A and increments B in two collections. Crash after the decrement but before commit → abort → <em>neither</em> balance moves; the money is neither created nor destroyed. Commit succeeds → both moves land together, and any later reader sees a state where the \$100 has left A and arrived at B, never a half-moved state. <strong>Cost side:</strong> transactions pay coordination and retry overhead and carry runtime/engine limits, so the design rule from the official guidance is inverted from the RDBMS instinct: <em>model data so each invariant fits in one document first</em>, and spend a transaction only where embedding genuinely cannot hold the invariant (e.g., the seat-plus-payment pair behind 9.5.5’s ticket case, where a seat document and a payment document must change together). Transaction-level read/write concerns then govern the whole unit — typically <code>snapshot</code> reads with <code>w: majority</code> writes — combining the dials of 9.5.1–9.5.2 into one atomic decision.</p>
 </div>
 <h3 id="9.5.3-read-preference-modes">9.5.3 Read Preference Modes</h3>
 <p><strong>Read Preference</strong> determines how client applications route read queries across replica set nodes.</p>

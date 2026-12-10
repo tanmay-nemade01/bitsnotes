@@ -539,6 +539,21 @@ SELECT name, price FROM product_core WHERE product_id = 42;</code></pre>
   <p><strong>Scope:</strong> partitioning pays when queries filter on the partition key and slices are sized so one slice fits the working set. It does not pay for tiny tables, for queries that never mention the key, or for designs with hundreds of near-empty slices, where planning overhead wipes out the savings.</p>
 </div>
 <p>How other systems differ on this same idea, in one place: MySQL uses the same manual range, list, and hash designs with its own <code>PARTITION BY RANGE (yearweek(sale_date))</code> style syntax and a spillover <code>MAXVALUE</code> slice, so the mental model transfers directly. Snowflake needs no manual slices at all: it breaks tables automatically into small <em>micro-partitions</em> (roughly 50 to 500 MB each) with min-max metadata per slice, and pruning happens silently behind the same <code>WHERE</code> clause. Databricks Delta Lake sits in between with manual <code>PARTITIONED BY</code> on write plus automatic file-skipping and liquid clustering that plays the same role as pruning. The rest of this lecture uses the PostgreSQL declarative form, which is the one you must write by hand.</p>
+<div class="important-note">
+  <p><strong>Beyond slicing one table — partitioning, sharding, and clustering are different axes:</strong> This lecture's horizontal partitioning divides rows <em>inside one database</em> behind one master name. Two neighbouring strategies divide (or arrange) data along different axes, and mixing the words up leads to designing for the wrong scaling problem:</p>
+  <table>
+    <thead>
+      <tr><th>Strategy</th><th>What is divided, and where pieces live</th><th>New burden you accept</th><th>Answers which problem</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Horizontal partitioning</strong> (this lecture)</td><td>Rows of one table into slices on the same server; one logical master routes for you</td><td>Choosing and maintaining the partition key and slice lifecycle</td><td>One table outgrows comfortable scan, index, and maintenance windows</td></tr>
+      <tr><td><strong>Sharding</strong></td><td>The whole database split across many separate shard databases, chosen by a sharding key (for example 100 shards of 10 million users each)</td><td>Routing connections per shard, replicating reference tables to all shards and propagating their changes, keeping schemas in sync everywhere, redistributing data when shards must be added, and querying or transacting across shards</td><td>One server cannot hold or serve the dataset at all</td></tr>
+      <tr><td><strong>Server clustering</strong></td><td>Multiple servers act as one database over shared disks/cache, so any node can serve any data and connections fail over between nodes</td><td>Cluster-wide coordination; every node still sees the whole dataset</td><td>Concurrency and availability beyond one machine, with data still logically central</td></tr>
+      <tr><td><strong>Data clustering</strong> (Snowflake sense)</td><td>Rows co-located inside automatically managed micro-partitions by a clustering key (<code>CLUSTER BY (order_date)</code>), with min-max metadata enabling pruning</td><td>Clustering is not free: Snowflake continuously re-clusters rows into new micro-partitions as data changes, consuming compute credits and storage, so it pays only when queries filter or sort on that key far more often than the table changes</td><td>Physical ordering has decayed after loads and updates, so filters scan too many micro-partitions</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Chooser:</strong> if one server holds the data but one table is unwieldy, partition (this lecture). If no single server holds it, shard — and budget for cross-shard operations from day one. If the pain is concurrent load or failover with central data, cluster servers. If the pain is scattered rows inside managed micro-partitions, cluster the data. Snowflake removes the first decision by micro-partitioning automatically and leaves you the fourth; PostgreSQL leaves the first with you and has no built-in fourth, which is why its slice DDL occupies the rest of this lecture.</p>
+</div>
 
 <h2 id="30.2-table-inheritance-foundation">30.2 Table Inheritance Foundation</h2>
 <h3 id="30.2.1-parent-and-child-in-plain-words">30.2.1 Parent and Child in Plain Words</h3>
@@ -629,6 +644,31 @@ SELECT * FROM ONLY master_child;</code></pre>
 <p>Values must not overlap between ranges. For dates, the upper bound is exclusive, so always add one extra day. For year 2000, use <code>FROM ('2000-01-01') TO ('2001-01-01')</code>, never <code>TO ('2000-12-31')</code>. A row dated <code>2000-12-31</code> then fits, while <code>2001-01-01</code> starts the next slice at <code>FROM ('2001-01-01') TO ('2002-01-01')</code>. The <code>TO ('2000-12-31')</code> form silently orphans New Year's Eve rows, which is the single most repeated range bug in this lecture.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> range needs an ordered key (dates, timestamps, numbers) and queries that filter with <code>=</code>, <code>BETWEEN</code>, <code><</code>, or <code>></code> on that key. Equality on an unrelated column gets no pruning. Keep slice counts in the tens, not hundreds: 365 daily slices add planning and catalog cost that a 12-slice monthly design avoids.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Composite and expression keys — routing on more than one column:</strong> Everything so far used a single key column, but PostgreSQL lets a RANGE or HASH key list several columns or expressions (up to 32), while a LIST key must be a single column or expression. With several columns, range bounds become <em>row-wise</em> (lexicographic) comparisons rather than independent per-column ranges — the single most misread part of multi-column bounds:</p>
+  <pre><code>CREATE TABLE measurements (
+  sensor_id INTEGER NOT NULL,
+  day_no    INTEGER NOT NULL,
+  reading   DOUBLE PRECISION
+) PARTITION BY RANGE (sensor_id, day_no);
+
+CREATE TABLE measurements_a PARTITION OF measurements
+  FOR VALUES FROM (1, 2) TO (3, 4);</code></pre>
+  <table>
+    <thead>
+      <tr><th>Row \((x, y)\)</th><th>In FROM (1, 2) TO (3, 4)?</th><th>Why, row-wise</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>\((1, 2)\)</td><td>Yes</td><td>Lower bound row itself is included (FROM is inclusive)</td></tr>
+      <tr><td>\((1, 1)\)</td><td>No</td><td>At \(x = 1\), \(y\) must be at least 2</td></tr>
+      <tr><td>\((2, 999)\)</td><td>Yes</td><td>Once \(x\) is strictly inside, any non-null \(y\) qualifies</td></tr>
+      <tr><td>\((3, 3)\)</td><td>Yes</td><td>At the upper \(x = 3\), \(y\) must stay below 4</td></tr>
+      <tr><td>\((3, 4)\), \((4, 0)\)</td><td>No</td><td>TO row is excluded, and everything past it routes elsewhere</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Unbounded ends:</strong> <code>MINVALUE</code> and <code>MAXVALUE</code> in a bound mean "no bound on this side", not stored values — <code>FROM ('infinity') TO (MAXVALUE)</code> on a timestamp column is a one-value slice holding exactly the special <code>'infinity'</code> timestamp, because MAXVALUE sits above even infinity. If MINVALUE or MAXVALUE appears in a multi-column bound, every later column in that bound must use the same sentinel. <strong>Expression keys</strong> follow the same routing on the expression's value — <code>PARTITION BY RANGE ((sale_ts::date))</code> slices by calendar day — but pruning then needs the query filter written with that same expression, exactly the wrapped-filter trap section 30.13 warns about.</p>
+  <p><strong>NULL keys, per method:</strong> a LIST slice may explicitly list <code>NULL</code> to accept null keys (only one such slice per master); RANGE bounds cannot list NULL at all, and HASH partitions have no DEFAULT escape hatch in PostgreSQL. So the portable design rule is: either declare the partition key <code>NOT NULL</code>, or give the master a DEFAULT slice (never available for HASH) to catch nulls deliberately — discovering routing for NULL at insert time is the failure this avoids.</p>
 </div>
 <h3 id="30.4.2-creating-the-master-table">30.4.2 Creating the Master Table</h3>
 <p>The master table is called <code>employees_range</code> with an <code>id</code> as bigserial for millions of rows, <code>birth_date</code> as date not null, and <code>country_code</code> as varchar(2) not null. The extra clause <code>PARTITION BY RANGE</code> names the key:</p>
@@ -749,6 +789,20 @@ SELECT * FROM employees_list WHERE country_code = 'UK';</code></pre>
 </div>
 <p>The rule is simple: pick how many slices you want as the modulus, then number remainders from zero upward. For three slices, use modulus 3 with remainders 0, 1, 2. The engine hashes the key and assigns each new row to the matching remainder bucket. Hash works best when the key column has many distinct values (ids, customer keys); with only two or three distinct values the buckets skew.</p>
 <p>Use hash to cut table size by spreading rows, not to answer business filters such as country or year. If users filter by country code, list is a better match than hash. MySQL expresses the same idea as <code>PARTITION BY HASH (cust_id) PARTITIONS 4</code> and spreads 16 test rows roughly 4-5-3-4 across buckets; PostgreSQL spells out each bucket with <code>MODULUS</code> and <code>REMAINDER</code> but the even-spread result is the same.</p>
+<div class="important-note">
+  <p><strong>MySQL completes the hash family — KEY and LINEAR variants:</strong> PostgreSQL has one hash flavour (you supply modulus and remainder per bucket, and any hashable key type works). MySQL splits the same idea by <em>who supplies the hashing function</em>, and adds a powers-of-two variant — worth knowing because the chooser question "which column do I hash?" has a different spelling there:</p>
+  <table>
+    <thead>
+      <tr><th>Variant</th><th>Hashing function supplied by</th><th>Key columns allowed</th><th>Bucket derivation</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>PostgreSQL HASH</strong></td><td>Built-in hash for the key's operator class; you declare modulus and remainder per bucket</td><td>Any type with a hash operator class (multiple columns allowed)</td><td>\(h(k) \bmod m = r\)</td></tr>
+      <tr><td><strong>MySQL HASH</strong> / <strong>LINEAR HASH</strong></td><td>You write an integer-returning expression, e.g. <code>PARTITION BY HASH (cust_id) PARTITIONS 4</code></td><td>Expression must yield an integer, so non-integer columns need a converting function</td><td>Modulo arithmetic, or LINEAR's powers-of-two algorithm</td></tr>
+      <tr><td><strong>MySQL KEY</strong> / <strong>LINEAR KEY</strong></td><td>The server's own internal hashing function (MD5-based under NDB Cluster)</td><td>Column names directly, including non-integer types such as <code>CHAR</code> or <code>DATE</code>, with no expression needed</td><td>Modulo arithmetic, or LINEAR's powers-of-two algorithm</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the table:</strong> reach for MySQL <code>KEY</code> when the natural key is textual or a date and you should not invent a hash expression; reach for <code>LINEAR</code> forms when you expect to grow the bucket count later, because the powers-of-two derivation redistributes rows more predictably as buckets are added — the same instinct behind the PostgreSQL doubling procedure below. In PostgreSQL the equivalent decision is only about the bucket count, since the server hashing is built in.</p>
+</div>
 <h3 id="30.6.2-creating-the-master-and-three-buckets">30.6.2 Creating the Master and Three Buckets</h3>
 <p>The master is called <code>employees_hash</code> with the same three columns, partitioned by hash on <code>id</code>:</p>
 <pre><code>CREATE TABLE employees_hash (
@@ -768,6 +822,18 @@ CREATE TABLE employees_hash_3 PARTITION OF employees_hash
 <p>Names such as <code>_1</code>, <code>_2</code>, <code>_3</code> carry no business meaning here; they only label bucket one, two, and three. Each bucket shows no constraint yet. <code>SELECT</code> from the master and from each bucket returns no rows before loading.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> every bucket sharing one modulus must cover every remainder exactly once (0, 1, 2 for modulus 3). A missing remainder silently funnels those rows into an error at insert time; a duplicated remainder is rejected at DDL time. Buckets cannot be added one at a time later without re-hashing: growing from 3 to 4 buckets redistributes nearly every row.</p>
+</div>
+<div class="important-note">
+  <p><strong>Growing hash partitions by doubling — one bucket at a time:</strong> The scope note above is exact for 3 buckets becoming 4, because 3 does not divide 4 and every remainder changes meaning. Choose moduli that divide the next size instead — 3 to 6, or the classic 8 to 16 — and growth becomes incremental. The rule: every modulus in use must be a factor of the next larger modulus, so a half-grown table can legally mix modulus-8 and modulus-16 buckets while you work through them one at a time.</p>
+  <p>Why doubling works, in one step: a row in the old remainder-\(r\) bucket satisfies \(h(k) \bmod m = r\). Under the doubled modulus \(2m\) its remainder is either \(r\) or \(r + m\), and nothing else — so the old bucket splits cleanly into exactly two new buckets:</p>
+  \[ h(k) \bmod m = r \;\Longrightarrow\; h(k) \bmod 2m \in \{r,\; r+m\} \]
+  <ol>
+    <li>Detach one modulus-\(m\) bucket (for example remainder 0 of 8). Its rows leave the master temporarily; schedule this in a window or accept that those keys error until step 3.</li>
+    <li>Create two empty buckets with modulus \(2m\): remainders \(r\) and \(r + m\) (0 and 8 of 16 in the example).</li>
+    <li>Repopulate through the master — <code>INSERT INTO employees_hash SELECT * FROM employees_hash_1;</code> against the detached table — routing sends each row to exactly one of the two new buckets, then verify the two new counts sum to the detached count and drop the detached table.</li>
+    <li>Repeat per bucket on your own schedule — one per night is fine. Rows in untouched modulus-8 buckets never move, which is the entire saving over a full rebuild.</li>
+  </ol>
+  <p><strong>Design consequence:</strong> pick hash bucket counts as numbers you can double (4, 8, 16) on day one, even if you create only the first set. Starting at 3 locks you into the 3-to-6 ladder or a full redistribution; starting at 4 keeps both doors open.</p>
 </div>
 <h3 id="30.6.3-worked-examples-with-insert-update-and-delete">30.6.3 Worked Examples With Insert Update and Delete</h3>
 <p>Insert through the master name:</p>
@@ -818,6 +884,17 @@ VALUES (10, '2001-01-01', 'JP');
 <p>Watch default growth the way you watch a catch-all tray. If one code repeats often inside default, that repetition signals it is time to promote that code to its own slice: create the dedicated slice, move or re-route those rows, and the default shrinks back to true strays. A default slice holding half the table means the design missed a first-class value.</p>
 <div class="warning-box">
   <p>A default slice disables some fast path operations: adding a new slice later must scan the default to relocate any rows that now belong to the newcomer, and bulk detach flows slow down the same way. Keep the default small and promote hot values promptly.</p>
+</div>
+<div class="example-box">
+  <p><strong>Promotion procedure — moving a hot code out of DEFAULT safely:</strong> The warning above names the cost (a later attach must scan the default slice). The full procedure makes that scan deliberate and, with one constraint, skippable. Worked with the Japan rows from this section, in a quiet window because while the default slice is detached, inserts of any still-unlisted code have no home:</p>
+  <ol>
+    <li><strong>Measure first:</strong> <code>SELECT country_code, COUNT(*) FROM employees_list_default GROUP BY country_code ORDER BY 2 DESC;</code> Promote only codes that recur; a one-row code earns nothing.</li>
+    <li><strong>Detach the default slice</strong> (plain <code>DETACH</code> — the <code>CONCURRENTLY</code> form is not allowed on a table that contains a default partition, and cannot run inside a transaction block at all): <code>ALTER TABLE employees_list DETACH PARTITION employees_list_default;</code> The detached table stays queryable under its own name.</li>
+    <li><strong>Create the dedicated slice and move its rows through the master:</strong> <code>CREATE TABLE employees_list_jp PARTITION OF employees_list FOR VALUES IN ('JP');</code> then <code>INSERT INTO employees_list SELECT * FROM employees_list_default WHERE country_code = 'JP';</code> and delete those rows from the detached default table, verifying the row counts match before continuing.</li>
+    <li><strong>Prove the default is clean, then reattach:</strong> add <code>CHECK (country_code &lt;&gt; 'JP')</code> to the detached default table. On <code>ATTACH ... DEFAULT</code> the engine normally rescans the default slice to prove it holds no JP rows; a valid constraint that excludes the new slice lets it skip that scan (the lock-holding scan on a huge default is exactly what this avoids). Drop the now-redundant check afterwards if you keep the schema tidy.</li>
+    <li><strong>Verify and watch:</strong> master total equals US plus EU plus JP plus the shrunken default, and the next audit (section 30.15) confirms JP now routes to its own slice for every new insert.</li>
+  </ol>
+  <p><strong>Final answer:</strong> detach, create, move, prove-clean, reattach — promotion is a five-step maintenance move, not an instant metadata flip, whenever the default slice holds real rows.</p>
 </div>
 
 <h2 id="30.8-multi-level-partitioning">30.8 Multi-Level Partitioning</h2>
@@ -931,6 +1008,25 @@ COMMIT;</code></pre>
 <div class="warning-box">
   <p>Never widen past your neighbor: <code>TO (250)</code> here would overlap p2's <code>FROM (200)</code> and the attach is rejected. Widen exactly to the neighbor's <code>FROM</code>, and keep the half-open rule in mind so 200 still belongs to p2, not p1.</p>
 </div>
+<div class="important-note">
+  <p><strong>Converting an existing large table — build a shadow, then swap:</strong> PostgreSQL cannot turn a regular table into a partitioned table in place, and cannot turn a partitioned table back into a regular one; there is no <code>ALTER TABLE ... PARTITION BY</code> conversion. (The companion textbook makes the same planning point from the other side: partitioning later is possible, but designing for it at creation is easier.) The safe path is a shadow build followed by a rename swap:</p>
+  <ol>
+    <li>Create the new partitioned table under a temporary name with the same columns, defaults, and checks. Remember the rule from section 30.11 before copying: any primary or unique key on the new master must carry the partition key columns too, so a legacy key on <code>id</code> alone becomes <code>(id, country_code)</code> on a list-by-country design — flag that semantic change to the application instead of discovering it mid-copy.</li>
+    <li>Create slices covering the full existing span, tile edge to edge, and add a DEFAULT slice if the old data contains NULL keys or values outside the named slices.</li>
+    <li>Backfill through the new master name, in key-ordered batches for very large tables so each batch commits separately and a failure restarts from the last committed key range instead of from zero:</li>
+  </ol>
+  <pre><code>CREATE TABLE employees_new (LIKE employees INCLUDING DEFAULTS INCLUDING CONSTRAINTS)
+  PARTITION BY RANGE (birth_date);
+-- add the yearly slices, then copy in batches, for example:
+INSERT INTO employees_new SELECT * FROM employees
+WHERE birth_date &gt;= DATE '2000-01-01' AND birth_date &lt; DATE '2001-01-01';</code></pre>
+  <ol start="4">
+    <li>Build the master's indexes after the bulk copy when possible (index maintenance during a huge copy is the slow path), and budget a lock window for it: unlike a single table, a partitioned master does not accept concurrent index builds over the whole hierarchy.</li>
+    <li>Validate before anyone cuts over: total row counts equal, per-slice counts match <code>GROUP BY</code> probes on the old table, and spot aggregates row up. A mismatch here is cheap; after the swap it is an incident.</li>
+    <li>Swap names inside one short transaction in a quiet window, and re-check dependents: views, foreign keys, grants, and sequences bind to objects, not to names, so anything that pointed at the old table still points at the renamed original until it is repointed deliberately. Keep the renamed original as the rollback snapshot until the new master has survived a full traffic cycle.</li>
+  </ol>
+  <p>The <code>pg_partman</code> extension (section 30.15) can automate much of this conversion, but the shadow-copy-validate-swap order — and the key-carries-partition-column rule — stay the same underneath.</p>
+</div>
 
 <h2 id="30.11-indexes-on-partitioned-tables">30.11 Indexes on Partitioned Tables</h2>
 <h3 id="30.11.1-core-idea-in-plain-words">30.11.1 Core Idea in Plain Words</h3>
@@ -998,6 +1094,22 @@ WHERE e.country_code = (SELECT country_code FROM hot_codes LIMIT 1);</code></pre
   </table>
   <p><strong>Practical rule:</strong> keep the key filter plain and stable, prefer a bound parameter over wrapping the key in a function, and use <code>EXPLAIN (ANALYZE)</code> to confirm whether a fast plan was pruned at plan time or run time.</p>
 </div>
+<div class="important-note">
+  <p><strong>Partition-wise execution — when matching slices work as pairs:</strong> Pruning decides which slices a single-table query touches. A second, opt-in planner ability decides how several partitioned tables combine: <em>partitionwise join</em> joins matching child partitions pairwise (January slice with January slice) instead of first concatenating every slice with Append and then running one giant join. Two settings control it, both off by default and enabled per session or per query: <code>SET enable_partitionwise_join = ON;</code> and <code>SET enable_partitionwise_aggregate = ON;</code>.</p>
+  <p>The conditions are strict, and all must hold for a partitionwise join: the join conditions include <strong>all</strong> partition keys of the tables being joined, the keys have the same data type, and the child partitions match one-to-one. Partitionwise aggregation has its own rule: grouping that includes the partition key can be finished inside each slice; grouping that omits the key can only be partially aggregated per slice, with a finalization step afterwards. Either way the planner builds more plan nodes, and memory held under <code>work_mem</code> plus planning time grow roughly linearly with the number of partitions scanned — partitionwise plans are a tool for wide joins over matched slices, not a free default.</p>
+  <table>
+    <thead>
+      <tr><th>Plan shape</th><th>When the planner can choose it</th><th>What it avoids</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Append</strong> (default)</td><td>Always available; slices concatenated, then filter/join/sort above</td><td>Nothing — simplest plan, pays full fan-out</td></tr>
+      <tr><td><strong>MergeAppend</strong></td><td>Ordered scan (for example <code>ORDER BY</code> on a range key) where slices arrive in key order and each returns sorted rows</td><td>A global Sort over the concatenated output</td></tr>
+      <tr><td><strong>Partitionwise join</strong></td><td>Join condition covers every partition key, same key type, one-to-one matching slices, setting on</td><td>One giant join over all slices mixed together</td></tr>
+      <tr><td><strong>Partitionwise aggregate</strong></td><td>Grouping/aggregation aligned with the partition key (full finish in-slice) or partially aggregated per slice</td><td>Re-aggregating the whole logical table in one step</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked check:</strong> <code>orders</code> partitioned by range on <code>order_month</code> joined to <code>shipments</code> partitioned by range on <code>ship_month</code> with <code>ON shipments.ship_month = orders.order_month</code> satisfies the key conditions, so with the setting on the planner can join the January pair, the February pair, and so on. Change the join to <code>ON shipments.order_id = orders.order_id</code> alone and the key condition fails — the planner falls back to Append plus a normal join no matter what the setting says. Sense-check with <code>EXPLAIN</code>: partitionwise plans repeat the join node once per matched slice pair.</p>
+</div>
 
 <h2 id="30.13-choosing-a-partition-key">30.13 Choosing a Partition Key</h2>
 <h3 id="30.13.1-review-raw-data-first">30.13.1 Review Raw Data First</h3>
@@ -1051,6 +1163,28 @@ SELECT country_code, COUNT(*) FROM orders GROUP BY country_code;</code></pre>
 <h3 id="30.15.2-cheaper-maintenance">30.15.2 Cheaper Maintenance</h3>
 <p>Old ranges can be removed by dropping one slice instead of running <code>DELETE ... WHERE ...</code> over a giant table, which can run nearly forever while holding locks and generating dead rows. <code>DROP</code> or <code>DETACH</code> of a historical slice is a metadata move plus file cleanup; the mass <code>DELETE</code> is row-by-row work plus vacuum afterward. Historical pruning is cheaper for the same reason: detach last year's slice to archive storage and the live master shrinks instantly.</p>
 <p>Storage handling also improves because updates and deletes keep old row versions around until cleanup; smaller slices mean less leftover work for vacuum, and one slice can be vacuumed or frozen while the rest serve traffic. Reindexing one slice takes a fraction of the time of rebuilding one giant index, since each slice carries its own smaller index. Backups and statistics refreshes parallelize the same way: refresh stats on the hot recent slices nightly while freezing statistics on sealed historical slices.</p>
+<div class="important-note">
+  <p><strong>Operating the slice set — placement, audit, and lifecycle:</strong> Creating slices is only half the job. Three mechanisms keep a live partition set affordable: where each slice physically sits, how you inspect the set as a whole, and how new slices arrive and old ones leave on schedule.</p>
+  <p><strong>Per-slice storage tiering:</strong> each PostgreSQL partition is an ordinary table, so it can carry its own tablespace — the storage location bound to a directory the administrator prepared. Hot slices go on fast storage at creation; sealed slices can later be moved to slower, cheaper storage with one statement per slice. Two traps: running <code>SET TABLESPACE</code> on the partitioned master moves no rows and only sets the default for future slices, and moving a slice's heap does not move its indexes — indexes follow only when you move them separately.</p>
+  <pre><code>-- Hot slice created on fast storage; cold slice demoted later
+CREATE TABLE employees_range_2027 PARTITION OF employees_range
+  FOR VALUES FROM ('2027-01-01') TO ('2028-01-01')
+  TABLESPACE fast_ts;
+
+ALTER TABLE employees_range_2000 SET TABLESPACE slow_ts;
+-- employees_range_2000's indexes stay put until moved explicitly.</code></pre>
+  <p><strong>Catalog audit:</strong> slice bounds and sizes live in the system catalogs, so a check that lists every slice with its constraint and total size catches surprises — an unexpected DEFAULT child, a missing future month, one bloated slice — before users do:</p>
+  <pre><code>SELECT parent.relname AS master,
+       child.relname AS partition,
+       pg_get_partition_constraintdef(child.oid) AS bounds,
+       pg_total_relation_size(child.oid) AS total_bytes
+FROM pg_inherits i
+JOIN pg_class parent ON parent.oid = i.inhparent
+JOIN pg_class child  ON child.oid  = i.inhrelid
+WHERE parent.relname = 'employees_range'
+ORDER BY child.relname;</code></pre>
+  <p><strong>Scheduled lifecycle:</strong> pair the audit with a repeating roll-forward: create the next few periods, verify counts per slice, and detach-then-drop slices past the retention horizon only after backup. The <code>pg_partman</code> extension automates exactly this loop for PostgreSQL — it creates child tables ahead of time, drops them by a retention policy, can run from an internal background worker without an external scheduler, and can convert an existing table into a partitioned set. Hand-written scripts should implement the same three beats (create ahead, audit, expire) so the design survives without the extension.</p>
+</div>
 <div class="example-box">
   <p>Three maintenance wins teams feel first: retention by dropping one old yearly or monthly slice instead of mass deletes, slice-sized reindex and vacuum windows that fit maintenance slots, and faster bulk ingest landing row-by-row into small slices. A seven-year financial retention rule becomes seven yearly drops, one per year, instead of seven years of <code>DELETE ... WHERE date < ...</code> statements.</p>
 </div>

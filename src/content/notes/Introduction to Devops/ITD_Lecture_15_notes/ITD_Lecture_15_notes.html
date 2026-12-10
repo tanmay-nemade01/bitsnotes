@@ -318,6 +318,19 @@ flowchart LR
 <div class="key-concept">
   <p><strong>The three main paths.</strong> (1) <strong>Redeploy the previous good version</strong>: with an automated deployment process, the simplest rollback is to run the same script with the previous version — a fixed-time operation using the same process already tested hundreds of times. (2) <strong>Blue-green deployment</strong>: keep the previous version running on the unused environment, so rollback is just switching traffic back (section 15.5). (3) <strong>Canary releasing</strong>: if the new version sits on only a subset of instances, rollback is just rerouting users away from that subset (section 15.6). Method 1 works everywhere but causes a short downtime; methods 2 and 3 roll back almost instantaneously and so double as <em>zero downtime</em> rollbacks — the topic of section 15.4.</p>
 </div>
+<div class="warning-box">
+  <p><strong>What method 1 silently costs — evidence and intervening data.</strong> Redeploying the previous version is a fixed-time, well-rehearsed operation, but it has two costs the traffic-switch methods do not impose. First, it <em>overwrites the broken release</em>: the new version that failed is replaced in place, so the artifact, configuration, and on-disk state that produced the failure are gone precisely when the team sits down to debug it. Second, if the rollback restores the pre-release database backup, <em>every transaction committed after the release is lost</em> — tolerable only if the rollback is fast and those transactions are recreatable. A rollback plan for method 1 must therefore answer both questions explicitly: what have we preserved of the failed version, and what happens to the data written since?</p>
+</div>
+<div class="key-concept">
+  <p><strong>Preservation mechanisms for a redeploy rollback.</strong></p>
+  <ol>
+    <li><strong>Deploy by versioned directory, switch by pointer.</strong> Place each release in its own directory (for example <code>releases/42</code>, <code>releases/43</code>) and point a stable symlink or router entry at the live one. Rolling back flips the pointer to the previous directory; rolling forward flips it back. The failed release stays intact on disk for inspection — this is the single-host form of keeping green alive in section 15.5.</li>
+    <li><strong>Snapshot before you overwrite.</strong> Capture the failed artifact version, its configuration, and the relevant logs/metrics window before redeploying. Debugging afterwards uses the snapshot, not memory.</li>
+    <li><strong>Journal the intervening transactions.</strong> Where post-release data must survive a rollback, capture each transaction as it enters the new system — from intercepted component messages, UI events, or the database transaction log — and replay the journal onto the restored database after the old version is live. In a blue-green rollback the same idea applies in reverse: transactions written to the new database are recovered and reapplied to the old database before the next release attempt, so switching back does not discard them.</li>
+    <li><strong>Prefer rollback scripts that lose nothing.</strong> Where the schema change only normalized, denormalized, or moved data — or deletes only data the new system alone understands and that is declared non-critical — running the roll-back script is safe. Journaling is needed exactly when neither condition holds.</li>
+  </ol>
+  <p><strong>Sense-check:</strong> method 1 is the fastest rollback to prove, but an unpreserved redeploy trades a working old version for a blind investigation and a hole in the data. Sections 15.5–15.6 avoid both costs structurally: the old version keeps running, and the failed subset stays available for debugging.</p>
+</div>
 <h3 id="15.3.3-student-war-stories-real-rollbacks-in-production">15.3.3 Student War Stories: Real Rollbacks in Production</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Can you mention any scenario or situation where you saw a rollback, or where you participated in a rollback in your team?</p>
@@ -484,6 +497,41 @@ flowchart LR
     <li><strong>Microservices helping, not guaranteeing.</strong> Decoupled services make zero downtime easier, but the technique still has to be designed per service.</li>
   </ul>
 </div>
+<div class="warning-box">
+  <p><strong>Pitfall — the switch is instant, the state is not.</strong> Sections 15.5–15.7 flip <em>routing</em> instantly, but four kinds of shared state can still break the flip. Decoupling must cover state, not just code:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Shared state</th>
+        <th>What breaks at the switch</th>
+        <th>Decoupling safeguard</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Static resources and caches</strong> (HTML, CSS, JS, images)</td>
+        <td>A cached or CDN-held page from version \(A\) requests version \(B\) assets that do not exist under the same names — or worse, silently mixes the two versions</td>
+        <td><strong>Version the URI:</strong> publish each release's statics under its own path (for example <code>/static/2.6.5/images</code>), so old and new pages can be served simultaneously and caches never mix them</td>
+      </tr>
+      <tr>
+        <td><strong>Sessions held in instance memory</strong></td>
+        <td>A blue-green switch moves a logged-in user to an environment that has never seen the session; the user appears logged out mid-task</td>
+        <td><strong>Externalize sessions</strong> to a shared store (database, cache, or token-based session) so any instance of either version can resume the conversation. Load-balancer <em>stickiness</em> is only a partial substitute: it pins a user to one instance, which fights mixed-version rolling upgrades</td>
+      </tr>
+      <tr>
+        <td><strong>In-flight and long-lived connections</strong></td>
+        <td>Deregistering an instance at the switch instant kills requests still being processed, and drops long-lived connections (open WebSockets, streaming responses)</td>
+        <td><strong>Drain before you deregister:</strong> stop new requests, let in-flight work finish, then remove the instance. Managed load balancers implement this as a <em>draining</em> state with a configurable deregistration delay (300 seconds by default on AWS Application Load Balancers) — the budget within which the old version must finish or hand off its work</td>
+      </tr>
+      <tr>
+        <td><strong>DNS answers cached by resolvers</strong></td>
+        <td>Where the "switch" is a DNS change, clients and resolvers keep using the old address until the record's TTL expires — the flip is fast for the operator and slow for the user</td>
+        <td>Prefer a load-balancer or router-level switch (sections 15.5–15.7); if DNS must carry the switch, lower the TTL <em>before</em> release day and treat the TTL, not the edit, as the switch duration</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sense-check:</strong> every row above is the decoupling mantra applied to one more resource — statics, sessions, connections, name resolution — <em>before</em> the application switch that depends on it.</p>
+</div>
 <h3 id="15.4.3-the-three-strategies-that-support-it">15.4.3 The Three Strategies That Support It</h3>
 <p><strong>Comparison — the three strategies at a glance.</strong></p>
 <table>
@@ -529,6 +577,40 @@ flowchart LR
   </tbody>
 </table>
 <p><strong>When to pick which:</strong> duplicate everything when budget permits (blue-green); expose gradually and test with real users when you want feedback before full rollout (canary); stay cheap and incremental when you accept mixed versions during the upgrade (rolling).</p>
+<div class="important-note">
+  <p><strong>Beyond the three syllabus strategies — shadow, A/B, and recreate.</strong> The table above is the core trio, but production release practice adds three more patterns that complete the taxonomy. Two of them are <em>not</em> full release strategies by themselves: they are validation stages that feed a release decision.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>How It Works</th>
+        <th>What It Proves</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Shadow deployment (traffic mirroring)</strong></td>
+        <td>A copy of live production traffic is also sent to the new version, out of band of the real request path; the new version's responses are discarded ("fire and forget") and only compared with the live responses in logs</td>
+        <td>The new version handles <em>real</em> request shapes and volumes without any user ever seeing its output — the lowest-risk correctness check available</td>
+        <td>Needs a full second serving of the traffic (compute cost); the shadow copy must be prevented from causing real side effects (duplicate charges, emails, writes), so write paths need special handling</td>
+      </tr>
+      <tr>
+        <td><strong>A/B testing deployment</strong></td>
+        <td>Users are consistently assigned to cohort A (old version) or cohort B (new version), and a business metric — conversion, revenue, feature usage — is compared between cohorts over a representative sample</td>
+        <td>Whether the new version is <em>worth</em> releasing, not merely whether it works: a version that runs correctly but that nobody uses, or that lowers revenue, is rolled back on evidence</td>
+        <td>Needs stable per-user routing and enough traffic for a meaningful comparison; it answers a business question, so it complements — never replaces — health/error monitoring</td>
+      </tr>
+      <tr>
+        <td><strong>Recreate (big-bang / stop-start)</strong></td>
+        <td>All old instances are terminated first, then the new version is started to replace them</td>
+        <td>Nothing — it is the baseline non-zero-downtime pattern the other strategies improve on: exactly one version runs at any time, so there is no mixed-version state</td>
+        <td>Guaranteed downtime between termination and startup, and rollback means another full stop-start cycle; acceptable only for internal tools and systems with arranged maintenance windows</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Terminology caution:</strong> "shadow" carries a second, older meaning in the textbooks — <em>shadow domain / live-live releasing</em>, where staging and production swap roles as the blue and green environments. That is a blue-green cost variant (no second production estate), <em>not</em> traffic mirroring; the table above uses the modern mirroring sense, and the two must not be conflated in an answer or a design.</p>
+</div>
 <h3 id="15.4.4-application-based-release-patterns-feature-toggles-and-dark-launching" class="subsection-title">15.4.4 Application-Based Release Patterns: Feature Toggles and Dark Launching</h3>
 <div class="key-concept">
   <p><strong>The missing half of decoupling.</strong> Sections 15.5–15.7 achieve safe releases with <em>environment-based</em> patterns: duplicate or partition machines, then switch traffic between them. The companion text describes a second family — <em>application-based</em> patterns implemented in the code itself — that decouples <em>code deployment</em> from <em>feature release</em> without duplicating any infrastructure. The core mechanism is the <strong>feature toggle</strong> (feature flag): application logic or UI is wrapped in a conditional whose value is read from configuration, so a feature can be switched on or off at run time with no new deployment.</p>
@@ -558,6 +640,46 @@ flowchart LR
   </ol>
   <p><strong>Historical anchor:</strong> Facebook's 2008 Chat launch kept the UI hidden behind its Gatekeeper toggling service while every user session silently sent test chat messages to the new back end, turning the entire user base into a production-load test — performance problems were found and fixed long before the public release.</p>
   <p><strong>Sense-check:</strong> no second environment and no traffic rerouting were needed; deployment and release were separated purely in application state, which is the decoupling mantra of section 15.4.2 taken to its logical end.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Toggle taxonomy and carrying cost — not all toggles are alike.</strong> The uses listed above are usually implemented through four distinct toggle categories, driven by two properties: how long the toggle is expected to live, and whether its decision is static (same answer for everyone) or dynamic (per user or per request):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Toggle category</th>
+        <th>Purpose</th>
+        <th>Expected lifespan</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Release toggle</strong></td>
+        <td>Ships unfinished or already-decided-but-unlaunched code to production, latent and invisible; enables trunk-based development without feature branches</td>
+        <td><strong>Transient</strong> — days to a couple of weeks; when the feature is fully on, the toggle and the old code path are deleted</td>
+      </tr>
+      <tr>
+        <td><strong>Experiment toggle</strong></td>
+        <td>Consistently routes each user to one code path (A) or the other (B) so cohort behavior can be compared</td>
+        <td><strong>Transient</strong> — only until the result is statistically meaningful (hours to weeks); flipping it mid-experiment can invalidate the result</td>
+      </tr>
+      <tr>
+        <td><strong>Ops toggle</strong></td>
+        <td>A kill switch that lets operators disable or degrade a feature quickly in an incident — for example, switching off CPU-intensive recommendations under extreme load (the graceful-degradation use above)</td>
+        <td>Mostly short-lived, but a <strong>small number of long-lived kill switches</strong> are kept deliberately, like a manually operated circuit breaker</td>
+      </tr>
+      <tr>
+        <td><strong>Permissioning toggle</strong></td>
+        <td>Restricts a feature to a defined audience (internal users, premium tier) as a permanent product rule rather than a rollout step</td>
+        <td><strong>Long-lived</strong> — potentially years; implemented as a routine per-request decision, not a temporary switch</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The carrying cost.</strong> Each live toggle multiplies the system's behavior space: with \(n\) independent toggles there are \(2^n\) possible configurations, so exhaustive testing is impossible beyond a handful of toggles. The workable discipline is to test the configuration that will actually go live (current production settings plus the toggles being released), the rollback configuration (those same toggles off), and selected all-on runs — and to keep the total toggle count small by <em>retiring</em> release and experiment toggles on schedule. A toggle with no owner, no expiry, and no cleanup date is technical debt: the old code path it guards rots, and every later toggle interacts with it. An inventory recording each toggle's category, owner, creation date, and intended retirement is the standard control.</p>
+</div>
+<div class="warning-box">
+  <p><strong>When toggles bite — a repurposed toggle in a mixed-version fleet.</strong> The carrying-cost argument above is abstract until it has a price. The companion text's canonical case is Knight Capital (2012): a codebase change years earlier had been controlled by a toggle; in the new release that same toggle <em>name</em> was reused for a different piece of code, with different meaning. During the rollout one production server was still running the old version when the toggle was switched on — so the flag meant "old behaviour" to that server and "new behaviour" to the rest of the fleet. The firm lost more than 440 million US dollars in about 45 minutes. Note the mechanism, not just the amount: nothing was syntactically wrong. The failure existed only because (a) two versions coexisted in production at the moment the toggle changed — exactly the mixed-version window of section 15.7 — and (b) a toggle name was treated as a reusable slot rather than as a versioned contract between <em>all</em> code that might read it.</p>
+  <p><strong>The discipline that follows.</strong> (1) <strong>Never reuse a toggle name for different semantics</strong> — a retired toggle's name is burned; a new behaviour gets a new name. (2) <strong>Treat a toggle flip as a fleet operation</strong>, not a config edit: confirm every instance that will read the new value is running code that interprets it the same way, or gate the flip until the rollout completes. (3) <strong>Retire promptly:</strong> once a release toggle's feature is fully on and stable, delete the toggle <em>and its tests</em> — the longer a toggle lives, the more likely a future change reinterprets it. (4) <strong>Centralize knowledge:</strong> a toggle manager (library or service) that knows every toggle, its current state, and its owner is what makes (1)–(3) auditable; without it, "which servers have read this flag?" has no reliable answer.</p>
+  <p><strong>Sense-check:</strong> this is the mixed-version race condition of section 15.7 applied to configuration instead of state — the fleet is briefly inconsistent, and the toggle is the message one version sends that another version misreads.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge.</strong> Zero downtime means the switch in <em>and</em> the switch back are nearly instantaneous; the key mantra is decoupling the parts of the release process, with microservices as the natural enabler. Three syllabus strategies deliver it — blue-green, canary, and rolling upgrade — and the next section starts with the most powerful of the three: blue-green deployment.</p>
@@ -606,6 +728,36 @@ flowchart TB
   </pre>
   <p class="text-xs text-slate-500 mt-2"><strong>Figure:</strong> Blue-green deployment — the router points users at one slice, and the release is the router arm swinging from the green column to the blue column; nothing in the columns moves, so this environment-based release pattern needs little or no change to application code.</p>
 </div>
+<div class="important-note">
+  <p><strong>Making the flip actually instant — pre-warm, match traffic, shift in increments.</strong> Sections above describe the switch as a router change, but a freshly built environment is <em>cold</em>: unscaled, its instances not yet healthy, its caches empty. Flipping a busy, warm production fleet onto a cold one can itself cause the outage the strategy exists to prevent. Enterprise continuous-deployment practice therefore inserts a <strong>traffic-matching</strong> stage between "blue is deployed" and "flip the router": (1) read how many <em>healthy</em> instances the live environment currently serves; (2) scale the target environment — and pre-warm instance-level file/memory caches — to match that count; (3) wait until the new instances reach the load balancer's in-service/healthy state; only then switch. Because an idle autoscaling group may scale itself back down for lack of traffic, the match is done immediately before the flip, or the group's minimum is temporarily raised to the desired count and restored afterwards. The identical matching applies <em>in reverse on rollback</em>: the old environment, idle since the flip, will likely have scaled down, so switching back traffic onto it without re-matching trades the original defect for a capacity shortage (skippable only in a critical rollback where degraded performance beats the defect).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Traffic-shift mode within blue-green</th>
+        <th>How traffic moves</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>All-at-once</strong></td>
+        <td>100% of production traffic shifts to the new environment in one switch</td>
+        <td>Fastest release and simplest rollback; largest blast radius if the pre-flip checks missed a defect</td>
+      </tr>
+      <tr>
+        <td><strong>Linear increments</strong></td>
+        <td>Equal percentage increments at equal time intervals (for example 10% every 1 or 3 minutes) until 100% is shifted</td>
+        <td>Observation windows between increments; rollback during the shift only re-points the not-yet-shifted share and reverses the shifted share</td>
+      </tr>
+      <tr>
+        <td><strong>Canary increments</strong></td>
+        <td>A small first increment (for example 10%), a waiting interval (for example 5 or 15 minutes), then the remainder</td>
+        <td>Blue-green isolation plus an early real-traffic check; needs a test listener/route so validation traffic reaches the new environment before production does</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Verify before teardown.</strong> Keeping the old environment alive after the flip is necessary but not sufficient: before it is deleted, verify it is truly receiving no traffic — poll the load balancer for traffic indications and check per-instance CPU — and stop with a warning if either is unexpected. The trap is non-request work: an environment can show zero web traffic while still processing batch or queue-based tasks, and tearing it down kills them silently. Only an idle-by-evidence old environment is safe to remove; that verification, not a calendar timer, is what closes the rollback window.</p>
+</div>
 <h3 id="15.5.3-the-database-problem-and-two-solutions">15.5.3 The Database Problem and Two Solutions</h3>
 <p>It is usually not possible to switch over directly from the green database to the blue database the way you do for back-end services or web services. Even if you have taken a backup, migrating the data from one release to the next takes time, and if there are any schema changes it becomes difficult again. Organizations generally opt for one of two solutions:</p>
 <div class="warning-box">
@@ -614,6 +766,86 @@ flowchart TB
 <div class="key-concept">
   <p><strong>Solution 1 — read-only mode before the switch over.</strong> Put the application into read-only mode shortly before the switch over, when the switch happens from blue to green or green to blue: freeze writes, copy the live database, restore it into the target environment, run the migration, then switch. This only works for applications where write operations are not usually accessed by the end users. If your application is write-oriented — updates happen frequently, and the application is designed around write operations — you cannot restrict your end customers from using those services, and read-only mode is not a suitable choice. And a rollback after writes have resumed risks losing transactions written to the new database, so the window must be handled carefully.</p>
   <p><strong>Solution 2 — migrate the database independently of the upgrade process.</strong> Design your application so that you can migrate the database independently of the upgrade process. The upgrade happens in parallel but independently, without any dependency on the upgrade process: you design the application so you can manage the database part independently. This is the same decoupling logic that leads towards the zero downtime release. In practice this means making only <em>additive</em> database changes — add new tables, columns, and fields, but never mutate or delete existing ones — so that both the old and the new application versions can read and write the same schema at the same time. This is often called the <em>expand/contract</em> pattern: expand the schema first, release the application, and only later contract (remove) the obsolete objects.</p>
+</div>
+<div class="key-concept">
+  <p><strong>The expand–contract protocol, phase by phase.</strong> "Make only additive changes" is a rule, not a procedure. Executed safely, a schema change that must survive a blue-green or canary switch runs as three separate deployments, with a <em>transitional</em> application version built to work against both schema versions:</p>
+  <ol>
+    <li><strong>Expand.</strong> In a release of its own, add the new structures — new table, new column — as <em>nullable</em> or with a safe default, so the currently running old application keeps working unchanged. Nothing existing is altered or deleted, and no constraint is added that current data would violate.</li>
+    <li><strong>Migrate (the transitional release).</strong> Deploy an application version that works with <em>both</em> the old and the expanded schema: it reads the new column where present, writes to both old and new locations (or backfills the new column in batches), so behavior is identical whichever schema a given instance sees. This is the version that makes the traffic switch safe — every instance, old or new, tolerates every schema state it can meet during the rollout.</li>
+    <li><strong>Contract.</strong> Only after the transitional version is proven in production and the rollback window has closed (no old instances remain that need the old structure), remove the obsolete column or table and add final constraints (for example <code>NOT NULL</code>) in a later, separate release.</li>
+  </ol>
+  <p>Formally, compatibility is a version matrix the deployment order must respect — \(\text{App}_{\text{old}}\) and \(\text{App}_{\text{new}}\) never meet a schema they cannot both read:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Application version</th>
+        <th>Old schema</th>
+        <th>Expanded schema</th>
+        <th>Contracted schema</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Current (pre-change)</td>
+        <td>Yes — live today</td>
+        <td>Yes — ignores the new, nullable structures</td>
+        <td>No — contract waits until this version is gone</td>
+      </tr>
+      <tr>
+        <td>Transitional</td>
+        <td>Yes — dual-reads / dual-writes during migration</td>
+        <td>Yes — the target state during rollout</td>
+        <td>Yes — reads only the new structure</td>
+      </tr>
+      <tr>
+        <td>Next release</td>
+        <td>No — never deployed against the old schema</td>
+        <td>Yes</td>
+        <td>Yes — its permanent home</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — splitting a <code>customer_name</code> column into first and last names.</strong></p>
+  <table>
+    <thead>
+      <tr>
+        <th>Step</th>
+        <th>Schema change</th>
+        <th>Application deployed</th>
+        <th>Rollback state</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>1. Expand</td>
+        <td>Add <code>first_name</code> and <code>last_name</code> as nullable columns; <code>customer_name</code> untouched</td>
+        <td>Current version still live; it ignores the new columns</td>
+        <td>Full rollback trivial: drop the two empty columns</td>
+      </tr>
+      <tr>
+        <td>2. Migrate</td>
+        <td>Backfill job fills the new columns from <code>customer_name</code> in batches; a trigger or dual-write keeps them in step for new rows</td>
+        <td>Transitional version: writes name to <em>both</em> representations, reads the new columns when present</td>
+        <td>Rollback to the current version is still safe: <code>customer_name</code> has been kept truthful throughout</td>
+      </tr>
+      <tr>
+        <td>3. Switch reads</td>
+        <td>No schema change</td>
+        <td>Transitional version now reads only <code>first_name</code>/<code>last_name</code>; old column kept as a write-only shadow</td>
+        <td>Rollback = point reads back at <code>customer_name</code>; no data has been destroyed yet</td>
+      </tr>
+      <tr>
+        <td>4. Contract</td>
+        <td>After one full release cycle with no old instances: drop <code>customer_name</code>, add <code>NOT NULL</code> to the new columns</td>
+        <td>Next release, which knows only the new schema</td>
+        <td><strong>Rollback window closed</strong> — this is the point of no return, taken deliberately and separately from the release</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Rollback-script safeguard.</strong> Where a destructive change cannot be phased (a column value must be transformed, not just moved), the forward migration first copies the data to be destroyed into a temporary table <em>together with its primary keys</em>; the rollback script can then copy it back and re-establish the referential constraints. Additive changes need no such rescue — their rollback is simply dropping what was added, which is why the additive default is worth enforcing.</p>
+  <p><strong>Sense-check:</strong> at no step did a running application meet a schema it could not read, and at no step before step 4 was information destroyed — that is exactly the property a blue-green switch (15.5.2) silently assumes.</p>
 </div>
 <h3 id="15.5.4-cost-considerations">15.5.4 Cost Considerations</h3>
 <p>In terms of cost, blue green deployment is really costly: you are completely separating replicas of each environment. Two environments are complete replicas of each other, so every resource you have is duplicated — the cost becomes double instead of single. The best idea is to opt for blue green deployment when the project budget has no constraint on cost, or the project has a huge amount to spare.</p>
@@ -765,6 +997,10 @@ flowchart TB
   <p>Work the numbers: 10 instances serve 1,000 users, so each instance carries about 100 users. During the upgrade window, 4 instances are taken out of service to be upgraded — only 6 instances remain, capacity drops to \(6 \times 100 = 600\) users. If all 1,000 users try to log in simultaneously, 400 of them have no home: the remaining instances run overloaded, response times climb, and users experience degradation. In a blue green environment you had an identical environment with identical resources — that was the basic logic of blue green deployment: capacity was untouched because a full second environment absorbed the release work. In canary releasing you are directly upgrading the application on the production environment itself by creating a subset of instances, so that definitely impacts the capacity. That is the major concern.</p>
   <p><strong>Sense-check:</strong> the numbers show why canary is cheaper than blue-green but not free: every instance under upgrade is an instance not serving traffic, and the lost capacity must be absorbed by the remaining instances (or compensated with spare capacity) during the rollout.</p>
 </div>
+<div class="warning-box">
+  <p><strong>Boundary case — canary assumes the server controls the routing.</strong> Every step in 15.6.2 works because a load balancer decides which instance serves a request. That assumption fails for software <em>installed on users' own machines</em> — desktop applications, mobile apps, point-of-sale terminals: once delivered, the client runs the old version until something updates it, and no server-side rerouting can reach it. Canary releasing is therefore harder to use exactly where software is user-installed.</p>
+  <p><strong>The standard remedies.</strong> (1) <strong>Self-updating clients:</strong> the client checks a known-good hosted version and updates itself to it, turning the fleet over gradually the way a canary rolls instances — the update channel itself becomes the release lever, and a bad version is stopped by ceasing to offer it. (2) <strong>A server-enforced version floor:</strong> the server refuses or degrades support for clients older than a cutoff, forcing the upgrade — effective, but a user-visible breaking change that must be scheduled and communicated. (3) <strong>Backward-compatible servers:</strong> while the fleet migrates over days or weeks, the server must serve old and new clients simultaneously, which re-imposes the shared-state discipline of section 15.5.3 on the API itself. The point-of-sale case studies in the companion text are this boundary case at scale: tens of thousands of installed clients could not be upgraded in one night, so staging, staged rollout, and a server running both versions carried the release.</p>
+</div>
 <h3 id="15.6.5-benefits-alpha-and-beta-testing-feature-adoption-and-capacity-verification">15.6.5 Benefits: Alpha and Beta Testing, Feature Adoption, and Capacity Verification</h3>
 <p>Canary releasing is the best way of doing alpha and beta testing, because you can give those instances to a third-party vendor or organization that performs the canary testing — the best way of doing alpha beta testing of your application.</p>
 <p>Some companies measure the usage of new features and kill them if not enough people use them. If you are not performing canary testing, but you want to see whether the application's new features are attracting end users, you reroute a few end users to the new version and observe whether they use it. If they are not using it, the new version does not generate any revenue, so you roll back to the previous version, and the organization makes the decision not to get upgraded to that particular version; instead the team has to rework the features in a way that will attract end users.</p>
@@ -793,6 +1029,71 @@ flowchart TB
 </div>
 <div class="warning-box">
   <p><strong>Pitfall — the band must be meaningful.</strong> An immune system is only as good as its thresholds and its telemetry: a band that is too wide never fires, while one that is too narrow rolls back on normal variance. Modern implementations (for example, the open-source automated-canary-analysis services used with continuous-delivery platforms) compare canary and baseline metric time series statistically before declaring significant degradation, and treat some metrics as <em>critical</em> so a single breach forces an immediate fail. The pattern therefore depends on production telemetry: if you cannot measure user-facing behavior, you cannot automate its defense.</p>
+</div>
+<div class="key-concept">
+  <p><strong>From a band to a decision procedure — progressive-delivery analysis gates.</strong> The band predicate above (\(m_{\text{canary}} &lt; L \lor m_{\text{canary}} &gt; U\)) decides on one measurement. A production gate needs four more ingredients, which is how modern progressive-delivery controllers (for example Argo Rollouts) mechanize the cluster immune system:</p>
+  <ol>
+    <li><strong>Sequential exposure steps.</strong> Traffic weight advances in declared increments with a dwell at each step — for example 20% \(\rightarrow\) 40% \(\rightarrow\) 60% \(\rightarrow\) 80% \(\rightarrow\) 100%, pausing 10 minutes between steps — instead of "a subset, then decide". Each step is a separate chance to abort with a bounded blast radius.</li>
+    <li><strong>Repeated sampled measurements.</strong> A metric is sampled at a fixed interval (for example every 5 minutes) against a <em>success condition</em> such as \(\text{result} \ge 0.95\) (HTTP success rate) — not judged on a single noisy reading.</li>
+    <li><strong>Failure and success limits.</strong> The gate tolerates a bounded number of failed measurements before failing (\( \text{failureLimit} = 3 \): three breaches abort the rollout and return canary weight to zero), and/or requires a run of consecutive successes before promoting. One bad sample is noise; three is degradation.</li>
+    <li><strong>An inconclusive state.</strong> If neither limit is reached (for example too few requests reached the canary), the run is <em>inconclusive</em>: the rollout pauses at its current step for a human decision instead of promoting on absent evidence. Absence of data must never read as health.</li>
+  </ol>
+  <p>Formally the per-step decision inverts the band intuition into comparative evidence: promote only after \(k\) consecutive successful samples with at most \(f\) failures; abort on the \((f{+}1)\)-th failure; otherwise hold:</p>
+  \[
+  \text{decision} =
+  \begin{cases}
+  \text{abort} &amp; \text{failures} &gt; f \\
+  \text{promote} &amp; \text{consecutive successes} \ge k \\
+  \text{hold (inconclusive)} &amp; \text{otherwise}
+  \end{cases}
+  \]
+  <p>The strongest form of step 2 <em>compares</em> canary against baseline running side by side (an experiment with a stable and a canary ReplicaSet measured by the same query), so a fleet-wide incident — which degrades both versions equally — does not falsely abort a healthy canary, while a canary-only regression stands out. This is the textbook's capacity-ramp and revenue checks (section 15.6.5) written as a repeatable gate.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — one canary step under a gate.</strong> Success condition: success rate \(\ge 0.95\), sampled every 5 minutes; <code>failureLimit = 3</code>; weight stepped to 20%.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Sample</th>
+        <th>Canary success rate</th>
+        <th>Baseline success rate</th>
+        <th>Gate state</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>t+5 min</td>
+        <td>0.97</td>
+        <td>0.98</td>
+        <td>Success (1)</td>
+      </tr>
+      <tr>
+        <td>t+10 min</td>
+        <td>0.96</td>
+        <td>0.97</td>
+        <td>Success (2)</td>
+      </tr>
+      <tr>
+        <td>t+15 min</td>
+        <td>0.88</td>
+        <td>0.97</td>
+        <td>Failure (1) — canary-only drop, baseline healthy</td>
+      </tr>
+      <tr>
+        <td>t+20 min</td>
+        <td>0.87</td>
+        <td>0.96</td>
+        <td>Failure (2)</td>
+      </tr>
+      <tr>
+        <td>t+25 min</td>
+        <td>0.86</td>
+        <td>0.97</td>
+        <td>Failure (3) — <strong>limit reached: abort, weight back to 0</strong></td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sense-check:</strong> the baseline column is what separates "the new version is bad" from "the platform is having a bad day" — the band in section 15.6.6 alone cannot make that distinction. The 20% exposed users are rerouted to baseline on abort; no human had to be watching at t+25.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge.</strong> Canary releasing upgrades a subset of production instances, exposes a small set of users to version \(X+1\), and rolls back or proceeds based on what those users reveal; it costs less than blue-green but consumes production capacity during the rollout. The next section removes even the subset: rolling upgrade, which replaces instances one at a time with almost no extra resources at all.</p>
@@ -897,6 +1198,54 @@ flowchart TB
   <p><strong>Recap + bridge.</strong> Rolling upgrade replaces production instances one at a time through the platform's load balancer (AWS ELB, Azure App Gateway, and equivalents on every cloud), verifying each instance before moving on — cost effective because no duplicate environment is needed, and risk effective because capacity is barely touched. This completes the syllabus's trio of zero-downtime strategies; the next section turns from how to release safely to what to do when a defect is so urgent it tempts a team to skip the whole pipeline: emergency fixes.</p>
 </div>
 <p><strong>Real-world & domain connection.</strong> Rolling upgrades are the default release behavior of modern container orchestrators (Kubernetes rolling updates, AWS ECS rolling deployments) and cloud load balancers, precisely because the platform handles deregistration, health checks, and registration automatically. The "verify before move on" step is implemented as a <em>health check</em>: the load balancer only promotes the instance once the new version passes its health probe, otherwise it rolls that instance back — the professor's rule in platform form. In the broader DevOps field, the trade-offs of the three strategies are part of standard release planning: blue-green when cost is no object and rollback speed matters most, canary when real-user validation matters, rolling when cost and capacity efficiency matter and the application can tolerate mixed versions briefly.</p>
+<h3 id="15.7.4-rolling-update-parameters-and-probes" class="subsection-title">15.7.4 Rolling Update Parameters and Probes in Container Orchestrators</h3>
+<div class="key-concept">
+  <p><strong>Formalizing "one at a time, verify before moving on."</strong> On a load balancer the steps of 15.7.1 are performed by hand; in a container orchestrator (Kubernetes <code>Deployment</code>) the same rolling upgrade is declared with two parameters that bound how far the fleet may drift from the desired replica count \(R\) at any instant:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Parameter</th>
+        <th>Meaning</th>
+        <th>Default and rounding</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>maxSurge</code></td>
+        <td>Maximum number of <em>additional</em> new-version replicas that may exist above the desired count \(R\) during the update — how much extra capacity the rollout may temporarily buy</td>
+        <td>Default 25% of \(R\); a percentage is rounded <strong>up</strong> to a whole replica</td>
+      </tr>
+      <tr>
+        <td><code>maxUnavailable</code></td>
+        <td>Maximum number of replicas that may be <em>unavailable</em> (not yet ready, or already removed) during the update — how much serving capacity the rollout is allowed to spend</td>
+        <td>Default 25% of \(R\); a percentage is rounded <strong>down</strong> to a whole replica</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Together they constrain the fleet size at every moment of the rollout:</p>
+  \[
+  R - \text{maxUnavailable} \;\le\; \text{availableReplicas} \;\le\; R + \text{maxSurge}
+  \] 
+  <p>The two parameters may be absolute counts or percentages, and they may not both be zero — with \(\text{maxSurge} = 0\) the update can only proceed by spending availability, and with \(\text{maxUnavailable} = 0\) it can only proceed by buying surge capacity. Terminating replicas are not counted as available, so during termination grace periods the total pod count can briefly exceed \(R + \text{maxSurge}\).</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked bounds — 10 replicas, <code>maxSurge = 3</code>, <code>maxUnavailable = 2</code>.</strong></p>
+  <ol>
+    <li><strong>Capacity ceiling:</strong> at most \(10 + 3 = 13\) replicas exist at any instant — the cluster must have room for 13, not 10, during the rollout.</li>
+    <li><strong>Availability floor:</strong> at least \(10 - 2 = 8\) replicas are available throughout — compare the ELB trace in 15.7.1, where the floor was 9 of 10 because exactly one instance was out of rotation. This setting trades a deeper capacity squeeze (8 serving) for a faster rollout.</li>
+    <li><strong>Reading the defaults:</strong> with the default 25%/25% on 10 replicas, surge rounds up to 3 and unavailable rounds down to 2 — the same numbers as above, which is why "25% and 25%" appears in rollout status output for a 10-replica deployment.</li>
+  </ol>
+  <p><strong>Sense-check:</strong> surge is paid for in spare capacity, unavailability is paid for in degraded headroom — the two parameters are exactly the cost and risk dials of section 15.7.3, expressed as numbers instead of prose.</p>
+</div>
+<div class="important-note">
+  <p><strong>Probes are the "verify" step, mechanized.</strong> Section 15.7.1's step 3 — <em>make sure the new version system is serving the purpose before proceeding</em> — is implemented by health probes, and the probe <em>type</em> decides the consequence of failure:</p>
+  <ul>
+    <li><strong>Readiness probe — gates traffic.</strong> A container is only routed traffic once its readiness probe succeeds (for example, after connections are established and caches warmed). A failing readiness probe removes the replica from service routing but does not restart it — this is the direct mechanization of "verify before registering with the load balancer."</li>
+    <li><strong>Liveness probe — restarts, never routes.</strong> A failing liveness probe (for example, a deadlocked process that still answers the port) causes the container to be restarted. It measures whether the process is alive, not whether it is ready for users.</li>
+    <li><strong>Startup probe — delays judgment.</strong> For slow-starting containers, liveness and readiness probes are suspended until the startup probe first succeeds, so initialization time is not mistaken for failure.</li>
+  </ul>
+  <p>The classic misconfiguration is wiring the load balancer's registration check to liveness semantics: a starting container then receives traffic before it can serve it, or a merely-unready container is restart-looped under load. Readiness answers "may users enter?", liveness answers "must this process be replaced?" — the rolling upgrade needs the first at every step, and the second only as a safety net.</p>
+</div>
 
 <h2 id="15.8-emergency-fixes">15.8 Emergency Fixes</h2>
 <h3 id="15.8.1-what-counts-as-an-emergency-fix">15.8.1 What Counts as an Emergency Fix</h3>

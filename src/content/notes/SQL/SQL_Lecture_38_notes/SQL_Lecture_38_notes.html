@@ -303,6 +303,22 @@
   <p>Standard ASCII characters require \(k = 1\) byte (\(0xxxxxxx_2\)). Latin with diacritics and Middle Eastern scripts require \(k = 2\) bytes. Scripts like Georgian require \(k = 3\) bytes. Emojis and rare historical symbols use \(k = 4\) bytes. When a database uses UTF-8 encoding, it can store text from all world languages in the same database table without character corruption. Defaulting to UTF-8 during initial database design guarantees universal multi-language support.</p>
 </div>
 <p>The official PostgreSQL documentation on postgresql.org maintains a catalog of all supported character set encodings. This catalog lists the formal encoding name, supported human languages, server storage capability, client conversion capability, and standard Unicode aliases.</p>
+<div class="important-note">
+  <p><strong>Beyond the Examples Above — Server Encodings vs Client-Only Encodings:</strong> The examples so far (ISO 8859 variants, EUC-CN/JP/KR, UTF-8) are only part of the supported catalog. The decisive distinction is the <em>Server?</em> column: some encodings can be the storage encoding of a database, while others exist only as client-side conversion endpoints and can never be chosen with <code>ENCODING</code> in <code>CREATE DATABASE</code> or <code>initdb -E</code>.</p>
+  <table>
+    <thead>
+      <tr><th>Category</th><th>PostgreSQL Examples</th><th>Server Encoding?</th><th>Bytes / Char</th><th>Conversion Implication</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Unicode</strong></td><td><code>UTF8</code> (alias <code>Unicode</code>)</td><td>Yes</td><td>1–4</td><td>A <code>UTF8</code> server supports <em>all</em> supported client encodings; a non-UTF8 server supports only the client encodings paired with it in the built-in conversion list</td></tr>
+      <tr><td><strong>Single-byte families</strong></td><td><code>LATIN1</code>–<code>LATIN10</code>, <code>ISO_8859_5</code>–<code>ISO_8859_8</code>, <code>KOI8R</code>/<code>KOI8U</code>, <code>WIN866</code>, <code>WIN874</code>, <code>WIN1250</code>–<code>WIN1258</code></td><td>Yes</td><td>1</td><td>Conversions are restricted to listed pairs — mostly the encoding itself plus <code>UTF8</code>, with a few cross-pairs such as <code>LATIN2</code> ↔ <code>WIN1250</code></td></tr>
+      <tr><td><strong>Multi-byte EUC families</strong></td><td><code>EUC_CN</code>, <code>EUC_JP</code>, <code>EUC_KR</code>, <code>EUC_TW</code>, <code>EUC_JIS_2004</code></td><td>Yes</td><td>1–3 (<code>EUC_TW</code>: 1–4)</td><td>An <code>EUC_JP</code> server can also serve <code>SJIS</code> and <code>UTF8</code> clients; an <code>EUC_KR</code> server serves <code>EUC_KR</code> and <code>UTF8</code> clients</td></tr>
+      <tr><td><strong>Client-only encodings</strong></td><td><code>BIG5</code>, <code>GB18030</code>, <code>GBK</code>, <code>JOHAB</code>, <code>SJIS</code>, <code>SHIFT_JIS_2004</code>, <code>UHC</code></td><td><strong>No</strong></td><td>1–2 to 1–4</td><td>These exist only as conversion endpoints to or from a server encoding — for example, an <code>SJIS</code> client talking to an <code>EUC_JP</code> or <code>UTF8</code> server. No database can be created with them</td></tr>
+      <tr><td><strong>Unspecified</strong></td><td><code>SQL_ASCII</code></td><td>Yes (special)</td><td>1 stored byte</td><td>Bytes 0–127 are interpreted as ASCII and 128–255 as uninterpreted characters; no conversion is performed in either direction (see §38.3)</td></tr>
+    </tbody>
+  </table>
+  <p>Two consequences follow. First, UTF-16 and UTF-32 do not appear in PostgreSQL's supported-encodings catalog at all: Unicode storage inside the server is always <code>UTF8</code>, so UTF-16/UTF-32 text must be transcoded by the client driver or application before it reaches the server. Second, automatic client/server conversion exists only where a conversion is registered in the <code>pg_conversion</code> catalog and marked as default for that encoding pair — the server never guesses a conversion on its own. As with the EUC-KR example in §38.2.2, the chosen server encoding must also be compatible with the database's <code>LC_COLLATE</code>/<code>LC_CTYPE</code> locale: the <code>C</code>/<code>POSIX</code> locale accepts any encoding, while other libc locales admit only the one encoding the host locale implies (on Windows, <code>UTF8</code> is the exception and pairs with any locale).</p>
+</div>
 <p>To visualize how variable-width encodings store text on disk, consider the byte footprints of different scripts:</p>
 <ul>
   <li>ASCII letter <code>'A'</code>: <code>[01000001]</code> (1 byte)</li>
@@ -311,6 +327,22 @@
   <li>Emoji <code>'🌍'</code>: <code>[11110000][10011111][10001100][10001101]</code> (4 bytes)</li>
 </ul>
 <p>Because UTF-8 preserves 7-bit ASCII directly in its 1-byte space, legacy ASCII text remains 100% valid UTF-8 without byte expansion.</p>
+<div class="key-concept">
+  <p><strong>Inside the Bytes — How the UTF-8 Bit Patterns Choose Their Own Length:</strong> The byte footprints listed above are not arbitrary. Each leading byte announces how many bytes follow, continuation bytes always match the pattern <code>10xxxxxx</code>, and the <code>x</code> bits concatenated together are exactly the character's code point. This is formalized in RFC 3629:</p>
+  <table>
+    <thead>
+      <tr><th>Bytes \(k\)</th><th>Code Point Range</th><th>Leading Byte Pattern</th><th>Continuation Bytes</th><th>Payload Bits</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1</td><td>U+0000–U+007F</td><td><code>0xxxxxxx</code></td><td>none</td><td>7</td></tr>
+      <tr><td>2</td><td>U+0080–U+07FF</td><td><code>110xxxxx</code></td><td><code>10xxxxxx</code></td><td>\(5 + 6 = 11\)</td></tr>
+      <tr><td>3</td><td>U+0800–U+FFFF</td><td><code>1110xxxx</code></td><td><code>10xxxxxx</code> × 2</td><td>\(4 + 6 + 6 = 16\)</td></tr>
+      <tr><td>4</td><td>U+10000–U+10FFFF</td><td><code>11110xxx</code></td><td><code>10xxxxxx</code> × 3</td><td>\(3 + 6 + 6 + 6 = 21\)</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace — Georgian გ (U+10D2):</strong> The code point in binary is \(0001\,0000\,1101\,0010_2\) (16 bits), so \(k = 3\) and the payload splits as \(4 + 6 + 6\): \(0001 \mid 000011 \mid 010010\). Prefixing the leading byte with <code>1110</code> and each continuation byte with <code>10</code> yields <code>11100001</code> = <code>0xE1</code>, <code>10000011</code> = <code>0x83</code>, and <code>10010010</code> = <code>0x92</code> — precisely the byte sequence <code>0xe1 0x83 0x92</code> that reappears in the client-encoding walkthrough in §38.4.2. Decoding runs the same split in reverse and reassembles the payload bits.</p>
+  <p>Because the leading byte's prefix declares the length, and continuation bytes (<code>10xxxxxx</code>) can never be confused with a leading byte or with ASCII, character boundaries can be found from anywhere in a byte stream (<em>self-synchronization</em>), ASCII bytes never occur inside a multi-byte sequence, and the lexicographic byte order of UTF-8 strings is the same as their code-point order — the reason a plain code-point collation over <code>UTF8</code> data is well-defined. The same strictness defines what is <em>invalid</em>: overlong forms that encode a code point in more bytes than necessary (such as <code>C0 80</code> for NUL), encodings of the surrogate range U+D800–U+DFFF (reserved for UTF-16 surrogate pairs, not characters), code points above U+10FFFF, leading bytes <code>F5</code>–<code>FF</code>, and stray continuation bytes. Conformant decoders must reject all of these — which is exactly the <code>ERROR: invalid byte sequence for encoding "UTF8"</code> mechanism examined in §38.3.1.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked Measurement: Characters, Bytes, and Bits Under UTF-8</strong></p>
   <p>The variable byte widths listed above are not merely storage trivia: they decide whether a length function counts <em>typographic characters</em> or <em>physical bytes</em>. PostgreSQL reports the logical and physical views separately: <code>char_length()</code> (also <code>character_length()</code>) and <code>length()</code> return the number of characters, while <code>octet_length()</code> returns bytes and <code>bit_length()</code> returns bits. The gap widens under multibyte encodings such as Chinese, Japanese, or Korean, where one character can occupy several bytes.</p>
@@ -335,6 +367,22 @@ FROM (VALUES ('A'), ('é'), ('გ'), ('🌍')) AS t(txt);</code></pre>
   <p>\[ \text{octet\_length}(s) = \sum_{i=1}^{n} k(c_i) \qquad \text{bit\_length}(s) = 8 \cdot \text{octet\_length}(s) \]</p>
   <p>where \(n\) is the character count and \(k(c_i) \in \{1, 2, 3, 4\}\) is the UTF-8 byte width of the \(i\)-th character. For a Georgian-only string of \(n\) characters, \( \text{octet\_length} = 3n \) while \( \text{char\_length} = n \).</p>
   <p><strong>Cross-engine caution:</strong> MySQL's identically named <code>LENGTH()</code> returns <em>bytes</em>, whereas <code>CHAR_LENGTH()</code> counts code points: <code>LENGTH('海豚') = 6</code> but <code>CHAR_LENGTH('海豚') = 2</code> for two 3-byte characters. PostgreSQL's <code>length()</code> instead returns characters, matching <code>char_length()</code>. Porting a byte-based MySQL length check to PostgreSQL silently changes its meaning; use <code>octet_length()</code> in PostgreSQL to preserve byte semantics.</p>
+</div>
+<div class="important-note">
+  <p><strong>One Glyph, Several Byte Sequences — Unicode Normalization and Grapheme Clusters:</strong> The measurement above counts <em>code points</em>, and the same visible glyph can be stored as different code-point sequences. The letter é, for example, exists both as the single precomposed code point U+00E9 and as the decomposed pair <code>U+0065 U+0301</code> (plain <code>e</code> followed by <em>combining acute accent</em>). Unicode defines four <em>normalization forms</em> that rewrite any sequence into a canonical representative:</p>
+  <table>
+    <thead>
+      <tr><th>Form</th><th>Algorithm</th><th>é After Normalization</th><th>Typical Use</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>NFC</strong></td><td>Canonical decomposition, then canonical composition</td><td>U+00E9 (1 code point, 2 UTF-8 bytes)</td><td>Default storage form for most text and identifiers</td></tr>
+      <tr><td><strong>NFD</strong></td><td>Canonical decomposition only</td><td>U+0065 U+0301 (2 code points, 3 UTF-8 bytes)</td><td>Accent stripping and linguistic processing that needs base + marks separated</td></tr>
+      <tr><td><strong>NFKC</strong></td><td>Compatibility decomposition, then canonical composition</td><td>U+00E9, and compatibility characters are folded (e.g. the ﬁ ligature becomes <code>f</code><code>i</code>)</td><td>Matching user input where visual equivalence matters more than fidelity</td></tr>
+      <tr><td><strong>NFKD</strong></td><td>Compatibility decomposition only</td><td>U+0065 U+0301, with compatibility folds applied</td><td>Search indexing and loose matching pipelines</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> On a <code>UTF8</code> server, <code>char_length(U&amp;'é')</code> with the precomposed form is \(1\) with <code>octet_length</code> \(= 2\), while the decomposed spelling <code>U&amp;'e\0301'</code> gives <code>char_length</code> \(= 2\) and <code>octet_length</code> \(= 3\) (\(1\) byte for <code>e</code> plus \(2\) for the combining mark) — yet both render identically. PostgreSQL does <em>not</em> normalize input automatically; it provides the explicit tools <code>normalize(text [, form])</code> (default <code>NFC</code>, usable only when the server encoding is <code>UTF8</code>) and the cheaper test <code>text IS [NOT] NORMALIZED</code> / <code>IS NFC NORMALIZED</code>.</p>
+  <p><strong>Why this is an integrity issue, not a cosmetic one:</strong> under a deterministic collation, PostgreSQL considers two strings equal only when they consist of the same byte sequence. The NFC and NFD spellings above therefore compare as <em>different</em> values and can both be inserted under a <code>UNIQUE</code> constraint — two accounts, SKUs, or names that look identical to every user. Defenses are to normalize on write (<code>normalize(name, NFC)</code>, often enforced with a generated column or expression index over <code>normalize(...)</code>), to normalize both sides of comparisons, or to use a nondeterministic collation that equates normal forms (see §38.2.1). A related counting trap: <code>char_length()</code> counts code points, not <em>grapheme clusters</em> (user-perceived characters). A combining sequence, a flag made of two regional-indicator code points, or a ZWJ emoji sequence such as 👨‍👩‍👧 (five code points: person, ZWJ, person, ZWJ, child) each count as multiple characters, so length validation calibrated on code points must never be read as a count of visible glyphs.</p>
 </div>
 <h3 id="38.1.2-cluster-level-encoding-with-initdb">38.1.2 Cluster-Level Encoding with initdb</h3>
 <p>When setting up PostgreSQL, an administrator initializes a database cluster on disk. A <em>database cluster</em> is a collection of individual databases managed by a single running server instance. The cluster is initialized with the <code>initdb</code> command line utility.</p>
@@ -421,6 +469,22 @@ FROM (VALUES ('A'), ('é'), ('გ'), ('🌍')) AS t(txt);</code></pre>
     <li><em>Character classification</em> (<code>LC_CTYPE</code>) dictates how the database engine identifies the semantic nature of an individual byte sequence—such as converting lowercase characters to uppercase or detecting whitespace boundaries.</li>
   </ul>
 </div>
+<div class="example-box">
+  <p><strong>Worked Trace — Why "i" Does Not Always Uppercase to "I": Full Case Mapping:</strong> The Istanbul puzzle posed at the opening of this section has a precise answer. <code>UPPER()</code>/<code>LOWER()</code> apply the <em>full</em> case mapping of the expression's collation (driven by <code>LC_CTYPE</code> and its provider), and full mappings are not always one-to-one: they may expand one character into several, or depend on language and context. The Unicode Character Database (<code>SpecialCasing.txt</code>) records the authoritative rules:</p>
+  <table>
+    <thead>
+      <tr><th>Input</th><th>Default (English-like) Mapping</th><th>Turkish / Azerbaijani (conditional)</th><th>Rule</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>lower('I')</code> — U+0049</td><td><code>i</code> (U+0069)</td><td><code>ı</code> — dotless i (U+0131)</td><td>Conditional <code>tr</code> mapping: capital I lowercases to dotless ı unless a combining dot above follows</td></tr>
+      <tr><td><code>upper('i')</code> — U+0069</td><td><code>I</code> (U+0049)</td><td><code>İ</code> — dotted capital I (U+0130)</td><td>Conditional <code>tr</code> mapping: dotted and dotless letters form separate case pairs in Turkic languages</td></tr>
+      <tr><td><code>lower('İ')</code> — U+0130</td><td><code>i</code> + combining dot above (U+0069 U+0307) — <strong>two</strong> code points</td><td><code>i</code> (U+0069) — one code point</td><td>Default full mapping expands; the <code>tr</code> conditional rule removes the dot when lowercasing</td></tr>
+      <tr><td><code>upper('ß')</code> — U+00DF</td><td><code>SS</code> (U+0053 U+0053) — <strong>length doubles</strong></td><td><code>SS</code></td><td>Unconditional full mapping: German sharp s has no single-character uppercase, so it expands to <code>SS</code></td></tr>
+      <tr><td><code>lower('Σ')</code> — U+03A3 (Greek)</td><td><code>σ</code> (U+03C3), but <code>ς</code> (U+03C2) at word end</td><td>—</td><td><code>Final_Sigma</code> context rule: the lowercase form depends on position in the word</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Operational consequences:</strong> because full case mapping can change character count — <code>upper('ß')</code> turns \(1\) character into \(2\), and the default lowercasing of İ expands \(1\) code point into \(2\) — length checks, fixed-width buffers, and truncation logic must tolerate expansion, and <code>char_length(upper(x))</code> is not guaranteed to equal <code>char_length(x)</code>. PostgreSQL's docs make the same point for caseless matching: case folding (used for Unicode default caseless matching, and available as <code>casefold()</code> under UTF-8) folds ß to <code>ss</code> in the <code>PG_UNICODE_FAST</code> collation and explicitly <em>may change the length of the string</em>. The design rule follows: never implement case-insensitive identity by assuming a reversible one-to-one upper/lower pairing — in Turkish locales the pairs themselves differ, so matching must be done by the locale-aware folding/collation machinery, not by naive <code>UPPER(a) = UPPER(b)</code> reasoning carried over from English data.</p>
+</div>
 <div class="important-note">
   <p><strong>Administrative Detail: Discovering Encodings and Collations Before Creation</strong></p>
   <p>Before issuing <code>CREATE DATABASE</code>, an administrator must know which encodings and collations the server can actually provide. The SQL-standard <code>information_schema</code> exposes dedicated views for this purpose:</p>
@@ -444,6 +508,26 @@ SHOW COLLATION;</code></pre>
     </tbody>
   </table>
   <p>The decisive rule in MySQL is: if the fourth column <code>Maxlen</code> is greater than 1, the character set is multibyte—<code>utf8mb4</code> has <code>Maxlen = 4</code> while <code>latin1</code> has <code>Maxlen = 1</code>. This catalog-level check makes the host-locale and encoding-compatibility requirements of <code>CREATE DATABASE</code> verifiable before any DDL is executed.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Five Parameters — Locale Providers, Nondeterministic Collations, and Collation Versions:</strong> The five-parameter list above describes the classic libc-based mechanism. Newer PostgreSQL versions generalize it: every database (and every collation object) also has a <em>locale provider</em> — the library that supplies collation and character-classification behavior — selectable with <code>LOCALE_PROVIDER</code> in <code>CREATE DATABASE</code> and <code>--locale-provider</code> in <code>initdb</code> (alongside newer options such as <code>LOCALE</code>, <code>ICU_LOCALE</code>, <code>ICU_RULES</code>, <code>BUILTIN_LOCALE</code>, and <code>COLLATION_VERSION</code>). Providers can be mixed across granularities: a cluster default with one provider, a single database with another, and individual columns with either.</p>
+  <table>
+    <thead>
+      <tr><th>Provider</th><th>Where Rules Come From</th><th>Key Properties</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong><code>libc</code></strong> (classic default)</td><td>Operating system's C library (glibc on Linux)</td><td><code>LC_COLLATE</code> and <code>LC_CTYPE</code> are tied together in one locale name and bound to a database encoding; the same locale name may behave differently on different platforms, and OS library upgrades can silently change sort order (the pitfall flagged in §38.2.2)</td></tr>
+      <tr><td><strong><code>icu</code></strong></td><td>External ICU library, if PostgreSQL was built with ICU support</td><td>Encoding-independent (usable with most server encodings); <code>LC_COLLATE</code>/<code>LC_CTYPE</code> collapse into one ICU locale written as a BCP 47 language tag; results are portable across operating systems but <em>do</em> depend on the ICU version</td></tr>
+      <tr><td><strong><code>builtin</code></strong></td><td>Built into PostgreSQL itself</td><td>Only <code>C</code>, <code>C.UTF-8</code>, and <code>PG_UNICODE_FAST</code> are supported (the latter two require <code>UTF8</code>); collation is by code point, immune to OS/ICU upgrades, with Unicode-based case mapping and regex character classes</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Deterministic vs nondeterministic comparison:</strong> All standard/predefined collations are <em>deterministic</em> — strings are equal only if their byte sequences are identical, so ordering ties are broken bytewise. A user-defined ICU collation created with <code>deterministic = false</code> is <em>nondeterministic</em>: the provider may declare different byte sequences equal (case-insensitively, accent-insensitively, or across normalization forms). The ICU <em>strength</em> setting (<code>ks</code>) controls which differences count at all — <code>level1</code> distinguishes only base letters (<code>'g' = 'G'</code> and <code>'n' = 'ñ'</code> both compare equal), <code>level2</code> additionally distinguishes accents, and <code>level3</code> further distinguishes case:</p>
+  <pre><code>CREATE COLLATION case_insensitive (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+SELECT 'aB' = 'Ab' COLLATE case_insensitive;        -- true: case ignored
+
+CREATE COLLATION ignore_accents (provider = icu, locale = 'und-u-ks-level1-kc-true', deterministic = false);
+SELECT 'Å' = 'A' COLLATE ignore_accents;            -- true: accent and case ignored</code></pre>
+  <p>Three limits govern their use. First, a database's <em>default</em> locale cannot be nondeterministic — there is no <code>CREATE DATABASE</code> option for it, so nondeterministic behavior must be attached per column or per expression with <code>COLLATE</code>. Second, nondeterministic comparison carries a performance penalty, disables B-tree deduplication on such indexes, and is unavailable for some pattern-matching operations. Third, whichever provider is chosen, PostgreSQL records a <em>collation version</em> with the database at creation time; when a libc/ICU upgrade later changes the ordering rules, the stored version no longer matches the library. The remediation sequence is to rebuild affected indexes under the new rules (<code>REINDEX DATABASE</code>, as flagged in §38.2.2), and only then run <code>ALTER DATABASE name REFRESH COLLATION VERSION</code> to update the recorded version.</p>
 </div>
 <h3 id="38.2.2-worked-walkthrough-creating-utf-8-and-euc-kr-databases">38.2.2 Worked Walkthrough: Creating UTF-8 and EUC-KR Databases</h3>
 <div class="example-box">
@@ -624,6 +708,29 @@ WHERE datname IN ('database_utf8', 'database_euckr');</code></pre>
     </tr>
   </tbody>
 </table>
+<div class="example-box">
+  <p><strong>Worked Mechanism — Explicit Conversion Functions and SQL_ASCII Triage:</strong> Client/server conversion (§38.4) is automatic, but PostgreSQL also exposes the same <code>pg_conversion</code> machinery as SQL functions operating on <code>bytea</code>. A conversion is only available if a matching entry exists in the <code>pg_conversion</code> catalog (the built-in pairs are enumerated in the documentation's conversion tables, and <code>CREATE CONVERSION</code> can register new ones); a text-valued result is always expressed in the database encoding, while <code>bytea</code> values carry raw bytes in the named encoding:</p>
+  <table>
+    <thead>
+      <tr><th>Function</th><th>Signature</th><th>Role</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>convert_from</code></td><td><code>convert_from(bytes bytea, src_encoding name) → text</code></td><td>Interpret raw bytes as <code>src_encoding</code> text and produce database-encoding text; <em>errors</em> if the bytes are invalid in that encoding</td></tr>
+      <tr><td><code>convert_to</code></td><td><code>convert_to(string text, dest_encoding name) → bytea</code></td><td>Encode database text into raw bytes of <code>dest_encoding</code>; errors if a character has no equivalent there</td></tr>
+      <tr><td><code>convert</code></td><td><code>convert(bytes bytea, src_encoding name, dest_encoding name) → bytea</code></td><td>Byte-to-byte transcoding without first becoming database text</td></tr>
+      <tr><td><code>length</code> (2-arg)</td><td><code>length(bytes bytea, encoding name) → integer</code></td><td>Counts characters in raw bytes <em>assuming</em> the given encoding — the triage counterpart of <code>octet_length(bytea)</code></td></tr>
+    </tbody>
+  </table>
+  <p><strong>Worked trace:</strong> in a <code>UTF8</code> database, <code>SELECT convert_from('\xE9'::bytea, 'LATIN1');</code> decodes the single byte <code>E9</code> as Latin-1 <code>é</code> and returns it as two-byte UTF-8 text, whereas <code>convert_from('\xE9'::bytea, 'UTF8')</code> raises an invalid-byte-sequence error because <code>E9</code> announces a three-byte UTF-8 sequence that never arrives. The decoding attempt itself is the diagnostic.</p>
+  <p><strong>Triage workflow for a polyglot <code>SQL_ASCII</code> legacy database:</strong></p>
+  <ol>
+    <li><strong>Stage bytes, not text:</strong> land each source feed's payload in a <code>bytea</code> staging column, labelled with its feed of origin. <code>bytea</code> preserves bytes 0–255 without interpretation, so nothing is validated or lost at this step.</li>
+    <li><strong>Decode per feed under its assumed encoding:</strong> run <code>convert_from(raw, '&lt;feed encoding&gt;')</code> (for example <code>'WIN1252'</code> for one legacy feed, <code>'UTF8'</code> for another). Rows that convert cleanly are validated text; rows that error are provably <em>not</em> in that encoding and are isolated feed by feed instead of failing an all-or-nothing dump restore.</li>
+    <li><strong>Cross-check counts:</strong> compare <code>length(raw, '&lt;encoding&gt;')</code> against <code>octet_length(raw)</code> to confirm character-level sanity before loading.</li>
+    <li><strong>Load only validated text</strong> into the target <code>UTF8</code> tables; quarantine rows that fail under every candidate encoding for manual scrubbing — the migration-debt process described above, now with row-level evidence instead of guesswork.</li>
+  </ol>
+  <p>One limit must be stated plainly: conversion functions cannot <em>guess</em> an encoding. A byte sequence that is valid in two candidate encodings (pure ASCII is valid in nearly all of them, and many short strings are valid in several) will decode silently under whichever assumption is supplied — possibly to the wrong characters. The per-feed origin label from step 1 is therefore not bookkeeping; it is the only thing that makes the decoded text trustworthy.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope: Historical Context and Deprecation Boundaries</strong> The <code>SQL_ASCII</code> setting originated in early database environments where hardware terminals used pure 7-bit ASCII and CPU cycles spent on byte validation were costly. In modern software engineering, raw binary streams must be stored in <code>BYTEA</code> columns, and textual data must be stored in UTF-8. There is no legitimate architectural justification for creating new <code>SQL_ASCII</code> databases in production today.</p>
 </div>

@@ -363,6 +363,41 @@
   <li><strong>Allow mode:</strong> Let it through but log it</li>
 </ul>
 <p>The Cisco Talos team researches network traffic patterns and continuously updates the signature rules, similar to how antivirus vendors update virus definitions.</p>
+<div class="important-note">
+  <p><strong>Beyond the basics — rule constructs the worked example omits:</strong> The mountd rule above is a single-packet, stateless <code>content</code> match. Production rules add constructs that express sequence, session state, and rate — things one packet cannot show:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Construct</th>
+        <th>What It Expresses</th>
+        <th>Illustrative Shape</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>sid</code> / <code>rev</code></td>
+        <td>A unique numeric identity and revision for the rule, so every alert can be traced to an exact rule version; local rules conventionally use sid values from 1000000 upward</td>
+        <td><code>sid:1000001; rev:2;</code></td>
+      </tr>
+      <tr>
+        <td><code>flow</code></td>
+        <td>Session context for the packet: direction (to-server / to-client), whether the TCP session is established, and whether the packet is raw or stream-/fragment-reassembled</td>
+        <td><code>flow:established,to_server;</code></td>
+      </tr>
+      <tr>
+        <td><code>flowbits</code></td>
+        <td>Named boolean state carried across packets of one session: a setter rule sets a flag (typically with <code>noalert</code>), and a checker rule alerts only when the flag is set — turning two separate packets into one sequence detection</td>
+        <td><code>flowbits:set,logged_in;</code> then later <code>flowbits:isset,logged_in;</code></td>
+      </tr>
+      <tr>
+        <td><code>detection_filter</code></td>
+        <td>Rate gating tracked by source or destination host: an event fires only after a count of matches within a time window is exceeded, suppressing alert floods from a single noisy source</td>
+        <td><code>detection_filter:track by_src, count 30, seconds 60;</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Read together, these constructs are the bridge between the stateless signature matching of this section and the stateful protocol analysis of Section 9.4.3: <code>flowbits</code> is, in miniature, a hand-written state machine over a session.</p>
+</div>
 <div class="warning-box">
   <p><strong>Advantages of DPI:</strong></p>
   <ul>
@@ -379,6 +414,41 @@
     <li><strong>Critically: fails when traffic is encrypted</strong></li>
     <li>Requires constant signature updates as new attacks emerge</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the basics — reassembly, normalisation, and insertion/evasion:</strong> A signature match is only as good as the byte stream the sensor reconstructs. If the sensor reassembles a fragmented or segmented payload differently from the destination host, the attacker hides the payload inside that difference. This is the classic insertion/evasion problem: an <em>insertion</em> packet is seen by the sensor but discarded by the host (desynchronising its stream view), while an <em>evasion</em> packet is accepted by the host but missed or reinterpreted by the sensor.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Ambiguity</th>
+        <th>How Sensor and Host Can Disagree</th>
+        <th>Defence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Overlapping IP fragments</strong></td>
+        <td>When fragments overlap, different stacks keep the first or last copy of the overlapping bytes — policies variously named first, last, BSD, Linux, Windows, or Solaris</td>
+        <td>Target-based defragmentation configured per protected operating system, plus alerts on overlaps and abnormally tiny fragments</td>
+      </tr>
+      <tr>
+        <td><strong>Overlapping / retransmitted TCP segments</strong></td>
+        <td>A retransmission carrying different payload for already-seen byte ranges is resolved differently by different TCP implementations</td>
+        <td>Stream reassembly following the destination's policy, inspecting both directions of the flow</td>
+      </tr>
+      <tr>
+        <td><strong>TTL-scoped packets</strong></td>
+        <td>A packet whose time-to-live expires between the sensor and the host is validated by one and discarded by the other</td>
+        <td>Topology-aware placement and minimum-TTL checks during fragment and stream reassembly</td>
+      </tr>
+      <tr>
+        <td><strong>Asymmetric routing</strong></td>
+        <td>A sensor seeing only one side of a conversation cannot track sequence state — in IDS mode the absence of acknowledgements makes such evasion much easier</td>
+        <td>Deploy where both directions are visible, or explicitly tolerate and bound the resulting blind spot</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The design principle is <strong>target-based normalisation</strong>: model the actual destination stack, reassemble exactly as it will, and raise events on the ambiguities themselves (overlap, tiny fragment, session without a handshake). Note that this is <em>packet-reconstruction</em> evasion against the sensor's view of the wire — a different problem from evading a machine-learning model, which is treated in the adversarial ML lectures.</p>
 </div>
 <h4 id="9.4.1.2-the-encryption-problem">9.4.1.2 The Encryption Problem</h4>
 <div class="important-note">
@@ -430,6 +500,40 @@
 </ul>
 <div class="key-concept">
   <p><strong>Feature Engineering:</strong> A student correctly identified that flow-based analysis is essentially <strong>feature engineering</strong> from packet metadata. The features extracted (packet counts, TTL, session duration) become inputs to ML models. What features you extract and what models you build on top of them is the subject of further discussion. This is where the ML comes in — flow features are the raw material that machine learning algorithms use to classify traffic as normal or malicious.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Formal Definition — what a flow is:</strong> A flow is a set of packets passing an observation point in a time interval that share common properties derived from packet headers. The traditional key is the 5-tuple:</p>
+  \[
+  F = (\text{srcIP},\ \text{dstIP},\ \text{srcPort},\ \text{dstPort},\ \text{protocol})
+  \]
+  <p>A flow keyed this way is <strong>unidirectional</strong>: one TCP conversation produces two flows with addresses and ports swapped. Features such as the upload/download ratio used earlier are therefore not fields of a single flow record — the collector pairs the two directions (a biflow) and derives the ratio from the pair. A metering process groups packets by key into a flow cache, accumulating counters (packets, octets, start/end timestamps, TCP flags seen) until the entry expires:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Expiry Trigger</th>
+        <th>Meaning for Analysis</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>End of flow detected</strong> (e.g. TCP FIN or RST)</td>
+        <td>Clean termination; one record per conversation in the common case</td>
+      </tr>
+      <tr>
+        <td><strong>Inactive (idle) timeout</strong></td>
+        <td>No packet of this flow for the configured interval; this timer is what defines the end of UDP exchanges, which have no FIN</td>
+      </tr>
+      <tr>
+        <td><strong>Active timeout</strong></td>
+        <td>A still-running long flow is exported periodically and continues afterwards — one long conversation arrives as <em>multiple</em> records whose counters must be summed, not counted as separate conversations</td>
+      </tr>
+      <tr>
+        <td><strong>Resource pressure</strong></td>
+        <td>Cache-full forced expiry; under floods, records can be truncated or dropped entirely</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sampling caveat:</strong> Large exporters often sample 1-in-\(N\) packets (a sampling interval of 100 means one packet in every hundred is metered). Volume counters can be rescaled by \(N\), but short flows — a single SYN probe, a brief beacon — may vanish entirely, flow counts are biased, and thresholds learned on unsampled data do not transfer to sampled data unchanged. Record the sampling rate alongside the features, or the model learns the sampler as much as the traffic.</p>
 </div>
 <div class="warning-box">
   <p><strong>Advantages of flow-based analysis:</strong></p>
@@ -494,6 +598,41 @@
   </ul>
   <p>By observing which state the protocol is in at any point, analysts can determine whether behavior is normal or malicious — without ever looking at the data payload.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the basics — states the abbreviated list omits:</strong> The full TCP state machine has eleven states (CLOSED being fictional — no control block exists). The teardown states collapsed above as FIN_WAIT / CLOSE_WAIT / LAST_ACK split further, and two of them are themselves detection signals:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Omitted State</th>
+        <th>What It Means</th>
+        <th>Detection Signal</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FIN_WAIT_1</strong></td>
+        <td>Local FIN sent; waiting for its acknowledgement or the peer's FIN</td>
+        <td>Accumulation here means peers accepting FINs but never completing teardown</td>
+      </tr>
+      <tr>
+        <td><strong>FIN_WAIT_2</strong></td>
+        <td>Our FIN is acknowledged; waiting only for the peer's FIN</td>
+        <td>Connections parked indefinitely in FIN_WAIT_2 indicate a peer that never closes its side — a half-close resource leak</td>
+      </tr>
+      <tr>
+        <td><strong>CLOSING</strong></td>
+        <td>Simultaneous close: both sides sent FIN before receiving the other's</td>
+        <td>Frequent CLOSING entries suggest racing application closes, or crafted segment timing</td>
+      </tr>
+      <tr>
+        <td><strong>TIME_WAIT</strong></td>
+        <td>The side that closes actively must linger for \(2 \times \text{MSL}\) (twice the maximum segment lifetime) so a lost final acknowledgement can be retransmitted and delayed duplicate segments expire before the 4-tuple is reused</td>
+        <td>A large TIME_WAIT population signals extreme connection churn — or port/resource exhaustion — a resource problem distinct from the SYN_RECV backlog attack below</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>One transition cuts across all states: a received <strong>RST</strong> moves a connection to CLOSED (or back to LISTEN). A protocol analyser therefore flags an unexpected RST arriving mid-ESTABLISHED — the legitimate peer does not abruptly reset a healthy session — while remembering that the flag indicates disruption, not by itself who sent the reset.</p>
+</div>
 <h4 id="9.4.3.3-syn-flood-attack-a-protocol-level-attack">9.4.3.3 SYN Flood Attack — A Protocol-Level Attack</h4>
 <div class="example-box">
   <p><strong>Worked Example — SYN Flood Attack:</strong></p>
@@ -513,10 +652,63 @@
 <div class="important-note">
   <p><strong>The instructor's analogy:</strong> If 100 people ask you questions with no intention of listening to your answers — just to create trouble — you will eventually give up. That is exactly what the server experiences in a SYN flood. The server is trying to be helpful (following the protocol), but the attackers are abusing that helpfulness.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked sizing — how fast does a SYN backlog fill?</strong> The steps above are qualitative; queueing theory sizes the risk with Little's Law, \(L = \lambda W\): the average number of items in a system equals the arrival rate \(\lambda\) multiplied by the average time each item spends there \(W\). Applied to half-open connections:</p>
+  \[
+  N_{\text{SYN-RECV}} \approx \lambda_{\text{inc}} \cdot T_{\text{hold}}
+  \]
+  <p>where \(\lambda_{\text{inc}}\) is the rate of <em>new</em> connections that never complete the handshake (per second) and \(T_{\text{hold}}\) is how long each half-open entry is retained before timeout. Suppose, purely for illustration, a backlog of \(B = 1024\) entries and \(T_{\text{hold}} = 30\,\text{s}\):</p>
+  <ul>
+    <li>A spoofed flood at \(\lambda_{\text{inc}} = 200\,\text{s}^{-1}\) demands \(200 \times 30 = 6000\) concurrent entries — nearly six times the backlog — so it saturates: \(1024 / 200 \approx 5.1\,\text{s}\) to fill an initially empty backlog, ignoring expiries during those first seconds and retransmissions.</li>
+    <li>The sustainable incomplete rate is \(\lambda_{\max} = B / T_{\text{hold}} = 1024 / 30 \approx 34\,\text{s}^{-1}\). Legitimate incomplete SYNs (loss, delayed final ACKs) sit far below this; an analyser alarms as \(N_{\text{SYN-RECV}} / B\) approaches saturation or \(\lambda_{\text{inc}}\) approaches \(\lambda_{\max}\), long before legitimate users are turned away.</li>
+    <li>Shortening \(T_{\text{hold}}\) or enlarging \(B\) only moves \(\lambda_{\max}\) linearly — the attacker controls \(\lambda_{\text{inc}}\). That is why the durable defence, below, removes the per-entry commitment instead of sizing against it.</li>
+  </ul>
+</div>
 
 <div class="important-note">
   <p><strong>Defense — SYN Cookies (Stateless Handshake):</strong> The standard countermeasure against a SYN flood is to avoid committing memory for half-open connections. With <em>SYN cookies</em>, the server encodes the essential connection state — source and destination addresses and ports, the client's initial sequence number, and an encoded MSS — into the initial sequence number of its SYN-ACK, mixed with a time-varying secret so the value cannot be forged. No Transmission Control Block (TCB) is allocated at this stage, so a flood of spoofed SYNs cannot exhaust the backlog; the state is reconstructed only when a legitimate client returns the final ACK carrying the incremented sequence number.</p>
   <p><strong>Why it works and its cost:</strong> Removing the per-connection memory commitment from the most vulnerable point of the handshake keeps the server responsive under attack. The trade-off is that only 32 bits are available, so some TCP options (notably window scaling) cannot be represented, and computing the cookie consumes CPU. Implementations therefore treat it as a fallback: the Linux <code>tcp_syncookies</code> setting emits cookies only when the SYN backlog overflows, and IETF guidance recommends enabling it under attack conditions rather than permanently.</p>
+</div>
+
+<h3 id="9.4.4-sensor-placement-and-deployment-modes">9.4.4 Sensor Placement and Deployment Modes</h3>
+<p>The three approaches above assume a sensor can see the traffic it inspects. <strong>Where</strong> that sensor sits determines its visibility, whether it can block anything, and how it fails — dimensions the lecture so far leaves implicit.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Sensor Type</th>
+      <th>What It Observes</th>
+      <th>Strength</th>
+      <th>Blind Spot / Cost</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Host-Based IDS (HIDS)</strong></td>
+      <td>Events on one host: system logs, processes, file access and integrity, and that host's own network traffic</td>
+      <td>Sees endpoint activity before encryption or after decryption; rich per-host context for judging whether an attack succeeded</td>
+      <td>One agent per host to deploy and maintain; a compromised host can tamper with its own agent</td>
+    </tr>
+    <tr>
+      <td><strong>Network-Based IDS (NIDS)</strong></td>
+      <td>Packets on a network segment or boundary, examined packet by packet in real time</td>
+      <td>One sensor covers many hosts; sees traffic destined for hosts that run no agent</td>
+      <td>Cannot see payloads inside encrypted traffic; sees nothing on segments it is not attached to</td>
+    </tr>
+    <tr>
+      <td><strong>Distributed IDS</strong></td>
+      <td>Correlates host and network sensor data in a central analyzer across sites</td>
+      <td>Can recognise multi-site campaigns that no single sensor can see whole</td>
+      <td>Sensors emit heterogeneous data formats that the analyzer must reconcile</td>
+    </tr>
+  </tbody>
+</table>
+<div class="important-note">
+  <p><strong>Inline versus passive deployment:</strong> Independently of sensor type, a network sensor is attached in one of two ways:</p>
+  <ul>
+    <li><strong>Inline:</strong> Monitored traffic must pass through the sensor, so it can drop, reject, or throttle malicious packets in path — detection becomes prevention (IPS behaviour, and the only mode in which a Snort <code>drop</code> action can act). The costs are added latency, a potential single point of failure whose failure mode (fail-open versus fail-closed) trades undetected traffic against an outage, and the need to be sized for peak load.</li>
+    <li><strong>Passive:</strong> The sensor receives a <em>copy</em> of traffic — via a physical tap on the medium or a switch SPAN/mirror port — and the real traffic never passes through it. This adds no delay and no failure point, but it cannot reliably block: sending TCP resets into an established session is often too late and does not apply to UDP or ICMP at all. A SPAN port can also silently drop mirrored copies when the switch is oversubscribed, whereas a tap copies the medium itself. Monitoring interfaces normally carry no IP address (stealth mode), with a separate management interface.</li>
+    <li><strong>One-sided visibility breaks analysis:</strong> A sensor that sees only one direction of a conversation cannot reassemble TCP streams reliably, pair flow records, or apply stateful rules — asymmetric routing must be designed out or explicitly handled.</li>
+  </ul>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Three fundamental detection approaches exist: Deep Packet Inspection (examines payload content), Flow-Based Analysis (examines metadata and statistical patterns), and Protocol Analysis (examines protocol state machines). Each has strengths and weaknesses. The next section compares them directly.</p>

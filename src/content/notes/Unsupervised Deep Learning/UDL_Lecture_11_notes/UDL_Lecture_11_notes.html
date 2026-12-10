@@ -237,6 +237,31 @@
       </div>
       <p>The catch: a high IS does not guarantee images that look good to a human eye. Perceptual quality can lag behind the score. The <strong>FID score</strong> was formulated to close that gap: instead of comparing class labels, it compares feature statistics (means and covariances of activations) of real and generated images inside a pre-trained network, so it rewards images whose internal statistics genuinely match the training set. A low FID combined with a high IS tracks human judgment of quality much better than either number alone.</p>
       <p>Real-world use: IS and FID remain the standard reporting metrics for image generators, so reading any generative-model paper means reading these two numbers. Every architecture comparison you will meet later in this course (DCGAN baselines, WGAN improvements) is scored on exactly this axis.</p>
+      <div class="important-note">
+        <p><strong>Beyond IS and FID — separating quality from coverage:</strong> IS and FID each compress fidelity and diversity into a single number, so neither says <em>which</em> failure occurred. Precision/recall-style manifold metrics report the two axes separately. Embed real and generated samples with the same feature extractor used for FID-style scoring, then approximate each sample set by a union of small balls around its points, where each ball's radius is the distance from that point to its \(k\)-th nearest neighbour within its own set. The real points define a real manifold estimate; the generated points define a generated manifold estimate.</p>
+        <table>
+          <thead>
+            <tr>
+              <th>Quantity</th>
+              <th>Definition in the manifold picture</th>
+              <th>Diagnosis</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Precision</strong></td>
+              <td>Fraction of generated features falling inside the real manifold estimate</td>
+              <td>Low precision: generated samples leave the data manifold — implausible, off-distribution samples (the valley-filling failure of 11.4.2)</td>
+            </tr>
+            <tr>
+              <td><strong>Recall</strong></td>
+              <td>Fraction of real features falling inside the generated manifold estimate</td>
+              <td>Low recall: parts of the real manifold receive no generated samples — mode dropping (the hugging failure of 11.4.3)</td>
+            </tr>
+          </tbody>
+        </table>
+        <p>Read the pair together: high precision with low recall is the signature of a sharp but collapsed generator; low precision with high recall is the signature of a broad but sloppy one. A single scalar score can hide both patterns — a generator that emits one perfect sample per class can score respectably on IS while its recall is near zero. Two caveats govern any comparison: the numbers depend on the feature extractor, the neighbour count \(k\), and the sample counts behind each manifold estimate, and sparse regions make the balls overreach. Compare precision and recall only under an identical embedding and identical sample sizes.</p>
+      </div>
       <div class="key-takeaway">
         <p>Explicit models hand you a density you can evaluate; the GAN hands you only a sampler. That single design choice explains the GAN's fast sampling, its missing likelihood, and why the field invented IS and FID to fill the evaluation hole.</p>
       </div>
@@ -563,6 +588,10 @@
       </table>
       <p>Read the table as a story: the spatial size doubles at every step while the channel count halves — increasing spatial resolution, reducing depth. The first stage is a plain multi-layer perceptron with 100 inputs whose outputs are reshaped into a 4 by 4 grid with 1024 channels; those channels behave like feature maps. From there on, every layer is a <strong>fractionally strided convolution</strong>, also called a transposed convolution (use Conv 2D transpose). This is the operator designed to grow spatial size, going 4 by 4 up to 8 by 8, then onward to 64 by 64.</p>
       <p>How does one layer double the grid? A transposed convolution spreads each input cell over a wider patch before combining, which grows the output side. With kernel size \(k = 4\), stride \(s = 2\), and padding \(p = 1\), the output side length is \((n_{\text{in}} - 1)\cdot s - 2p + k\). Check it on the first upsample: \((4-1)\cdot 2 - 2\cdot 1 + 4 = 6 - 2 + 4 = 8\) — exactly the \(8\times8\) in the table. Run the same arithmetic on 8 and you get 16, then 32, then 64. The doubling in the table is this formula applied four times.</p>
+      <div class="warning-box">
+        <p><strong>Pitfall — checkerboard artifacts from uneven overlap:</strong> growing the grid by stamping a \(k\)-wide patch at every input cell, spaced \(s\) apart, only covers the output evenly when \(k\) is divisible by \(s\). Trace the one-dimensional case \(s = 2,\; k = 3\): successive stamps cover outputs \([0,1,2]\), \([2,3,4]\), \([4,5,6]\), so interior outputs receive either one or two stamps in an alternating pattern — a \(2\times\) coverage imbalance before any weights are even learned. In two dimensions the row and column patterns multiply, so the imbalance becomes a \(4\times\) checkerboard of over- and under-painted pixels, and a stack of such layers compounds it at several frequencies. With \(k = 4,\; s = 2\) every interior output receives exactly two stamps per axis, which is why the DCGAN dimensions above are safe on this count.</p>
+        <p>Diagnostics and remedies: the pattern is visible in an untrained generator and repeats with a two-pixel period, which separates it from a training failure. Keeping the kernel size divisible by the stride removes the uneven-overlap default, though learned kernels can still produce milder artifacts. The stronger fix is <em>resize-convolution</em> — upsample by nearest-neighbour or bilinear resizing, then apply an ordinary convolution — which separates the resizing step from feature computation and does not favour checkerboard patterns by construction.</p>
+      </div>
       <div class="important-note">
         <p><strong>Q:</strong> Where did transposed convolutions already appear in the convolutional autoencoder assignment, and why were they needed?</p>
         <p><strong>A:</strong> In the decoder. The encoder compressed a large original image down to a small latent code, and the decoder had to grow that encoded code back toward image size while the reconstruction error was minimized. Ordinary convolutions shrink or preserve spatial size, so growing fell to the transpose convolution. The DCGAN generator faces the identical job — starting from a small vector and creating image-shaped data — so it uses the same operator in place of a decoder.</p>
@@ -643,6 +672,36 @@
       <div class="key-takeaway">
         <p>None of these seven tricks changes the game itself; they steady the players — matching internal features, exposing batch uniformity, damping parameter swings, humbling the judge, decoupling batch statistics, exploiting labels, and borrowing frozen representations. When a GAN misbehaves, reach for this shelf before rewriting the objective.</p>
       </div>
+      <h3 id="11.6.8-two-time-scale-updates-and-moving-average-generator-weights">11.6.8 Two Time-Scale Updates and Moving-Average Generator Weights</h3>
+      <p>Two further recipes steady training without touching the objective, and both are standard practice alongside the seven above. Neither appears in the original toolbox, because one came from a convergence analysis and the other from general deep-learning practice with averaged weights.</p>
+      <table>
+        <thead>
+          <tr>
+            <th>Recipe</th>
+            <th>Mechanism</th>
+            <th>What it fixes</th>
+            <th>Cost / caveat</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Two time-scale update rule (TTUR)</strong></td>
+            <td>Give the two players <em>different</em> learning rates, \(\eta_D\) for the discriminator and \(\eta_G\) for the generator, so one player effectively moves on a faster time-scale than the other</td>
+            <td>Removes the implicit assumption that both players must step at the same speed; under stochastic-approximation assumptions the faster player's near-equilibrium makes the slower player's updates behave like descent on a fixed objective, which is what lets training settle instead of orbiting</td>
+            <td>The rate ratio is a new hyperparameter; too large a gap lets the fast player saturate before the slow one learns anything</td>
+          </tr>
+          <tr>
+            <td><strong>Exponential moving average (EMA) of generator weights</strong></td>
+            <td>Keep shadow weights \(\bar{\theta}\) updated after every generator step and sample from the shadow copy at evaluation time</td>
+            <td>Oscillating iterates pass through good solutions briefly and move on; the average sits near the centre of the oscillation, so sampled quality is steadier and usually better than the final iterate</td>
+            <td>Costs one extra copy of the weights; a decay set too close to 1 makes the average lag badly while the generator is still improving fast</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="key-concept">
+        <p>\[ \bar{\theta} \;\leftarrow\; \rho\,\bar{\theta} + (1 - \rho)\,\theta \]</p>
+        <p>Here \(\theta\) is the live generator weights after the current update, \(\bar{\theta}\) is the shadow copy, and \(\rho\) is the decay, typically \(0.999\) to \(0.9999\) — the same exponentially-decayed shadow-copy scheme maintained for ordinary supervised models. Unrolling the recursion shows \(\bar{\theta}\) is a weighted average of past iterates with weights decaying geometrically, so its effective memory is about \(\frac{1}{1 - \rho}\) steps: roughly the last thousand updates at \(\rho = 0.999\), the last ten thousand at \(\rho = 0.9999\). TTUR changes the training dynamics themselves; EMA changes only which weights get evaluated, and the two combine freely.</p>
+      </div>
 
       <h2 id="11.7-distances-between-data-manifolds">11.7 Distances Between Data Manifolds</h2>
       <h3 id="11.7.1-the-data-manifold-picture">11.7.1 The Data Manifold Picture</h3>
@@ -690,6 +749,10 @@
         </ul>
       </div>
       <p>Real-world placement: this analysis is why practitioners watch sample quality stall early in vanilla GAN training. The objective stopped giving directions while the generator was still hopeless — the failure mode Section 11.8 is built to remove.</p>
+      <div class="key-concept">
+        <p><strong>Why disjointness is the generic early-training case, not bad luck:</strong> count dimensions. The generator maps a 100-dimensional noise vector into pixel space — for \(64 \times 64 \times 3\) images that is a \(12288\)-dimensional ambient space — so everything it can ever produce lies on a surface of at most 100 dimensions inside that space. Real images likewise concentrate near a low-dimensional structure shaped by the physical process that produced them, far thinner than the ambient space. Two low-dimensional surfaces in a high-dimensional space generically miss each other entirely: disjointness needs no pathology, only an untrained generator whose surface has not yet been bent onto the data surface.</p>
+        <p>That geometry explains the saturation from 11.7.2 mechanically. A perfect separator between two disjoint surfaces exists even when the generator is still crude, so the optimal discriminator of 11.3 can approach its 0/1 extremes while \(p_g\) is still far from \(p_{data}\) in any perceptual sense — and the JSD value, pinned at \(\log 2\), cannot distinguish "nearly touching" from "a continent away." One caveat keeps the theory honest: 11.3 allowed \(D\) to be chosen freely at every point, while a real critic is a finite smooth network, so in practice separation is strong but imperfect, and gradients shrink rather than vanish outright. The remedy previewed by the geometry is to measure a distance that stays informative between disjoint surfaces, which is exactly the move to the Wasserstein distance next.</p>
+      </div>
       <div class="key-takeaway">
         <p>JS divergence is symmetric but saturates: once supports stop overlapping it reports a constant \(\log 2\) regardless of how far apart the distributions are, so it cannot guide early GAN training. The next section introduces the distance that keeps giving useful readings at any separation.</p>
       </div>
@@ -727,6 +790,12 @@
         <p>The expectation averages the travel distance \(\|x-y\|\) (the standard choice is the Euclidean norm) over all mass shipments under plan \(\gamma\); the infimum keeps the smallest such average over every admissible plan. The marginal constraints say: the mass leaving each real-data location totals \(p_r\)'s density there, and the mass arriving at each destination totals \(p_g\)'s density there.</p>
       </div>
       <p>Why not just compute this directly? Count the work. Ten support points on one side and ten on the other means reasoning over pairings of size order \(n^2\), about 100 pairs. And every one of exponentially many plans must be evaluated to certify the infimum. With continuous, high-dimensional distributions the enumeration explodes. Evaluating the Wasserstein distance exactly is an <strong>optimal transport</strong> problem, and it is intractable head-on — solvable in principle as a linear program (minimize the shipping cost subject to the supply-and-demand constraints), but that remains expensive at scale. Nothing comes free in machine learning: an honest, well-behaved distance turns out to be expensive to compute exactly. The blog article recommended alongside this topic develops the concept further, discrete and continuous alike, and is well worth the read.</p>
+      <div class="key-concept">
+        <p><strong>Computing \(W\) in practice — entropic regularization and Sinkhorn scaling:</strong> for discrete histograms \(a\) and \(b\) with ground-cost matrix \(C_{ij} = \|x_i - y_j\|\), add a small entropy penalty \(\varepsilon\) to the transport cost:</p>
+        <p>\[ W_{\varepsilon}(a, b) = \min_{P \in \Pi(a, b)} \left\{ \langle C, P \rangle + \varepsilon \sum_{i,j} P_{ij} \big( \log P_{ij} - 1 \big) \right\} \]</p>
+        <p>The penalty makes the optimum unique and strictly positive in every entry, and it forces the optimal plan into a scaling form \(P = \mathrm{diag}(u)\,K\,\mathrm{diag}(v)\), where \(K_{ij} = \exp(-C_{ij} / \varepsilon)\) and the vectors \(u, v\) are chosen so that the row sums of \(P\) equal \(a\) and the column sums equal \(b\). Finding those scalings is the Sinkhorn–Knopp iteration: alternately rescale rows to match \(a\), then columns to match \(b\), repeating until both marginals hold. Each sweep is a pair of matrix–vector products, which replaces a linear-programming solve with iterations that parallelize well and differentiate cleanly.</p>
+        <p>The trade-off is governed by \(\varepsilon\). As \(\varepsilon \to 0\) the regularized value approaches the exact \(W\) from above, but \(K_{ij} = \exp(-C_{ij} / \varepsilon)\) underflows numerically and the iteration count explodes. Large \(\varepsilon\) is fast and stable but biased: the plan spreads mass off the cheapest routes, and \(W_{\varepsilon}(a, a)\) is strictly positive, so the regularized value is not itself a distance between identical distributions. Debiased variants subtract the self-transport terms, \(W_{\varepsilon}(a, b) - \tfrac{1}{2} W_{\varepsilon}(a, a) - \tfrac{1}{2} W_{\varepsilon}(b, b)\), restoring a value of zero at \(a = b\) while keeping the smooth, fast computation.</p>
+      </div>
       <h3 id="11.8.4-non-overlap-stress-test">11.8.4 Non-Overlap Stress Test</h3>
       <p>Line the contenders up on the worst case. Let \(p\) be a lump concentrated at the origin and \(q\) the identical lump shifted rightward by \(\theta\), so the two fail to touch for any \(\theta \neq 0\).</p>
       <table>

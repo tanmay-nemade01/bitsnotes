@@ -595,6 +595,43 @@
             </p>
       </div>
 
+      <div class="warning-box">
+        <p>
+          <strong>Pitfall — Saturation breaks the naive formulas in floating point.</strong> The elegant cancellation
+          above is exact mathematics, but a literal implementation computes \(\sigma(z)\) and then takes logarithms —
+          and that fails at the extremes. For \(z = 1000\), \(e^{-z}\) underflows to 0 in floating point, so
+          \(\sigma(z)\) rounds to exactly 1 and \(\ln(1-\sigma(z))\) for a negative example becomes \(-\infty\). For
+          \(z = -1000\), \(e^{-z}\) overflows to infinity. Section 3's first iteration already saturates every
+          prediction to 1.000 — precisely the regime where this matters.
+        </p>
+
+        <p>
+          <strong>Stable reformulation.</strong> Compute the per-example loss directly from the logit \(z\), never via
+          a rounded probability. With the <em>softplus</em> function \(\operatorname{softplus}(z) = \ln(1+e^{z})\):
+        </p>
+
+        <p>
+          \[
+          \ell(z, y) = \operatorname{softplus}(z) - y z =
+          \begin{cases}
+          \ln\!\big(1+e^{-z}\big) &amp; y=1,\\
+          \ln\!\big(1+e^{z}\big) &amp; y=0,
+          \end{cases}
+          \qquad
+          \operatorname{softplus}(z) = \max(z, 0) + \ln\!\big(1+e^{-|z|}\big)
+          \]
+        </p>
+
+        <p>
+          The right-hand form only ever exponentiates a non-positive number, so it cannot overflow. The sigmoid itself
+          is evaluated piecewise — \(\frac{1}{1+e^{-z}}\) for \(z \ge 0\) and \(\frac{e^{z}}{1+e^{z}}\) for \(z &lt; 0\)
+          — and the gradient \(\sigma(z)-y\) is unchanged. Clipping probabilities to \([\varepsilon, 1-\varepsilon]\)
+          also prevents infinities, but it caps the loss of a confidently wrong prediction at \(-\ln\varepsilon\) and
+          distorts the gradient, so production losses (combined sigmoid + cross-entropy on raw logits) use the
+          softplus form instead.
+        </p>
+      </div>
+
       <div class="example-box">
         <p>
           <strong>Worked Example — A Tiny 2D Classification.</strong>
@@ -2311,6 +2348,58 @@
             </p>
           </div>
 
+          <div class="important-note">
+            <p>
+              <strong>Beyond the Lecture — Two Metrics That Use All Four Cells.</strong> Precision, recall, and F1
+              never look at TN at all, and accuracy weights TN by prevalence. Two standard additions close that gap:
+            </p>
+
+            <p>
+              \[
+              \text{Balanced Accuracy} = \frac{1}{2}\left(\frac{TP}{TP+FN} + \frac{TN}{TN+FP}\right)
+              = \frac{\text{TPR} + \text{TNR}}{2}
+              \]
+            </p>
+
+            <p>
+              \[
+              \text{MCC} = \frac{TP \cdot TN - FP \cdot FN}
+              {\sqrt{(TP+FP)(TP+FN)(TN+FP)(TN+FN)}}
+              \]
+            </p>
+
+            <table>
+              <thead>
+                <tr>
+                  <th>Metric</th>
+                  <th>What it adds</th>
+                  <th>Range / failure behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Balanced accuracy</strong></td>
+                  <td>Averages the per-class hit rates, so a majority-only model scores \(\frac{1+0}{2}=0.5\) — chance level — regardless of skew</td>
+                  <td>\([0,1]\); still ignores <em>how</em> errors split within the predicted-positive column</td>
+                </tr>
+                <tr>
+                  <td><strong>Matthews correlation coefficient (MCC)</strong></td>
+                  <td>Pearson correlation between true and predicted labels; uses all four cells, rewarding models only when every quadrant earns its count</td>
+                  <td>\([-1,1]\): \(+1\) perfect, \(0\) chance-level, \(-1\) perfect inversion; undefined (reported as 0) when a denominator factor is 0, e.g. no positive predictions</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <p>
+              <strong>Worked check on earlier matrices.</strong> Car example (TP=15, FP=10, FN=5, TN=70): balanced
+              accuracy \(= \frac{0.75+0.875}{2} \approx 0.81\), MCC \(\approx 0.58\). Fraud Model B (TP=25, FP=50,
+              FN=5, TN=9,920): balanced accuracy \(\approx \frac{0.833+0.995}{2} \approx 0.91\), MCC \(\approx 0.53\) —
+              versus the always-legitimate Model A, whose 99.7% accuracy collapses to balanced accuracy 0.50 and a
+              degenerate MCC. Report MCC when you need one imbalance-proof number; report balanced accuracy when you
+              want the per-class hit rates to stay visible.
+            </p>
+          </div>
+
           <div class="example-box">
             <p>
               <strong>Worked Example — The F1 Penalty in Action.</strong>
@@ -2613,6 +2702,46 @@
             </p>
           </div>
 
+          <div class="key-concept">
+            <p>
+              <strong>Making the Iron Rule Computable — the Cost-Optimal Threshold.</strong> "Pick the costlier
+              error" becomes a formula once costs are numbers. Let \(p = P(y=1\mid\mathbf{x})\), let \(C_{FP}\) be
+              the cost of a false alarm and \(C_{FN}\) the cost of a miss. The expected cost of predicting positive
+              is \((1-p)\,C_{FP}\) (wrong only if the case is truly negative); the expected cost of predicting
+              negative is \(p\,C_{FN}\). Predicting positive is cheaper exactly when
+            </p>
+
+            <p>
+              \[
+              (1-p)\,C_{FP} \;\le\; p\,C_{FN}
+              \quad\Longleftrightarrow\quad
+              p \;\ge\; p^{*} = \frac{C_{FP}}{C_{FP} + C_{FN}}
+              \]
+            </p>
+
+            <p>
+              <strong>Reading the formula:</strong> equal costs give the familiar \(p^{*}=0.5\). If a missed case
+              costs 100× a false alarm (\(C_{FN}=100\), \(C_{FP}=1\)), then \(p^{*} = 1/101 \approx 0.01\) — flag
+              anything with even 1% estimated risk. If a false alarm costs 20× a miss, \(p^{*}\approx 0.95\).
+            </p>
+
+            <p>
+              <strong>Worked extreme.</strong> In Bishop's cancer illustration the loss matrix charges 1 for a
+              false alarm (distress plus follow-up tests) versus 1000 for a missed cancer. The optimal rule is then
+              \(p^{*} = 1/1001 \approx 0.001\): almost any non-negligible estimated probability should trigger
+              follow-up. That is the aggressive-classifier personality of Section 9, derived rather than asserted.
+            </p>
+
+            <p>
+              <strong>Two caveats.</strong> First, \(p^{*}\) presumes the output \(p\) is a trustworthy probability;
+              a miscalibrated score shifts the effectively-implied threshold (see the calibration block in
+              Section 10). Second, the common alternative — maximize <em>Youden's J</em>,
+              \(\max_{\tau}\,(\mathrm{TPR}(\tau)-\mathrm{FPR}(\tau))\) — weights the two error <em>rates</em> equally
+              and ignores both the cost ratio and prevalence, so it is a cost-blind operating point, not a
+              cost-optimal one.
+            </p>
+          </div>
+
           <div class="warning-box">
             <p>
               <strong>Scope: Medium and High Skew Cases.</strong> As class imbalance increases, the same principles
@@ -2898,6 +3027,61 @@
             </p>
           </div>
 
+          <div class="example-box">
+            <p>
+              <strong>Worked Trace — Computing AUC from the Sweep Above.</strong> The threshold table gives the
+              points (FPR, TPR) \(= (0,0), (0,\tfrac{1}{6}), (0.25,0.50), (0.50,\tfrac{2}{3}), (0.75,\tfrac{2}{3}),
+              (1,\tfrac{5}{6}), (1,1)\). The trapezoidal rule sums each strip's width times its average height:
+            </p>
+
+            <table>
+              <thead>
+                <tr>
+                  <th>FPR strip</th>
+                  <th>Average TPR in strip</th>
+                  <th>Strip area</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>0 → 0.25</td>
+                  <td>\((\tfrac{1}{6}+0.50)/2 \approx 0.333\)</td>
+                  <td>\(0.25 \times 0.333 \approx 0.083\)</td>
+                </tr>
+                <tr>
+                  <td>0.25 → 0.50</td>
+                  <td>\((0.50+\tfrac{2}{3})/2 \approx 0.583\)</td>
+                  <td>\(0.25 \times 0.583 \approx 0.146\)</td>
+                </tr>
+                <tr>
+                  <td>0.50 → 0.75</td>
+                  <td>\(\tfrac{2}{3}\)</td>
+                  <td>\(0.25 \times 0.667 \approx 0.167\)</td>
+                </tr>
+                <tr>
+                  <td>0.75 → 1.00</td>
+                  <td>\((\tfrac{2}{3}+\tfrac{5}{6})/2 = 0.750\)</td>
+                  <td>\(0.25 \times 0.750 \approx 0.188\)</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <p>
+              \[
+              \mathrm{AUC} \approx 0.083 + 0.146 + 0.167 + 0.188 \approx \mathbf{0.583}
+              \]
+            </p>
+
+            <p>
+              <strong>Sense-check via the probabilistic reading:</strong> there are \(6 \times 4 = 24\)
+              positive–negative pairs. Counting a tied score as half a win, positives outrank negatives in the
+              equivalent of 14 of the 24 pairs, and \(14/24 \approx 0.583\) — the trapezoid and the
+              Mann–Whitney rank count agree, including the three-way tie at score 0.85. A closeness-to-coin-flip
+              AUC like this correctly warns that the ranking is barely better than chance, however
+              reasonable-looking the curve's bow appears.
+            </p>
+          </div>
+
           <div class="key-concept">
             <p>
               <strong>Critical Points.</strong>
@@ -2948,6 +3132,93 @@
             </p>
           </div>
 
+          <div class="important-note">
+            <p>
+              <strong>Beyond the Lecture — Building the Precision–Recall Curve.</strong> Sections 9–11 repeatedly
+              recommend the precision–recall (PR) curve for imbalanced data, but never draw it. It uses the same
+              threshold sweep as ROC, plotting (recall, precision) instead of (FPR, TPR) — and crucially it never
+              touches TN, so a flood of true negatives cannot flatter it. For the ranked list above (6 positives,
+              4 negatives), predicting positive at score \(\ge t\):
+            </p>
+
+            <table>
+              <thead>
+                <tr>
+                  <th>Threshold \(t\)</th>
+                  <th>TP</th>
+                  <th>FP</th>
+                  <th>Precision \(=TP/(TP+FP)\)</th>
+                  <th>Recall \(=TP/6\)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>0.95</td>
+                  <td>1</td>
+                  <td>0</td>
+                  <td>1.000</td>
+                  <td>0.167</td>
+                </tr>
+                <tr>
+                  <td>0.85</td>
+                  <td>3</td>
+                  <td>1</td>
+                  <td>0.750</td>
+                  <td>0.500</td>
+                </tr>
+                <tr>
+                  <td>0.80</td>
+                  <td>4</td>
+                  <td>2</td>
+                  <td>0.667</td>
+                  <td>0.667</td>
+                </tr>
+                <tr>
+                  <td>0.60</td>
+                  <td>4</td>
+                  <td>3</td>
+                  <td>0.571</td>
+                  <td>0.667</td>
+                </tr>
+                <tr>
+                  <td>0.43</td>
+                  <td>5</td>
+                  <td>4</td>
+                  <td>0.556</td>
+                  <td>0.833</td>
+                </tr>
+                <tr>
+                  <td>0.25</td>
+                  <td>6</td>
+                  <td>4</td>
+                  <td>0.600</td>
+                  <td>1.000</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <p>
+              Note the non-monotonicity: precision <em>rises</em> from 0.556 to 0.600 at the last step because that
+              threshold admits a true positive and no new false positive. ROC points never do this; PR curves
+              routinely zigzag, which is why the standard one-number summary is not a trapezoid.
+            </p>
+
+            <p>
+              \[
+              \mathrm{AP} = \sum_{n} (R_n - R_{n-1})\,P_n
+              \]
+            </p>
+
+            <p>
+              Average precision (AP) weights each threshold's precision by the recall <em>gain</em> it bought:
+              \(\tfrac{1}{6}(1.000) + \tfrac{1}{3}(0.750) + \tfrac{1}{6}(0.667) + 0\,(0.571) +
+              \tfrac{1}{6}(0.556) + \tfrac{1}{6}(0.600) \approx \mathbf{0.720}\). Two readings matter: the
+              no-skill baseline is the prevalence itself (\(6/10 = 0.6\) here — a random ranking achieves AP =
+              0.6, not 0.5), and AP must never be computed by trapezoidally interpolating the PR curve, which
+              fabricates precision the model never attained.
+            </p>
+          </div>
+
           <div class="warning-box">
             <p>
               <strong>Pitfalls.</strong>
@@ -2966,6 +3237,58 @@
               <li><strong>Scikit-learn:</strong> <code>from sklearn.metrics import roc_curve, roc_auc_score</code> —
                 both are standard imports. The exam may ask about these.</li>
             </ol>
+          </div>
+
+          <div class="key-concept">
+            <p>
+              <strong>Ranking Is Not Calibration.</strong> Everything in this section — ROC, AUC, PR — measures
+              <em>ranking</em>: do positives score above negatives? But logistic regression's headline promise is
+              that its output is a <em>probability</em>. A model is <strong>calibrated</strong> when, among all cases
+              assigned \(p \approx 0.8\), roughly 80% actually occur. A model can rank perfectly (AUC = 1) while
+              outputting 0.51 for every positive and 0.49 for every negative — flawless ranking, useless
+              probabilities, and a Section 9 cost threshold applied to those numbers would misfire.
+            </p>
+
+            <p>
+              <strong>Measuring it.</strong> Bin held-out predictions (e.g. deciles). In each bin \(b\), compare the
+              mean predicted probability \(\bar{p}_b\) against the observed positive fraction
+              \(\bar{y}_b\); the expected calibration error summarizes the gaps:
+            </p>
+
+            <p>
+              \[
+              \mathrm{ECE} = \sum_{b} \frac{n_b}{N}\,\big|\bar{y}_b - \bar{p}_b\big|
+              \]
+            </p>
+
+            <p>
+              Plotting \(\bar{y}_b\) against \(\bar{p}_b\) gives the <em>reliability diagram</em>: the diagonal is
+              perfect calibration, points below it mean overconfidence. The <strong>Brier score</strong>,
+              \(\frac{1}{N}\sum_i (\hat{p}_i - y_i)^2\), is a strictly proper scoring rule, but it conflates
+              calibration with discrimination and base-rate luck — a lower Brier score does not by itself prove
+              better calibration.
+            </p>
+
+            <p>
+              <strong>Fixing it.</strong> Fit a recalibrator on data the classifier never trained on (a held-out set,
+              or out-of-fold cross-validation predictions — never training predictions, which are optimistically
+              extreme). Two standard choices: <strong>Platt scaling</strong> fits a logistic map
+              \(p = \frac{1}{1+\exp(Af+B)}\) to the raw score \(f\) — parametric, safe on small samples, and strictly
+              monotonic, so it preserves ranking and AUC exactly. <strong>Isotonic regression</strong> fits a
+              non-parametric non-decreasing step function — it can correct any monotonic distortion but overfits
+              small calibration sets and creates ties in the probabilities, which can change AUC. Rule of thumb:
+              sigmoid/Platt for small calibration sets, isotonic only with roughly a thousand or more calibration
+              points.
+            </p>
+
+            <p>
+              <strong>Why logistic regression usually starts calibrated — and when it stops.</strong> With the
+              canonical logit link, an unpenalized, well-specified fit satisfies a balance property: average
+              predicted probability matches the observed event rate, so raw outputs are often nearly calibrated.
+              Regularization (Section 5), misspecified features (missing the nonlinearity of Section 1's scope
+              warning), or training/serving skew each break that property — after which the probabilities in
+              Sections 4 and 9 mean less than they appear to.
+            </p>
           </div>
 
           <div class="key-takeaway">
@@ -3077,6 +3400,70 @@
             <p>
               <strong>For logistic regression specifically:</strong> Use <code>class_weight='balanced'</code> in
               scikit-learn, which automatically weights errors inversely proportional to class frequencies.
+            </p>
+          </div>
+
+          <div class="important-note">
+            <p>
+              <strong>Beyond the Lecture — The Rest of the Oversampling Family.</strong> Vanilla SMOTE interpolates
+              blindly; its standard variants choose <em>where</em> synthetics are worth generating:
+            </p>
+
+            <table>
+              <thead>
+                <tr>
+                  <th>Variant</th>
+                  <th>Mechanism beyond vanilla SMOTE</th>
+                  <th>When it helps / hurts</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Borderline-SMOTE</strong></td>
+                  <td>First classifies minority points by their \(m\) nearest neighbours: points surrounded mostly by
+                  majority neighbours are "in danger" (borderline) and only those seed synthesis; safe interior
+                  points are skipped. Variant borderline-1 interpolates toward minority neighbours; borderline-2
+                  also interpolates toward majority neighbours</td>
+                  <td>Concentrates capacity on the decision boundary, where errors occur; wasted synthetics deep inside
+                  safe territory are avoided</td>
+                </tr>
+                <tr>
+                  <td><strong>ADASYN</strong></td>
+                  <td>Adaptive synthetic sampling: for each minority point, estimate local difficulty from the
+                  majority share among its neighbours, then generate <em>more</em> synthetics around harder points
+                  and fewer around easy ones, keeping the total count fixed</td>
+                  <td>Shifts the learned boundary toward sparse, hard minority regions; can amplify label noise, since
+                  mislabelled points look "hard"</td>
+                </tr>
+                <tr>
+                  <td><strong>SMOTE-NC</strong></td>
+                  <td>For mixed continuous + categorical data: continuous features are interpolated as in SMOTE,
+                  categorical features take a majority vote among neighbours, and neighbour distances penalize
+                  categorical mismatch scaled by the median spread of the continuous features</td>
+                  <td>The correct tool when features include categories — vanilla SMOTE would interpolate meaningless
+                  fractional category codes</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <p>
+              <strong>The balanced class-weight formula.</strong> "Inversely proportional" has an exact form:
+            </p>
+
+            <p>
+              \[
+              w_c = \frac{m}{K \cdot m_c}
+              \]
+            </p>
+
+            <p>
+              where \(m\) is the total sample count, \(K\) the number of classes, and \(m_c\) the count of class
+              \(c\). For the fraud data (\(m=10{,}000\), \(K=2\), \(m_{\text{fraud}}=30\)):
+              \(w_{\text{fraud}} = 10000/60 \approx 166.7\) against \(w_{\text{legit}} = 10000/19940 \approx 0.50\) —
+              each missed fraud then costs about \(333\times\) a false alarm in the loss, an implicit cost ratio
+              made explicit (compare the Section 9 threshold formula). All three samplers —
+              <code>from imblearn.over_sampling import BorderlineSMOTE, ADASYN, SMOTENC</code> — must be fitted
+              inside each training fold only, exactly like the scaler in Section 12.
             </p>
           </div>
 
@@ -3520,6 +3907,73 @@
 
             <p>
               All share: linear predictor \(z = \theta^\top \mathbf{x}\) and the same gradient descent update skeleton.
+            </p>
+          </div>
+
+          <div class="important-note">
+            <p>
+              <strong>Beyond the Lecture — The Missing Members of the GLM Family.</strong> The tree above shows the
+              four canonical teaching examples. The full exponential-dispersion family adds at least these:
+            </p>
+
+            <table>
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th>Link \(g(\mu)\) (inverse link \(g^{-1}(z)\))</th>
+                  <th>Output domain</th>
+                  <th>Variance function \(v(\mu)\)</th>
+                  <th>Use case / distinguishing trait</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Probit regression</strong></td>
+                  <td>\(g(\mu)=\Phi^{-1}(\mu)\); \(\;g^{-1}(z)=\Phi(z)\), the standard normal CDF</td>
+                  <td>\((0,1)\)</td>
+                  <td>\(\mu(1-\mu)\) (Bernoulli)</td>
+                  <td>Binary outcomes with a latent Gaussian threshold story; fitted probabilities usually track
+                  logistic regression closely, but its tails decay like \(e^{-z^2}\) vs the sigmoid's \(e^{-z}\), so
+                  probit is markedly more sensitive to outliers [Bishop §4.3.5]</td>
+                </tr>
+                <tr>
+                  <td><strong>Complementary log-log</strong></td>
+                  <td>\(g(\mu)=\ln(-\ln(1-\mu))\); \(\;g^{-1}(z)=1-e^{-e^{z}}\)</td>
+                  <td>\((0,1)\)</td>
+                  <td>\(\mu(1-\mu)\) (Bernoulli)</td>
+                  <td>Asymmetric link for rare events and grouped survival/hazard data; approaches 0 and 1 at
+                  different rates than logit or probit</td>
+                </tr>
+                <tr>
+                  <td><strong>Gamma regression</strong></td>
+                  <td>Commonly \(g(\mu)=\ln\mu\) (canonical link is \(1/\mu\)); \(\;g^{-1}(z)=e^{z}\)</td>
+                  <td>\((0,\infty)\)</td>
+                  <td>\(\mu^2\)</td>
+                  <td>Positive, right-skewed continuous responses — waiting times, claim severities; standard deviation
+                  grows proportionally to the mean</td>
+                </tr>
+                <tr>
+                  <td><strong>Inverse Gaussian regression</strong></td>
+                  <td>Canonical \(g(\mu)=\mu^{-2}\); \(\;g^{-1}(z)=z^{-1/2}\)</td>
+                  <td>\((0,\infty)\)</td>
+                  <td>\(\mu^3\)</td>
+                  <td>Positive continuous responses with even heavier skew — first-passage / hitting times</td>
+                </tr>
+                <tr>
+                  <td><strong>Negative binomial regression</strong></td>
+                  <td>\(g(\mu)=\ln\mu\); \(\;g^{-1}(z)=e^{z}\)</td>
+                  <td>\([0,\infty)\)</td>
+                  <td>\(\mu+\alpha\mu^2\)</td>
+                  <td>Overdispersed counts: same log-link skeleton as Poisson, but the extra \(\alpha\mu^2\) term lets
+                  the variance outgrow the mean, as real count data demands</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <p>
+              The pattern to retain is Section 14's own: swapping the family changes \(v(\mu)\) and the canonical
+              cost; swapping the link changes \(g\). Logistic regression is one cell — Binomial family, logit link —
+              in a two-dimensional grid, not a standalone invention.
             </p>
           </div>
 

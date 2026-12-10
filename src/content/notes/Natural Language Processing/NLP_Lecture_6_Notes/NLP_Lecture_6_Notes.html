@@ -231,6 +231,51 @@
   <p>An A100 or H100 GPU holds about 80 GB of memory, so just holding the weights in memory needs roughly \(700/80 \approx 9\) GPUs — and training is far costlier than serving. Compare this with an n-gram model: its "weights" are simply a table of word-pair counts, small enough to fit on a laptop.</p>
   <p><strong>Sense-check:</strong> the numbers line up with the claim that only organizations with data-center budgets can train such models from scratch.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the 700 GB figure assumes 4-byte weights.</strong> The worked example above stores every parameter as a 4-byte float (FP32). Real deployments rarely do: inference weights are routinely stored at lower precision, and <em>quantization</em> re-represents weights (and sometimes activations) as 8-bit or 4-bit integers, cutting both memory and compute cost so that larger models fit on hardware they otherwise would not. The parameter <em>count</em> does not change — only the bytes per parameter:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Storage precision</th>
+        <th>Bytes per parameter</th>
+        <th>175B-parameter model (weights only)</th>
+        <th>8B-parameter model, e.g. Llama 3.1 8B (weights only)</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>FP32 (the worked example above)</td>
+        <td>4</td>
+        <td>\(175 \times 10^9 \times 4 \approx 700\) GB — roughly nine 80 GB GPUs</td>
+        <td>\(8 \times 10^9 \times 4 = 32\) GB</td>
+        <td>Full precision; the training default, wasteful for serving</td>
+      </tr>
+      <tr>
+        <td>FP16 / BF16 (half precision)</td>
+        <td>2</td>
+        <td>\(\approx 350\) GB — roughly five 80 GB GPUs</td>
+        <td>\(\approx 16\) GB</td>
+        <td>Standard inference precision; negligible quality loss in practice</td>
+      </tr>
+      <tr>
+        <td>INT8 quantized</td>
+        <td>1</td>
+        <td>\(\approx 175\) GB — roughly three 80 GB GPUs</td>
+        <td>\(\approx 8\) GB</td>
+        <td>Weights rounded to 256 integer levels (plus per-group scale/zero-point overhead); small accuracy cost</td>
+      </tr>
+      <tr>
+        <td>INT4 quantized</td>
+        <td>0.5</td>
+        <td>\(\approx 87.5\) GB — still just over one 80 GB GPU</td>
+        <td>\(\approx 4\) GB — comfortably local</td>
+        <td>Only 16 integer levels per weight; largest compression, largest rounding error, some layers usually kept at higher precision</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Three cautions keep the table honest. First, these are <em>weight-only</em> figures: running memory also needs activations and the key–value cache, and <em>training</em> needs far more (gradients and optimizer state per parameter), which is why the nine-GPU number above is a floor, not a training budget. Second, quantization is lossy rounding, not free compression — each weight is snapped to the nearest representable level, and occasionally a sensitive layer must be exempted and left in floating point. Third, precision is a serving decision, not an architecture decision: the same 175-billion-parameter model can be stored at any row of this table without retraining.</p>
+</div>
 <p>The model families named in the industry today are GPT, BERT, LLaMA, Claude, Flan, Palm, and Bloom — many are open source, many are commercial. Hugging Face's transformers library hosts a huge collection of them, and you typically reach them through API keys. Only very large organizations, like Google and the big cloud providers, can train these models from scratch, because training demands enormous resources. If you want to install and use a model locally, you go for the smaller variants: Llama 3.1, for example, ships an 8-billion-parameter checkpoint that runs on a single workstation GPU — billions of parameters, a world away from the hundreds of billions that the frontier models need.</p>
 <p>Two practical benefits follow from pre-training. First, you do not need labeled training examples the way traditional supervised ML does: no labeled training examples are needed to <em>use</em> an LLM — only training data in general. Second, when you use a pre-trained model at inference time for an application, you do not need to retrain the model. There is one more thing to remember: you have to think about a very good prompt input — the way you give input to the LLM defines the quality of the output, and prompt engineering is the area that designs these prompts effectively.</p>
 <div class="warning-box">
@@ -323,6 +368,12 @@
   <p><strong>Worked example: budgeting a 1000-word context window.</strong> You paste a 600-word document and ask the model to summarize it. The input has already consumed 600 of the 1000 words; if the model replies with a 500-word summary, the request exceeds the window. Asking for a four-line answer keeps the total inside the budget — and charges you for fewer tokens.</p>
   <p><strong>Sense-check:</strong> short output requests keep the total prompt inside the window and cut both cost and energy per request.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — tokens are not words: byte-pair encoding (BPE).</strong> The context-window discussion above uses the simplest tokenization — split on spaces. Production LLMs instead use <em>subword</em> tokenization, most commonly byte-pair encoding, and the difference matters for budgeting: the window counts <em>tokens</em>, and a long or rare word costs several tokens while a frequent word costs one. BPE has two phases:</p>
+  <p><strong>Training phase — learn the vocabulary by repeated merging.</strong> Start from individual characters (in practice, UTF-8 bytes). Count every adjacent pair in the training corpus, merge the most frequent pair into a single new token, add it to the vocabulary, and repeat. On the textbook's tiny corpus "new new renew reset renew" (words pre-separated, no merges across word boundaries): the pair <code>n e</code> occurs most often (in "new" ×2 and "renew" ×2, total 4), so merge it to <code>ne</code>; recount, and <code>ne w</code> is now most frequent (4), so merge to <code>new</code>; next <code>r new</code> and <code>r e</code> merge (3 each), inducing both <code>renew</code> and the prefix <code>re-</code>. After \(k\) merges the vocabulary is the starting characters plus \(k\) new tokens; real tokenizers run tens of thousands of merges, giving vocabularies of roughly 50,000–200,000 tokens.</p>
+  <p><strong>Encoding phase — replay the merges.</strong> To tokenize new text, split it into characters and apply the learned merges in the order they were learned. Frequent words come out as single tokens; rare or unseen words decompose into known pieces — an unseen "lower" can still be segmented as <code>low</code> + <code>er</code> if both pieces were learned, and in the worst case a word falls back to individual bytes. No word is ever truly out-of-vocabulary.</p>
+  <p><strong>Why this changes the budgeting above:</strong> the 600-word document that "costs 600 of 1000" actually costs however many BPE tokens it contains — usually more than its word count, and disproportionately more for numbers, code, names, and languages the tokenizer saw less of in training. That is why context windows are specified in tokens, and why the same English text can cost different token budgets on different models.</p>
+</div>
 <h3 id="6.2.3-designing-a-good-prompt-context-role-and-output-limits">6.2.3 Designing a good prompt: context, role, and output limits</h3>
 <p>A good prompt combines a few ingredients.</p>
 <div class="key-concept">
@@ -344,6 +395,40 @@
   </ul>
   <p>Assembled prompt: "I am a faculty member designing a mid-semester NLP exam. You are an examiner for a natural language processing course. Write one mathematical problem on the hidden Markov model, with the probability tables provided and the answer not shown. Return the problem in five lines."</p>
   <p><strong>Sense-check:</strong> each ingredient changes the output — drop the role and the same request returns an explanation instead of an exam problem.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — separate the four prompt slots, then make the model show its steps.</strong> The three ingredients above (context, role, constraints) are a good start, but production prompts are easier to debug when four separately-delimited slots are kept distinct — instruction, input data, examples, and output format — often with markers such as <code>### Instruction:</code>, <code>### Input:</code>, and <code>### Output:</code> so the model never confuses the document being processed with instructions about how to process it. On top of that slot structure sit reasoning-eliciting techniques the zero-shot/few-shot comparison does not cover:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Technique</th>
+        <th>What changes in the prompt</th>
+        <th>Why it works</th>
+        <th>Cost / caution</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>One-shot</strong></td>
+        <td>Exactly one labeled example before the target input (the \(N=1\) case between zero-shot and few-shot)</td>
+        <td>Fixes the output format with the minimum possible context-window spend</td>
+        <td>One example can also fix accidental quirks of that single example</td>
+      </tr>
+      <tr>
+        <td><strong>Chain-of-thought (CoT)</strong></td>
+        <td>Each few-shot exemplar shows intermediate reasoning steps before its final answer, e.g. "Roger has 5 balls. He buys 2 cans of 3. So \(5 + 2 \times 3 = 11\). Answer: 11" — and the model continues the same pattern</td>
+        <td>Generation is sequential: tokens spent on intermediate steps give the model computation steps in which to decompose arithmetic, commonsense, and symbolic problems it cannot solve in one leap. Gains appear mainly in sufficiently large models</td>
+        <td>Longer outputs cost more tokens and window; a wrong intermediate step still leads to a wrong answer, now with confident-looking reasoning attached</td>
+      </tr>
+      <tr>
+        <td><strong>Self-consistency</strong></td>
+        <td>Sample several independent CoT completions for the same prompt and take a majority vote over their final answers</td>
+        <td>Different sampled paths err in different places; the plurality answer is more robust than any single greedy path</td>
+        <td>Multiplies inference cost by the number of samples</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sense-check:</strong> chain-of-thought changes only what the <em>examples</em> look like — question, steps, answer instead of question, answer — yet multi-step problems improve sharply, exactly as a human who is asked to "show your working" outperforms one forced to answer instantly.</p>
 </div>
 <h3 id="6.2.4-zero-shot-and-few-shot-inference">6.2.4 Zero-shot and few-shot inference</h3>
 <p>LLMs are language completion machines: they look in the training data and produce output tokens that answer your prompt. Sometimes you get garbage — so the way you set up the request matters.</p>
@@ -391,6 +476,52 @@
   </tbody>
 </table>
 <p>The trade-off is the context window — you cannot paste hundreds of examples at inference time, so you restrict yourself to a few. During training itself, people also use instruction fine-tuning with many examples, and there the context-window restriction does not apply. Prompt engineering, in one line: define and design your prompts intelligently so the LLM or Gen AI model gives you better results. Today's LLMs are even trained for prompt engineering — given an input prompt, they internally try to generate a better prompt so the model produces a better answer.</p>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — decoding: from next-token probabilities to actual text.</strong> At each step the model produces a probability distribution over the entire vocabulary for the next token. <em>Decoding</em> is the rule that picks one token from that distribution, appends it, and repeats. The prompt determines the distribution; the decoding rule determines how much risk the generation takes:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>Selection rule</th>
+        <th>Behaviour</th>
+        <th>Pick it when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Greedy search</strong></td>
+        <td>Always take the highest-probability token, \(w_t = \arg\max_w P(w \mid w_{<t})\)</td>
+        <td>Deterministic and reproducible; on long outputs it falls into repetition loops and can miss a high-probability sequence hidden behind one low-probability token</td>
+        <td>Short, factual, format-critical answers</td>
+      </tr>
+      <tr>
+        <td><strong>Beam search</strong></td>
+        <td>Keep the \(B\) highest-probability partial sequences (beams) each step; return the finished beam with the highest overall probability</td>
+        <td>Looks ahead past the greedy trap, but is not guaranteed to find the globally most probable sequence; tends toward dull, repetitive text on open-ended generation</td>
+        <td>Input-grounded tasks such as translation and summarization</td>
+      </tr>
+      <tr>
+        <td><strong>Temperature sampling</strong></td>
+        <td>Rescale the distribution with temperature \(\tau\) before sampling: \(p_i \propto \exp(z_i / \tau)\), where \(z_i\) are the model's raw logits</td>
+        <td>\(\tau \to 0\) sharpens the distribution until sampling becomes greedy; \(\tau = 1\) leaves it unchanged; \(\tau > 1\) flattens it toward uniform randomness</td>
+        <td>Controlling the overall conservatism of sampled text with one knob</td>
+      </tr>
+      <tr>
+        <td><strong>Top-\(k\) sampling</strong></td>
+        <td>Zero out all but the \(k\) most probable tokens, renormalize, then sample</td>
+        <td>Removes the long tail of implausible tokens; a fixed \(k\) fits flat distributions poorly (too permissive) and sharp ones poorly (too restrictive)</td>
+        <td>Open-ended generation where badly-ranked tokens must never surface</td>
+      </tr>
+      <tr>
+        <td><strong>Top-\(p\) (nucleus) sampling</strong></td>
+        <td>Take the smallest set of tokens whose cumulative probability exceeds \(p\), renormalize within that set, then sample</td>
+        <td>The candidate set grows and shrinks dynamically with the shape of the distribution — wide when the model is uncertain, narrow (often one token) when it is sure</td>
+        <td>Open-ended generation; the usual default partner for temperature</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked micro-example (top-\(p\) renormalization):</strong> suppose the next-token probabilities begin \(0.5, 0.3, 0.2, \dots\) and \(p = 0.8\). The smallest set whose cumulative mass reaches \(0.8\) is the first two tokens (\(0.5 + 0.3 = 0.8\)). Renormalizing within that set divides by \(0.8\), giving \(0.625\) and \(0.375\) — sampling then chooses between two plausible continuations, and the \(0.2\) tail token can never appear at this step. Combined with temperature, the practical recipe is: \(\tau\) sets <em>how flat</em> the distribution is, top-\(p\) (or top-\(k\)) sets <em>how much of its tail is even eligible</em>.</p>
+</div>
 <h3 id="6.2.5-generative-ai-and-its-relationship-to-llms">6.2.5 Generative AI and its relationship to LLMs</h3>
 <div class="key-concept">
   <p><strong>Gen AI</strong> is a generation task: from the name itself, it generates new data based on some content it has seen before — based on a given prompt, it generates new content. About 80% of today's applications use textual LLM models generating textual content; even code generation is textual content generation. But many LLM-based models are <strong>multimodal</strong>: they generate audio content, video content, images, and more.</p>
@@ -503,6 +634,33 @@
   </tbody>
 </table>
 <p>The general guidance: start simple and go to the complex; choose the LLM-based approach only when you have a requirement of near-100% accuracy, you have a lot of compute power, and explainability is not a big criterion.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — two baselines the four-family table compresses.</strong> Before any sequence model, textbook practice measures every tagger against two deliberately simple references:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Baseline / variant</th>
+        <th>How it decides</th>
+        <th>Reference performance</th>
+        <th>What it teaches</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Most-frequent-tag baseline</strong></td>
+        <td>For each word type, always output its most frequent tag in the training corpus. No context is consulted — the dictionary-lookup failure mode described for "back" in §6.3.8, made systematic</td>
+        <td>About 92% token accuracy on English treebank data — only ~5 points below the ~97% human/state-of-the-art ceiling, because most tokens are unambiguous words</td>
+        <td>An HMM's real contribution is those last few points: the ambiguous 14–15% of word types that cover over half of running tokens. Any tagger that cannot beat 92% has learned nothing</td>
+      </tr>
+      <tr>
+        <td><strong>Constraint cascade (rule-based, two-stage)</strong></td>
+        <td>Stage 1: a morphological analyzer / lexicon returns <em>all</em> parts of speech a word can take. Stage 2: thousands of hand-written context constraints prune the candidates inconsistent with their neighbours, winnowing the set to one tag</td>
+        <td>The earliest POS taggers (e.g. the English Constraint Grammar line of systems); precision is high where rules exist, but coverage is bounded by how many rules humans write</td>
+        <td>Explains the rule-based row of the table above: best explainability, poor scalability — and why statistical methods replaced hand-written constraint lists rather than the constraint idea itself</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <h3 id="6.3.6-traditional-pos-tags-and-open-word-classes">6.3.6 Traditional POS tags and open word classes</h3>
 <p>The traditional English set has eight parts of speech: noun, pronoun, verb, adjective, adverb, preposition, determiner (article), and interjection, plus auxiliaries and conjunctions.</p>
 <p>Fine-grained variants exist in industry: past and present tense of verbs, past participle, plural and singular nouns, proper and common nouns, comparative and superlative adjectives (big, bigger, biggest), different pronoun categories, and even tags for special characters like "and" and commas.</p>
@@ -558,6 +716,70 @@
 <p>Two tags deserve special mention because the words are so common in English: <strong>IN</strong>, the special tag for the preposition "in," and <strong>TO</strong>, the special tag for the preposition "to."</p>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> the single IN tag covers both prepositions and subordinating conjunctions — "although" in "although I left" is also IN. The word "to" is the exception: it gets its own tag, TO, not IN. When you read a tagged sentence, do not assume every two-letter tag maps to a single grammar role.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — all 45 tags, grouped.</strong> The set separates one idea per tag: within verbs it distinguishes tense and participle, within nouns number and properness, and it reserves single tags for constructions that would otherwise be ambiguous. The 36 core tags of the Penn Treebank set, with the punctuation/symbol tags that complete the 45-tag Treebank-3 set:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Group</th>
+        <th>Tags</th>
+        <th>Meaning</th>
+        <th>Examples</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Nouns</td>
+        <td>NN, NNS, NNP, NNPS</td>
+        <td>Singular/mass noun; plural noun; singular proper noun; plural proper noun</td>
+        <td>llama, llamas, IBM, Carolinas</td>
+      </tr>
+      <tr>
+        <td>Verbs</td>
+        <td>VB, VBD, VBG, VBN, VBP, VBZ</td>
+        <td>Base form; past tense; gerund; past participle; non-3rd-person singular present; 3rd-person singular present</td>
+        <td>eat, ate, eating, eaten, eat, eats</td>
+      </tr>
+      <tr>
+        <td>Adjectives</td>
+        <td>JJ, JJR, JJS</td>
+        <td>Adjective; comparative; superlative</td>
+        <td>yellow, bigger, wildest</td>
+      </tr>
+      <tr>
+        <td>Adverbs &amp; particles</td>
+        <td>RB, RBR, RBS, RP</td>
+        <td>Adverb; comparative adverb; superlative adverb; particle (in phrasal verbs)</td>
+        <td>quickly, faster, fastest, up / off</td>
+      </tr>
+      <tr>
+        <td>Pronouns</td>
+        <td>PRP, PRP&#36;, POS, WP, WP&#36;, WDT, WRB</td>
+        <td>Personal pronoun; possessive pronoun; possessive ending; wh-pronoun; wh-possessive; wh-determiner; wh-adverb</td>
+        <td>I / you, your, 's, what / who, whose, which / that, how / where</td>
+      </tr>
+      <tr>
+        <td>Determiners &amp; function words</td>
+        <td>DT, PDT, TO, MD, CC, IN, EX</td>
+        <td>Determiner; predeterminer; infinitive "to"; modal; coordinating conjunction; preposition/subordinating conjunction; existential "there"</td>
+        <td>a / the, all / both, to, can / should, and / but / or, of / although, there</td>
+      </tr>
+      <tr>
+        <td>Other</td>
+        <td>CD, FW, LS, SYM, UH</td>
+        <td>Cardinal number; foreign word; list-item marker; symbol; interjection</td>
+        <td>one / two, mea culpa, 1 / One, +, %, &amp;, ah / oops</td>
+      </tr>
+      <tr>
+        <td>Punctuation (completing the 45)</td>
+        <td>., ,, :, $, quotes, brackets</td>
+        <td>Sentence-final and internal punctuation, currency, and quotation/bracket tokens each carry their own tag</td>
+        <td>. , : &#36; " '' ( )</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Reading the table vertically explains two design choices students usually miss: the verb block (VB…VBZ) is why the HMM transition matrix needs dozens of states rather than one "verb" state — tense is a tag-level distinction the tagger must resolve along with everything else — and the pronoun/wh block is why a word like "that" is genuinely hard: WDT, IN, and DT are all live candidates for the same spelling.</p>
 </div>
 <h3 id="6.3.8-ambiguity-why-tagging-is-hard">6.3.8 Ambiguity: why tagging is hard</h3>
 <p>Natural language is very ambiguous, and this is the core difficulty of automatic tagging. Consider the single word "back" — it takes a different tag in each of these four sentences:</p>
@@ -812,6 +1034,41 @@ stateDiagram-v2
     </tbody>
   </table>
   <p><strong>Final result:</strong> smoothing covers rare <em>pairs</em> that were seen; a morphology-based unknown-word model supplies a nonzero emission for a word never seen, which is what keeps the Viterbi path from collapsing to zero on real text full of new names.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — learning the parameters without gold tags: Baum–Welch.</strong> Everything in §6.4.7 assumes a labeled corpus: the tags are known, so transitions and emissions are counted. HMMs pose three fundamental problems, and counting solves only the supervised version of the third:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Problem</th>
+        <th>Question</th>
+        <th>Solved by</th>
+        <th>Status in this lecture</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Evaluation</td>
+        <td>Given \(\pi, A, B\) and the words, what is \(P(w_1^n)\)?</td>
+        <td>Forward algorithm (sum version)</td>
+        <td>Worked in §6.4.3 — the evidence term dropped from Bayes' rule</td>
+      </tr>
+      <tr>
+        <td>Decoding</td>
+        <td>Given \(\pi, A, B\) and the words, what is the single best tag sequence?</td>
+        <td>Viterbi algorithm (max version)</td>
+        <td>Motivated in §6.5.4; the algorithm itself is taken up next</td>
+      </tr>
+      <tr>
+        <td><strong>Learning</strong></td>
+        <td>Given only the word sequences, estimate \(\pi, A, B\)</td>
+        <td><strong>Baum–Welch</strong>: iterative expectation–maximization (EM)</td>
+        <td>Supervised counting above; the unsupervised route is below</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The EM loop.</strong> Initialize \(\pi, A, B\) (randomly, or from a small labeled seed). Then repeat until the model likelihood stops improving: <strong>(E-step)</strong> run the forward algorithm and its backward counterpart to compute, for every position, the <em>expected</em> (soft) counts — how fractionally each state and each transition explains the observed words, \(\gamma_t(i)\) and \(\xi_t(i,j)\); <strong>(M-step)</strong> re-estimate each parameter by normalizing its expected counts. Note the M-step has exactly the counting form of §6.4.7, \(P(t_i \mid t_{i-1}) = C(t_{i-1}, t_i)/C(t_{i-1})\) — the only change is that hard counts from gold tags are replaced by expected counts inferred from the words alone. Each iteration is guaranteed not to decrease the likelihood of the observed data.</p>
+  <p><strong>Failure modes that supervised counting avoids:</strong> EM climbs to a <em>local</em> optimum, so different initializations must be tried and the highest-likelihood model kept; the learned states are unlabeled, so a state may converge onto "verbs" without knowing its name — aligning learned states to real tags needs some labeled anchor data; and training is far more expensive than counting, since every iteration runs forward–backward over the whole corpus. That is why POS tagging in practice prefers supervised counting from treebanks, reserving Baum–Welch for settings where only raw text exists.</p>
 </div>
 <h3 id="6.4.8-worked-example-disambiguating-race">6.4.8 Worked example: disambiguating "race"</h3>
 <div class="example-box">

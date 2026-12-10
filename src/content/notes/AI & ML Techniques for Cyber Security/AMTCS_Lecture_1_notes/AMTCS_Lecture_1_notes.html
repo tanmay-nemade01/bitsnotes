@@ -392,6 +392,14 @@
   <p><strong>Q:</strong> What is a hash collision?</p>
   <p><strong>A:</strong> A collision occurs when two different files produce the same hash value. This indicates a weak hashing algorithm. Strong cryptographic hashes like SHA-256 are designed to make collision probability astronomically small — roughly \(2^{-128}\) for collision resistance. A collision in SHA-256 would mean the algorithm is broken, which has not happened as of 2025. Weaker hashes like MD5 and SHA-1 <em>have</em> been collision-broken and should not be used for security-critical fingerprinting.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Why \(2^{128}\), not \(2^{256}\)? — The birthday bound:</strong> For one <em>specific pair</em> of distinct files, the probability that a 256-bit hash collides is \(2^{-256}\). But an attacker searching for <em>any</em> colliding pair gets one chance per pair, and \(q\) hashes contain \(\binom{q}{2} \approx q^{2}/2\) pairs. The expected number of collisions is therefore \(\lambda \approx q^{2}/2^{n+1}\) for an \(n\)-bit hash, and the probability of no collision is approximately \(e^{-\lambda}\):</p>
+  \[
+  P(\text{no collision among } q \text{ hashes}) \approx \exp\!\left(-\frac{q(q-1)}{2 \cdot 2^{n}}\right)
+  \]
+  <p>Setting \(\lambda \approx 1/2\) gives \(q \approx 2^{n/2}\): after roughly \(2^{128}\) SHA-256 evaluations the collision probability reaches about \(1 - e^{-1/2} \approx 39\%\), and \(q \approx 1.18 \times 2^{128}\) hashes give roughly even odds. This is the <em>birthday bound</em>: collision resistance is generically half the digest length (\(n/2\) bits), while finding a preimage of a <em>given</em> hash still costs about \(2^{n}\) work. SHA-256 therefore offers 128-bit collision resistance but 256-bit preimage resistance — for MD5 (\(n = 128\)) the generic bound is only \(2^{64}\), and cryptanalysis has pushed practical collisions far below even that.</p>
+</div>
 <p><strong>The data to collect at this level:</strong> files and their hash values.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> Hash-based detection is effective as a <em>first line</em> — fast, cheap, and easy to deploy. But it only catches known malware with known hashes. It is completely blind to zero-day attacks, polymorphic malware (which changes its own code with each copy), and even slightly modified variants. Think of it as a "most-wanted poster" — useful for catching known criminals, useless against someone in disguise.</p>
@@ -527,6 +535,11 @@
   </ul>
   <p>Each of these features can be extracted from NetFlow records without ever looking at packet content.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>How a flow record is actually produced — cache expiration and sampling:</strong> A flow exporter keeps a cache with one entry per active flow key (typically the five-tuple). Matching packets increment the entry's counters; entries are exported and removed when (a) the end of a TCP flow is detected (FIN/RST), (b) the <em>inactive (idle) timeout</em> fires — no packet seen for a configured period, commonly 15 s to 5 min, which is how packet-less protocols such as UDP expire, (c) the <em>active timeout</em> fires — a configured maximum lifetime, commonly 120 s to 30 min, which splits one long-lived transfer into a sequence of periodic records with delta counters, or (d) cache pressure forces premature expiration. The timeouts are an ML-relevant trade-off: a short active timeout makes a 30-minute exfiltration visible incrementally (thirty 60-second records) but multiplies record volume; a short idle timeout splits one slow conversation into many records.</p>
+  <p><strong>Sampling:</strong> At multi-gigabit rates exporters often sample — e.g., keep 1 packet in every \(N = 512\) — and scale estimates as \(\hat{x} = N \cdot x_{\text{observed}}\). This preserves large-flow totals (a 100,000-packet flow yields \(\approx 195\) sampled packets, an estimate of \(\approx 99{,}800 \pm\) a few percent) but creates a blind spot for small flows: a 10-packet connection has only a \(1 - (511/512)^{10} \approx 1.9\%\) chance of being sampled at all, so low-and-slow scans and short brute-force bursts can vanish from the data before any model sees them.</p>
+</div>
 <h3 id="1.3.3-semi-structured-data">1.3.3 Semi-Structured Data</h3>
 <p>Semi-structured data uses formats like JSON or XML with loosely defined schemas — the fields may vary from record to record, but there is some organizational structure.</p>
 <p><strong>Examples:</strong></p>
@@ -597,6 +610,41 @@
 </ol>
 <div class="warning-box">
   <p><strong>Pitfall — The pipeline is only as strong as its weakest link:</strong> If the ingestion layer drops events during a burst, the ML model has blind spots. If enrichment is stale (threat intelligence updated weekly instead of hourly), the model misses recent threats. If storage cannot handle the volume, data is sampled or discarded. The pipeline is infrastructure, and infrastructure decisions directly impact detection capability.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Mechanism — Normalization to a common schema:</strong> Stage 3's "consistent feature space" problem (Section 1.7.1, Challenge 3) is solved in production pipelines by mapping every source into one common event schema at ingestion, rather than writing per-source feature code. The Open Cybersecurity Schema Framework (OCSF) is the open standard for this: a Windows failed-logon event, a Linux authentication line, and a cloud audit record all map to a single Authentication event class with shared attributes — actor (user), source endpoint (IP), status (success/failure), and normalized event time — so one "failed logons per user per 10 minutes" feature can be computed across all sources. Good implementations version the schema (a registry rejects or quarantines records that fail validation), retain the raw event alongside the mapped one, and keep unmapped fields rather than silently discarding them, because a field dropped at ingestion can never become a feature later.</p>
+  <p><strong>Mechanism — Event time, windows, and late data:</strong> Streaming processors must decide <em>which</em> clock defines a window. <em>Event time</em> is when the event occurred at the source; <em>processing time</em> is when the pipeline happens to consume it. Temporal features are only meaningful in event time, but event time admits late and out-of-order records, handled by a <em>grace period</em>: a record arriving after window-end plus grace is dropped from that window. The standard window shapes are:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Window</th>
+        <th>Definition</th>
+        <th>Security use</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Tumbling</strong></td>
+        <td>Fixed size, non-overlapping, gap-less (size = advance)</td>
+        <td>Failed logons per fixed 5-minute bucket</td>
+        <td>Cheap; an attack straddling a boundary is split across two buckets</td>
+      </tr>
+      <tr>
+        <td><strong>Hopping</strong></td>
+        <td>Fixed size, overlapping (e.g., 5-minute size, 1-minute advance)</td>
+        <td>Smoother rate features re-evaluated every minute</td>
+        <td>A record belongs to several windows — more state, finer time resolution</td>
+      </tr>
+      <tr>
+        <td><strong>Session</strong></td>
+        <td>Data-driven; closes after a configured inactivity gap</td>
+        <td>User/attacker session reconstruction, dwell-time features</td>
+        <td>Window boundaries move as late events arrive and merge sessions</td>
+      </tr>
+    </tbody>
+  </table>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> This is a vanilla pipeline — any domain's data pipeline looks roughly the same. The security-specific value comes from the features extracted and the models built at the final stage. The pipeline itself is necessary but not sufficient; it is the foundation on which detection is built.</p>
@@ -673,6 +721,59 @@
 <div class="important-note">
   <p><strong>Q:</strong> Can we say feature engineering outsources the domain expert's thought process to the ML model?</p>
   <p><strong>A:</strong> Yes. You are translating your domain knowledge into features. An experienced threat hunter knows what to look for in logs — "if I see a user authenticating from two countries within 10 minutes, that is impossible travel." Feature engineering encodes that knowledge (impossible travel detection) so the ML model can apply it at scale across millions of login events.</p>
+</div>
+
+<div class="example-box">
+  <p><strong>Missing feature family — Temporal (rolling-window) features:</strong> The four challenges above are detected from <em>patterns over time</em>, yet Section 1.5.3's feature list is static. The standard remedy is to compute, for each entity (user, host, IP) and each event at time \(t\), aggregates over a trailing window \(W\): the event count \(\text{count}_{W}(t) = \#\{\text{events in } (t-W, t]\}\), the number of <em>distinct</em> values (source IPs, destinations), the <em>time since the previous event</em> for that entity, and the mean inter-arrival gap inside the window. Worked trace — five authentication failures for one account, features computed with \(W = 10\) minutes:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Event time</th>
+        <th>Source IP</th>
+        <th>Failures in trailing 10 min</th>
+        <th>Distinct IPs in window</th>
+        <th>Gap since previous failure</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>09:00</td>
+        <td>A</td>
+        <td>1</td>
+        <td>1</td>
+        <td>— (first in window)</td>
+      </tr>
+      <tr>
+        <td>09:01</td>
+        <td>A</td>
+        <td>2</td>
+        <td>1</td>
+        <td>1 min</td>
+      </tr>
+      <tr>
+        <td>09:02</td>
+        <td>B</td>
+        <td>3</td>
+        <td>2</td>
+        <td>1 min</td>
+      </tr>
+      <tr>
+        <td>09:04</td>
+        <td>B</td>
+        <td>4</td>
+        <td>2</td>
+        <td>2 min</td>
+      </tr>
+      <tr>
+        <td>09:20</td>
+        <td>B</td>
+        <td>1</td>
+        <td>1</td>
+        <td>16 min</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>At 09:04 the feature vector (4 failures, 2 distinct IPs, mean gap \(\approx 1.3\) min) separates sharply from the same user's normal profile (typically 1–2 logons per day, gaps of hours) — this is exactly the brute-force and impossible-travel signal, expressed as computable features. Two design rules follow: windows must be computed in <em>event time</em> (Section 1.4.1) or late-arriving logs silently corrupt the counts, and a second, much longer window (e.g., 30 days) should be maintained alongside the 10-minute one, because slow APT activity is invisible at any single short timescale.</p>
 </div>
 <h3 id="1.5.3-feature-types-and-transformations">1.5.3 Feature Types and Transformations</h3>
 <p><strong>Numerical Features</strong></p>
@@ -808,8 +909,33 @@
   <p>When people returned to office, the VPN-tuned models broke <em>again</em> — the distribution shifted back, and features that had been informative during WFH (VPN session duration, split-tunnel vs. full-tunnel patterns) were no longer relevant.</p>
   <p>This is a concrete example of <em>concept drift</em> — the statistical relationship between features and labels changes over time. In security, concept drift is not an edge case; it is the norm.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Measuring drift — types and the Population Stability Index (PSI):</strong> "Drift" is three different failures wearing one name, and they need different responses: <em>covariate drift</em> — the feature distribution changes (\(P(X)\) shifts, e.g., all logons arrive via one VPN exit IP) while \(P(Y \mid X)\) still holds; <em>label drift</em> — the base rate of the target changes (\(P(Y)\) shifts, e.g., attack prevalence during an incident); and <em>concept drift</em> proper — the feature-to-label relationship itself changes (\(P(Y \mid X)\) shifts, e.g., "unusual hour" stops meaning "suspicious" when the whole company moves time zones). PSI detects the first two from unlabeled production data by comparing binned feature shares between a reference window (expected, \(e_i\)) and the current window (actual, \(a_i\)):</p>
+  \[
+  \mathrm{PSI} = \sum_{i} (a_i - e_i) \ln\frac{a_i}{e_i}
+  \]
+  <p>Each term is non-negative and zero only if the shares match. The conventional reading is PSI \(< 0.1\) stable, \(0.1\)–\(0.25\) a moderate shift to investigate, \(> 0.25\) a significant shift — a heuristic from credit-scorecard practice, not a statistical significance level, so thresholds should be tuned per feature.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — Office vs. work-from-home:</strong> Bin the feature "share of a user's logons arriving via VPN." Office baseline (expected): \([0.80, 0.15, 0.05]\) for bins \(<10\%\), \(10\text{–}50\%\), \(>50\%\). Work-from-home month (actual): \([0.20, 0.30, 0.50]\). Then:</p>
+  <ul>
+    <li>Bin 1: \((0.20 - 0.80)\ln(0.20/0.80) = (-0.60)(-1.386) = 0.832\)</li>
+    <li>Bin 2: \((0.30 - 0.15)\ln(0.30/0.15) = (0.15)(0.693) = 0.104\)</li>
+    <li>Bin 3: \((0.50 - 0.05)\ln(0.50/0.05) = (0.45)(2.303) = 1.036\)</li>
+    <li><strong>PSI \(\approx 1.97\)</strong> — far above \(0.25\): the model is operating on a different population and must be revalidated or retrained, exactly the COVID failure above. The remedy differs by drift type: covariate drift calls for re-binning/reweighting and possibly retraining on the new regime; if the return to office shifts shares back, a second PSI jump signals that the WFH-tuned model must be retired in favour of the original — drift monitoring must run in both directions, per feature, not just on overall accuracy.</li>
+  </ul>
+</div>
 <p><strong>Challenge 2 — Time synchronization:</strong></p>
 <p>Building temporal models requires all machines to be NTP-synchronized. If Machine A logs an event at 10:05:00 and Machine B logs a related event at 10:05:00 but Machine B's clock is 3 minutes fast, the reconstructed timeline is wrong. For APT detection — where the attack unfolds over days or weeks — even small clock drifts can corrupt the temporal relationships that models depend on.</p>
+
+<div class="example-box">
+  <p><strong>Worked calculation — What NTP actually computes:</strong> NTP exchanges four timestamps: \(T_1\) client sends, \(T_2\) server receives, \(T_3\) server replies, \(T_4\) client receives. Assuming symmetric network delay, the clock offset \(\theta\) (server clock relative to client clock) and round-trip delay \(\delta\) are:</p>
+  \[
+  \theta = \tfrac{1}{2}\left[(T_2 - T_1) + (T_3 - T_4)\right], \qquad \delta = (T_4 - T_1) - (T_3 - T_2)
+  \]
+  <p>Suppose the server clock is 3.000 s ahead, one-way delay is 2 ms each way, and server processing takes 3 ms. Taking \(T_1 = 0.000\) s (client clock): \(T_2 = 3.002\), \(T_3 = 3.005\), \(T_4 = 0.007\) s. Then \(\theta = \tfrac{1}{2}[(3.002 - 0) + (3.005 - 0.007)] = \tfrac{1}{2}(3.002 + 2.998) = 3.000\) s, and \(\delta = (0.007 - 0) - (3.005 - 3.002) = 0.004\) s \(= 4\) ms — the offset is recovered exactly in spite of the delay. The residual error comes only from <em>asymmetric</em> paths: if forward and reverse delays differ by \(d\), the offset estimate is wrong by \(d/2\), which is why congested or routed-differently paths degrade synchronization. Engineering consequence for ML: monitor NTP offset and jitter per log source as a data-quality signal; a source whose offset drifts by minutes will poison event-time windows and sequence features (Section 1.5.2) even though every individual log line looks valid.</p>
+</div>
 <p><strong>Challenge 3 — Log source diversity:</strong></p>
 <p>Different network segments may use different logging formats, different retention policies, and different collection mechanisms. A Windows domain controller logs authentication events differently than a Linux server. A cloud service (AWS CloudTrail) produces JSON logs; a legacy router produces syslog. Harmonizing these into a consistent feature space is a significant engineering challenge.</p>
 <p><strong>Challenge 4 — False positive management:</strong></p>
@@ -851,6 +977,14 @@
 <div class="warning-box">
   <p><strong>Pitfall — Stale intelligence:</strong> Threat intelligence has a shelf life. Malware C2 infrastructure changes frequently — an IP that was malicious last month might be reassigned to a legitimate service this month. Intelligence feeds must be continuously updated, and confidence scores must decay over time.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Quantifying staleness — confidence decay:</strong> STIX 2.1 expresses a producer's confidence as an integer from 0 to 100 expressing confidence in the correctness of the data (not a calibrated probability), with normative bands such as Low (1–29), Medium (30–69), and High (70–100). Production platforms operationalize the "shelf life" above with an explicit decay rule per indicator type: score falls over time since creation (or last corroborating sighting) until the indicator is revoked and drops out of detection feeds. One continuous form is exponential decay with half-life \(h\):</p>
+  \[
+  c(t) = c_0 \cdot 2^{-t/h} = c_0 \exp\!\left(-\frac{\ln 2 \cdot t}{h}\right)
+  \]
+  <p>Worked example — an IP indicator published at High confidence (\(c_0 = 85\)) with a 7-day half-life: \(c(0) = 85\), \(c(7\text{ d}) = 42.5\), \(c(14\text{ d}) \approx 21.3\), \(c(21\text{ d}) \approx 10.6\). It crosses out of the High band immediately in effect (below 70 within \(\approx 2\) days) and drops below the Low/Medium boundary of 30 at \(t = h \log_2(85/30) \approx 10.5\) days — the point where automated <em>blocking</em> on this indicator should give way to alerting-only. The half-life is the policy knob and is strongly type-dependent: IP addresses and URLs rotate fastest (production decay rules revoke them in weeks), domains last months, and file hashes — which identify a fixed artifact — remain meaningful for years. A fresh sighting resets the clock: decay is always measured from the last corroboration, not from first publication.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Threat intelligence enriches raw data with context — transforming "connection to IP X" into "connection to known C2 server for ransomware family Y." Sources include CSK/CERT-In, Mandiant, MITRE ATT&amp;CK, and commercial feeds. The key challenge is freshness — intelligence has a shelf life and must be continuously updated.</p>
   <p><strong>Bridge:</strong> Augmented data and good features are necessary but not sufficient. The system must also meet stringent performance requirements — detection speed, coverage, explainability, and alert fatigue management.</p>
@@ -867,6 +1001,11 @@
 <p><strong>Explainability:</strong> Security analysts need to understand <em>why</em> an alert was triggered, not just <em>that</em> it was triggered. An ML model that outputs "malicious: 94% confidence" without explanation is operationally useless — the analyst cannot prioritize the alert, cannot write a response playbook, and cannot validate whether the model is working correctly. Explainability requirements constrain model choice: a decision tree with clear rules is often preferred over a deep neural network with higher accuracy but no interpretable reasoning.</p>
 <div class="warning-box">
   <p><strong>Pitfall — The accuracy-explainability trade-off:</strong> The most accurate models (deep neural networks, ensemble methods) are often the least explainable. In security, this trade-off is critical: a black-box model that catches 95% of attacks but cannot explain its reasoning will generate alerts that analysts ignore. A simpler model that catches 85% of attacks with clear, auditable rules may be operationally superior.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Mechanism — Two kinds of explainability, and how the post-hoc ones compute their answers:</strong> <em>Intrinsic</em> explainability needs no explanation machinery: a short decision tree or rule list <em>is</em> its own explanation, at the cost of restricting the model class. <em>Post-hoc</em> methods explain an unrestricted black box by fitting a simpler surrogate around one prediction. <strong>LIME</strong> (Local Interpretable Model-Agnostic Explanations) generates perturbed copies of the input near the instance being explained, scores them with the black box, and fits a sparsity-regularized local linear model weighted by proximity to that instance — the large coefficients are reported as the reasons for the alert. <strong>SHAP</strong> (SHapley Additive exPlanations) instead assigns each feature a Shapley value \(\phi_i\) — its average marginal contribution over all possible feature orderings — giving an additive decomposition \(f(x) = \phi_0 + \sum_i \phi_i\), where \(\phi_0\) is the baseline (average) output. SHAP is the unique additive attribution satisfying local accuracy (contributions sum exactly to the model output), missingness, and consistency.</p>
+  <p><strong>Worked trace — reading a SHAP alert:</strong> A detector outputs a maliciousness score of \(0.89\) for a login event. Baseline \(\phi_0 = 0.05\) (average session). Attributions: failed logons in last 10 min \(+0.45\), impossible-travel geolocation \(+0.30\), new device fingerprint \(+0.12\), destination port 443 \(-0.03\): \(0.05 + 0.45 + 0.30 + 0.12 - 0.03 = 0.89\). The analyst sees <em>which</em> features pushed the score up or down and by how much. Two costs bound both methods: exact Shapley values are exponential in the number of features, so practice uses sampling or kernel approximations whose fidelity must be checked; and a local surrogate (LIME) is only faithful <em>near</em> the explained instance — the explanation can be wrong wherever the surrogate diverges from the model, so explanations themselves need validation before they are trusted in a playbook.</p>
 </div>
 <p><strong>Alert fatigue:</strong> Too many false positives cause analysts to ignore real alerts. This is the operational death spiral:</p>
 <ol>

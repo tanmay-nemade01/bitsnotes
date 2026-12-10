@@ -273,6 +273,67 @@
   <li><code>junit</code> — a pipeline step provided by the plugins to perform unit tests, used in the example's test stage.</li>
 </ul>
 <p>So the shape of the file mirrors the shape of the workflow: an agent to run on, stages to organize the work, and steps inside each stage to do the actual commands.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Full Declarative Directive Set:</strong> The five keywords above are the skeleton of a Declarative Pipeline, not the whole language. A production Jenkinsfile normally also declares the missing pieces below. One clarification first: in official Jenkins terms, <em>scripted</em> and <em>declarative</em> are two syntaxes, not two storage locations — both can be written in a Jenkinsfile committed to source control. Scripted Pipeline is a limited form of Groovy programming (full flow control, loops, conditionals), while Declarative Pipeline is a simplified, opinionated, structured subset built around sections and directives, which is why it reads like a form rather than a program.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Directive / section</th>
+        <th>What it controls</th>
+        <th>Typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>tools</code></td>
+        <td>Selects pre-configured tool installations (Maven, JDK, Gradle) and puts them on the <code>PATH</code>; the tool must first be registered under Manage Jenkins → Tools</td>
+        <td>Pinning the exact Maven/JDK version for every build instead of trusting whatever the agent happens to have</td>
+      </tr>
+      <tr>
+        <td><code>environment</code></td>
+        <td>Key–value pairs exported as environment variables; a stage-level block overrides the pipeline-level one</td>
+        <td>Build flags, target environment names, and — via the <code>credentials()</code> helper — secrets injected from the Jenkins credential store instead of being written in the file</td>
+      </tr>
+      <tr>
+        <td><code>options</code></td>
+        <td>Pipeline- or stage-level behaviour switches</td>
+        <td><code>timeout()</code> so a hung stage is aborted, <code>retry()</code> for flaky stages, <code>buildDiscarder</code> to bound retained builds and artifacts, <code>disableConcurrentBuilds()</code> for shared deploys</td>
+      </tr>
+      <tr>
+        <td><code>parameters</code></td>
+        <td>Typed inputs asked for when the pipeline is triggered (string, text, boolean, choice, password), exposed to steps through the <code>params</code> object</td>
+        <td>Manually triggered release pipelines that ask "which environment, which version?"</td>
+      </tr>
+      <tr>
+        <td><code>triggers</code></td>
+        <td>Automatic re-triggering from inside the file (<code>cron</code>, <code>pollSCM</code>, <code>upstream</code>)</td>
+        <td>Scheduled nightly pipelines; unnecessary when a webhook from the hosted Git provider already drives the build</td>
+      </tr>
+      <tr>
+        <td><code>when</code> (stage-level)</td>
+        <td>Decides whether a stage runs at all: branch, tag, change request, changeset, environment value, or arbitrary expression, composable with <code>allOf</code>, <code>anyOf</code>, <code>not</code></td>
+        <td>Running the Deploy stage only on <code>main</code>, or the release-upload stage only when a tag is built</td>
+      </tr>
+      <tr>
+        <td><code>parallel</code> (stage-level)</td>
+        <td>Runs sibling stages concurrently; a failing branch can optionally fail the rest fast</td>
+        <td>The parallel testing across environments described in the end-to-end flow, expressed directly in the file</td>
+      </tr>
+      <tr>
+        <td><code>post</code></td>
+        <td>Steps executed on completion, selected by condition: <code>always</code>, <code>success</code>, <code>failure</code>, <code>unstable</code>, <code>changed</code>, <code>cleanup</code></td>
+        <td>Publishing JUnit reports and cleaning workspaces <code>always</code>; sending failure notifications only on <code>failure</code></td>
+      </tr>
+      <tr>
+        <td><code>agent</code> variants</td>
+        <td>Beyond <code>any</code>: <code>none</code> (each stage declares its own), label expressions, <code>docker</code> / <code>dockerfile</code> containers, and <code>kubernetes</code> pods</td>
+        <td>Per-stage isolation — build in a Maven container, test in a JDK container, each on a fresh ephemeral environment</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The pattern to notice: the minimal skeleton says <em>where</em> and <em>what</em>; the directives above add <em>how reliably</em> (timeout, retry), <em>under what condition</em> (when), <em>in what shape</em> (parallel), and <em>what happens afterwards regardless of outcome</em> (post). A Jenkinsfile that only uses the skeleton works; a Jenkinsfile that uses the full set is operable.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked example — a minimal Jenkinsfile, read line by line:</strong></p>
   <pre><code>pipeline {
@@ -304,6 +365,73 @@
 <div class="warning-box">
   <p><strong>Pitfall:</strong> deploying without a success check. The defensive pattern exists because a failed build can still leave half-written output, and pushing that output would ship broken software. The checks — build is not null, result is success, output exists — gate the publish so deployment only ever sees a passing build.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked example — the same pipeline grown up:</strong> The minimal Jenkinsfile from earlier grows with the directives above. Read it as a trace of one run on a feature branch, then on <code>main</code>.</p>
+  <pre><code>pipeline {
+    agent any
+    tools {
+        maven 'apache-maven-3.9'
+        jdk 'jdk-17'
+    }
+    environment {
+        APP_ENV = 'staging'
+        REPO_CREDS = credentials('artifact-repo-deploy')
+    }
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+    }
+    stages {
+        stage('Build') {
+            steps {
+                sh 'mvn -B clean package'
+            }
+        }
+        stage('Test') {
+            parallel {
+                stage('Unit Tests') {
+                    steps {
+                        sh 'mvn -B test'
+                        junit 'target/surefire-reports/*.xml'
+                    }
+                }
+                stage('Static Analysis') {
+                    steps {
+                        sh 'mvn -B spotbugs:spotbugs'
+                    }
+                }
+            }
+        }
+        stage('Package') {
+            steps {
+                sh 'mvn -B deploy'
+            }
+        }
+        stage('Deploy') {
+            when {
+                branch 'main'
+                environment name: 'APP_ENV', value: 'staging'
+            }
+            steps {
+                sh 'make publish'
+            }
+        }
+    }
+    post {
+        always {
+            echo 'Pipeline finished; reports archived as build artifacts.'
+        }
+        failure {
+            echo 'Build failed — see the Test stage reports before retrying.'
+        }
+        cleanup {
+            echo 'Workspace cleanup runs last, whatever the result.'
+        }
+    }
+}</code></pre>
+  <p><strong>Walk through the run:</strong> (1) <code>tools</code> resolves pre-configured Maven and JDK installations onto the <code>PATH</code>, so the build does not depend on whatever happens to be installed on the agent. (2) <code>environment</code> sets <code>APP_ENV</code> for every step, and <code>credentials()</code> binds the <code>artifact-repo-deploy</code> credential from the Jenkins store as <code>REPO_CREDS</code> — the secret lives in Jenkins, never in the repository, and is masked in console output. (3) <code>options</code> caps the whole run at 30 minutes and retains only the last 20 builds. (4) The Test stage's <code>parallel</code> block runs unit tests and static analysis concurrently; by default both branches run to completion so both reports survive. (5) The Deploy stage's <code>when</code> requires <em>both</em> conditions — on a feature branch the gate fails and the stage is skipped entirely, which is the declarative form of "only main deploys." (6) <code>post</code> runs after the stages regardless: <code>always</code> archives reporting for every outcome, <code>failure</code> adds the diagnostic message only when the run failed, and <code>cleanup</code> is guaranteed to execute last.</p>
+  <p><strong>Sense-check:</strong> change exactly one thing — trigger the same Jenkinsfile from a feature branch — and only the Deploy stage's behaviour changes (skipped, not failed). That isolation is the point of <code>when</code>: conditions gate stages without breaking the pipeline.</p>
+</div>
 <h3 id="12.4.6-separate-jobs-or-a-single-jenkinsfile">12.4.6 Separate Jobs or a Single Jenkinsfile?</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Which is better: creating three different jobs and triggering them one after another, or creating a single Jenkinsfile pipeline?</p>
@@ -333,6 +461,16 @@
 <p><strong>2. It is durable.</strong> Pipelines written as a Jenkinsfile survive both planned and unplanned restarts of the Jenkins master. A script is a script — restarting the server does not erase the definition, because it is stored as text, not in some ephemeral UI state. When the master crashes and comes back, the pipeline definition is still there, waiting in the repository.</p>
 <p><strong>3. It can pause.</strong> Pipelines can automatically stop and wait for human input or approval before continuing. Jenkins has plugins for manual intervention, so you place a pause wherever a human gate is needed; the pipeline stops there and waits until a team member addresses the input, and then the pipeline continues — not restarts, continues. The pause is the pipeline's way of saying "this step needs a human decision," and after the decision it resumes from exactly where it stopped.</p>
 <p><strong>4. It is versatile.</strong> You can perform work in parallel. The Jenkinsfile lets you run independent branches of work side by side instead of waiting for everything serially. A test suite can split across several environments at once, and independent stages do not have to queue behind each other.</p>
+<div class="key-concept">
+  <p><strong>Why durability and pausing actually work — the CPS mechanism:</strong> Benefits 2 and 3 above are not magic; they follow from how Pipeline executes a Jenkinsfile. The script is transformed into continuation-passing style (CPS) Groovy: instead of running straight through in memory, execution is broken at every step boundary, and the pipeline's transient state — which stage it is in, which local variables are live, what the next step should be — is serialized and written to disk on the controller <em>frequently</em>, as each step completes. That is precisely what lets a running pipeline survive an unexpected controller restart or crash: on startup Jenkins reloads the saved state and resumes from the last completed step rather than starting over. A paused <code>input</code> or approval stage is just the extreme case — the pipeline waits in that durable state, however long the human takes, because its position is stored, not held in fragile memory.</p>
+  <p>Three consequences follow from the mechanism, and each shows up as a practical constraint:</p>
+  <ul>
+    <li><strong>State must be serializable.</strong> Anything held in a pipeline variable across a step — an open file handle, a raw network socket, an arbitrary Java object — cannot be written to disk and reloaded. Pipelines that store exotic objects in variables fail exactly at a restart or pause point. Heavy computation belongs in a shell step on an agent, or in an <code>@NonCPS</code>-annotated function.</li>
+    <li><strong><code>@NonCPS</code> is the escape hatch, with a price.</strong> Functions annotated <code>@NonCPS</code> run on the controller with the full, fast Groovy language and non-serializable types — but they execute <em>without</em> durability, they must not call pipeline steps internally, and errors inside them can be swallowed, making failures confusing. Use them for pure transformations of data, never for orchestration.</li>
+    <li><strong>Durability is tunable, and the default costs I/O.</strong> Because state is written constantly, a controller with slow or networked storage spends noticeable time on disk writes for large pipelines. Jenkins therefore offers speed/durability settings ranging from maximum survivability (write everything, atomically) down to performance-optimized modes that write less often and risk losing a running pipeline's state on an abrupt, ungraceful shutdown. The recommended posture is performance-optimized as the global default, with maximum durability reserved for pipelines like production deployments where the execution record itself is an audit artifact — the same pipelines that modify critical infrastructure.</li>
+  </ul>
+  <p><strong>Sense-check:</strong> the lecture's claim "it continues, not restarts" is literally the CPS state reload. Whenever a pipeline seems to "remember" where it was across a restart or a long human wait, what it is remembering is serialized state on disk — and anything that cannot be serialized is the first thing to break.</p>
+</div>
 <div class="important-note">
   <p>The first benefit is the root of the other three. Because the Jenkinsfile is source code, it gets history and rollback (disaster recovery), it survives as durable text (restarts), it can carry explicit human gates (pauses), and it can express complex shapes like parallel work. What the class concluded in the previous section is now spelled out: the Jenkinsfile gets every benefit of a version control system.</p>
 </div>
@@ -415,6 +553,52 @@
   <li>The <strong>change id</strong> variable is an identifier corresponding to some kind of change request, such as a pull request number; providing it makes clear for which particular change this branch was triggered or created.</li>
 </ul>
 <div class="important-note">
+  <p><strong>Beyond the Lecture — The Actual Variable Names and What Indexing Really Does:</strong> The two variables above are exposed to the Jenkinsfile as environment variables with exact names, and a multibranch project sets a wider family whenever the run is for a pull request or a tag. A Jenkinsfile can branch on any of them directly:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variable</th>
+        <th>Set when</th>
+        <th>What it tells the pipeline</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>BRANCH_NAME</code></td>
+        <td>Every multibranch run</td>
+        <td>The branch being built (for example <code>feature/login</code>); for pull requests it takes the synthetic form <code>PR-42</code>, not the source branch name</td>
+      </tr>
+      <tr>
+        <td><code>CHANGE_ID</code></td>
+        <td>Pull/change-request runs</td>
+        <td>The change-request identifier, such as the pull request number</td>
+      </tr>
+      <tr>
+        <td><code>CHANGE_URL</code>, <code>CHANGE_TITLE</code></td>
+        <td>Pull/change-request runs</td>
+        <td>The web address of the pull request and its title — directly usable in build notifications</td>
+      </tr>
+      <tr>
+        <td><code>CHANGE_TARGET</code>, <code>CHANGE_BRANCH</code></td>
+        <td>Pull/change-request runs</td>
+        <td>The branch the change wants to merge <em>into</em> (target), and the source branch the change comes <em>from</em>; <code>CHANGE_FORK</code> names the fork when the source lives in another fork</td>
+      </tr>
+      <tr>
+        <td><code>CHANGE_AUTHOR</code>, <code>CHANGE_AUTHOR_DISPLAY_NAME</code>, <code>CHANGE_AUTHOR_EMAIL</code></td>
+        <td>Pull/change-request runs</td>
+        <td>Who opened the change — the Jenkinsfile equivalent of "notify the author," and the input to untrusted-author safeguards on pull-request builds</td>
+      </tr>
+      <tr>
+        <td><code>TAG_NAME</code></td>
+        <td>Tag builds</td>
+        <td>The tag being built (for example <code>v2.4.1</code>), so release stages can gate on <code>when { buildingTag() }</code> instead of guessing from a branch name</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Two indexing mechanics sit underneath these variables. First, <strong>discovery is a scan, not a watch</strong>: on save, Jenkins scans the repository once and creates a child pipeline per branch that contains a Jenkinsfile. By default it does <em>not</em> automatically re-index for later branch additions or deletions — the periodic "scan" trigger from the paragraph above is what makes new branches appear, with the interval trading feedback latency against scan load on the hosted Git provider. A <code>when { changeRequest() }</code> or <code>when { branch 'main' }</code> stage condition is how one Jenkinsfile then behaves differently on a pull request than on the trusted branch, without maintaining separate files.</p>
+  <p>Second, <strong>orphaned child pipelines are a lifecycle decision</strong>: when a branch is deleted, its discovered pipeline becomes orphaned. Multibranch projects carry an orphaned-item strategy that decides how long such dead pipelines are retained before removal — set it deliberately, because an unbounded setting accumulates stale jobs for every deleted branch, while an aggressive one deletes the history of a branch someone is still debugging. The webhook alternative to periodic scanning (the hosted provider notifies Jenkins of pushes) reduces discovery latency but does not remove the need for a periodic rescan as a backstop against missed events.</p>
+</div>
+<div class="important-note">
   <p>Both variables turn an anonymous automated run into a traceable event. Without them, a run is just "some pipeline execution"; with them, the logs and notifications say "this run belongs to branch <code>feature/login</code> and pull request #42." That traceability is what lets a team look at a failing build and immediately know which work caused it.</p>
 </div>
 <div class="warning-box">
@@ -488,6 +672,36 @@
 <p>Several tools and technologies manage artifacts via an artifact repository. The named ones are JFrog (Artifactory), Nexus, Maven, and Helix Core.</p>
 <p>JFrog has earned the most attention in the market when it comes to artifacts — the instructor notes you have almost certainly heard of it — but Nexus and Helix Core are legitimate alternatives, and Maven itself plays a role in artifact management alongside its build duties. Maven is the interesting case: it is primarily a build tool, but its local repository (<code>~/.m2/repository</code>) and its publish workflow make it a natural part of artifact handling in Java projects.</p>
 <p>Real-world: JFrog Artifactory and Sonatype Nexus are the two names that dominate industry artifact storage; a typical enterprise CI/CD stack pairs Jenkins with one of them, with Maven handling the build-to-repository handoff. When you see a DevOps job description asking for "binary repository management," it is usually asking for Artifactory or Nexus.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Three Repository Types Behind the Three Roles:</strong> Section 12.7.2 listed what an artifact repository <em>provides</em>; in practice those roles map onto three concrete repository types, and a real installation combines all three. Both major tools use the same taxonomy under slightly different names (Artifactory: local / remote / virtual; Nexus: hosted / proxy / group).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Repository type</th>
+        <th>How it works</th>
+        <th>Resolution and promotion behaviour</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Local / hosted</strong></td>
+        <td>Physically stores artifacts <em>deployed to it</em> — your own builds published by the pipeline, staged per environment if desired</td>
+        <td>One package type is fixed at creation and cannot be changed later; the repository indexes that format and computes its metadata, which is why wrong-type uploads are not indexed. This is the write target in a publish step such as <code>mvn deploy</code></td>
+      </tr>
+      <tr>
+        <td><strong>Remote / proxy</strong></td>
+        <td>A cached proxy in front of an upstream repository (Maven Central, npm registry, Docker Hub): on a miss it fetches from upstream, stores a local copy, and serves the copy thereafter</td>
+        <td>Subsequent reads are answered from cache, so builds survive upstream outages and stop paying upstream latency — the concrete mechanism behind the "own universe without internet" claim in 12.7.6. Metadata has its own cache lifetime, separate from the immutable artifacts</td>
+      </tr>
+      <tr>
+        <td><strong>Virtual / group</strong></td>
+        <td>Aggregates several local and remote repositories <em>of the same package type</em> behind a single logical URL; stores nothing itself</td>
+        <td>Resolution order is fixed: local repositories first, then remote caches, then the remote repositories themselves — internal builds are found fastest, upstream is the last resort. Build tools point at this one URL, so administrators can re-order, add, or retire underlying repositories without touching a single client configuration</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Promotion, mechanically:</strong> the "promotion record" role from 12.7.2 is implemented by moving or copying the <em>same artifact bytes</em> between local repositories (dev → staging → prod), typically with a status property stamped on the artifact at each step. The pipeline stores the binary once at build time; test stages <em>retrieve that binary</em> and run against it; each stage's outcome is recorded against it in the repository's index — so only binaries that passed acceptance testing are ever made available to later stages. Promotion never recompiles: bytes, hash, and identity stay constant, only the repository location and status change. Release repositories can additionally be made immutable, so a published version coordinate can never be silently overwritten — that immutability is what turns "which version is correct?" from a question of trust into a question of lookup.</p>
+</div>
 <h3 id="12.7.4-choosing-a-tool-the-feature-checklist">12.7.4 Choosing a Tool: the Feature Checklist</h3>
 <p>When you opt for an artifact repository, you should check whether the tool supports the features that matter. The checklist given in class has five items:</p>
 <ul>
@@ -594,6 +808,41 @@
   <p>The picture: a master node in the center, connected to several slave nodes around it. The master owns the configuration, the job definitions, and the results; each slave owns an executor and a workspace. When a job arrives, the master assigns it to a slave, the slave runs the steps, and the results flow back to the master.</p>
 </div>
 <p>The benefit of the division: the master is no longer doing heavy compilation work itself, so it stays responsive, and the team can add slaves when demand grows. The topology is why <code>agent any</code> in a Jenkinsfile works the way it does — Jenkins picks whichever available agent (slave) can take the work.</p>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Controller/Agent Mechanics: Executors, Labels, and the Built-in Node:</strong> Current Jenkins documentation renames the two halves of this topology: the <em>master</em> is now the <strong>controller</strong> (it administers agents and orchestrates work — scheduling jobs, monitoring agents, holding configuration and results), and each <em>slave</em> is an <strong>agent</strong> (a Java process, on a physical machine, virtual machine, container, or cloud computer, that connects back to the controller and executes steps). The old words still appear in older material and configuration, but the allocation rules below are what make <code>agent any</code> behave as described.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Concept</th>
+        <th>Mechanism</th>
+        <th>Consequence for the topology</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Executor</strong></td>
+        <td>A single concurrent work slot on a node; an agent with <code>k</code> executors can run <code>k</code> builds or stages at once, each in its own workspace directory</td>
+        <td>Controller capacity is the <em>sum</em> of agent executors, not a property of the controller — throughput scales by adding agents or raising executor counts, and a queued build is usually waiting for a free executor, not for hardware</td>
+      </tr>
+      <tr>
+        <td><strong>Label</strong></td>
+        <td>Agents carry capability tags (operating system, architecture, installed tooling — for example <code>linux</code>, <code>aarch64</code>, <code>code-signing</code>); a job or stage requests agents with a label expression</td>
+        <td><code>agent { label 'linux && docker' }</code> restricts work to agents having <em>both</em> capabilities; a build left waiting in the queue most often means no online agent matches its expression, or every matching executor is busy</td>
+      </tr>
+      <tr>
+        <td><strong>Built-in node (the controller itself)</strong></td>
+        <td>The controller is also registered as a node with its own executors; official guidance is to set that count to <code>0</code></td>
+        <td>With zero executors the controller only coordinates, exactly the division of labour above. Builds running on the controller contend with scheduling itself for CPU and disk, and untrusted pipeline code executes next to the configuration and credentials store — the two reasons production controllers are kept executor-free</td>
+      </tr>
+      <tr>
+        <td><strong>Usage restriction</strong></td>
+        <td>An agent can be set to accept any job, or only jobs whose label expression matches that node</td>
+        <td>Dedicates scarce, special agents (a signing machine, a GPU host) to the jobs that need them, instead of losing them to arbitrary <code>agent any</code> work draining the pool</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sense-check:</strong> <code>agent any</code> plus this table explains the queue every Jenkins user meets. A build waits when (a) no agent satisfies its label expression, (b) a matching agent exists but all its executors are occupied, or (c) the only matching agent is offline. The fixes are correspondingly different — correct the expression, add executors or agents, or reconnect the agent — which is why "the master is slow" is almost never the right diagnosis.</p>
+</div>
 <h3 id="12.9.3-what-comes-next">12.9.3 What Comes Next</h3>
 <p>Those topics will take more time and more discussion, so this short session was the calm before that. Deployment strategies — how new versions reach production with minimal risk — and infrastructure management — how the environments themselves are created, configured, and maintained — are the natural follow-ons to everything in this lecture: a pipeline delivers the artifact, and the deployment strategy decides how the artifact lands.</p>
 <div class="key-takeaway">

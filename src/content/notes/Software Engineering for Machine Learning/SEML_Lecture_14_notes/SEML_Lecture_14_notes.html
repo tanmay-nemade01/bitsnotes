@@ -756,6 +756,42 @@
 <div class="warning-box">
   <p><strong>Pitfall — the Scheduler is not a load balancer:</strong> The Scheduler decides <em>where to place a new pod</em> (which worker node). It does not distribute incoming network traffic across pods — that is the job of kube-proxy and Services (covered in section 14.7). Confusing these two roles is a common exam mistake.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — how the Scheduler actually decides (Filter → Score → Bind):</strong> The free-resources comparison above is only the middle of a three-phase scheduling cycle that kube-scheduler repeats for every unscheduled (Pending) pod:</p>
+  <ol>
+    <li><strong>Filtering (feasibility):</strong> Each node is tested against hard constraints and marked infeasible if any one fails — the pod's resource <em>requests</em> must fit in the node's <em>allocatable</em> capacity after accounting for requests of pods already placed there; node-selector/affinity labels must match; the node must not be tainted beyond the pod's tolerations; host ports and volumes must be satisfiable. Note the input is requests, not current usage: scheduling reserves capacity, it does not react to momentary load.</li>
+    <li><strong>Scoring (preference):</strong> Surviving nodes are ranked by scoring plugins (for example, least-allocated CPU/memory, node affinity weights, topology spread). Each plugin returns an integer score; scores are normalized and combined using configured weights, and the highest-scoring node wins — ties are broken at random. This is the formal version of "pick Node-2": filtering removes Node-3 (0 free cores), scoring prefers Node-2 over Node-1.</li>
+    <li><strong>Binding:</strong> The Scheduler informs the API Server of the chosen node and the pod's <code>spec.nodeName</code> is set; only then does the kubelet on that node create the containers. If no node passes filtering, the pod stays Pending and is retried — the Scheduler never overcommits requests on its own.</li>
+  </ol>
+  <p><strong>Requests, limits, and QoS — the quantities scheduling and eviction actually use:</strong> Every container may declare <code>resources.requests</code> (the guaranteed reservation scheduling sums and the denominator for utilization-based auto-scaling in 14.14) and <code>resources.limits</code> (a hard cap). From these two numbers Kubernetes derives each pod's Quality of Service class, which decides eviction order when a node runs out of resources:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>QoS class</th>
+        <th>Criterion (every container in the pod)</th>
+        <th>Eviction under node pressure</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Guaranteed</strong></td>
+        <td>CPU and memory requests and limits all set, and request = limit for each resource</td>
+        <td>Evicted last; protected up to its limits</td>
+      </tr>
+      <tr>
+        <td><strong>Burstable</strong></td>
+        <td>At least one CPU/memory request or limit set, but not meeting all Guaranteed criteria</td>
+        <td>Evicted after BestEffort; only usage above requests is exposed first</td>
+      </tr>
+      <tr>
+        <td><strong>BestEffort</strong></td>
+        <td>No CPU/memory requests or limits at all</td>
+        <td>Evicted first when the node is under pressure</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>So the Scheduler's placement example and the auto-scaler's percentage in 14.14 depend on the same declared requests: omit them and the pod becomes BestEffort, is placed with no reservation, and has no utilization denominator.</p>
+</div>
 <h3 id="14.2.4-the-controller-manager">14.2.4 The Controller Manager</h3>
 <p>The Controller Manager enforces the <strong>desired state</strong> of the cluster. It continuously watches etcd for the current state and compares it to the desired state declared in your YAML manifests. If they differ, the Controller Manager takes action to reconcile them.</p>
 <div class="important-note">
@@ -990,6 +1026,49 @@
 <p>Everything in Kubernetes runs on top of the Docker engine (or another container runtime like containerd). If the Docker engine itself fails on a worker node, all pods on that node will stop running. However, as long as the Docker engine is operational, the kubelet handles all container-level failures automatically.</p>
 <div class="warning-box">
   <p><strong>Pitfall — runtime failure vs. container failure:</strong> The kubelet can restart <em>containers</em> that crash, but it cannot restart the <em>container runtime</em> (Docker/containerd) if it fails. Runtime failure is a node-level problem — the control plane will detect that the node is unhealthy and reschedule its pods to other nodes, but there will be a brief interruption.</p>
+</div>
+<h3 id="14.4.4-liveness-readiness-and-startup-probes" class="subsection-title">14.4.4 Liveness, Readiness, and Startup Probes — How the Kubelet Detects Failure</h3>
+<div class="key-concept">
+  <p><strong>Formal mechanism:</strong> The kubelet output above describes <em>that</em> containers are monitored; the mechanism it uses is a <em>probe</em> — a periodic diagnostic executed by the kubelet against a container, either by exec-ing a command inside it (<code>exec</code>), issuing an HTTP request to a path and port (<code>httpGet</code>, success = status 200–399), or opening a TCP connection (<code>tcpSocket</code>, success = port open). Kubernetes defines three distinct probe types, because "unhealthy" has three different correct responses:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Probe</th>
+        <th>Question it answers</th>
+        <th>On repeated failure (<code>failureThreshold</code> × <code>periodSeconds</code>)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Startup</strong></td>
+        <td>Has the application finished initializing? (e.g., an ML server still loading a multi-GB model)</td>
+        <td>Kubelet kills and restarts the container per its restart policy; liveness/readiness probes are <em>not</em> run until the startup probe first succeeds</td>
+      </tr>
+      <tr>
+        <td><strong>Liveness</strong></td>
+        <td>Is the process alive and making progress (not deadlocked)?</td>
+        <td>Kubelet restarts the container — the only probe whose failure triggers a restart of a running container</td>
+      </tr>
+      <tr>
+        <td><strong>Readiness</strong></td>
+        <td>Is the pod able to serve traffic <em>now</em> (including its back-end dependencies)?</td>
+        <td>Pod is removed from Service endpoints (no new traffic routed to it) but is <em>not</em> restarted</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Failure → action mapping:</strong> startup or liveness failure \(\Rightarrow\) container restart (this is what produces the CrashLoopBackOff cycle of 14.4.2 when the restart does not fix the cause); readiness failure \(\Rightarrow\) endpoint removal only. A pod whose process has exited fails liveness by absence — the kubelet's restart-policy handling restarts it even without any probe configured.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — liveness is not readiness:</strong> Pointing a liveness probe at a dependency (say, <code>/healthz</code> that fails whenever a database is briefly unreachable) restarts healthy application containers during an outage they did not cause — a self-inflicted restart storm. Liveness must test only "can this process recover by restarting?" (deadlock, wedged event loop); dependency-aware checks belong in readiness, where failure merely withdraws the pod from traffic.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — a slow-starting model server:</strong> A serving container needs 90 s to load its model before it can answer. Configuration: startup probe <code>httpGet /healthz</code>, <code>periodSeconds: 10</code>, <code>failureThreshold: 12</code> (12 × 10 s = 120 s tolerance); readiness probe every 10 s.</p>
+  <ol>
+    <li>T+0–90 s: startup probe failing, but no kill yet (tolerance not exhausted); liveness/readiness not yet evaluated, so no traffic reaches the pod.</li>
+    <li>T+~90 s: startup probe succeeds → other probes activate; readiness succeeds shortly after → Service endpoints now include this pod.</li>
+    <li>Later, the model-loading dependency stalls: readiness fails → pod leaves endpoints, other replicas absorb traffic, container keeps running and rejoins when readiness passes — no restart, no CrashLoopBackOff.</li>
+    <li>If instead the serving process deadlocks: liveness fails repeatedly → kubelet restarts the container, which must re-pass the startup probe before receiving traffic again.</li>
+  </ol>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> The kubelet is the health manager on every worker node. It creates containers, restarts them when they crash, and continuously monitors their state. Self-healing works at two levels: container level (kubelet restarts crashed containers) and pod level (control plane reschedules pods to healthy nodes). CrashLoopBackOff is normal retry behavior, not a system failure.</p>
@@ -1235,6 +1314,52 @@ spec:
 </div>
 <div class="warning-box">
   <p><strong>Pitfall — pods are ephemeral, Services are stable:</strong> Never hard-code pod IPs in your application or share them with users. Pod IPs change every time a pod is recreated. Always use the Service's static IP or DNS name. This is a fundamental design principle in Kubernetes.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the full Service type taxonomy:</strong> Section 14.7.1 describes the default Service, but <code>spec.type</code> selects how far traffic exposure extends. The types are nested — each level builds on the previous one (ClusterIP \(\rightarrow\) NodePort \(\rightarrow\) LoadBalancer) — with two exceptions:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Type (<code>spec.type</code>)</th>
+        <th>Exposure added</th>
+        <th>Address clients use</th>
+        <th>Typical use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>ClusterIP</strong> (default)</td>
+        <td>Internal only: a stable virtual IP from the cluster's reserved service CIDR, plus a DNS name</td>
+        <td>Service IP / DNS name, reachable only from inside the cluster</td>
+        <td>Pod-to-pod communication (the case described in 14.7.1)</td>
+      </tr>
+      <tr>
+        <td><strong>NodePort</strong></td>
+        <td>ClusterIP plus a fixed port (default range 30000–32767) opened on every node</td>
+        <td>Any node's IP : <code>nodePort</code>, from outside the cluster</td>
+        <td>Direct node access or a self-managed external load balancer</td>
+      </tr>
+      <tr>
+        <td><strong>LoadBalancer</strong></td>
+        <td>NodePort behavior plus provisioning of a cloud/external load balancer in front of the nodes</td>
+        <td>The load balancer's external IP/DNS (published in <code>status.loadBalancer</code>)</td>
+        <td>Production ingress from the internet on cloud platforms (EKS/AKS/GKE)</td>
+      </tr>
+      <tr>
+        <td><strong>ExternalName</strong></td>
+        <td>No proxying at all: the Service name becomes a DNS CNAME record pointing at <code>spec.externalName</code></td>
+        <td>Resolves to the external hostname, e.g. <code>my.database.example.com</code></td>
+        <td>Referencing an external database/service through a cluster-local name</td>
+      </tr>
+      <tr>
+        <td><strong>Headless</strong> (<code>clusterIP: None</code>)</td>
+        <td>No virtual IP: DNS returns the individual pod IPs behind the Service selector</td>
+        <td>Per-pod DNS names, e.g. <code>pod-0.nginx.ns.svc.cluster.local</code></td>
+        <td>StatefulSets (14.13) and client-side discovery of specific members</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Mechanism note:</strong> For ClusterIP/NodePort/LoadBalancer, kube-proxy programs packet rules (iptables, IPVS, or nftables depending on mode) that map the Service IP:port to the currently <em>ready</em> endpoint pods — readiness (14.4.4) is what keeps a failing pod out of those rules. Headless and ExternalName bypass this proxy entirely and work purely through DNS.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Services provide stable IP addresses and DNS names that route traffic to healthy pod replicas. kube-proxy handles the actual load balancing. All replicas are equal — any request can go to any pod. This is why Kubernetes applications should be stateless.</p>
@@ -1561,6 +1686,26 @@ iris-deployment  2/2     2            2           45s</code></pre>
 <div class="warning-box">
   <p><strong>Pitfall — rolling updates cause temporary inconsistency:</strong> If your application has breaking API changes between V1 and V2, a rolling update will cause errors for users who hit V2 pods while V1 pods are still running. For breaking changes, use blue-green deployment instead (switch all at once after validation).</p>
 </div>
+<div class="key-concept">
+  <p><strong>Formal mechanism — the native parameters behind "one at a time":</strong> A Kubernetes Deployment supports exactly two <code>spec.strategy.type</code> values, and the lecture's first and second strategies are their direct counterparts. <strong>Recreate</strong> is the native form of Basic deployment: all existing pods are terminated and only after removal completes are new-revision pods created — guaranteed downtime, zero version mixing. <strong>RollingUpdate</strong> (the default) is governed by two fields in <code>spec.strategy.rollingUpdate</code>:</p>
+  <ul>
+    <li><code>maxUnavailable</code> — maximum number/percentage of desired pods that may be unavailable during the rollout (default 25%). Percentages round <em>down</em> to whole pods.</li>
+    <li><code>maxSurge</code> — maximum number/percentage of extra pods that may be created above the desired count (default 25%). Percentages round <em>up</em> to whole pods.</li>
+  </ul>
+  <p>Let \(R\) be the desired replica count. The Deployment controller maintains these invariants throughout the rollout (terminating pods are not counted as available):</p>
+  \[ R - \text{maxUnavailable} \;\le\; \text{availableReplicas} \;\le\; R + \text{maxSurge} \]
+  <p>New-revision pods count toward availability only once <em>Ready</em> (readiness probe, §14.4.4) — so a rollout with slow-starting ML pods automatically pauses instead of deleting old pods it cannot yet replace. Setting both values to 0 is rejected; the trade-off knob is purely: fast rollout with high temporary cost (<code>maxSurge</code> large, <code>maxUnavailable</code> large) versus slow rollout with guaranteed capacity headroom.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — rolling update with R = 4, maxSurge = 1, maxUnavailable = 1:</strong></p>
+  <ol>
+    <li>Start: 4 available V1 pods. Invariant band: at least \(4-1=3\) available, at most \(4+1=5\) total.</li>
+    <li>Surge: 1 new V2 pod created (5 total). It becomes Ready, then 1 V1 pod is terminated → 3 V1 + 1 V2 available.</li>
+    <li>Repeat: surge another V2 (5 total again), wait until Ready, terminate another V1 → 2 V1 + 2 V2 available. Continue until all old pods are replaced.</li>
+    <li>End: 4 V2 pods, 0 V1 pods. At every instant at least 3 pods served traffic (75% capacity floor) and at most 1 extra pod of cost was charged.</li>
+  </ol>
+  <p>Contrast the defaults (25%/25%) on \(R=4\): maxSurge \(=\lceil 0.25 \times 4 \rceil = 1\), maxUnavailable \(=\lfloor 0.25 \times 4 \rfloor = 1\) — the same numbers. On \(R=3\) the defaults give maxSurge \(=\lceil 0.75 \rceil = 1\) but maxUnavailable \(=\lfloor 0.75 \rfloor = 0\): no pod may be lost before its replacement is Ready, so the rollout is surge-driven only and slower.</p>
+</div>
 <h3 id="14.11.3-canary-deployment">14.11.3 Canary Deployment</h3>
 <p>The <em>canary</em> strategy releases a new version to a <strong>small subset of users</strong> first, observes the results, and then rolls out to everyone if everything goes well.</p>
 <p>Canary deployments can target users by:</p>
@@ -1842,6 +1987,40 @@ function isEnabled(userId) { return (hash(userId) % 100) &lt; 10; }</code></pre>
 <div class="warning-box">
   <p><strong>Pitfall — storing state in pods without planning:</strong> A common mistake is storing session data or cache inside a pod without externalizing it. When the pod is replaced (during scaling, deployment, or failure), all that data is lost. Always use external stores (Redis, PostgreSQL, S3) for any data that must survive pod replacement.</p>
 </div>
+<h3 id="14.13.2-statefulset-guarantees-identity-storage-and-ordering" class="subsection-title">14.13.2 StatefulSet Guarantees — Sticky Identity, Stable Storage, Ordered Lifecycle</h3>
+<div class="important-note">
+  <p><strong>Mechanism:</strong> A StatefulSet delivers the "unique identity / stable name / own storage" row of the table above through three explicit guarantees that a Deployment deliberately does <em>not</em> make:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Guarantee</th>
+        <th>How it is implemented</th>
+        <th>Why it matters</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Stable, unique network identity</strong></td>
+        <td>Pods are named by ordinal — <code>web-0</code>, <code>web-1</code>, <code>web-2</code> — and the StatefulSet requires a governing <strong>headless Service</strong> (<code>clusterIP: None</code>, §14.7) so each pod has a durable DNS name such as <code>web-0.nginx.ns.svc.cluster.local</code></td>
+        <td>Peers can address a specific member (e.g., the leader) by a name that survives rescheduling; a Deployment pod's identity is disposable</td>
+      </tr>
+      <tr>
+        <td><strong>Stable, persistent storage</strong></td>
+        <td><code>spec.volumeClaimTemplates</code> declares a template from which one PersistentVolumeClaim is created <em>per pod ordinal</em> and reattached to the replacement pod with the same ordinal after failure</td>
+        <td>The replacement <code>web-1</code> reattaches <code>web-1</code>'s disk — identity and data are matched by ordinal, not by chance</td>
+      </tr>
+      <tr>
+        <td><strong>Ordered deployment, scaling, and deletion</strong></td>
+        <td>Under the default <code>OrderedReady</code> pod-management policy, <code>web-1</code> is created only after <code>web-0</code> is Running and Ready; scale-down and rolling updates proceed in reverse ordinal order</td>
+        <td>Clustered systems (databases, ZooKeeper-style coordinators) can bootstrap members in a known sequence and roll updates one member at a time</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Identity in one line:</strong> a StatefulSet pod's identity = ordinal + stable DNS name (via the headless Service) + its own PersistentVolumeClaim. Remove any one of the three and the remaining two cannot reconstruct the same member after a failure.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — StatefulSet is not "Deployment with storage":</strong> Deleting a StatefulSet does not by default give ordered, graceful termination of its pods, and its per-pod PVCs are retained rather than garbage-collected (by design, so data survives member replacement). For ordered shutdown, scale the StatefulSet to 0 first; for teardown of members <em>and</em> their disks, the claims must be removed explicitly — silently assuming Deployment-style cleanup destroys or orphans data unpredictably.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Kubernetes favors stateless design — pods are interchangeable and should not store session data internally. Use external services (databases, caches) for state. StatefulSets exist for genuinely stateful workloads but are complex and expensive. Banks use the "tail" strategy to drain sessions before deploying.</p>
 </div>
@@ -1908,6 +2087,51 @@ metrics:
 <p>Auto-scaling is not managed by the kubelet. The kubelet handles container health; auto-scaling is a higher-level orchestration driven by monitoring data and configurable rules.</p>
 <div class="warning-box">
   <p><strong>Pitfall — auto-scaling requires resource requests:</strong> Auto-scaling works by monitoring CPU/memory utilization. If you do not specify resource requests (e.g., "this pod needs 500m CPU"), the auto-scaler cannot calculate utilization percentages. Always set resource requests in your pod spec for auto-scaling to work.</p>
+</div>
+<h3 id="14.14.2-the-hpa-formula-and-the-autoscaler-taxonomy" class="subsection-title">14.14.2 The HPA Formula, Multiple Metrics, and the Autoscaler Taxonomy</h3>
+<div class="key-concept">
+  <p><strong>Formal mechanism:</strong> The HorizontalPodAutoscaler (HPA) is a native Kubernetes controller — not a cloud add-on — that periodically reads metrics and writes the <code>replicas</code> field of its target workload's scale subresource (typically a Deployment). For a resource-utilization target, with requests (14.2.3) as the denominator, it computes:</p>
+  \[ \text{desiredReplicas} = \left\lceil \text{currentReplicas} \times \frac{\text{currentMetricValue}}{\text{desiredMetricValue}} \right\rceil \]
+  <p>The ceiling guarantees at least the computed capacity; the result is then clamped to \([ \text{minReplicas}, \text{maxReplicas} ]\). If the ratio \(\text{currentMetricValue} / \text{desiredMetricValue}\) lies within the tolerance band (0.1 by default, i.e. 0.9–1.1), no action is taken, which damps oscillation around the target. Current values are averaged across the target's pods, considering only Ready pods.</p>
+  <p><strong>Multiple metrics:</strong> An HPA may specify several metrics (CPU utilization, memory utilization, custom or external metrics such as requests-per-second). The controller evaluates each metric independently and applies the <strong>maximum</strong> recommended replica count across all of them — one hot metric is enough to scale out. A separate configurable behavior policy (scale-up/scale-down windows and per-period rate limits) plus a default 5-minute downscale stabilization further prevent flapping.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — HPA with target CPU utilization 70%:</strong></p>
+  <ol>
+    <li>Current state: 4 pods, each requesting 500m CPU, averaging 420m usage. Utilization \(= 420/500 = 84\%\); metric value (as a ratio) is 0.84 against a desired 0.70.</li>
+    <li>Ratio \(= 0.84 / 0.70 = 1.2\), outside the 0.9–1.1 tolerance band → scaling is considered.</li>
+    <li>\(\text{desiredReplicas} = \lceil 4 \times 1.2 \rceil = \lceil 4.8 \rceil = 5\) pods (within min/max bounds).</li>
+    <li>The ReplicaSet creates the fifth pod; load redistributes over 5 pods; utilization falls toward 70% and the controller settles. If instead usage dropped to 65%, the ratio \(0.65/0.70 \approx 0.93\) lies inside the tolerance band and no scale-down occurs — the pod count stays put despite being below target.</li>
+  </ol>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Autoscaler</th>
+      <th>What it changes</th>
+      <th>Trigger / based on</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>HPA</strong> — Horizontal Pod Autoscaler</td>
+      <td>Replica count of a Deployment/StatefulSet (horizontal scaling)</td>
+      <td>Resource utilization vs. requests, or custom/external metrics (§14.14.1)</td>
+    </tr>
+    <tr>
+      <td><strong>VPA</strong> — Vertical Pod Autoscaler</td>
+      <td>CPU/memory requests &amp; limits of individual pods (vertical scaling); recommends or applies new values on pod restart</td>
+      <td>Historical usage analysis; must not run concurrently with HPA on the same resource metrics</td>
+    </tr>
+    <tr>
+      <td><strong>Cluster Autoscaler</strong></td>
+      <td>Node count of the cluster (adds/removes worker nodes)</td>
+      <td>Pods stuck Pending because no existing node can fit their requests (§14.2.3 filtering)</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-takeaway">
+  <p><strong>Takeaway:</strong> HPA answers "how many pods?", VPA answers "how big should each pod be?", and the Cluster Autoscaler answers "how many nodes?" — three different knobs on the same requests-based arithmetic. Confusing them (for example, expecting VPA to add replicas, or HPA to fix an undersized pod) misdiagnoses every scaling incident.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Auto-scaling adjusts the replica count based on traffic metrics (CPU, memory, concurrent users). It is a cloud platform feature, not a kubelet feature. Set resource requests in your pod spec for auto-scaling to function correctly.</p>

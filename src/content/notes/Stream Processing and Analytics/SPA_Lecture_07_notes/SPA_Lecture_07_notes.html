@@ -391,6 +391,52 @@
     </tr>
   </tbody>
 </table>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — where Kafka actually enforces the promise:</strong> The table above states the business promise. Kafka enforces it (or fails to) at three concrete points — how many replicas must acknowledge a write, whether a retried write can duplicate, and when the consumer commits its offset. None of these is automatic.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Kafka setting</th>
+        <th>Mechanism</th>
+        <th>What it buys / costs</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>acks=0</code></td>
+        <td>Fire-and-forget: the producer does not wait for any acknowledgement</td>
+        <td>Highest throughput; a broker failure can lose the message and the producer cannot even learn its offset</td>
+      </tr>
+      <tr>
+        <td><code>acks=1</code></td>
+        <td>Only the partition leader acknowledges</td>
+        <td>Message can still be lost if the leader fails before followers copy it</td>
+      </tr>
+      <tr>
+        <td><code>acks=all</code></td>
+        <td>Leader waits until all in-sync replicas (ISR) acknowledge</td>
+        <td>Durable once acknowledged, at the highest producer latency; combined with a minimum ISR it prevents a write succeeding on a minority of replicas</td>
+      </tr>
+      <tr>
+        <td>Idempotent producer</td>
+        <td>Broker assigns the producer an ID; every message carries a per-partition sequence number and the broker deduplicates on it</td>
+        <td>Retries after a lost acknowledgement no longer create duplicate log entries, and log order is maintained — the producer-side half of exactly-once</td>
+      </tr>
+      <tr>
+        <td>Transactional producer + <code>read_committed</code> consumer</td>
+        <td>Output records and the input offset commit are written in one transaction; aborted transactions are invisible to <code>read_committed</code> consumers</td>
+        <td>Consume–transform–produce across Kafka topics gets exactly-once effect; higher latency than plain produce</td>
+      </tr>
+      <tr>
+        <td>Consumer commit timing</td>
+        <td>Commit offset <em>before</em> processing vs <em>after</em> processing</td>
+        <td>Before = at-most-once (a crash loses the batch); after = at-least-once (a crash before commit replays it) — the consumer-side half of the promise</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The end-to-end caveat:</strong> a Kafka transaction spans Kafka topics and offsets only. The moment processing writes to an external database, sends an email, or calls a payment API, that side effect is outside the transaction, and aborting the Kafka transaction cannot undo it. Exactly-once <em>effect</em> then requires the sink itself to be idempotent — for example, storing the consumed offset <em>in the same atomic write</em> as the output value, so a replayed record is recognised as already applied. Instruction to remember: Kafka can guarantee exactly-once delivery <em>inside</em> Kafka; the application must make every effect outside Kafka safe to repeat.</p>
+</div>
 <p>The three semantics are not a menu of "nice features". They are answers to the question of what your business can and cannot live with. That is why the practical payoff of the recap matters: for any use case you can run a small set of questions, and the answers tell you which delivery semantics fits. The class walked through the three questions one by one.</p>
 <h3 id="7.1.2-the-three-questions-that-decide-the-semantics">7.1.2 The Three Questions That Decide the Semantics</h3>
 <p>Question one is about impact. What will be the impact if communication between the components breaks down? This is the business impact question — if the stream stalls or messages get lost, what does that cost the business in the real world? For a fraud-detection service, a stalled stream means fraudulent purchases pass unnoticed while they happen — the cost is direct and immediate. For a recommendation engine, a stalled stream means less-personalized product pages — the cost is softer and indirect.</p>
@@ -423,6 +469,43 @@
 <p>The producer API works with concrete classes — concrete meaning set up against specific, defined producer topics. Producers can be added on the fly and removed on the fly; you can scale them dynamically. Consumers work the same way: many consumer API instances, added dynamically, each identified by a key ID, because the key ID is what tells you which producer or consumer you are dealing with. Messages are produced for further analysis, and they arrive in batches — batches of, say, 100 events, or 20 events, and so on. Batching is a throughput trick: one network round trip that carries 100 events moves more data per second than 100 separate trips ever could.</p>
 <div class="key-concept">
   <p>The key characteristic: producers are completely separated from consumers. A data pool layer sits between them, so neither side needs to know about the other. This decoupling is what lets different data sources feed the same streaming application — the main advantage of the architecture is that different variations of data sources can be used for the streaming application. A new data source joins by writing to the pool; an existing consumer never changes. A new consumer joins by reading from the pool; producers never change. Producers and consumers live independent lifecycles — that is the whole point of the middle layer.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — consumer groups: the missing half of publish–subscribe:</strong> "Many consumers, added dynamically" becomes precise once consumers carry a <code>group.id</code>. A consumer group is a set of consumers cooperating on the same topics: each partition is assigned to exactly <em>one</em> member of the group, so the group load-shares the topic. A <em>different</em> group keeps its own committed offsets in the internal <code>__consumer_offsets</code> topic and therefore receives its own full copy — that is the fan-out that makes publish–subscribe different from a point-to-point queue. More members than partitions adds nothing: the extra consumers sit idle.</p>
+  <p><strong>Mechanism.</strong> One broker acts as group coordinator (the leader of the <code>__consumer_offsets</code> partition obtained by hashing the <code>group.id</code>). Members heartbeat to it; a member that misses its session timeout is expelled and a <em>rebalance</em> reassigns its partitions. During a rebalance a consumer must flush its offsets in the revocation callback — the last chance before it loses ownership — or the next owner replays from the last commit.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Assignor</th>
+        <th>How it distributes partitions</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Range</strong></td>
+        <td>Sorts consumers and partitions, then hands each consumer a contiguous range per topic</td>
+        <td>Simple and effective when partitions outnumber consumers; uneven if the partition count is not a multiple of the member count</td>
+      </tr>
+      <tr>
+        <td><strong>Round Robin</strong></td>
+        <td>Deals partitions to members one by one in rotation across all topics</td>
+        <td>More even overall; still an <em>eager</em> assignor — a full revoke-and-reassign on every membership change</td>
+      </tr>
+      <tr>
+        <td><strong>Sticky</strong></td>
+        <td>Balances load while preserving as many previous assignments as possible</td>
+        <td>Local consumer state survives rebalances; balance can drift if membership churns often</td>
+      </tr>
+      <tr>
+        <td><strong>Cooperative Sticky</strong></td>
+        <td>Incremental: only partitions that actually move are revoked, then reassigned</td>
+        <td>Consumers keep processing their unmoved partitions during a rebalance; reduces rebalance <em>impact</em>, not its frequency, and needs all members on supporting client versions</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Newer Kafka clients also offer a <em>consumer rebalance protocol</em> in which the coordinator computes assignments incrementally without a group-wide stop, but the eager-vs-cooperative distinction above is the design choice that matters: eager rebalances pause the whole group, cooperative ones revoke only what moves.</p>
 </div>
 <p>One scope note: this course does not look at orchestrating Spark and PySpark components. Platforms like Databricks make that configuration easy, and it is treated as a separate matter.</p>
 <h3 id="7.2.3-student-questions-topics-only-and-where-spark-fits">7.2.3 Student Questions: Topics Only, and Where Spark Fits</h3>
@@ -491,6 +574,15 @@
   <p>\[ 17 \bmod 4 = 1, \qquad 22 \bmod 4 = 2 \]</p>
   <p>All events for <code>cust-42</code> therefore append to partition 1 and all events for <code>cust-43</code> to partition 2, in arrival order within each. Had the key been an order ID instead, one customer's events would scatter across all four partitions and the per-customer ordering guarantee would be lost. The partition key is thus a <em>locality</em> decision made at design time: choose the key that matches the grouping your consumers need to see in order.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Completing the partitioner picture.</strong> The toy hash above is realised by Kafka's default partitioner as \( p = \operatorname{toPositive}(\text{murmur2}(key)) \bmod P \): murmur2 spreads keys (near-)uniformly, but uniformity of the <em>hash</em> is not uniformity of the <em>load</em>. Two cases the lecture's model leaves open:</p>
+  <ul>
+    <li><strong>No key — sticky partitioning.</strong> Keyless records are not scattered record-by-record. The producer sticks to one partition until the current batch is full or sent, then picks a partition for the next batch. This preserves batching efficiency (one large batch per partition instead of many tiny ones) while still spreading load over time.</li>
+    <li><strong>Hot partitions from key skew.</strong> If one key dominates — a celebrity customer, a single viral product — every record for that key hashes to the same partition no matter how uniform murmur2 is. That partition's broker and its single assigned consumer saturate while the others idle; the symptom is lag growing on exactly one partition (see §7.4). Remedies are design-time choices: a compound or salted key (buying spread at the price of per-key ordering for the salted part), a custom partitioner, or simply enough partitions planned in advance.</li>
+  </ul>
+  <p><strong>Warning — increasing \(P\) later remaps every key.</strong> Because the partition is \(\operatorname{hash}(key) \bmod P\), changing \(P\) from 4 to 6 sends a given key to a <em>different</em> partition than before. Records produced after the change no longer append behind that key's earlier records, so the per-key ordering guarantee breaks across the change. Partition count is therefore a one-way, plan-ahead decision for keyed topics — the same irreversibility the warning box above notes for splitting a partition.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> the partition count is chosen at topic creation, and changing it later is expensive — Kafka cannot split an existing partition in half for you. Partitions also carry a cost: each partition means more files and bookkeeping on the broker, so "more partitions = more parallel" is not a license to create thousands without measuring. Zookeeper keeps track of which partition lives where as brokers join and leave the cluster, so the mapping stays correct even when machines come and go.</p>
   <p><strong>Common traps:</strong></p>
@@ -533,6 +625,12 @@
 </table>
 <div class="key-concept">
   <p><strong>Log compaction:</strong> where ordinary retention is coarse and time-based, compaction is finer-grained and per-record: the cleaner periodically finds records sharing a primary key, throws away the duplicates and keeps only the most recent update for that key. The guarantee is that the log retains <em>at least the last state for every key</em>, so a consumer starting from offset 0 can rebuild a complete snapshot of current state without a separate snapshot mechanism. This is what lets a compacted topic act as durable state storage rather than merely transient messaging — while a <code>delete</code>-policy topic remains the natural fit for raw event history.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Completing the retention taxonomy — the combined policy and cleaner eligibility.</strong> The <code>cleanup.policy</code> setting accepts more than the two rows above: policies can be combined in a comma-separated list, e.g. <code>delete,compact</code>, in which case whole segments are discarded once the time/size retention is crossed <em>and</em> the segments that remain are compacted — a bounded-history topic that still guarantees the last state per key inside its window. (An empty policy list means no cleanup at all: infinite retention.)</p>
+  <p><strong>Who may be cleaned is segment-gated.</strong> Neither policy touches the active segment currently being appended to; a record becomes eligible only after its segment rolls (on size, on time, or when a compaction-lag bound forces the roll). Compaction additionally waits until the log's <em>dirty ratio</em> \(\rho_{\text{dirty}} = \frac{\text{uncompacted bytes}}{\text{total bytes}}\) reaches its threshold (0.5 by default, i.e. at most half the log may be wasted on duplicates), unless a maximum compaction lag forces eligibility sooner; a minimum compaction lag does the opposite, protecting the recent head from cleaning so caught-up consumers still see every record.</p>
+  <p><strong>Tombstones expire.</strong> A null-value record deletes its key, but the tombstone itself is collected after <code>delete.retention.ms</code> (one day by default). A consumer rebuilding state from offset 0 that lags longer than that can miss the delete and resurrect a dead key — compaction's snapshot guarantee is therefore time-bounded by tombstone retention, not absolute.</p>
 </div>
 
 <h2 id="7.4-ingestion-rate-vs-processing-rate-ri-and-rp">7.4 Ingestion Rate vs Processing Rate (Ri and Rp)</h2>
@@ -615,6 +713,15 @@
   <p><strong>A:</strong> In general, event dropping is not acceptable. But it can make sense: take temperature sensor readings — you do not need all the data processed, only data from certain times. You can also use multiple queues to hold the data, and in a queue-based setup you can pipeline the data to some extent. Where you do not have a single subscriber, you may go with something like Azure Event Hub or a multiple-topic-based design.</p>
 </div>
 <p>The delivery semantics also decides how much you must keep around. With exactly-once semantics you need to do something extra — you can make it a queue and handle each message once. With at-most-once semantics you do not need every message persisted, stored and processed; you can take small samples and process those, because at-most-once allows you to drop messages, which fits operational monitoring. With exactly-once you cannot blindly drop messages; some kind of rework or reconciliation has to be done.</p>
+
+<div class="example-box">
+  <p><strong>Beyond the Lecture — backlog accounting and the Kafka lag metric.</strong> Section 7.4.2–7.4.3 compared the rates at one instant. The queue level behind Figure 7.4 obeys an accounting identity at every moment: inflow minus outflow accumulates. Writing \(B(t)\) for the backlog (messages waiting, in the same unit as the rates),</p>
+  <p>\[ B(t) = B(0) + \int_{0}^{t} \bigl(R_i(\tau) - R_p(\tau)\bigr)\,d\tau, \qquad B_{n+1} = B_n + (R_i - R_p)\,\Delta t \]</p>
+  <p>So the backlog is bounded over a window only if average \(R_p \ge R_i\) across that window; whenever \(R_i &gt; R_p\) it grows at exactly the net rate \(R_i - R_p\), however large the buffer is. A message joining the tail also waits roughly \(W \approx B / R_p\) — the backlog ahead of it divided by the draining rate — which is why a "stored safely in the queue" backlog is still a latency problem.</p>
+  <p><strong>Worked trace — consumer lag per partition.</strong> Kafka exposes this backlog directly as <em>consumer lag</em>: for each partition, \( \text{lag}_p = \text{LEO}_p - \text{committed}_p \), where LEO is the log-end offset (next offset to be written) and committed is the group's last committed offset. Suppose partition 2 of a topic shows LEO \(= 1{,}000{,}000\) with committed \(= 999{,}700\), and partition 5 shows LEO \(= 250{,}000\) with committed \(= 249{,}900\):</p>
+  <p>\[ \text{lag}_2 = 1{,}000{,}000 - 999{,}700 = 300, \qquad \text{lag}_5 = 250{,}000 - 249{,}900 = 100, \qquad \text{lag}_{\text{topic}} = 300 + 100 = 400 \text{ messages} \]</p>
+  <p><strong>Reading it:</strong> total lag 400 messages is the queue depth \(B\) in message units (convert to bytes by multiplying by average record size). If the net rate \(R_i - R_p\) is +50 messages/s, lag grows by 50/s — 3,000 more messages in a minute — regardless of disk size. And if lag grows on <em>one</em> partition only while its siblings stay at zero, the diagnosis is skew (§7.3.3), not a slow cluster overall: scaling brokers cannot drain a partition that one consumer must read alone.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> the rate analysis assumes the two rates are steady, at least over the window you are designing for. Real systems burst: a flash sale or a spike in sensor traffic changes \(R_i\) from one minute to the next, and the queue must be sized for the worst window, not the average. The ratio \(R_i/R_p\) is a snapshot; the design question is what happens in the busiest minute.</p>
   <p><strong>Common traps:</strong></p>
@@ -633,6 +740,11 @@
 <h3 id="7.5.2-horizontal-scaling-and-the-kafka-cluster">7.5.2 Horizontal Scaling and the Kafka Cluster</h3>
 <p>Horizontal scaling means: instead of a single machine, you create a Kafka cluster. A cluster has multiple brokers, and each broker is one node in the cluster. Adding brokers is the standard way to scale the data flow layer — you keep adding more brokers, and parallel processing happens across the nodes. The partitions of the topics spread over the broker nodes, so each new broker takes on a share of the partition-level work, and the throughput of the whole layer grows with the number of machines.</p>
 <p>A practical sizing rule from production practice: for a development or test environment one broker is usually enough, while a production system runs at least three to five brokers so that replicas of a partition live on different machines and a single node failure does not take the layer down.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — adding a broker does not move existing partitions.</strong> §7.5.2 says throughput grows by adding brokers, but partition <em>placement</em> is metadata decided when a partition is created (or reassigned): each partition's leader and replicas sit on specific brokers, and vanilla Kafka does not migrate them just because a new broker joined. The new broker immediately takes its share of <em>newly created</em> topics and partitions, while existing hot partitions keep running on the old brokers — so a cluster can gain a sixth, nearly idle broker while the three original brokers stay saturated.</p>
+  <p><strong>Fix and diagnosis.</strong> Existing partitions must be explicitly <em>reassigned</em> (a reassignment plan that spreads leaders and replicas evenly, ideally rack-aware so replicas of one partition never share a machine or rack). Automation such as self-balancing cluster tooling performs this continuously, but that is an added operations layer, not default broker behaviour. Diagnostic signature: per-broker produce/consume traffic stays wildly uneven <em>after</em> a broker was added — the capacity exists, the placement does not use it. Contrast this with consumer groups (§7.2.2), where membership changes <em>do</em> trigger automatic reassignment of partitions to consumers.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> horizontal scaling works because the topic partitions are the unit of work — adding a broker without partitions to distribute is like hiring workers without a workload to hand them. The cluster also needs enough partitions to spread: the parallelism a topic can deliver is capped by its partition count. And scaling the data flow layer does not change the arithmetic of section 7.4: if Ri stays 30 times Rp, a bigger cluster changes Rp's denominator (more nodes sharing the processing), which is exactly the intended fix.</p>
   <p><strong>Common traps:</strong></p>
@@ -672,6 +784,42 @@
     <li><strong>Specify the configuration for the producer.</strong> The producer side is configured with the details it needs to send messages: which brokers to talk to (the metadata broker list) and how to serialize messages. The producer writes to topics through this configuration — the concrete producer topic classes from section 7.2 are set up here.</li>
     <li><strong>Specify the configuration for the consumer.</strong> The consumer side is configured with where the broker cluster is, which topics to subscribe to, and the identity of the consumer group. Each consumer instance is identified by its key ID, and the group coordinates which consumer handles which partitions.</li>
   </ol>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — the modern startup variant: KRaft mode.</strong> Step 1 above reflects the ZooKeeper-era layout, in which a separate ZooKeeper ensemble must be running before any broker. Current Kafka instead manages cluster metadata <em>inside Kafka itself</em> with KRaft (Kafka Raft, from KIP-500): a set of controller nodes forms a Raft quorum that replicates a metadata log — topic and partition assignments, ISR membership, configurations — elects an active controller as log leader, and keeps the others as hot standbys. Brokers follow the metadata log by offset, which makes controller failover a log replay rather than a metadata rebuild.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Aspect</th>
+        <th>ZooKeeper mode (steps above)</th>
+        <th>KRaft mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Metadata store</td>
+        <td>External ZooKeeper ensemble</td>
+        <td>Replicated metadata log inside Kafka, owned by the controller quorum</td>
+      </tr>
+      <tr>
+        <td>Startup dependency</td>
+        <td>Start ZooKeeper first, then brokers</td>
+        <td>No external coordination process; each node's storage is formatted with the cluster ID, then quorum and brokers start as Kafka processes</td>
+      </tr>
+      <tr>
+        <td>Fault tolerance</td>
+        <td>ZooKeeper ensemble quorum</td>
+        <td>Controller quorum majority: 3 controllers survive 1 failure, 5 survive 2 — in general \(\lfloor (n-1)/2 \rfloor\)</td>
+      </tr>
+      <tr>
+        <td>Node roles</td>
+        <td>Brokers only</td>
+        <td>Dedicated controller-only nodes, or combined broker+controller nodes (common for development)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Failure behaviour worth knowing:</strong> if brokers lose contact with the active controller they keep producing and consuming on existing partitions, but everything that needs new metadata stops — ISR changes, leader re-election, topic administration, and consumer-group rebalances — until a majority quorum is restored. The data plane degrades in place; the control plane halts. That split is exactly what §7.7's ZooKeeper recap described, now carried by Kafka's own quorum instead of an external ensemble.</p>
 </div>
 
 <h2 id="7.7-zookeeper-recap-node-types">7.7 Zookeeper Recap: Node Types</h2>

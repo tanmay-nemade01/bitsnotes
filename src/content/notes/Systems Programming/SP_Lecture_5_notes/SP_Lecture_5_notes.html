@@ -552,6 +552,45 @@ meaning: type  user   group  others</code></pre>
 <div class="warning-box">
   <p><strong>Assumptions and scope — when size and owner matter:</strong> Size is exact for regular files but structural for directories; do not sum directory <code>4096</code> values to estimate disk use — use <code>du</code>. Owner and group control the first two permission triplets only for names that match those IDs; every other user falls into others. Times are shown in local time and update only on the events described in 5.7; a permission change does not update <code>mtime</code>.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — logical size versus allocated blocks (sparse files):</strong> The size column shows <code>st_size</code>, the <em>logical</em> byte count a program sees when reading. A second, separate quantity — <code>st_blocks</code>, reported by <code>stat</code> as <code>Blocks:</code> and counted by <code>du</code> — measures how many 512-byte units are actually allocated on the medium:</p>
+  <p>\[ \text{allocated bytes} = \text{st\_blocks} \times 512, \qquad \text{logical bytes} = \text{st\_size} \]</p>
+  <p>When a program seeks past the end and writes, the gap is a <em>hole</em>: <code>st_size</code> grows to include the gap, reads of the gap return zero bytes (\( \backslash 0 \)), but no blocks are allocated for it, so <code>st_blocks</code> stays far below \( \text{st\_size} / 512 \). Such a file is <em>sparse</em>. The kernel exposes the holes through <code>SEEK_DATA</code> and <code>SEEK_HOLE</code> in <code>lseek(2)</code>, which is how backup tools discover and preserve them instead of writing zeros.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Quantity / tool</th>
+      <th>What it counts</th>
+      <th>Effect of a hole</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>ls -l</code> size / <code>st_size</code></td>
+      <td>logical bytes, including unwritten gaps</td>
+      <td>includes the hole — can claim \(1\) GiB for a near-empty file</td>
+    </tr>
+    <tr>
+      <td><code>du</code> / <code>st_blocks</code> \(\times 512\) (Linux unit)</td>
+      <td>allocated 512-byte units actually stored</td>
+      <td>excludes the hole — this is the true disk consumption</td>
+    </tr>
+    <tr>
+      <td><code>ls -s</code> block count / <code>du --apparent-size</code></td>
+      <td><code>ls -s</code> shows allocated blocks; <code>--apparent-size</code> forces <code>du</code> back to logical size</td>
+      <td>apparent size again includes the hole; allocated count does not</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — a 10 MiB file that allocates almost nothing:</strong></p>
+  <pre><code>truncate -s 10M sparse.img
+ls -l sparse.img        --&gt;  -rw-r--r-- 1 alice alice 10485760 ... sparse.img
+du -h sparse.img        --&gt;  0        sparse.img
+stat -c '%s bytes, %b blocks x %B' sparse.img   --&gt;  10485760 bytes, 0 blocks x 512</code></pre>
+  <p><code>truncate</code> only extends <code>st_size</code> to \(10 \times 1024 \times 1024 = 10485760\); no data is written, so no blocks are allocated. Writing one byte near the end (<code>printf 'X' | dd of=sparse.img bs=1 seek=10485759 conv=notrunc</code>) allocates only the final block: <code>st_size</code> is unchanged but <code>du -h</code> now reports a few KiB. Reading the gap still returns zeros — that is exactly the <code>lseek(2)</code> rule that, if data is later written beyond the end, subsequent reads of the gap return null bytes until data is actually written there. <strong>Check:</strong> if <code>ls -l</code> and <code>du</code> disagree wildly, suspect a sparse file before suspecting a broken tool.</p>
+</div>
 <h3 id="5.2.4-worked-examples">5.2.4 Worked Examples</h3>
 <div class="example-box">
   <p><strong>Example 1 — Empty paper.doc (decoded).</strong> After <code>touch paper.doc</code>, <code>ls -l</code> reported <code> -rw-rw-r-- 1 alice alice 0 May 20 12:00 paper.doc</code> and <code>ls -li</code> added <code>3277256</code> at the front. Breaking it down:</p>
@@ -670,6 +709,81 @@ meaning: type  user   group  others</code></pre>
   <li><code>x</code> — <em>execute</em>. If <code>x</code> is present on a regular file, you can run it as a program (<code>./script.sh</code>). If <code>x</code> is present on a directory, you can traverse it (enter it with <code>cd</code> or pass through it to a subpath). A normal text file such as <code>output.txt</code> or <code>sample.txt</code> usually shows <code>-</code> in the <code>x</code> position because the system treats it as data, not code. Trying to <code>./output.txt</code> fails either from missing <code>x</code> or because the content is not executable code.</li>
 </ul>
 <p>A dash <code>-</code> inside the nine slots always means "this permission is not granted" and should not be confused with the leading dash that means "regular file".</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — directory bits act as combinations, not independently:</strong> On a directory, <code>r</code> reads the list of <em>names</em>, <code>x</code> (search) resolves a <em>known</em> name to its inode, and <code>w</code> modifies the directory <em>only together with</em> <code>x</code>. Single bits are therefore partly useless: <code>w</code> without <code>x</code> cannot create anything because the new inode cannot be reached, and <code>r</code> without <code>x</code> can display names but cannot <code>stat</code> them. Read the owner's triplet (or whichever triplet selects you) as a row of this table:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Directory triplet</th>
+      <th>List names (<code>ls dir</code>)</th>
+      <th><code>cd</code> / reach a known file</th>
+      <th>Create or delete entries</th>
+      <th>Signature failure</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>rwx</code> (\(7\))</td>
+      <td>yes</td>
+      <td>yes</td>
+      <td>yes</td>
+      <td>none for ordinary work</td>
+    </tr>
+    <tr>
+      <td><code>r-x</code> (\(5\))</td>
+      <td>yes</td>
+      <td>yes</td>
+      <td>no — <code>w</code> missing</td>
+      <td><code>touch dir/new</code> → Permission denied</td>
+    </tr>
+    <tr>
+      <td><code>--x</code> (\(1\)) execute only</td>
+      <td>no — cannot enumerate names</td>
+      <td>yes, if the name is already known</td>
+      <td>no</td>
+      <td><code>ls dir</code> denied, but <code>cat dir/known.txt</code> succeeds</td>
+    </tr>
+    <tr>
+      <td><code>r--</code> (\(4\)) read only</td>
+      <td>names only; <code>ls -l</code> details fail</td>
+      <td>no — <code>cd</code> and known-name access denied</td>
+      <td>no</td>
+      <td><code>ls dir</code> shows names, <code>ls -l dir</code> cannot stat them</td>
+    </tr>
+    <tr>
+      <td><code>-wx</code> (\(3\))</td>
+      <td>no</td>
+      <td>yes</td>
+      <td>yes</td>
+      <td>blind drop-box: entries can be created/removed, never listed</td>
+    </tr>
+    <tr>
+      <td><code>rw-</code> (\(6\))</td>
+      <td>names only</td>
+      <td>no</td>
+      <td>no — creation needs <code>x</code> as well as <code>w</code></td>
+      <td><code>w</code> alone is not sufficient to create or delete</td>
+    </tr>
+    <tr>
+      <td><code>-w-</code> (\(2\)) write only</td>
+      <td>no</td>
+      <td>no</td>
+      <td>no</td>
+      <td>effectively no directory access at all</td>
+    </tr>
+    <tr>
+      <td><code>---</code> (\(0\))</td>
+      <td>no</td>
+      <td>no</td>
+      <td>no</td>
+      <td>every operation on contents is denied</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfall — the whole path must be searchable:</strong> Pathname resolution checks search (<code>x</code>) permission on <em>every</em> directory component before the final name, not just on the last directory. A file with mode <code>644</code> inside a directory whose triplet for you lacks <code>x</code> is unreachable — <code>cat a/b/file</code> fails at <code>a</code> even though the file itself is world-readable. The privileged exception is narrow: a process with <code>CAP_DAC_OVERRIDE</code> bypasses read/write directory checks, and <code>CAP_DAC_READ_SEARCH</code> grants directory read and search; ordinary users get no such bypass.</p>
+</div>
 <h3 id="5.4.2-the-three-triplets-user-group-others">5.4.2 The Three Triplets — User, Group, Others</h3>
 <div class="key-concept">
   <p><strong>Who gets which triplet:</strong> The kernel picks exactly one triplet to evaluate, in order: if your user ID matches the owner, you get user; else if your group ID matches the file's group, you get group; else you get others. It does not add them together.</p>
@@ -685,6 +799,56 @@ meaning: type  user   group  others</code></pre>
   <li><strong>Others</strong> — the third triplet (characters 8–10). Controls what everyone else can do. Real-world: this is how a file shared on a lab machine can be made readable campus-wide while remaining writable only to the owner.</li>
 </ul>
 <p>For <code>output.txt</code> the session noted permissions <code>rw- rw- r--</code>. The owner can read and write, group members can read and write, others can only read. No triplet contained <code>x</code> because the file was plain text. The numeric view of that same string is <code>664</code> ( \(6=4+2\), \(4\) ).</p>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — POSIX ACLs: the three triplets are only the mandatory minimum:</strong> Mode bits can name exactly three classes — owner, owning group, others. A POSIX access control list (ACL) generalises this to named users and named groups while keeping the mode bits as a projection of the ACL. Every filesystem object carries an <em>access ACL</em>; a directory may also carry a <em>default ACL</em> that new objects inherit. <code>ls -l</code> signals an extended ACL with a <code>+</code> immediately after the ten-character field, e.g. <code>-rw-rw-r--+</code>.</p>
+  <p>The entries are a superset of the mode bits. The owner permissions are the <code>ACL_USER_OBJ</code> entry and the others permissions are the <code>ACL_OTHER</code> entry; the group permissions correspond to the <code>ACL_MASK</code> entry when a mask exists, otherwise to the <code>ACL_GROUP_OBJ</code> entry. The mask is the <em>maximum</em> rights any named-user, owning-group or named-group entry may exercise — it is not itself a class of users:</p>
+  <p>\[ \text{effective}(e) = \text{perms}(e) \cap \text{mask}, \qquad e \in \{\text{named user, owning group, named group}\} \]</p>
+  <p>An access check then runs in strict order — owner, then a named-user entry matching your effective UID, then owning-group or named-group entries matching your effective or supplementary GIDs (all subject to the mask), then others — and the <em>first</em> matching class decides alone, exactly as with the three triplets, never by summing classes.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>ACL entry</th>
+      <th>Text form (<code>getfacl</code>)</th>
+      <th>Mode-bit correspondence</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>owner</td>
+      <td><code>user::rw-</code></td>
+      <td>user triplet; never masked</td>
+    </tr>
+    <tr>
+      <td>named user</td>
+      <td><code>user:carol:r--</code></td>
+      <td>no mode-bit equivalent; effective rights are this entry \(\cap\) mask</td>
+    </tr>
+    <tr>
+      <td>owning group</td>
+      <td><code>group::r--</code></td>
+      <td>group triplet shows the <em>mask</em> when a mask exists, not this entry</td>
+    </tr>
+    <tr>
+      <td>named group</td>
+      <td><code>group:reviewers:rw-</code></td>
+      <td>no mode-bit equivalent; effective rights are this entry \(\cap\) mask</td>
+    </tr>
+    <tr>
+      <td>mask</td>
+      <td><code>mask::r--</code></td>
+      <td>caps every non-owner, non-other entry; shown as the group triplet</td>
+    </tr>
+    <tr>
+      <td>others</td>
+      <td><code>other::---</code></td>
+      <td>others triplet; never masked</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — reading an effective-rights trap:</strong> After <code>setfacl -m u:carol:rw-,g:reviewers:rw-,m::r-- report.txt</code>, <code>getfacl report.txt</code> prints <code>user:carol:rw-  #effective:r--</code> and <code>ls -l</code> shows the group triplet as <code>r--</code>. Carol's entry nominally grants <code>rw</code>, but the mask \(\cap\) \(r\text{--}\) leaves her read-only — a <code>chmod g+w</code> would raise the <em>mask</em> and silently grant write to carol and the reviewers too, because <code>chmod</code> on the group class edits the mask whenever ACL entries beyond the three mandatory ones exist. Two creation consequences follow: with no default ACL, a new object's ACL is built from the creation mode and the process <code>umask</code> as in 5.5; with a directory default ACL (set by <code>setfacl -d</code>), children inherit that ACL and then have their entries intersected with the requested creation mode, so a default ACL can grant a named reviewer access to files not yet created.</p>
+</div>
 <div class="diagram-container my-6 text-center">
   <table>
     <thead>
@@ -1094,6 +1258,44 @@ ls -l more.txt --&gt; -rwxrwxr--</code></pre>
 <div class="warning-box">
   <p><strong>Scope — what = does:</strong> <code>chmod u=rw file</code> sets user to exactly <code>rw-</code> and clears user <code>x</code> if it was there, but leaves group and others untouched. That per-category overwrite is more surgical than absolute's three-digit overwrite, but still clears within the named category. The session used <code>+</code> and <code>-</code> to avoid that clearing.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — three symbolic forms the drill did not reach:</strong> The category-operation-permission pattern above is complete only for lowercase <code>rwx</code>. GNU <code>chmod</code> adds a conditional permission, a copy form, and a precise rule for an omitted category that differs from <code>a</code>:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Missing form</th>
+      <th>Meaning</th>
+      <th>Why it matters</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>X</code> — conditional execute/search</td>
+      <td>sets <code>x</code> only if the object is a directory <em>or already has any execute bit set</em>; otherwise it is a no-op</td>
+      <td><code>chmod -R a+X tree</code> makes directories traversable and keeps programs runnable without turning every data file executable</td>
+    </tr>
+    <tr>
+      <td>copy letters <code>u</code>, <code>g</code>, <code>o</code> as the permission</td>
+      <td><code>chmod g=u file</code> copies the user triplet to group; <code>chmod o=g file</code> copies group to others; also works with <code>+</code>/<code>-</code> (<code>g+u</code> unions)</td>
+      <td>mirrors a triplet whose value you can read with <code>ls -l</code> without computing its octal digit first</td>
+    </tr>
+    <tr>
+      <td>omitted category (<code>chmod +r file</code>)</td>
+      <td>acts like <code>a</code> <em>except</em> bits set in your <code>umask</code> are not affected</td>
+      <td>bare <code>+w</code> under <code>umask 022</code> cannot add group/others write; <code>a+w</code> can — they are not synonyms</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked trace — <code>X</code> versus <code>x</code> on a mixed tree:</strong> Start with a directory <code>proj</code> at <code>drwxr--r--</code>, a data file <code>proj/notes.txt</code> at <code>-rw-r--r--</code>, and a program <code>proj/run.sh</code> at <code>-rwxr--r--</code>. Run <code>chmod -R a+X proj</code>:</p>
+  <ul>
+    <li><code>proj</code> is a directory → gains <code>x</code> in all triplets → <code>drwxr-xr-x</code>.</li>
+    <li><code>notes.txt</code> is a plain file with no execute bit anywhere → <code>X</code> does nothing → stays <code>-rw-r--r--</code>.</li>
+    <li><code>run.sh</code> already has owner <code>x</code> → condition satisfied → <code>-rwxr-xr-x</code>.</li>
+  </ul>
+  <p>Running <code>chmod -R a+x proj</code> instead would have made <code>notes.txt</code> executable too. The capitals are the whole point: <code>X</code> asks "directory or already executable?" before granting search/execute, which is also why <code>chmod -R a+X</code> is the standard idiom for fixing a copied tree. For the omitted-category rule, check with <code>umask</code> first: if it prints <code>0022</code>, then <code>chmod +w proj/notes.txt</code> silently leaves group and others without <code>w</code>, while <code>chmod a+w proj/notes.txt</code> adds it everywhere.</p>
+</div>
 <h3 id="5.6.2-worked-examples-incremental-construction">5.6.2 Worked Examples — Incremental Construction</h3>
 <div class="example-box">
   <p><strong>Building 741 step by step from 000 (the session's drill):</strong> Start from <code>000</code> (<code>----------</code>) on <code>more.txt</code>. After each <code>chmod</code>, <code>ls -l</code> was checked.</p>
@@ -1205,6 +1407,45 @@ ls -l more.txt --&gt; -r-xr-xr-x  (555, r-x per triplet)</code></pre>
   <li><strong>ctime</strong> — <em>change time</em> (also called inode change time). Updated when the inode metadata changes — permissions, ownership, link count, or any content change that necessarily changes metadata such as size and <code>mtime</code>. Crucially, ctime is not the creation time; it records the last time the inode structure itself was altered. You cannot set <code>ctime</code> directly; the kernel sets it on any inode write.</li>
 </ul>
 <p>A mnemonic used was: <code>a</code> for access, <code>m</code> for content modification, <code>c</code> for inode change. Changing permissions with <code>chmod</code> advances <code>c</code> but not <code>m</code>; changing contents advances both <code>m</code> and <code>c</code>; viewing advances <code>a</code>. The reference texts note that modern mounts may delay <code>atime</code> with <code>relatime</code> for speed, but the logical rule stays.</p>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — the precise <code>relatime</code> predicate and the fourth timestamp:</strong> Since Linux 2.6.30 the kernel default is <code>relatime</code>, not strict atime updating. Under <code>relatime</code> a read updates <code>atime</code> only when the access is informative — the previous <code>atime</code> is not later than the current <code>mtime</code> or <code>ctime</code>, or the stored <code>atime</code> is more than one day old:</p>
+  <p>\[ \text{update atime on read} \iff \text{atime} \le \max(\text{mtime}, \text{ctime}) \ \lor\ \text{atime older than } 24\ \text{h} \]</p>
+  <p>Repeated reads of an unmodified file therefore stop moving <code>atime</code> after the first one — this preserves the one fact tools need ("was it read since it last changed?") without an inode write on every read. A fourth timestamp, <code>btime</code> (birth/creation time), is set at creation and never changes afterwards, but the classic <code>stat(2)</code> structure does not return it; it is exposed only through the extended <code>statx(2)</code> call (and <code>stat -c %w</code> built on it), and only when the filesystem records it and reports the <code>STATX_BTIME</code> bit in the returned mask.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Mount option</th>
+      <th>Effect on <code>atime</code></th>
+      <th>Use / consequence</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>relatime</code> (kernel default)</td>
+      <td>updates only under the predicate above</td>
+      <td>default deployments; <code>cat</code> twice in a row usually moves <code>atime</code> at most once</td>
+    </tr>
+    <tr>
+      <td><code>strictatime</code></td>
+      <td>updates on every qualifying access</td>
+      <td>traditional semantics; measurable write cost on read-heavy trees</td>
+    </tr>
+    <tr>
+      <td><code>noatime</code></td>
+      <td>never updates; implies <code>nodiratime</code></td>
+      <td>fastest, but destroys read-since-change evidence for tools such as <code>mutt</code></td>
+    </tr>
+    <tr>
+      <td><code>lazytime</code></td>
+      <td>delays flushing <em>all three</em> timestamps to disk (also on eviction, <code>fsync</code>, or after 24 h)</td>
+      <td>in-memory <code>stat</code> is current, on-disk inode timestamps may lag — relevant after a crash</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfall — <code>btime</code> is conditional evidence:</strong> <code>stat file</code> may print <code>Birth: -</code> (or <code>stat -c %w</code> prints <code>-</code>) when the filesystem does not support or record creation time, and a copied file gets a <em>new</em> <code>btime</code> at copy time because a new inode is created — preservation depends on the copying tool explicitly setting times, which still cannot set <code>ctime</code> or <code>btime</code>. So <code>btime</code> answers "when was <em>this inode</em> created?" on supporting filesystems, never "when was this content first written?", and its absence is a filesystem limitation, not a zero time.</p>
+</div>
 <h3 id="5.7.2-viewing-times-stat-ls-lc-ls-lu">5.7.2 Viewing Times — stat, ls -lc, ls -lu</h3>
 <p>Three commands expose the times:</p>
 <ul>
@@ -1386,6 +1627,17 @@ stat bits/2_link.txt</code></pre>
 <p>Real-world: hard links let a project keep one large dataset under several project directories without paying storage twice and without divergence risk, as long as all names stay on one file system. Backup tools use hard links for deduplicated snapshots.</p>
 <div class="warning-box">
   <p><strong>Assumptions and limits — hard links:</strong> They assume the same file system, they assume a file target (not directory), and they assume you want storage sharing. They break that sharing when you use tools that replace a file by creating a new one (editors that write a temp file and rename) — the new file gets a new inode and the old hard-linked names keep pointing at the old blocks.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — deleted name, living file (open-unlinked lifecycle):</strong> The freeing rule above has a second condition that changes real diagnoses: blocks are reclaimed only when the link count reaches zero <em>and</em> the last open file descriptor is closed. Until then the inode survives with no directory name at all:</p>
+  <ol>
+    <li>Create and hold a file open: <code>sleep 300 &lt; big.bin &amp;</code> (the background process keeps <code>big.bin</code> open), or hold a shell redirection open in another terminal.</li>
+    <li>Remove the only name: <code>rm big.bin</code>. The name disappears from <code>ls</code>, yet <code>df -h</code> on the filesystem still shows the space occupied — the blocks are not yet reusable.</li>
+    <li>Locate the holder instead of recommitting the removal: <code>ls -l /proc/$!/fd</code> shows an entry such as <code>0 -&gt; /path/big.bin (deleted)</code>; the <code>(deleted)</code> suffix is the kernel telling you the name is gone but the open description lives. <code>lsof +L1</code> lists exactly these open-but-unlinked files.</li>
+    <li>Still readable through the descriptor: <code>cat /proc/$!/fd/0</code> returns content that no pathname can reach any more.</li>
+    <li>End the holder (<code>kill $!</code> or close the descriptor). Now the count is zero <em>and</em> no references remain, the inode and blocks are freed, and <code>df -h</code> drops by the file's allocated size — with no further <code>rm</code> needed.</li>
+  </ol>
+  <p><strong>Diagnostic rule:</strong> "I deleted it but <code>df</code> did not change" almost always means a deleted-but-open file, not a filesystem leak; find it with <code>lsof +L1</code> (or <code>/proc/*/fd</code>) and close or restart the holder. Conversely, <code>du</code> will not count it either, because <code>du</code> walks names — the gap between <code>df</code> (allocated blocks) and <code>du</code> (summed named files) is precisely the unlinked-but-open storage.</p>
 </div>
 <h3 id="5.8.3-symbolic-links-ln-s-source-target">5.8.3 Symbolic Links — ln -s Source Target</h3>
 <div class="key-concept">

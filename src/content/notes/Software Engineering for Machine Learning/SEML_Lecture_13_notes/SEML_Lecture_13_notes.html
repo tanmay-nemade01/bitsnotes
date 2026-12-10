@@ -226,6 +226,57 @@
 <h3 id="13.1.3-container-based-deployment">13.1.3 Container-Based Deployment</h3>
 <p>Containers eliminate the guest operating system entirely. Whatever the host OS is, that is what the container uses. You install a <em>container engine</em> — the most popular being Docker — on the host OS, and then you run your applications inside containers on top of that engine. No guest OS layer sits between the engine and the application. This makes containers significantly lighter than VMs.</p>
 <p>A container is not a new machine; it is an isolated process (or set of processes) that shares the host OS kernel. Because there is no guest OS to boot, containers start in seconds rather than minutes, and dozens can run on hardware that would strain under a handful of VMs. You get the isolation benefit that motivated VMs — separated applications with their own files and libraries — without paying for a full OS per application.</p>
+
+<div class="key-concept">
+  <p><strong>How the isolation is actually built — namespaces (the view) plus cgroups (the budget):</strong> A Linux <em>namespace</em> "wraps a global system resource in an abstraction that makes it appear to the processes within the namespace that they have their own isolated instance of the global resource" — and one of its stated uses is to implement containers. Each container process is placed in its own set of namespaces, so it sees a private view while still running on the shared host kernel:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Namespace</th>
+        <th>Isolates (private instance of)</th>
+        <th>What the container process observes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>PID</strong></td>
+        <td>Process IDs</td>
+        <td>Its own process can be PID 1 inside the container, invisible numbering from the host</td>
+      </tr>
+      <tr>
+        <td><strong>Network</strong></td>
+        <td>Network devices, stacks, ports</td>
+        <td>Its own loopback and interfaces; host port 8000 and container port 8000 are different spaces (13.6)</td>
+      </tr>
+      <tr>
+        <td><strong>Mount</strong></td>
+        <td>Mount points</td>
+        <td>Its own filesystem tree assembled from image layers plus mounts (13.4)</td>
+      </tr>
+      <tr>
+        <td><strong>IPC</strong></td>
+        <td>System V IPC and POSIX message queues</td>
+        <td>Private inter-process communication objects, not shared with host processes</td>
+      </tr>
+      <tr>
+        <td><strong>UTS</strong></td>
+        <td>Hostname and domain name</td>
+        <td>Its own hostname, independent of the host's</td>
+      </tr>
+      <tr>
+        <td><strong>User</strong></td>
+        <td>User and group IDs</td>
+        <td>IDs can be remapped (the basis of rootless containers), so container "root" need not be host root</td>
+      </tr>
+      <tr>
+        <td><strong>Cgroup</strong></td>
+        <td>Cgroup root directory</td>
+        <td>Its own root of the resource-accounting hierarchy described below</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The missing half — control groups (cgroups):</strong> Namespaces decide what a process can <em>see</em>; they do not limit how much it can <em>consume</em>. By default a container has no resource constraints and can use as much CPU or memory as the host scheduler allows, so one runaway container can starve the host or trigger the kernel's out-of-memory killer. Docker therefore also places each container in a <em>cgroup</em> and applies budgets there: when you set <code>--cpus</code>, <code>--memory</code>, or <code>--cpuset-cpus</code>, Docker modifies the settings for the container's cgroup on the host. Worked equivalence: <code>--cpus="1.5"</code> is the same budget as <code>--cpu-period="100000"</code> with <code>--cpu-quota="150000"</code> — at most \(150000\) microseconds of CPU per \(100000\)-microsecond period, i.e. \(1.5\) CPUs at most, throttled rather than spread thinner. Likewise <code>--memory="300m"</code> with <code>--memory-swap="1g"</code> allows \(300\text{ MB}\) of RAM plus \(700\text{ MB}\) of swap, while setting both to the same value disables swap entirely. Rule of thumb: <em>namespaces isolate the view, cgroups bound the consumption</em> — a complete description of a container needs both.</p>
+</div>
 <p><strong>Real-world:</strong> On AWS, the VM counterpart is EC2; the container counterpart is AWS Lambda. When you create a Lambda function, the system asks for your runtime (Python, Java, .NET, Ruby, etc.) but does not ask for an operating system — it takes a default Linux image automatically. Behind the scenes, Lambda runs on containers.</p>
 <h3 id="13.1.4-vms-versus-containers-summary">13.1.4 VMs versus Containers — Summary</h3>
 <table>
@@ -377,6 +428,9 @@ flowchart TB
 <p><strong>Client.</strong> This is where you type commands. The Docker client runs in your terminal or command prompt. Commands like <code>docker build</code>, <code>docker pull</code>, and <code>docker run</code> are all client commands. The client sends these commands to the Docker daemon.</p>
 <p><strong>Docker Host (Docker Daemon).</strong> Any system where Docker is installed becomes a Docker host. The Docker daemon runs on this host and manages two core objects: <em>images</em> and <em>containers</em>. When the client sends a command, the daemon executes it — building images, starting containers, stopping containers, and so on. The client is only a messenger; all the real work happens in the daemon.</p>
 <p><strong>Registry.</strong> The registry stores Docker images. Docker Hub is the default public registry, analogous to GitHub for source code. Just as GitHub lets you <code>git push</code> and <code>git pull</code> code, Docker Hub lets you <code>docker push</code> and <code>docker pull</code> images. Other registries exist: AWS has Elastic Container Registry (ECR), Azure has Azure Container Registry, and Google Cloud has its own container registry.</p>
+<div class="important-note">
+  <p><strong>Inside the daemon — what "the daemon does the work" physically means:</strong> The Docker host tier is itself layered. The <code>docker</code> client sends requests to the daemon (<code>dockerd</code>) over a local socket (a Unix socket on Linux, a named pipe on Windows). The daemon exposes the Docker Engine API and owns images, containers, volumes, and networks, persisting its state under a data root (<code>/var/lib/docker</code> on Linux by default). For the container lifecycle itself the daemon delegates to <em>containerd</em>: by default the daemon starts and manages containerd as a separate process, and containerd in turn launches each task through an OCI runtime — <code>runc</code> by default — supervised by a small per-container <em>shim</em> process that keeps running (and holds the container's I/O and exit status) even while the daemon or containerd restarts. Image builds run under <em>BuildKit</em>, the builder behind <code>docker build</code>. This layering explains two everyday observations: errors such as "daemon not running" come from the socket/API tier, while a container can survive a daemon restart because its shim, not the daemon, is its immediate parent. It also explains why the same daemon can back several front-ends at once — the CLI, Docker Desktop's UI, and remote API clients all talk to the one daemon (the flow traced in 13.3.2).</p>
+</div>
 <h3 id="13.3.2-command-flow-through-the-architecture">13.3.2 Command Flow Through the Architecture</h3>
 <p>When you run <code>docker pull ubuntu</code> from the client, the command flows: client → Docker daemon → checks local images → if not found, connects to Docker Hub → downloads image → stores on Docker host. When you run <code>docker run ubuntu</code>, the daemon creates a container from the image and starts it. If the image is not local, it pulls first.</p>
 <div class="example-box">
@@ -415,6 +469,41 @@ flowchart TB
 </div>
 <h3 id="13.4.1-image">13.4.1 Image</h3>
 <p>An <em>image</em> is a static, read-only blueprint that contains everything needed to create a running container: the base OS or runtime, application code, libraries, configuration, and instructions for what to execute. Think of an image as a class in object-oriented programming — it defines the structure and behaviour but is not itself running. When you run <code>docker build</code>, Docker executes the Dockerfile instructions layer by layer and produces an image. Docker caches these layers for performance.</p>
+<div class="key-concept">
+  <p><strong>Layer anatomy — diffs, copy-on-write, sharing, and why <code>docker rm</code> in a Dockerfile does not shrink an image:</strong> An image is a stack of layers, and each layer is only the <em>difference</em> from the layer below it. Instructions that change the filesystem (<code>FROM</code>, <code>COPY</code>, <code>ADD</code>, <code>RUN</code>) each produce a new read-only layer; metadata-only instructions such as <code>LABEL</code> and <code>CMD</code> produce none. When a container starts, one thin writable layer is added on top — that top layer is the entire difference between image and container (13.4.2).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Layer property</th>
+        <th>Mechanism</th>
+        <th>Observable consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Stacked diffs</td>
+        <td>Every layer stores only its changes relative to the layer beneath it</td>
+        <td><code>docker image history</code> lists the stack; deleting a file in a later layer adds a deletion marker but the bytes still exist in the earlier layer, so the image does not shrink</td>
+      </tr>
+      <tr>
+        <td>Copy-on-write</td>
+        <td>Reading a lower-layer file is free; the first time a layer modifies it, the file is copied up (<code>copy_up</code>) into that layer and edited there</td>
+        <td>Many containers share one image at \(0\text{ B}\) writable size until they write; write-heavy work belongs on a volume, not the writable layer (13.4.3)</td>
+      </tr>
+      <tr>
+        <td>Content-addressed sharing</td>
+        <td>Each layer has a cryptographic ID (<code>sha256:…</code>); identical layers are stored and transferred only once</td>
+        <td><code>docker pull</code> prints a <code>Digest: sha256:…</code> for the manifest and per-layer progress; two images built on <code>python:3.11-slim</code> share that base instead of duplicating it</td>
+      </tr>
+      <tr>
+        <td>Tag vs digest</td>
+        <td>A tag (<code>python:3.11</code>) is a mutable label that a publisher can repoint; a digest (<code>python:3.11@sha256:…</code>) names exact content</td>
+        <td>Rebuilding later under the same tag can silently pick up a newer base image — pin by digest when byte-for-byte reproducibility matters, accepting that you then opt out of automatic base updates</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked size accounting:</strong> <code>docker ps -s</code> reports two different numbers — <em>size</em> (the container's own writable layer) and <em>virtual size</em> (writable layer plus all read-only image layers). Five containers started from the same image each show the full virtual size, yet total disk use is one shared image size plus five near-zero writable layers; summing virtual sizes would over-count the shared stack. The same logic is why removing a build cache with a later <code>RUN rm</code> does not reclaim space: the cache bytes remain in the earlier layer, which is precisely the problem multi-stage builds solve (13.7.3).</p>
+</div>
 <h3 id="13.4.2-container">13.4.2 Container</h3>
 <p>A <em>container</em> is a running instance of an image. When you execute <code>docker run &lt;image-name&gt;</code>, Docker creates a container from the image and starts it. The relationship between image and container is the same as between a class and an object in OOP: one image can produce many containers, each running independently.</p>
 <div class="important-note">
@@ -431,6 +520,41 @@ flowchart TB
 <p>A <em>volume</em> provides persistent storage for containers. Since container filesystems are ephemeral — everything inside disappears when the container stops — volumes let you store data outside the container lifecycle. When a container restarts, the volume is mounted back, and the data is available again.</p>
 <p>Think of the container's writable layer as a whiteboard that gets wiped whenever the container stops, and the volume as a notebook that sits beside the whiteboard: you copy important things into the notebook, and when the whiteboard is wiped and replaced (a new container from the same image), the notebook is simply placed beside the new board.</p>
 <p><strong>Real-world:</strong> In the BITS virtual lab environment, each student gets a containerised workspace. When a student saves a Python file and exits, the file persists because the data is stored in an AWS EBS volume. When the student logs in again, the volume is mounted, and the saved file is still there. This is volume persistence in production: container is ephemeral, volume is durable.</p>
+<div class="important-note">
+  <p><strong>Beyond the named volume — the full Docker storage taxonomy:</strong> "Volume" in 13.4.3 is one of four distinct mechanisms for getting data to a container path. They differ in who manages the storage, whether it survives editing the host directory, and whether it is shared:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>Where the bytes live, and syntax</th>
+        <th>Choose it when / avoid it when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Named volume</strong></td>
+        <td>Managed by Docker under its data root on the host (<code>/var/lib/docker/volumes/…</code> on Linux): <code>docker volume create data</code>, then <code>-v data:/data</code>. Survives <code>docker rm</code> of the container; an empty named volume is pre-populated by copying the image's content at the mount point on first use</td>
+        <td>The default for persistent application data: easier to back up, migrate, share between containers, and manage than any host path; avoid when you must edit the files directly on the host</td>
+      </tr>
+      <tr>
+        <td><strong>Anonymous volume</strong></td>
+        <td>Same storage, but Docker invents a random name: <code>-v /data</code> with no source field. Each container gets its own; it is destroyed with the container only if created with <code>--rm</code></td>
+        <td>Quick scratch persistence for one container; avoid for shared state — successive containers silently accumulate separate anonymous volumes</td>
+      </tr>
+      <tr>
+        <td><strong>Bind mount</strong></td>
+        <td>An existing host file or directory mounted straight in: <code>-v ./app:/app</code>. The container reads and, by default, <em>writes the host filesystem itself</em></td>
+        <td>Development only — sharing source code or config between host and container. The container is tied to that exact host path and OS layout, and a writable bind mount lets container processes modify host files (use <code>:ro</code> for read-only); never the persistence mechanism for production data</td>
+      </tr>
+      <tr>
+        <td><strong>tmpfs mount</strong></td>
+        <td>A RAM-backed mount that exists only while the container runs: <code>--tmpfs /data</code> (Linux hosts only)</td>
+        <td>Non-persistent, security-sensitive, or write-heavy scratch data that must never touch disk. It cannot be shared between containers, and its usage counts against the container's memory cgroup limit — a large <code>size=</code> does not grant extra RAM</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Pitfall common to all four:</strong> mounting anything over a directory that already contains files <em>obscures</em> those files for as long as the mount exists — the classic surprise when a bind mount hides the image's built-in <code>/app</code> content. If the mounted target looks empty at runtime, check what you mounted over before debugging the application.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -497,6 +621,41 @@ flowchart TB
   </ol>
   <p>Sense-check: the mapping is <code>&lt;host-port&gt;:&lt;container-port&gt;</code>. You only need the host side to be free; the container side stays whatever the app listens on, which is why <code>-p 9000:8000</code> works when <code>-p 8000:8000</code> fails.</p>
 </div>
+<div class="important-note">
+  <p><strong>Port publishing is only the last step — the network a container sits on decides who can reach it at all:</strong> Every container gets its own network namespace (its private view of ports and interfaces, 13.1.3) attached to a Docker <em>network</em>. The built-in network drivers are:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Driver</th>
+        <th>How it works</th>
+        <th>Reachability consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>bridge</strong> (default)</td>
+        <td>The container gets a private IP on a virtual bridge with NAT/masquerading outbound; on the <em>default</em> bridge containers reach each other by IP only, while a <em>user-defined</em> bridge (<code>docker network create -d bridge my-net</code>) adds embedded DNS so containers address each other by container name</td>
+        <td>Container-to-container traffic stays on the bridge; the outside world arrives only through published ports (<code>-p</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>host</strong></td>
+        <td>Network isolation is removed — the container shares the host's network namespace directly</td>
+        <td>The app binds host ports itself, so <code>-p</code> mapping is meaningless; fastest, but port conflicts return and isolation is gone</td>
+      </tr>
+      <tr>
+        <td><strong>none</strong></td>
+        <td>Only the container's own loopback interface exists</td>
+        <td>Maximally isolated batch jobs and build steps that must not touch any network</td>
+      </tr>
+      <tr>
+        <td><strong>overlay</strong></td>
+        <td>A virtual network spanning multiple Docker daemons (the Swarm topology)</td>
+        <td>Multi-host container networks; on a single host it is unnecessary machinery</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong><code>EXPOSE</code> declares, <code>-p</code> publishes:</strong> <code>EXPOSE 8000</code> in a Dockerfile only documents, in image metadata, which port the application listens on — it opens nothing on the host. Only <code>-p</code>/<code>--publish</code> creates the host-side NAT rule traced above. And publishing is <em>wide open by default</em>: <code>-p 8000:8000</code> binds all host interfaces (<code>0.0.0.0</code>), so the service is reachable from other machines, not just your browser. Pinning the bind address — <code>-p 127.0.0.1:8000:8000</code> — restricts the published port to the host itself, which is the correct default for a locally-run inference service. (Which of these a <em>cluster</em> replaces, and why, is the Kubernetes Service question of 13.6.1 and Lecture 14.)</p>
+</div>
 <h3 id="13.6.1-port-forwarding-versus-kubernetes-services">13.6.1 Port Forwarding versus Kubernetes Services</h3>
 <p>Port mapping as demonstrated is called <em>port forwarding</em> — from the container port to the local port. In a Kubernetes deployment, port mapping is typically handled through a <em>service</em> definition (a YAML file) rather than direct port forwarding. This distinction will be covered in the next lecture.</p>
 <div class="important-note">
@@ -540,6 +699,56 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]</code></p
 </div>
 <h3 id="13.7.3-available-dockerfile-keywords">13.7.3 Available Dockerfile Keywords</h3>
 <p>Dockerfiles support many keywords: <code>FROM</code>, <code>WORKDIR</code>, <code>COPY</code>, <code>RUN</code>, <code>EXPOSE</code>, <code>CMD</code>, <code>ENV</code>, <code>ARG</code>, <code>ENTRYPOINT</code>, <code>ADD</code>, <code>VOLUME</code>, <code>USER</code>, <code>LABEL</code>, <code>HEALTHCHECK</code>, <code>SHELL</code>, and others. The subset shown above covers the majority of real-world use cases.</p>
+<div class="important-note">
+  <p><strong>What the listed keywords actually commit you to — three pairs that are routinely confused:</strong></p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pair</th>
+        <th>Distinction</th>
+        <th>Choose / avoid</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>CMD</code> vs <code>ENTRYPOINT</code></td>
+        <td><code>CMD</code> sets the <em>default</em> command and is replaced wholesale when <code>docker run</code> supplies arguments. <code>ENTRYPOINT</code> fixes the executable, and run arguments are <em>appended</em> to it as its arguments — so <code>ENTRYPOINT ["python"]</code> + <code>CMD ["app.py"]</code> runs <code>python app.py</code> by default but <code>python train.py</code> when you pass <code>train.py</code>. The exec (JSON-array) form is the recommended pairing, because it avoids a shell mangling signals; only the last <code>CMD</code> in a file takes effect</td>
+        <td><code>CMD</code> alone for a single-purpose service image (this lecture's Uvicorn pattern); <code>ENTRYPOINT</code>+<code>CMD</code> when the image should behave like a tool whose binary never changes but whose arguments do</td>
+      </tr>
+      <tr>
+        <td><code>ARG</code> vs <code>ENV</code></td>
+        <td><code>ARG</code> declares a <em>build-time</em> variable, supplied with <code>--build-arg</code> and usable before the first <code>FROM</code> (the one instruction allowed there, e.g. to parameterise the base image). <code>ENV</code> sets an <em>environment variable</em> in the image that the running process sees, such as a revised <code>PATH</code> or <code>PGDATA</code></td>
+        <td>Neither is a secret store: each <code>ENV</code> line bakes a layer into the image, so unsetting the variable in a later layer still leaves its value recoverable from the earlier layer. Build-time secrets belong in a BuildKit secret mount (<code>RUN --mount=type=secret,…</code>), which exposes the value to that one instruction without baking it into the image or build cache</td>
+      </tr>
+      <tr>
+        <td><code>COPY</code> vs <code>ADD</code></td>
+        <td>Both copy from the build context. <code>ADD</code> additionally auto-extracts local tar archives and fetches remote HTTPS/Git URLs (with optional checksum validation), while <code>COPY</code> does exactly and only what it says</td>
+        <td>Default to <code>COPY</code> — including for <code>COPY --from</code> between stages — because its behaviour is transparent; reach for <code>ADD</code> only for the tar-extraction or remote-artifact cases (never a plain local file copy, where <code>ADD</code>'s magic behaviour surprises)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Three listed keywords the lecture's examples never exercise:</strong> <code>USER</code> drops the container's process from root to a named unprivileged user (create the user and group in the Dockerfile; if a service can run without privilege it should — 13.1.4's blast-radius argument made concrete). <code>HEALTHCHECK</code> embeds a periodic probe command in the image so orchestrators and <code>docker ps</code> can report unhealthy, not merely running. And <code>.dockerignore</code>, sitting beside the Dockerfile, excludes paths (patterns like <code>.git</code>, test data, local checkpoints) from the build context sent to the builder — shrinking context transfer and, crucially, stopping irrelevant file changes from invalidating the layer cache traced in 13.7.2.</p>
+</div>
+<div class="example-box">
+  <p><strong>Multi-stage builds — separating "build" from "run" inside one Dockerfile:</strong> Every <code>FROM</code> starts a new stage, and <code>COPY --from=&lt;stage&gt;</code> can copy <em>only chosen artifacts</em> out of an earlier stage into the final one. Everything not copied — compilers, pip caches, headers, debug tools — never reaches the published image. Applied to the Iris service of 13.9:</p>
+  <pre><code>FROM python:3.11-slim AS builder
+WORKDIR /build
+COPY requirements.txt /build/requirements.txt
+RUN python -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir -r /build/requirements.txt
+
+FROM python:3.11-slim
+ENV PATH=/opt/venv/bin:$PATH
+RUN useradd --create-home appuser
+WORKDIR /app
+COPY --from=builder /opt/venv /opt/venv
+COPY app.py preprocess.py postprocess.py config.yaml ./
+COPY model.pkl ./
+USER appuser
+EXPOSE 8000
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]</code></pre>
+  <p><strong>Reading the trace:</strong> the <code>builder</code> stage absorbs the expensive, disposable work (virtual-env creation, package downloads); the final stage starts again from the same slim base and receives only the finished venv, the application modules, and the model file. The shipped image therefore carries no pip cache and no build-time residue — smaller to push (13.8), faster to pull, and with a smaller attack surface — while <code>docker build</code> remains a single command on a single file. Stages can be named (<code>AS builder</code>) so reordering instructions cannot break <code>COPY --from</code>, and <code>docker build --target builder</code> stops at an intermediate stage for debugging. Under BuildKit, building the final stage builds only the stages it depends on. This is also the structural fix for the layer lesson of 13.4.1: bytes you merely <code>rm</code> in a later layer still ship, whereas bytes in an un-copied stage never do.</p>
+</div>
 <h3 id="13.7.4-custom-image-as-base">13.7.4 Custom Image as Base</h3>
 <p>Instead of starting <code>FROM python:3.11</code>, you can start <code>FROM &lt;account&gt;/&lt;custom-image&gt;:&lt;tag&gt;</code>. This lets you layer one custom image on top of another. If your organisation maintains a base image with pre-installed security tools and monitoring agents, every team starts <code>FROM</code> that base image and adds their application-specific layers on top.</p>
 <div class="warning-box">
@@ -633,6 +842,40 @@ docker run -p 8000:8000 iris-model:latest</code></pre>
   <p>Sense-check: the same features that produced a Setosa during training produce a Setosa in the container — identical code, model, and dependencies, which is exactly the environment parity of 13.2 working for a model.</p>
 </div>
 <p><strong>Real-world:</strong> Any application built during this course — basic ML models, agentic AI applications, RAG applications — can be dockerised using the same pattern. Create a Dockerfile, set up the environment, give the instructions, and set the startup command. This is the standard way that model inference services are packaged for deployment in industry: model file, inference code, dependencies, and configuration sealed into one portable image.</p>
+<div class="important-note">
+  <p><strong>The case this lecture's examples omit — GPU containers:</strong> The Iris service needs no accelerator, but model-inference services with "resource demands on memory, energy, and GPU" are routinely deployed server-side precisely to reach dedicated accelerators. A container does not acquire GPU access by being built from a CUDA base image alone; two host-side prerequisites and one run flag are involved. The host must have the NVIDIA <em>driver</em> installed, and the <em>NVIDIA Container Toolkit</em> must be installed so the container runtime can expose devices into the container:</p>
+  <table>
+    <thead>
+      <tr>
+        <th><code>--gpus</code> selector</th>
+        <th>Exposes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>--gpus all</code></td>
+        <td>Every available GPU — the single-node development default</td>
+      </tr>
+      <tr>
+        <td><code>--gpus device=0</code></td>
+        <td>The GPU at index 0 in <code>nvidia-smi</code> output; indices can shift when hardware configuration changes</td>
+      </tr>
+      <tr>
+        <td><code>--gpus device=&lt;UUID&gt;</code></td>
+        <td>One specific physical GPU, identified by the UUID that <code>nvidia-smi -L</code> prints — stable across reboots and reordering, preferred in production</td>
+      </tr>
+      <tr>
+        <td><code>--gpus '"device=0,2"'</code></td>
+        <td>Several GPUs at once (the value is quoted because it contains a comma)</td>
+      </tr>
+      <tr>
+        <td><code>capabilities=utility</code></td>
+        <td>Adds the <code>nvidia-smi</code> tool inside the container for diagnosis; capabilities can also be preset via environment variables in the Dockerfile, and CUDA base images set the required variables automatically</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Where the driver/CUDA boundary sits — the classic GPU-container failure:</strong> the kernel <em>driver</em> stays on the host and reports a maximum supported CUDA version; the container image carries the CUDA <em>user-space libraries</em> it was built against. If the image's CUDA runtime is newer than the host driver supports, the container can build, start, pass a CPU health check — and then fail at the first GPU call. Diagnose by comparing the <code>Driver Version</code> and <code>CUDA Version</code> columns that <code>nvidia-smi</code> prints on the host against the CUDA version baked into the image, and pin the two deliberately (a CUDA base image for GPU services replaces the <code>python:…-slim</code> base of 13.9; the toolkit and driver are never installed <em>inside</em> the image). Sanity check before serving traffic: <code>docker run --rm --gpus all ubuntu nvidia-smi</code> must list the device from inside the container.</p>
+</div>
 
 <h2 id="13.10-ci-cd-pipeline-with-docker-and-kubernetes">13.10 CI/CD Pipeline with Docker and Kubernetes</h2>
 <div class="important-note">

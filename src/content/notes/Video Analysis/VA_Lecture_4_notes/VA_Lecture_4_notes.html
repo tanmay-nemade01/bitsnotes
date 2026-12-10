@@ -561,6 +561,16 @@
 <div class="warning-box">
   <p><strong>Scope:</strong> Standard deblurring algorithms (such as Richardson-Lucy deconvolution or Wiener filtering) assume a space-invariant Point Spread Function \(h(x, y)\). This assumption holds reasonably well for planar optical defocus or uniform camera jitter. However, in scenes with multiple objects moving at different velocities or at varying depths, the blur PSF varies per pixel, rendering global deconvolution ineffective.</p>
 </div>
+<div class="key-concept">
+  <p><strong>How Deblurring Actually Runs — Wiener and Richardson–Lucy:</strong> The warning above names two deconvolution families without their mechanisms. Both start from the same forward model already used for motion blur, \(g = I * h + n\), where \(g\) is the observed blurred frame, \(h\) is the PSF, and \(n\) is sensor noise. They differ in how they invert it:</p>
+  <p><strong>1. Wiener (Wiener–Hunt) deconvolution — frequency-domain balance.</strong> In the Fourier domain the restoration divides by the optical transfer function \(H(u, v)\) but attenuates frequencies where the PSF transmits almost no signal, because dividing there would explode the noise term. With a power signal-to-noise ratio \(\mathrm{NSR}(u, v) = S_{nn}(u, v) / S_{II}(u, v)\):</p>
+  \[ \hat{I}(u, v) = \frac{H^{*}(u, v)}{|H(u, v)|^{2} + \mathrm{NSR}(u, v)} \, G(u, v), \qquad \hat{I} = \mathcal{F}^{-1}\{\hat{I}(u, v)\} \]
+  <p>At low frequencies \(|H|^{2} \gg \mathrm{NSR}\) and the filter passes the signal almost unchanged; at high frequencies where \(|H| \to 0\) (beyond the motion kernel's first spectral zero) the gain collapses instead of amplifying grain. A single regularization weight trades sharpness against noise amplification: too small a weight produces ringing ripples around edges, too large a weight leaves a soft, under-restored frame. The estimate is only as good as the assumed \(h\) and noise spectrum — a wrong PSF length \(L\) sharpens the wrong direction and creates double-edge ghosts.</p>
+  <p><strong>2. Richardson–Lucy deconvolution — iterative, positivity-preserving.</strong> Instead of one closed-form division, Richardson–Lucy iterates a multiplicative correction from an initial estimate \(f^{(0)}\) (often the blurred frame itself):</p>
+  \[ f^{(k+1)} = f^{(k)} \cdot \left[ \left( \frac{g}{f^{(k)} * h + \epsilon} \right) \circledast h_{\mathrm{rev}} \right], \qquad h_{\mathrm{rev}}(x, y) = h(-x, -y) \]
+  <p>Each round re-blurs the current estimate, forms the ratio of observation to re-blurred estimate, back-projects that ratio with the flipped PSF, and rescales. Multiplicative updates keep every pixel non-negative (physical intensities cannot go below zero) and suit Poisson photon-counting noise. The iteration count itself is the regularizer: early iterations recover coarse edges, later iterations keep sharpening — and eventually sharpen the noise into speckled artifacts — so stopping is a quality decision, verified by re-blurring the result and comparing it against \(g\) rather than by trusting extra iterations.</p>
+  <p><strong>Diagnostic consequence:</strong> because both methods divide by (or iterate against) one assumed kernel, check the residual \(g - \hat{I} * h\) after restoration. Structured residual along one direction means the PSF direction or length was wrong; structureless residual at the known noise level means the kernel was right and remaining grain is sensor noise, not recoverable signal. With several depths or velocities in one frame no single \(h\) fits everywhere, which is exactly the spatially-varying failure flagged above.</p>
+</div>
 <h3 id="4.3.4-worked-view-of-the-three-blurs" class="subsection-title">4.3.4 Worked view of the three blurs</h3>
 <p>To directly evaluate the structural manifestations of motion, defocus, and Gaussian smoothing blurs, the synthetic diagnostic card (featuring a blue-to-orange vertical gradient canvas, a pure white square, a green circle, and a thin black line) is processed through all three blur transformations.</p>
 <div class="example-box">
@@ -624,6 +634,20 @@
     <li><strong>Chromatic Aberration:</strong> Optical dispersion occurring because physical glass lenses possess varying refractive indices for different light wavelengths (\(\lambda\)). Shorter wavelengths (blue light) bend more sharply than longer wavelengths (red light), failing to converge at an identical focal point. This manifests as colored fringing—typically magenta, green, or cyan outlines—glowing along high-contrast object boundaries.</li>
     <li><strong>Rolling Shutter Geometric Shear:</strong> Most modern CMOS sensors employ progressive line-by-line electronic rolling shutters rather than global shutters. Sensor rows are exposed and read sequentially from top to bottom. If a target moves horizontally or the camera pans during the frame readout duration, the top rows capture the object at time \(t_0\) while the bottom rows capture it at time \(t_0 + \Delta t_{\text{readout}}\). Consequently, rigid vertical structures (such as poles, rectangular signs, or letters) tilt into slanted rhomboids. In multi-shot edits or strobe illumination, un-synchronized cuts can slice the frame horizontally with dark exposure bands.</li>
   </ol>
+</div>
+<div class="key-concept">
+  <p><strong>Quantitative Rolling-Shutter Model — Each Row Has Its Own Clock:</strong> The qualitative shear above becomes predictable once row capture times are written down. If row \(y\) (0-based from the top) starts exposing \(\tau_{\text{line}}\) seconds after the row above it, its capture instant is:</p>
+  \[ t(y) = t_0 + y \, \tau_{\text{line}}, \qquad T_{\text{read}} = H \, \tau_{\text{line}} \]
+  <p>where \(H\) is the frame height in rows and \(T_{\text{read}}\) is the total readout span across one frame. A point moving horizontally at image velocity \(v_x\) pixels per second is therefore recorded at a different horizontal position in every row:</p>
+  \[ x_{\text{recorded}}(y) = x_0 + v_x \, t(y) = x_0 + v_x (t_0 + y \tau_{\text{line}}) \]
+  <p>The top-to-bottom displacement difference — the shear that leans vertical poles — is \(\Delta x = v_x \cdot T_{\text{read}}\). <strong>Worked numbers:</strong> a 1080-row sensor with \(\tau_{\text{line}} = 27.8\,\mu\text{s}\) reads out in \(T_{\text{read}} = 1080 \times 27.8\,\mu\text{s} \approx 30\,\text{ms}\). A moderate pan at \(v_x = 300\) pixels/s shears the frame by \(300 \times 0.030 = 9\) pixels from top row to bottom row, tilting a vertical pole by \(\arctan(9 / 1080) \approx 0.48^{\circ}\) — small, but enough to lean printed text visibly. A fast target crossing at \(v_x = 1000\) pixels/s (a nearby vehicle) shears by \(30\) pixels over the same frame. Vertical motion behaves symmetrically: \(v_y\) compresses or stretches shapes along the readout direction because successive rows sample the object at different heights.</p>
+  <p><strong>Why the correction is row-wise, not frame-wise:</strong> a single global homography can undo camera rotation between whole frames, but here the distortion varies per scanline — the top of the frame is an older picture than the bottom. Rectification therefore resamples each output row from the input row whose capture time matches the target timestamp, which requires a per-pixel motion field (or gyroscope trace) sampled at row times, not one motion per frame. High-frequency vibration during readout bends straight lines into curves or makes rigid objects wobble (the "jello effect"), because \(t(y)\) samples an oscillating \(v_x(t)\) at each row; no per-frame affine warp can remove that within-frame variation.</p>
+</div>
+<div class="key-concept">
+  <p><strong>The Missing Lens Defect — Radial (Geometric) Distortion:</strong> The three hardware artifacts above omit the classic geometric lens error. In a real lens, straight scene lines bow outward or inward because magnification varies with distance from the optical center. The standard Brown–Conrady radial model displaces normalized lens coordinates \((x_c, y_c)\) by a factor that grows with squared radius \(r_c^{2} = x_c^{2} + y_c^{2}\):</p>
+  \[ \hat{x}_c = x_c \left(1 + k_1 r_c^{2} + k_2 r_c^{4}\right), \qquad \hat{y}_c = y_c \left(1 + k_1 r_c^{2} + k_2 r_c^{4}\right) \]
+  <p>With \(k_1 &lt; 0\) points are pulled <em>toward</em> the center increasingly with radius — <strong>barrel distortion</strong>, typical of wide-angle lenses, where straight walls bulge outward and the frame looks like it is wrapped on a sphere. With \(k_1 &gt; 0\) points are pushed <em>away</em> from the center — <strong>pincushion distortion</strong>, typical of telephoto lenses, where edges pinch inward. The \(k_2 r_c^{4}\) term absorbs higher-order deviation when a single quartic term cannot fit a strongly curved lens; fisheye lenses deviate further still and need a different (near-equidistant) projection rather than this polynomial. A tangential term for lens decentering exists in the full model but is usually dropped because it destabilizes calibration.</p>
+  <p><strong>Why preprocessing cares:</strong> undistortion inverts the model — each output pixel is mapped back through the fitted \((k_1, k_2)\) to sample the distorted input — and this must run <em>before</em> any geometry-sensitive stage (stabilization, stitching, or metric pose estimation), because the displacement is zero at the center and largest at the corners, so a tracker that assumes a pinhole camera reads corner motion as false scene motion. Note the diagnostic split from the other three artifacts: vignetting changes <em>brightness</em> radially but leaves geometry intact, chromatic aberration displaces only color channels radially, and radial distortion displaces <em>all</em> channels geometrically — checking where a straight test chart bends separates the three immediately.</p>
 </div>
 <div class="example-box">
   <p><strong>Comparative Evaluation of Compression and Distortion Targets:</strong> In the diagnostic evaluation suite, the synthetic test scene (orange-to-blue gradient, white square, green circle, black line) is passed through severe compression and optical distortion pipelines:</p>
@@ -695,6 +719,47 @@
   </ul>
 </div>
 <p>The SSIM index produces a bounded score in the interval \([-1, 1]\), where \(\text{SSIM} = 1.0\) indicates identical structural fidelity.</p>
+<div class="important-note">
+  <p><strong>Beyond Single-Scale SSIM — Pooling, Multiple Scales, and Reference-Free Estimation:</strong> The SSIM formula above produces a <em>map</em> of per-window scores, and two standard extensions decide what to do with it. <strong>MSSIM</strong> simply averages that map over the whole frame, \(\text{MSSIM} = \frac{1}{W} \sum_{w=1}^{W} \text{SSIM}(w)\), so a small destroyed region can be outvoted by a large pristine background — a localization the mean hides. <strong>MS-SSIM</strong> instead repeats the comparison at \(M\) scales: low-pass filter and downsample by 2, recompute contrast and structure terms \(c_j, s_j\) at each scale \(j = 1, \dots, M\), keep the luminance term \(l_M\) only at the coarsest scale (where absolute brightness is still meaningful), and combine multiplicatively:</p>
+  \[ \text{MS-SSIM}(x, y) = [l_M(x, y)]^{\alpha_M} \cdot \prod_{j=1}^{M} [c_j(x, y)]^{\beta_j} [s_j(x, y)]^{\gamma_j} \]
+  <p>Because the product runs over scales, damage confined to fine grain (wrong \(c_1, s_1\)) and damage to coarse layout (wrong \(l_M\)) degrade the score through different factors, and the exponent weights let a deployment emphasize the viewing distance it cares about. The reference-free family named in §4.5.3 works without any ground-truth frame at all, by measuring how far a frame's natural-scene statistics have drifted from pristine statistics:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>Mechanism</th>
+        <th>Reference needed</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>MSSIM (mean-pooled SSIM)</strong></td>
+        <td>Averages the local SSIM map over all windows.</td>
+        <td>Full reference</td>
+        <td>One stable number, but localized damage (a ruined license plate in a clean street scene) is diluted by area averaging.</td>
+      </tr>
+      <tr>
+        <td><strong>MS-SSIM (multi-scale SSIM)</strong></td>
+        <td>Contrast/structure at every scale, luminance only at the coarsest, combined as a weighted product.</td>
+        <td>Full reference</td>
+        <td>Viewing-distance aware and scale-selective; cost grows with the number of scales and downsampling.</td>
+      </tr>
+      <tr>
+        <td><strong>BRISQUE (opinion-aware NR)</strong></td>
+        <td>Extracts statistically-deviant features from locally normalized luminance of the test frame alone, then maps them through a regressor trained on distorted images with human quality opinions.</td>
+        <td>None at test time (training used human scores)</td>
+        <td>Works on live feeds, but only judges distortions resembling its training set; novel artifacts can pass unnoticed.</td>
+      </tr>
+      <tr>
+        <td><strong>NIQE (opinion-unaware NR)</strong></td>
+        <td>Fits a multivariate Gaussian model of the same natural-scene features on pristine images only; quality is the distance of the test frame's feature model from the pristine model.</td>
+        <td>None (pristine corpus only)</td>
+        <td>No human-opinion training, so it generalizes to unseen distortions that move scene statistics — but "distance from pristine" is a proxy, not a calibrated perceptual scale.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <div class="example-box">
   <p><strong>Worked Quality Metric Calculation on a Test Patch:</strong> Consider a \(2 \times 2\) pixel local patch from a clean reference frame \(I\) and degraded frame \(K\): \[ I = \begin{bmatrix} 100 & 105 \\ 95 & 100 \end{bmatrix}, \quad K = \begin{bmatrix} 102 & 103 \\ 93 & 98 \end{bmatrix} \]</p>
   <p><strong>Step 1: Compute Mean Squared Error (MSE):</strong> Calculate pixel-wise differences:</p>
@@ -818,6 +883,13 @@
   </ol>
 </div>
 <p>Single-frame spatial quality metrics often overlook temporal flicker. Evaluating inter-frame temporal variance is essential to detect fluctuations across time.</p>
+<div class="example-box">
+  <p><strong>Worked Aliasing Trace — The Wagon-Wheel Arithmetic:</strong> Temporal sampling folds any motion frequency \(f\) (cycles per second) sampled at \(f_s\) frames per second onto an apparent frequency. Choosing the integer \(m\) that brings the result closest to zero:</p>
+  \[ f_{\text{alias}} = f - m \, f_s, \qquad m = \mathrm{round}\left(\frac{f}{f_s}\right), \qquad |f_{\text{alias}}| \le \frac{f_s}{2} \]
+  <p>The sign carries the direction: positive \(f_{\text{alias}}\) looks like forward motion, negative \(f_{\text{alias}}\) looks like backward motion, and \(f_{\text{alias}} \approx 0\) looks frozen. Take a wheel with a repeating spoke pattern rotating at a true \(f = 26\) revolutions per second, filmed at \(f_s = 24\) fps: \(m = \mathrm{round}(26 / 24) = 1\), so \(f_{\text{alias}} = 26 - 24 = +2\) rev/s — the wheel appears to crawl forward slowly despite spinning fast. A propeller at \(f = 20\) rev/s on the same 24 fps camera gives \(m = \mathrm{round}(20 / 24) = 1\), so \(f_{\text{alias}} = 20 - 24 = -4\) rev/s — it appears to rotate <em>backwards</em> at 4 rev/s. At exactly \(f = f_s / 2 = 12\) rev/s the spoke pattern alternates between two positions (a strobing freeze), and at \(f = 24\) rev/s it appears perfectly stationary. None of these apparent motions exist in the scene; they are sampling replicas of the true frequency spectrum folded back into the representable band \([-\frac{f_s}{2}, \frac{f_s}{2}]\).</p>
+  <p><strong>Anti-Alias Prefiltering Before Decimation:</strong> The cure is to remove, <em>before</em> discarding samples, every frequency the new rate cannot represent. Decimating by a factor \(M\) (keeping every \(M\)-th frame, as in §4.7 uniform sampling) creates a new Nyquist limit of \(f_s / (2M)\), so the signal must first pass a temporal low-pass filter with cutoff \(f_c = f_s / (2M)\) — in practice, convolve the frame sequence with a short averaging kernel spanning roughly \(M\) frames, then stride-sample. The same rule applies spatially before downscaling a frame: blur first, then keep every \(r\)-th pixel, never stride-sample a sharp frame directly.</p>
+  <p><strong>Trade-off:</strong> prefiltering trades genuine high-frequency detail for correctness — the filtered, decimated sequence is blurrier but its apparent motions and edges are truthful, whereas unfiltered decimation keeps detail that is actually <em>wrong</em> (reversed wheels, Moiré textures). The one deliberate exception is deliberate super-resolution, where aliased samples from several shifted frames are combined to recover frequencies above Nyquist — an advanced reconstruction that first estimates the sub-pixel shifts, not a license to skip the prefilter in ordinary pipelines.</p>
+</div>
 <h3 id="4.6.3-order-of-cleanup-operations" class="subsection-title">4.6.3 Order of cleanup operations</h3>
 <p>When a video exhibits multiple compounding defects, applying restoration filters in an arbitrary sequence leads to disastrous compounding errors. Filters must execute in a rigorous, mathematically reasoned order:</p>
 <div class="key-concept">
@@ -925,6 +997,46 @@
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Naively deploying uniform sampling across action recognition datasets containing rapid movements (such as martial arts or surgery) causes extreme motion aliasing. When rapid movements are sub-sampled, motion vectors lose temporal continuity, causing optical flow estimators to fail catastrophically.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Segment-Uniform, Jittered, Random and Prefiltered Sampling:</strong> Dense, uniform and hybrid sampling are not the whole design space. Production video backbones most often need an <em>exact</em> frame count \(K\) for <em>every</em> clip regardless of its duration, which is precisely what plain stride sampling cannot promise (its count \(\lfloor N_{\text{total}} / n \rfloor\) changes with clip length). The missing variants close that gap:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>How It Works</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Segment-Uniform (Temporal Segment Networks)</strong></td>
+        <td>Divide the whole video into \(K\) equal temporal segments and draw one frame from each segment. At training time the draw is random inside its segment (a built-in augmentation); at test time several draws per segment can be averaged.</td>
+        <td>Exactly \(K\) frames for any clip duration, while still covering the entire video — long-range temporal structure is preserved by construction, unlike a fixed stride over an unmatched length.</td>
+        <td>Ignores where the action actually is; a quiet two-thirds of the clip still spends two-thirds of the budget. Pairs naturally with the hybrid hot-zone trigger above.</td>
+      </tr>
+      <tr>
+        <td><strong>Jittered / Stratified Uniform</strong></td>
+        <td>Keep the uniform grid but offset each kept frame by a small random amount within its stride bin, re-drawn each pass (equivalently: one random frame per equal segment, in order).</td>
+        <td>Fixed count and full coverage like segment-uniform, but the jitter prevents the sampler from systematically landing on the same phase of a periodic motion every epoch.</td>
+        <td>Non-deterministic output; two runs over the same clip disagree, which must be seeded for reproducible evaluation.</td>
+      </tr>
+      <tr>
+        <td><strong>Random Sampling</strong></td>
+        <td>Draw \(K\) frame indices independently and uniformly over the whole clip, then sort them.</td>
+        <td>Unbiased coverage in expectation and maximal augmentation diversity across epochs.</td>
+        <td>Clumps and gaps are possible — with small \(K\) a short event can still fall entirely in a gap, and the expected largest gap is much wider than the uniform grid's fixed gap.</td>
+      </tr>
+      <tr>
+        <td><strong>Prefiltered (Anti-Aliased) Decimation</strong></td>
+        <td>Low-pass filter the sequence temporally (e.g., average each block of \(n\) frames, or a short Gaussian kernel) <em>before</em> applying the uniform stride \(n\) of §4.7.2.</td>
+        <td>Removes the motion-aliasing failure flagged above: frequencies above the new Nyquist limit \(f_s / (2n)\) are attenuated instead of folding into false reversed or frozen motion.</td>
+        <td>Each kept frame is a temporal average, so genuine transients shorter than the filter span are smeared before they can be detected — choose the filter width from the shortest event that must survive.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Selection rule:</strong> fixed-duration clips feeding a fixed-shape tensor want segment-uniform; repeated training epochs over the same clips want jittered or random draws; any stride applied to fast motion wants the prefilter first. Dense sampling remains the fallback whenever the shortest target event is shorter than one stride interval.</p>
+</div>
 <h3 id="4.7.4-student-questions-and-answers" class="subsection-title">4.7.4 Student questions and answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Dense and uniform sound alike. What sets them apart? <strong>A:</strong> Dense sampling keeps every single frame, exactly like asking all 100 people in a crowded room for their individual opinions—it guarantees that no subtle voice is missed, but demands immense time and effort. Uniform sampling keeps every \(n\)-th frame, like asking every 10th person in line—it provides an extremely fast, cheap overview of the room, but risks missing an isolated individual with a unique comment. Dense preserves fine temporal dynamics at high compute cost; uniform slashes compute costs but risks missing brief transient actions.</p>
@@ -986,6 +1098,48 @@
     <li><strong>Lighting Sensitivities:</strong> A sudden flash of lightning, stage strobe, or automated camera exposure readjustment drastically shifts color histograms, triggering false-positive keyframe extractions.</li>
     <li><strong>Gradual Transitions:</strong> Simple thresholding detects abrupt <em>hard cuts</em>. Gradual transitions—such as 30-frame dissolves, fades, and wipes—spread the histogram distance across dozens of frames, keeping individual frame-to-frame distances below \(T\). Robust production pipelines employ <em>twin-comparison methods</em>, combining a low threshold to flag candidate transition intervals with a cumulative difference sum to locate the transition midpoint.</li>
   </ol>
+</div>
+<div class="important-note">
+  <p><strong>Completing the Distance Toolkit — Intersection, Correlation, Earth-Mover and KL:</strong> §4.8.3 defines histogram MSE, chi-squared and Bhattacharyya distances. Four further standard measures cover cases those three handle poorly. Given normalized histograms \(h, g\) over \(B\) bins:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Distance / Similarity</th>
+        <th>Formula</th>
+        <th>Reading</th>
+        <th>Failure mode to watch</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Histogram Intersection</strong></td>
+        <td>\[ \mathrm{Inter}(h, g) = \sum_{b=1}^{B} \min(h_b, g_b) \]</td>
+        <td>Similarity in \([0, 1]\): the fraction of probability mass the two frames share bin-for-bin. \(1\) means identical distributions.</td>
+        <td>Bin-blind to <em>where</em> mass moved: shifting every pixel one bin brighter scores like a modest change even though the scene contrast changed everywhere.</td>
+      </tr>
+      <tr>
+        <td><strong>Histogram Correlation</strong></td>
+        <td>\[ d_{\mathrm{corr}}(h, g) = \frac{\sum_b (h_b - \bar{h})(g_b - \bar{g})}{\sqrt{\sum_b (h_b - \bar{h})^2 \sum_b (g_b - \bar{g})^2}} \]</td>
+        <td>Pearson correlation of the bin profiles, in \([-1, 1]\). Invariant to a global rescaling of bin counts, which suits unnormalized histograms.</td>
+        <td>Undefined for a flat histogram (zero variance division); also insensitive to the overall brightness shift it normalizes away.</td>
+      </tr>
+      <tr>
+        <td><strong>Earth-Mover Distance (EMD / \(W_1\))</strong></td>
+        <td>Minimum total work \(\min \sum_{i,j} f_{ij} \cdot \mathrm{cost}(i, j)\) to transport mass \(h\) into \(g\) over the ground distance between bins.</td>
+        <td>True metric that prices <em>how far</em> mass moved, so a one-bin brightness drift costs little while a cut to a disjoint palette costs much more.</td>
+        <td>Most expensive option: a transportation (simplex) solve, exponential worst case — used as a verifier on candidate intervals, not as the per-frame scan.</td>
+      </tr>
+      <tr>
+        <td><strong>Kullback–Leibler Divergence</strong></td>
+        <td>\[ D_{\mathrm{KL}}(h \| g) = \sum_{b=1}^{B} h_b \log \frac{h_b}{g_b + \epsilon} \]</td>
+        <td>Asymmetric information loss when \(g\) approximates \(h\); order matters, unlike the symmetric measures above.</td>
+        <td>Explodes when \(g_b \approx 0\) where \(h_b &gt; 0\) — the \(\epsilon\) guard is mandatory, and symmetry must never be assumed.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Twin-Comparison Gradual-Transition Trace:</strong> A dissolve spreads one scene change over dozens of frames, so no single \(D_i\) crosses a cut threshold. Twin comparison uses two thresholds on the chosen distance \(D_i\): a <em>high</em> threshold \(T_{\text{high}}\) declaring an abrupt cut immediately, and a <em>low</em> threshold \(T_{\text{low}}\) that merely <em>enters</em> a candidate gradual interval, inside which distances accumulate against the last confirmed frame until the total exceeds \(T_{\text{high}}\):</p>
+  \[ \text{enter:} \; D_i &gt; T_{\text{low}} \qquad \text{confirm gradual:} \; \sum_{j=\text{start}}^{i} D_j &gt; T_{\text{high}} \qquad \text{cut:} \; D_i &gt; T_{\text{high}} \]
+  <p><strong>Worked numbers:</strong> a 24-frame dissolve produces per-frame histogram distances \(D_i \approx 0.05\) — each far below a cut threshold \(T_{\text{high}} = 0.80\), so single-threshold detection sees nothing. With \(T_{\text{low}} = 0.03\), the first dissolve frame enters a candidate interval; the cumulative sum reaches \(16 \times 0.05 = 0.80\) at frame 16, confirming a gradual transition whose span is the candidate interval and whose midpoint (frame 16) is reported as the boundary. If the cumulative sum never reaches \(T_{\text{high}}\) (a slow lighting drift), the candidate is discarded and no keyframe is emitted — exactly the false-positive rejection a fixed threshold cannot perform.</p>
 </div>
 <div class="diagram-container my-6 text-center">
   <svg viewBox="0 0 640 260" class="diagram-svg" role="img" aria-label="Inter-frame distance metric D_i plotted against frame number i: a low baseline band between 5 and 15, a dashed cut threshold T, and a single narrow spike where a hard scene transition occurs">

@@ -434,6 +434,16 @@ R_{\text{split}} = 3,650 + 86,400 = 90,050 \text{ rows}
 </ul>
 </div>
 
+<div class="warning-box">
+<p><strong>Sizing Edges the \(365\) / \(86{,}400\) Model Hides:</strong> The sizing formulas in 5.1.4 are planning approximations, and three effects move the true row counts:</p>
+<ul>
+<li><strong>Leap years break \(D_{\text{year}} = 365\).</strong> Leap years contribute \(366\) daily rows (day-of-year runs \(1\)–\(366\)). A 10-year span containing \(2\)–\(3\) leap years needs \(3{,}652\)–\(3{,}653\) date rows, not \(3{,}650\) — budget with the \(365.25\)-day average: \(R_{\text{daily}} \approx N_{\text{years}} \times 365.25\) when exact year alignment is unknown.</li>
+<li><strong>Pre-generation horizon exceeds \(N_{\text{years}}\).</strong> Date dimensions are built ahead for history <em>plus</em> future reporting (commonly a 20-year span regardless of current fact volume), plus the single unknown-date row. Undersized horizons fail hard: a fact arriving beyond the last generated date violates referential integrity until the spine is extended.</li>
+<li><strong>DST days violate the \(86{,}400\)-second invariant.</strong> Local days are not uniformly 24 hours: spring-forward days hold \(23 \times 3{,}600 = 82{,}800\) seconds (one hour skipped) and fall-back days hold \(25 \times 3{,}600 = 90{,}000\) seconds (one hour repeated) — adding "1 day" is not adding "24 hours" in time-zone-aware arithmetic. A shared Time-of-Day dimension of \(86{,}400\) rows therefore models standard/UTC days exactly, while local-hour analytics need transition-day handling (duplicate hour keys, explicit offset attributes) rather than assuming every calendar date repeats identically.</li>
+<li><strong>Minute grain is often enough.</strong> Dropping second precision shrinks the Time-of-Day dimension to \(24 \times 60 = 1{,}440\) rows (\(98.3\%\) smaller than \(86{,}400\)) — frequently the right trade when intraday patterns (rush hours, shifts) matter more than exact-second sequencing, which the fact-level degenerate timestamp already preserves.</li>
+</ul>
+</div>
+
 <h3 class="subsection-title" id="5.1.7">5.1.7 Visual Intuition</h3>
 <div class="diagram-container my-6 text-center">
 <pre class="mermaid">
@@ -456,6 +466,22 @@ flowchart LR
 <li><strong>Forcing High-Frequency Timestamps into a Single Date Dimension:</strong> Including timestamp attributes down to seconds in a single date table causes catastrophic row growth and severe memory overhead.</li>
 <li><strong>Assuming Smart Keys Break Dimensional Principles:</strong> Date surrogate keys using integer format <code>YYYYMMDD</code> (e.g., <code>20240518</code>) are a deliberate, recognized exception to the rule that surrogate keys must have zero business meaning.</li>
 </ol>
+</div>
+
+<div class="important-note">
+<p><strong>Multiple Fiscal Calendars in One Warehouse:</strong> Section 5.1.1 assumed a single corporate calendar. In practice a fiscal year may run as \( 13 \) four-week periods (\( 13 \times 4 = 52 \) weeks) beginning September 1, while another subsidiary reports on \( 12 \) Gregorian months — the same calendar day then belongs to accounting period 1 for subsidiary A but period 7 for subsidiary B. Kimball scales the date-dimension design to the number of distinct calendars:</p>
+<table>
+<thead>
+<tr><th>Calendar Count</th><th>Date-Dimension Design</th><th>Sizing Consequence</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Single calendar (baseline)</strong></td><td>Calendar and fiscal attributes coexist as hierarchical columns on the daily date dimension; e.g., week, month name, fiscal period, national-holiday indicator</td><td>One row per day; no extra keys</td></tr>
+<tr><td><strong>Few calendars (fixed, low count)</strong></td><td>One labelled fiscal column-set per calendar on the same daily row</td><td>Extra columns only; queries pick the correct set explicitly</td></tr>
+<tr><td><strong>Many calendars (most common)</strong></td><td>Summarize by the official corporate calendar in the date dimension, plus a <em>date outrigger</em> keyed by (Date Key, Subsidiary Key) holding subsidiary fiscal week/period-end attributes, exposed through a constraining view</td><td>One outrigger row per day per subsidiary: \( R_{\text{days}} \times S \) rows for \( S \) subsidiaries</td></tr>
+<tr><td><strong>Many calendars (decentralized facts)</strong></td><td>Separate physical date dimensions per subsidiary sharing common surrogate date keys, <em>or</em> an extra fact foreign key to a fiscal-period dimension</td><td>Period dimension is small (\( \approx 36 \) rows for 3 years \( \times \) calendars) but ETL must resolve the correct period key per fact row</td></tr>
+</tbody>
+</table>
+<p><strong>Build Rules That Apply Under Every Design:</strong> The date dimension is fully pre-specified at project start (typically built in a spreadsheet in an afternoon) and must span the full fact history — oldest transaction through a deliberate future horizon — rather than being grown reactively. It always carries a special unknown / to-be-determined row (conventionally key \(0\) or \(-1\) with a far-future date) so no fact foreign key is ever NULL, and sub-day precision, when needed, rides as a standalone timestamp column on the fact rather than a dimension key.</p>
 </div>
 
 <h3 class="subsection-title" id="5.1.9">5.1.9 Student Questions and Answers</h3>
@@ -662,6 +688,22 @@ F_{\text{weighted}, 3} = \$10,000 \times 0.20 = \$2,000
 <p><strong>Pitfall — Missing Point-in-Time Predicate:</strong> An effective-dated bridge table <em>must</em> be constrained to exactly one reporting instant. A query omitting the predicate (e.g., <code>WHERE as_of_DTTM BETWEEN b.Begin_Effective_DTTM AND b.End_Effective_DTTM</code>) will fetch both the expired and the current path simultaneously, producing overlapping, mutually exclusive memberships and over-counted balances. Always freeze the bridge to one consistent snapshot before applying weighting factors.</p>
 </div>
 
+<div class="important-note">
+<p><strong>Bridge Variants Beyond the Weighted Pattern:</strong> Weighing factors are one point in a wider design space, not a mandatory bridge feature. Kimball is explicit: if the business cannot agree on weights — or the schema carries more than one multivalued dimension, making interacting weights undecidable — <em>omit the weights entirely</em> and run impact reporting instead. Healthcare diagnosis bridges are the canonical case: there is no realistic way to prorate a bill across 20 simultaneous diagnoses, so analysts answer "total billed amount for procedures involving congestive heart failure?" knowing the answer deliberately over-counts across diagnoses (beyond optionally flagging the primary diagnosis).</p>
+<table>
+<thead>
+<tr><th>Bridge Variant</th><th>Mechanism</th><th>Use When</th></tr>
+</thead>
+<tbody>
+<tr><td><strong>Impact-only bridge (no weights)</strong></td><td>Group Key + member keys only; every linked member sees the full fact</td><td>Weights are unknowable or business rejects allocation; totals are labelled non-additive ("volume involving X")</td></tr>
+<tr><td><strong>Group-header bridge</strong></td><td>Extra header table keyed by Group Key (optionally labelled, e.g., a named syndrome cluster) between fact and bridge</td><td>Modelling/BI tools insist on FK-to-PK joins only; converts the many-to-many into two many-to-one joins</td></tr>
+<tr><td><strong>Sparse name–value bridge</strong></td><td>Bridge rows store attribute-name/value pairs for open-ended demographics (hundreds to thousands of variables)</td><td>Attribute set is unpredictable; positional columns and mini-dimensions no longer scale gracefully</td></tr>
+<tr><td><strong>Physical allocation (rejected)</strong></td><td>Multiply weights into fact rows, changing grain to fact-per-member</td><td>Almost never: fact size multiplies by average group size, multiple bridges explode row counts, and unallocated originals cannot be reconstructed</td></tr>
+</tbody>
+</table>
+<p><strong>Deployment Pattern:</strong> Hide bridge joins behind two views over the same fact-plus-bridge tables — one applying weighting factors (additive, grand-total-safe), one omitting them (impact). Business tools then see an ordinary single-member dimension key either way, while the complexity warning stands: bridge queries can exceed what BI tools generate unaided, so the views must be curated by the warehouse team, never exposed raw.</p>
+</div>
+
 <h3 class="subsection-title" id="5.2.7">5.2.7 Visual Intuition</h3>
 <div class="diagram-container my-6 text-center">
 <pre class="mermaid">
@@ -776,6 +818,22 @@ flowchart LR
 <tr><td>Node relocation cost</td><td>Update affected path rows and flags</td><td>Relabel every descendant pathstring</td></tr>
 </tbody>
 </table>
+</div>
+
+<div class="important-note">
+<p><strong>Slightly Ragged Hierarchies — The Missing Middle Tier (Force-Fit Positional Design):</strong> The fixed vs. indeterminate split above omits the common middle case. A <em>slightly ragged</em> hierarchy has no fixed level count, but the depth range is small and bounded — geographic hierarchies typically vary over only \( 3 \) to \( 6 \) levels, and postal-address hierarchies behave similarly. Kimball's prescription is <strong>not</strong> a bridge table: force-fit the hierarchy into positional dimension attributes for the <em>maximum</em> depth, and populate missing levels by a copy-up rule.</p>
+<p><strong>Copy-Up Rule:</strong> When a branch terminates early, duplicate the lowest real value upward into every empty higher-level attribute. A two-level customer (Business Unit \(\rightarrow\) Headquarters) sitting under a three-level scheme (Division \(\rightarrow\) Business Unit \(\rightarrow\) Headquarters) stores its headquarters name in all three slots. Every level then sums to the complete customer base: headquarters total \(=\) business-unit total \(=\) division total, with no value lost and no NULL holes to special-case in queries.</p>
+<table>
+<thead>
+<tr><th>Branch Shape</th><th>Positional Attributes Populated</th><th>Sums Correctly at Every Level?</th></tr>
+</thead>
+<tbody>
+<tr><td>Full depth (3 levels present)</td><td>Division, Business Unit, Headquarters — each its own value</td><td>Yes — ordinary roll-up</td></tr>
+<tr><td>Shallow branch (2 levels present)</td><td>Division = Business Unit = Headquarters (value copied up)</td><td>Yes — copied value prevents under-counting</td></tr>
+<tr><td>Shallow branch (1 level present)</td><td>Division = Business Unit = Headquarters (value copied up twice)</td><td>Yes — single-level entity still appears at each level</td></tr>
+</tbody>
+</table>
+<p><strong>When Force-Fit Fails:</strong> The technique breaks down when depth is truly indeterminate (organization charts with unbounded reporting chains), when level names cannot be agreed in advance, or when alternative/shared-ownership traversals are required — exactly the conditions that demand the hierarchy bridge or pathstring designs above. The ETL hierarchy manager enforces whichever rule the business agrees: positional population for fixed and slightly ragged trees, bridge generation for profoundly ragged ones.</p>
 </div>
 
 <h3 class="subsection-title" id="5.3.2">5.3.2 Limitations of Recursive Foreign Keys and SQL Hierarchical Queries</h3>
@@ -933,6 +991,13 @@ R_{\text{hierarchy}} &= R_{\text{self}} + R_{\text{paths}} \\
 </div>
 <p>This 5-column structure allows a simple SQL <code>WHERE Parent_Key = 1</code> to instantly capture all 12 employees under the CEO!</p>
 
+<div class="example-box">
+<p><strong>Querying the Bridge Without Double-Counting — Worked Trace (13-Node Tree):</strong> Constraining the dimension to the single apex node (CEO, key \(1\)) and joining through the bridge fetches \(13\) fact hits — one per bridge row, covering the entire tree in a single non-recursive query. Constraining additionally to <code>Bottom_Flag = 1</code> (lowest-child flag TRUE) fetches only the \(6\) leaf facts (nodes \(3, 5, 6, 8, 10, 11\)), which is the correct denominator when intermediate managers also carry their own direct facts: summing all \(13\) levels would count rolled-up amounts <em>and</em> their components.</p>
+<p><strong>The DISTINCT Guard:</strong> The single-row constraint is load-bearing. If the outer query instead filters on a non-key attribute (e.g., <code>State = 'California'</code>, matching several managers), a naive join visits both parents and children and over-counts. Kimball's guard collects the descendant set first, then restricts facts to it exactly once:</p>
+<p><code>fact.orgkey IN (SELECT DISTINCT bridge.childkey FROM org_dim, bridge WHERE org_dim.state = 'California' AND org_dim.orgkey = bridge.parentkey)</code></p>
+<p><strong>Worst-Case Sizing Bound:</strong> The formula \( R_{\text{hierarchy}} = \sum_{v \in V}(\text{depth}(v)+1) \) exposes topology risk. For a degenerate <em>chain</em> (each node the parent of exactly one child), \( \text{depth}(v) = v-1 \), giving \( \sum_{k=0}^{N-1}(k+1) = N(N+1)/2 \) — quadratic growth: \(N = 100\) chain nodes already need \(5{,}050\) bridge rows, versus roughly \(N \log N\) for a balanced tree of the same size. Org-chart depth is normally shallow, so bridges stay small; long chain-like taxonomies (nested categories, linked lists) are where the quadratic term must be budgeted before adoption.</p>
+</div>
+
 <h3 class="subsection-title" id="5.3.8">5.3.8 Pitfalls</h3>
 
 <div class="warning-box">
@@ -1005,6 +1070,20 @@ R_{\text{hierarchy}} &= R_{\text{self}} + R_{\text{paths}} \\
 \]
 
 <p>where \( B_t \) is the closing account balance or inventory level on operational day \( t \), and \( M \) is the total number of operational days in the target monthly window. SQL analytical window functions (e.g., <code>AVG(balance) OVER (...)</code>) are utilized to compute rolling averages without corrupting underlying periodic snapshot facts.</p>
+</div>
+
+<div class="example-box">
+<p><strong>Worked Trace — Missing Days Change the Denominator:</strong> Suppose a 7-day week holds closing balances Mon \$4,000, Tue \$5,000, Wed \$6,000, Thu \$5,500, Fri \$4,500, with <em>no</em> snapshot rows for Sat/Sun (weekend closure). The formula's \(M\) is the count of <em>calendar</em> days in the window, but a naive <code>AVG(balance)</code> over fact rows averages only the \(5\) observed rows — SQL aggregates skip NULLs — silently answering a different question:</p>
+<table>
+<thead>
+<tr><th>Computation</th><th>Calculation</th><th>Result</th></tr>
+</thead>
+<tbody>
+<tr><td>Observed-days average (wrong for a calendar average)</td><td>\( (4{,}000+5{,}000+6{,}000+5{,}500+4{,}500)/5 \)</td><td>\$5,000.00</td></tr>
+<tr><td>Calendar-days average (carry-forward over weekend)</td><td>\( (4{,}000+5{,}000+6{,}000+5{,}500+4{,}500+4{,}500+4{,}500)/7 \)</td><td>\$4,857.14</td></tr>
+</tbody>
+</table>
+<p><strong>Correct Execution:</strong> Left-join the snapshot facts to the conformed Date Dimension spine so every calendar day appears exactly once, carry the last observed balance forward across gaps (or impute per business rule), then apply the rolling window — e.g., <code>AVG(balance) OVER (PARTITION BY account ORDER BY date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)</code> for a 7-day trailing average. A window function retains each row's identity while computing across its frame, so the underlying daily snapshot facts stay uncorrupted; the trap is purely the denominator: \(M\) must count spine days, never surviving fact rows.</p>
 </div>
 
 <h3 class="subsection-title" id="5.4.3">5.4.3 ETL Staging, Data Loading Operations, and Selection Logic</h3>

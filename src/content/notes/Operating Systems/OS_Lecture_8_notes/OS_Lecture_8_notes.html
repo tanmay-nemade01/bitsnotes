@@ -392,6 +392,21 @@ counter = register2</code></pre>
   <p><strong>Sense-check:</strong> after P0 enters and leaves, P1 is guaranteed the next entry — no third process can cut in, because there are only two processes.</p>
 </div>
 <p>Peterson's solution works in principle, but it rests on the assumption that writes to <code>flag</code> and <code>turn</code> happen immediately and in order. Modern processors reorder instructions and cache writes, so without hardware guarantees Peterson's solution may fail in practice — the professor's point that the software solution could not satisfy the hardware constraints. The course takes the next step: hardware that offers locking directly.</p>
+<div class="warning-box">
+  <p><strong>Why the Proof Breaks on Modern Hardware — the Memory-Order Assumption:</strong> Peterson's proof in the worked example above silently assumes <em>sequential consistency</em>: every store by one process becomes visible to the other process immediately, in program order. On a modern multiprocessor that assumption is false. A core's stores can sit in its store buffer, invisible to other cores, while its loads proceed — the store-buffering (SB) outcome. The compiler can likewise reorder or cache the plain accesses to <code>flag[]</code> and <code>turn</code>. Nothing in the algorithm fails logically; the machine simply does not deliver the reads and writes in the order the proof assumed. This is the precise content of the caveat that software solutions are "not guaranteed to work on modern computer architectures."</p>
+  <table>
+    <thead>
+      <tr><th>Step</th><th>P0 executes</th><th>P1 executes</th><th>What the other core sees</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>initial</td><td>—</td><td>—</td><td><code>flag[0] = flag[1] = false</code></td></tr>
+      <tr><td>1</td><td><code>flag[0] = true; turn = 1</code> (buffered)</td><td><code>flag[1] = true; turn = 0</code> (buffered)</td><td>both stores still in local store buffers</td></tr>
+      <tr><td>2</td><td>reads <code>flag[1]</code> → still <strong>false</strong></td><td>reads <code>flag[0]</code> → still <strong>false</strong></td><td>each load bypasses the other's buffered store</td></tr>
+      <tr><td>3</td><td>wait condition false → <strong>enters CS</strong></td><td>wait condition false → <strong>enters CS</strong></td><td>mutual exclusion violated, with every instruction "correct"</td></tr>
+    </tbody>
+  </table>
+  <p><strong>The fix, when software must be used:</strong> make <code>flag[]</code> and <code>turn</code> sequentially consistent atomics — in the C++ memory model, <code>memory_order_seq_cst</code> operations, which additionally impose a <em>single total order</em> that all threads observe, enforced by the compiler and, on weakly ordered cores, by fence instructions. Plain loads, stores, or C++ <code>volatile</code> are not enough: <code>volatile</code> prevents some compiler caching but establishes no inter-thread ordering and no atomicity. That is why the next subsection abandons pure software: TestAndSet, Swap, and CAS are read-modify-write operations whose atomicity <em>and</em> ordering the hardware itself guarantees.</p>
+</div>
 
 <div class="important-note">
   <p><strong>Beyond Two Processes: Lamport's Bakery Algorithm.</strong> Peterson's solution is limited to two processes. To generalize the software approach to \(n\) processes, Lamport's bakery algorithm gives each process a numbered ticket on arrival and serves tickets in order — the same rule a bakery uses. Each process \(i\) owns two shared arrays: <code>choosing[i]</code> (true while it is drawing its ticket) and <code>number[i]</code> (its ticket, 0 meaning "not competing").</p>
@@ -462,6 +477,26 @@ lock = false;                // release: let someone else in</code></pre>
   </table>
   <p><strong>System detail:</strong> CAS exists on essentially every processor family (x86 <code>CMPXCHG</code>, ARM, and others) and is exposed as <code>InterlockedCompareExchange</code> on Windows and <code>compare_exchange</code> in C++. The interlocked operation is a full memory barrier: the destination is compared with the comparand, the exchange value is stored only when they are equal, and otherwise no operation is performed. Unlike TestAndSet, a failed CAS simply reports that the word changed, so a thread can retry instead of parking — which is why conditional atomic writes underpin non-blocking (lock-free) data structures.</p>
 </div>
+<div class="key-concept">
+  <p><strong>The Ticket Lock — FIFO Bounded Waiting from Fetch-and-Add:</strong> The sense-check above promised a ticket-based scheme that fixes the plain TestAndSet lock's starvation. The missing primitive is <em>fetch-and-add</em>: one atomic read-modify-write that returns the word's old value and adds \(1\), so every contender is handed a unique, increasing number — a ticket. Two shared counters run the lock: <code>next_ticket</code> (the next number to hand out) and <code>now_serving</code> (the ticket currently allowed in). A process takes the next ticket, then spins reading the plain variable <code>now_serving</code> — no atomic operation per iteration — until its number comes up; leaving simply increments <code>now_serving</code>.</p>
+  <pre><code>// shared: atomic next_ticket = 0, plain now_serving = 0
+my = fetch_and_add(next_ticket, 1);   // take the next ticket, atomically
+while (now_serving != my) ;           // spin until my number is served
+// critical section
+now_serving = my + 1;                 // release: serve the next ticket</code></pre>
+  <table>
+    <thead>
+      <tr><th>Arrival</th><th>Ticket taken (<code>fetch_and_add</code>)</th><th><code>now_serving</code></th><th>Outcome</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>P1 first</td><td>0</td><td>0</td><td>numbers match — P1 enters at once</td></tr>
+      <tr><td>P2 second</td><td>1</td><td>0</td><td>spins while P1 is inside</td></tr>
+      <tr><td>P3 third</td><td>2</td><td>0</td><td>spins behind P2, even across many fast re-arrivals of P1</td></tr>
+      <tr><td>P1 leaves, later P1 returns</td><td>3 (new ticket)</td><td>1 → 2 → 3</td><td>P2, then P3, then P1 — strict arrival order</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Why it satisfies the §8.4 requirements:</strong> mutual exclusion, because only the holder of ticket <code>now_serving</code> passes the spin loop and tickets are unique; progress, because the holder always exists once a ticket is taken; bounded waiting, because tickets are served in increasing order — after taking ticket \(t\), at most the tickets already ahead of \(t\) can be served before you, so no process can be overtaken forever. The cost is the mirror of TestAndSet's: every waiter spins on the same <code>now_serving</code> cache line, generating cross-core traffic, and the counters must be wide enough (or taken modulo \(2^{32}\) with far fewer than \(2^{32}\) outstanding tickets) that wrapped ticket numbers never collide.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls in this section:</strong></p>
   <ul>
@@ -518,6 +553,20 @@ lock = false;                // release: let someone else in</code></pre>
     <li>The one real advantage: no context switch is needed while waiting, so if the lock is expected to be held very briefly (a few instructions, typical of short kernel critical sections), spinning can be <em>faster</em> than blocking. Multiprocessor systems in particular can let one thread spin on one processor while another finishes on a different one.</li>
     <li>The fix for general use is the block-and-wakeup design of the next subsection, which replaces the spinning loop with a waiting queue.</li>
   </ul>
+</div>
+<div class="important-note">
+  <p><strong>Adaptive Spinlocks — Spin Only While the Holder Is Actually Running:</strong> Production kernels rarely choose dogmatically between the two extremes above. Solaris's adaptive mutex is the textbook hybrid: it begins as a spinlock, but on each failed attempt it asks <em>whether the holder can make progress at all</em>. If the holder is currently running on another CPU, it will probably finish soon, so the waiter keeps spinning for a short budget. If the holder is not in a running state — descheduled, sleeping, or (on a uniprocessor) simply not the current thread — spinning is pure waste, so the waiter blocks and sleeps until the release wakes it. The table below is the resulting three-way taxonomy.</p>
+  <table>
+    <thead>
+      <tr><th>Strategy</th><th>Waiter behaviour</th><th>Choose it when</th><th>Price</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Pure spinlock</strong></td><td>re-test the lock in a tight loop, never sleep</td><td>holder is running on another CPU <em>and</em> the critical section is a few instructions — the classic kernel case</td><td>burns a core; catastrophic if the holder is preempted (here, sleeping) while waiters spin</td></tr>
+      <tr><td><strong>Adaptive mutex</strong></td><td>spin briefly, then block if the holder is not running or the spin budget expires</td><td>short sections (Solaris reserves it for segments of less than a few hundred instructions) on multiprocessors</td><td>needs holder-state information from the scheduler; one wasted spin budget on the worst path</td></tr>
+      <tr><td><strong>Blocking semaphore / condition variable</strong></td><td>sleep on a queue; wakeup on release (§8.6.5)</td><td>long or unpredictable critical sections, user code, any uniprocessor contention</td><td>two context switches (sleep + wake) even when the lock frees immediately</td></tr>
+    </tbody>
+  </table>
+  <p><strong>The decision rule those rows encode:</strong> spin iff (holder running on another CPU) \(\land\) (expected remaining hold time \(\ll\) sleep/wake cost). Solaris's few-hundred-instruction threshold is that inequality made concrete: beyond it, "the extra cost of putting a thread to sleep and waking it … is less than the cost of wasting several hundred instructions waiting in a spinlock." The kernel corollary from the Linux locking lessons is the other half of the rule — a spinlock holder must never be preempted mid-section, and the irqsave forms exist because an interrupt handler on the <em>same</em> CPU that needs the same lock would spin forever against the interrupted holder. Adaptive spinning buys the latency of the first row with the safety of the third, at the price of scheduler cooperation.</p>
 </div>
 <h3 id="8.6.5-block-and-wakeup-removing-busy-waiting">8.6.5 Block and Wakeup: Removing Busy Waiting</h3>
 <p>To remove busy waiting, we replace spinning with two operations, <strong>block</strong> and <strong>wakeup</strong>. The semaphore becomes a structure with two fields: the integer value and a pointer to the next record in a list. When the block operation runs, the process waiting to enter the critical section is placed into the waiting queue. The wakeup operation removes one of the processes from the waiting queue and puts it into the ready queue, so it can run again.</p>
@@ -577,6 +626,23 @@ lock = false;                // release: let someone else in</code></pre>
 <div class="warning-box">
   <p>The professor's honest caveat: <strong>priority inheritance is an emergency solution</strong>. Whenever a scheduling problem of this type arises, the priority inheritance protocol patches it, but the underlying problem is still there. The inversion scenario can still produce long delays; the protocol only guarantees that the highest-priority waiter eventually gets the resource.</p>
   <p>Real-world context: priority inversion is not a textbook curiosity. In 1997 the Mars Pathfinder probe's rover, Sojourner, suffered repeated computer resets on Mars: a high-priority task was forced to wait on a shared resource held by a low-priority task that was itself preempted by medium-priority tasks. The fix was turning on the priority-inheritance option in the VxWorks operating system — remotely, on Mars.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Emergency Patch — the Priority Ceiling Protocol:</strong> Priority inheritance is <em>reactive</em>: it repairs priorities only after the high-priority task has already blocked. The priority ceiling protocol is the proactive alternative from the same real-time literature. Every resource \(R\) is assigned a <em>ceiling</em> at design time,
+  \[ \text{ceil}(R) \;=\; \max\{\,\text{prio}(T) : T \text{ may lock } R\,\} + 1, \]
+  i.e. one level above the highest-priority task that may ever lock it (Stallings's convention; implementations that store ceilings already raised fold the "\(+1\)" into the stored value). The moment any task locks \(R\), it <em>dynamically</em> runs at \(\text{ceil}(R)\); on release it drops back to its normal priority. The medium-priority interference of the worked example above is therefore impossible <em>from the instant of locking</em> — there is no window in which M can preempt L.</p>
+  <table>
+    <thead>
+      <tr><th>Aspect</th><th>Priority inheritance (§8.6.8 above)</th><th>Priority ceiling</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>When priority rises</td><td>after H blocks on the lock (reactive)</td><td>at the instant of locking, before any contention (proactive)</td></tr>
+      <tr><td>Blocking of H</td><td>bounded by L's remaining section, but a chain L→M→… across several resources can still extend it (chained blocking)</td><td>H waits at most for the one critical section in progress when it arrives; mid-priority tasks cannot extend that wait</td></tr>
+      <tr><td>Deadlock with nested locks</td><td>possible: transitive inheritance can cycle</td><td>prevented when every resource carries a consistent ceiling, because a holder outranks every would-be locker</td></tr>
+      <tr><td>Cost / requirement</td><td>automatic — no per-resource bookkeeping</td><td>every resource needs an a-priori ceiling; short sections run at inflated priority even if H never arrives</td></tr>
+    </tbody>
+  </table>
+  <p><strong>Trace with the §8.6.8 cast:</strong> let \(R\) be lockable by L and H only, so \(\text{ceil}(R) = \text{prio}(H) + 1\). L locks \(R\) and is instantly raised above H. M becomes runnable but cannot preempt L. H arrives, attempts \(R\), blocks — briefly. L finishes its (short) section, releases \(R\), drops to its own priority, and H runs next: exactly the inheritance outcome, except M never entered the picture at any step. The price is visible in the same trace: had H never arrived, L still ran at ceiling priority for the whole section. Ceiling protocols trade that occasional priority inflation for a hard, analyzable blocking bound, which is why they appear in the fixed-priority real-time designs (and as configurable options in kernels such as eCos and VxWorks) that the inheritance patch alone cannot certify.</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> a semaphore is an integer with two atomic operations — wait decrements and blocks when the value goes negative; signal increments and wakes a queued process when the value is at most zero. The blocking version removes busy waiting, but semaphores can still deadlock (opposite acquisition orders) and starve (LIFO queues), and priority inversion needs the priority inheritance protocol as an emergency patch. Next, the three classical problems show semaphores in real designs, starting with the bounded buffer.</p>
@@ -800,6 +866,24 @@ lock = false;                // release: let someone else in</code></pre>
     <li>The solution above implements the first variation. A fully fair design needs a priority or queueing scheme that alternates the two kinds of access.</li>
   </ul>
 </div>
+<div class="key-concept">
+  <p><strong>The Third Variation — the Fair (Turnstile) Reader-Writer Lock:</strong> The two variations above are the <em>first</em> readers-writers problem (no reader waits unless a writer already holds permission — the solution in §8.8.3) and the <em>second</em> (once a writer is ready it writes as soon as possible and no new readers may start). Each starves one side, so the fair variant adds one semaphore — a <em>turnstile</em> — that both sides must pass in arrival order before touching the "room empty" semaphore <code>roomEmpty</code> (the role <code>wrt</code> played). Pseudocode, in the standard textbook form:</p>
+  <pre><code>// shared: mutex = 1, roomEmpty = 1, turnstile = 1, readcount = 0
+
+reader:                          writer:
+  wait(turnstile);                 wait(turnstile);
+  wait(mutex);                     wait(roomEmpty);
+  readcount++;                     signal(turnstile);
+  if (readcount == 1)              write data;
+      wait(roomEmpty);             signal(roomEmpty);
+  signal(mutex);
+  signal(turnstile);
+  read data;
+  wait(mutex); readcount--;
+  if (readcount == 0) signal(roomEmpty);
+  signal(mutex);</code></pre>
+  <p><strong>Why the turnstile works:</strong> a writer acquires <code>turnstile</code> <em>before</em> waiting for <code>roomEmpty</code> and keeps holding it while it waits, so every reader arriving after that writer queues on the turnstile instead of joining the current readers — the writer-starvation window of the first variation is closed. Existing readers finish normally; the last one signals <code>roomEmpty</code>, the queued writer writes, and the turnstile then admits the next phase (a reader group or the next writer) in arrival order. Strict both-side fairness additionally needs the semaphore queues themselves to wake waiters FIFO — the FCFS discipline of §8.13.2 — because with an arbitrary wakeup order the <code>roomEmpty</code> release could repeatedly favour writers. Under FIFO queues, access alternates by phase: reader-group, writer, reader-group, … and neither side can be overtaken indefinitely.</p>
+</div>
 <p>Real-world: in some systems the kernel itself solves this problem by providing <strong>reader-writer locks</strong> — a lock acquired in either <em>read mode</em> (many holders allowed) or <em>write mode</em> (exclusive). Databases and file systems use exactly this pattern: many users may read a table concurrently, but a write locks out everyone else.</p>
 
 <div class="important-note">
@@ -963,6 +1047,10 @@ lock = false;                // release: let someone else in</code></pre>
   </tbody>
 </table>
 <p><strong>When to pick which</strong>: signal-and-wait gives the woken process an immediate, unspoiled chance (used by Hoare-style monitors); signal-and-continue lets the signaling process finish its work first (Mesa-style). Java uses signal-and-continue-style semantics with <code>notify()</code>, which is why <code>wait()</code> calls in Java normally sit inside loops that re-test the condition.</p>
+<div class="important-note">
+  <p><strong>Broadcast and Spurious Wakeups — the Rest of the Signal Taxonomy:</strong> Section 8.11.2's \(x.\text{signal}()\) wakes <em>exactly one</em> waiter. Mesa-style monitors add the complementary operation, <strong>broadcast</strong> (\(x.\text{broadcast}()\), Java's <code>notifyAll()</code>, POSIX <code>pthread_cond_broadcast</code>): <em>all</em> processes waiting on \(x\) are made ready, and each must re-acquire the monitor and re-test the condition for itself. Broadcast exists for the cases where the signaler cannot know how many waiters its action satisfies — Stallings's example is a memory manager told that \(j\) bytes were freed while a request needs more than \(j\): it cannot pick the one waiter that fits, so it broadcasts and lets every waiter check its own requirement. The price is the <em>thundering herd</em>: \(n\) awakened waiters contend for one monitor slot, \(n-1\) find the condition still false, and re-wait.</p>
+  <p><strong>Worked trace — one item, two consumers, one broadcast:</strong> consumers C1 and C2 wait on <code>notEmpty</code> in a growable buffer monitor. A producer appends one item and broadcasts. (1) Both C1 and C2 are moved to the monitor entry queue. (2) C1 acquires the monitor, re-tests: <code>count == 1</code>, so it consumes the item, signals exit behaviour, and leaves. (3) C2 acquires the monitor, re-tests: <code>count == 0</code> — the condition it waited for is <em>already false again</em> — so it executes <code>wait(notEmpty)</code> once more and sleeps. A single <code>signal</code> aimed at the wrong consumer would have been worse: waking only C2 (notify's choice is arbitrary in Java) while C1 stays asleep wastes the item's wakeup entirely unless C2 eventually re-signals. Two further disciplines fall out of the Mesa model: because the signaler continues running (§8.11.3), the condition can change between signal and resumption, so the textbook form is always \( \text{while }(\neg\text{condition})\ x.\text{wait}();\) — never a bare <code>if</code>; and modern runtimes must also survive <strong>spurious wakeups</strong>, where a waiter returns from <code>wait()</code> with no signal at all (the Java specification explicitly permits this and requires applications to guard by re-testing in a loop). The loop is not defensive decoration — under signal-and-continue, broadcast, and spurious wakeup alike, it is the only correct shape of a condition wait.</p>
+</div>
 <h3 id="8.11.4-languages-with-monitor-support">8.11.4 Languages with Monitor Support</h3>
 <p>Many languages implement monitors: C#, Java, and many others, and even in Pascal — Concurrent Pascal — there is an implementation. In Concurrent Pascal, when P executes the signal, it must immediately leave the monitor, and the signaled process has to receive control. These things are done with respect to the condition variables. If we have a second condition variable \(y\), the same rules apply.</p>
 <div class="warning-box">

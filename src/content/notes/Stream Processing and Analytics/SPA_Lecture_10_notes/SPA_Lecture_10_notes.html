@@ -559,6 +559,59 @@
   </ol>
   <p>Notice how these echo the streaming fundamentals from Section 10.1: storage is a first-class citizen, and the system is designed so a failure is a speed bump, not a restart.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Who Actually Runs What: Driver, Executors, and Stages:</strong> Section 10.3.5 names scheduling, memory, fault tolerance, and database interaction as cluster-layer duties, but a cluster manager alone runs no Spark computation. An application is a set of processes coordinated by the driver program: the driver's <code>main</code> creates the <code>SparkContext</code>/<code>SparkSession</code> and contains the DAG scheduler. The cluster manager (Standalone, YARN, or Kubernetes) only grants resources — containers with cores and memory on worker nodes. Each application then gets its own <strong>executor</strong> processes, which run tasks in multiple threads, cache data in memory or on disk for that application, and stay alive for the application's lifetime. Data is therefore not shared between two applications except through external storage.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Component</th>
+        <th>Job in the system</th>
+        <th>Introduced how</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Driver program</strong></td>
+        <td>Runs <code>main</code>, holds the <code>SparkContext</code>, builds the DAG, schedules tasks, and must stay network-reachable from executors for its whole lifetime</td>
+        <td>Your Python/Java/Scala program; in <strong>client</strong> deploy mode it runs where you submit, in <strong>cluster</strong> mode the cluster manager launches it on a worker</td>
+      </tr>
+      <tr>
+        <td><strong>Executor</strong></td>
+        <td>Process launched for one application on a worker node; executes tasks and holds cached/shuffle data for that application</td>
+        <td>Acquired from the cluster manager once the driver connects; sized by executor memory/cores settings</td>
+      </tr>
+      <tr>
+        <td><strong>Job / Stage / Task</strong></td>
+        <td>An <strong>action</strong> spawns a job; the driver splits its DAG into stages (pipelines of narrow operations) separated at shuffle boundaries; each stage runs one <strong>task per partition</strong></td>
+        <td>Visible in the driver logs and the Spark web UI (port 4040); this is why a failed stage task is retried without restarting the whole job</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why this split matters for recovery:</strong> if an executor dies, the driver reschedules its stage's tasks; a lost partition is recomputed from its lineage (the transformations that produced it) unless it was persisted. The classic dataflow design behind this is arranging a job's operators as a directed acyclic graph, then executing the graph stage by stage — different from graph processing (GraphX, Section 10.3.3), where the <em>data itself</em> is a graph.</p>
+  <figure class="visual-intuition">
+    <pre class="mermaid">
+flowchart LR
+    subgraph JM["Your machine / gateway"]
+        SUB["spark-submit or pyspark"]
+    end
+    DRV["Driver program<br/>main + SparkContext<br/>DAG scheduler"]
+    CM["Cluster manager<br/>Standalone / YARN / Kubernetes<br/>allocates cores + memory"]
+    subgraph WK["Worker nodes"]
+        EX1["Executor 1<br/>tasks in threads<br/>cached blocks"]
+        EX2["Executor 2<br/>tasks in threads<br/>cached blocks"]
+    end
+    SUB --&gt; DRV
+    DRV --&gt;|"asks for resources"| CM
+    CM --&gt;|"launches"| EX1
+    CM --&gt;|"launches"| EX2
+    DRV --&gt;|"sends tasks, ships code"| EX1
+    DRV --&gt;|"sends tasks, ships code"| EX2
+    EX1 --&gt;|"results / shuffle blocks"| EX2
+    </pre>
+    <figcaption><strong>Figure 10.1:</strong> The driver schedules; the cluster manager only allocates. Executors exchange shuffle blocks directly.</figcaption>
+  </figure>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> the architecture is a stack — applications and high-level libraries (MLlib, Spark SQL, GraphX, streaming) on top of Spark core, and the cluster manager (YARN, Mesos, standalone, Kubernetes) at the bottom supplying scheduling, memory, fault tolerance, and database access. Next we look at the two ways you actually write applications on top of this stack: RDD and Structured Streaming.</p>
 </div>
@@ -614,6 +667,32 @@
     </tbody>
   </table>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The “Two Ways” Are Really Four API Surfaces:</strong> The RDD-versus-Structured-Streaming contrast above is the right first picture in Python, but the full Spark API family has two more surfaces that the binary picture hides. Knowing them prevents two common confusions: assuming every Spark program is either an RDD program or a SQL program, and assuming a Python <code>DataFrame</code> and a Scala <code>Dataset</code> are different engines.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missing surface</th>
+        <th>What it is</th>
+        <th>Availability and relationship to the lecture's two ways</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Typed Dataset</strong> <code>Dataset[T]</code></td>
+        <td>A distributed collection with a compile-time element type <code>T</code>; combines RDD-style lambdas (<code>map</code>, <code>filter</code>) with the SQL engine's optimized execution and whole-stage code generation</td>
+        <td>Available in <strong>Scala and Java only</strong> — Python has no typed Dataset API, because Python rows are accessed by name dynamically. A <strong>DataFrame is exactly <code>Dataset[Row]</code></strong> (a type alias in Scala; <code>Dataset&lt;Row&gt;</code> in Java), running on the same execution engine either way</td>
+      </tr>
+      <tr>
+        <td><strong>Spark Streaming (DStreams)</strong> — legacy</td>
+        <td>The original streaming API: a stream modelled as a sequence of small RDD batches, transformed with RDD-style operators and explicit checkpointing</td>
+        <td>Distinct from <strong>Structured Streaming</strong>, which expresses the query over DataFrames/Datasets on the Spark SQL engine and is the course's focus from Lecture 11 onward. When a document says “Spark Streaming” without qualification, check whether it means the legacy DStream API or Structured Streaming — they differ in programming model, not just in syntax</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Rule of thumb:</strong> in Python you choose between the RDD API, the DataFrame/SQL API, and Structured Streaming over that same DataFrame API. In Scala/Java a fourth, typed option — <code>Dataset[T]</code> — sits between them, and the legacy DStream API remains only as the historical predecessor that Structured Streaming replaced.</p>
+</div>
 <div class="warning-box">
   <p><strong>The trap to avoid:</strong> SQL is not just "another way to write RDD code." When you use Spark SQL or Structured Streaming, you are operating in a different API family with a different mental model — tables and declarative queries rather than collections and imperative functions. Mixing the two mental models is the source of most early Spark confusion.</p>
 </div>
@@ -664,6 +743,32 @@
 <p>The actual linking happens when you create a variable called <code>PYTHONPATH</code> along with the Spark python/lib folder and Py4j. Py4j is described as a unit-testing library for Python; it is needed for debugging and other purposes. So you set both paths: one for Python, and within Python, the library folder that contains Py4j.</p>
 <div class="warning-box">
   <p><strong>The Py4j piece:</strong> Py4j (Python for Java) is the bridge that lets Python code call into the Java-based Spark engine — every <code>spark.*</code> call you make from a Python notebook travels through Py4j to the JVM underneath. The lecture calls it a unit-testing library for debugging purposes; functionally, it is the glue between your Python session and the Spark JVM. For Python to work at all, <code>PYTHONPATH</code> must include Spark's <code>python/lib</code> folder where Py4j lives. Without it you get import errors at startup even though Spark itself is fine.</p>
+</div>
+
+<div class="warning-box">
+  <p><strong>Pitfall — Which Python, on Which Machine: <code>PYSPARK_PYTHON</code> Is Not the Driver's Python:</strong> Section 10.5.3 sets <code>PYSPARK_PYTHON</code> to the Anaconda interpreter, which is correct only if the same interpreter question is answered for <em>both</em> sides of a distributed run. Spark has two distinct Python executables to pin down, and confusing them produces the classic “works in <code>pyspark</code>, fails under <code>spark-submit</code> on the cluster” failure.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variable / property</th>
+        <th>Which process it controls</th>
+        <th>What goes wrong when it is wrong</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>PYSPARK_PYTHON</code> (env var) / <code>spark.pyspark.python</code></td>
+        <td>The Python used by <strong>both</strong> driver and executors (workers)</td>
+        <td>Points at a machine-local Anaconda path that does not exist, or is a different minor version, on worker nodes — tasks fail on workers while the driver starts cleanly</td>
+      </tr>
+      <tr>
+        <td><code>PYSPARK_DRIVER_PYTHON</code> (env var) / <code>spark.pyspark.driver.python</code></td>
+        <td>The Python used by the <strong>driver only</strong> (e.g. to launch <code>ipython</code> or Jupyter from <code>pyspark</code>)</td>
+        <td>Setting only this leaves worker Pythons to fall back to whatever <code>python</code> resolves to on each worker's <code>PATH</code> — a silent version coin-flip across nodes</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The invariant to enforce:</strong> PySpark requires the <strong>same minor version of Python in both driver and workers</strong> (for example, 3.11 on the driver with 3.10 on executors is unsupported, even if both start). On a single laptop (<code>local[3]</code>) the two coincide, which is why the lecture's single-variable setup works there. The moment the master URL points at a real cluster (Section 10.6.2), set <code>PYSPARK_PYTHON</code> to an interpreter that exists on <em>every</em> node — or package the same environment to all nodes — and treat the driver-only variable as a separate, optional override. The <code>spark.pyspark.python</code> property is the configuration-file spelling of the same setting, so it can also live in <code>spark-defaults.conf</code> instead of the shell environment.</p>
 </div>
 <h3 id="10.5.4-taming-log-noise-with-log4j">10.5.4 Taming Log Noise with log4j</h3>
 <p>In the log4j.properties file you change the root category to WARNING instead of INFO. The class was also told about a log4j setting that controls the log level for the class that spark-shell uses when it starts, so that the shell does not flood the screen.</p>
@@ -732,6 +837,59 @@ if __name__ == "__main__":
     <li>Creating the session outside the <code>if __name__ == "__main__"</code> guard, then importing the file elsewhere and accidentally spawning a second session on import.</li>
     <li>Expecting <code>local[3]</code> to give three <em>machines</em>. It gives three worker threads on one machine — a mini-cluster for learning, not a real cluster. The same code switches to a real cluster by changing the master URL.</li>
   </ul>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Full Master-URL Table and Who Wins When Configurations Collide:</strong> The session above uses <code>local[3]</code>, and the trap list mentions <code>yarn</code> and <code>spark://host:7077</code> in passing. Neither the choice of master nor the precedence of a setting is a one-line idea in practice: the same key (<code>spark.master</code>, executor memory, shuffle partitions) can be supplied in the builder, on the <code>spark-submit</code> command line, in <code>spark-defaults.conf</code> (Section 10.5.2), or left at its built-in default — and which one wins decides what actually runs.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Master URL</th>
+        <th>Meaning</th>
+        <th>Use it for</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>local</code></td>
+        <td>One worker thread, no parallelism</td>
+        <td>Debugging a single-task path; surfaces threading bugs a fat local master hides</td>
+      </tr>
+      <tr>
+        <td><code>local[K]</code></td>
+        <td><code>K</code> worker threads on your own machine (the lecture's <code>local[3]</code>)</td>
+        <td>Learning and small tests; ideally <code>K</code> equals your core count</td>
+      </tr>
+      <tr>
+        <td><code>local[K,F]</code> / <code>local[*,F]</code></td>
+        <td><code>K</code> (or all logical cores with <code>*</code>) worker threads, plus <code>F</code> max task failures before the job is abandoned</td>
+        <td>Testing retry behaviour locally instead of discovering it on a cluster</td>
+      </tr>
+      <tr>
+        <td><code>spark://HOST:7077</code></td>
+        <td>A Spark standalone cluster master (7077 is the default master port); a comma-separated list adds standby masters coordinated by ZooKeeper</td>
+        <td>Dedicated Spark-only clusters</td>
+      </tr>
+      <tr>
+        <td><code>yarn</code></td>
+        <td>A Hadoop YARN cluster — the lecture's default; cluster location is found from the Hadoop/YARN configuration directories</td>
+        <td>Spark inside an existing Hadoop estate</td>
+      </tr>
+      <tr>
+        <td><code>k8s://HOST:PORT</code></td>
+        <td>The Kubernetes API server of a cluster; drivers and executors run as pods</td>
+        <td>Container-platform deployments</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Configuration precedence, highest first:</strong></p>
+  <ol>
+    <li><strong>Programmatic <code>SparkConf</code></strong> — the <code>.config(...)</code> calls in the builder above.</li>
+    <li><strong><code>spark-submit</code> flags</strong> — <code>--master</code>, <code>--conf key=value</code>, <code>--properties-file</code> (a properties file replaces <code>spark-defaults.conf</code> unless <code>--load-spark-defaults</code> is also given).</li>
+    <li><strong><code>conf/spark-defaults.conf</code></strong> — the file touched in Section 10.5.2, one <code>key value</code> pair per line.</li>
+    <li><strong>Built-in defaults</strong> — listed per property in the Spark configuration reference; the application UI's Environment tab shows only the explicitly-set values, which is the fastest way to check which layer actually supplied a key.</li>
+  </ol>
+  <p><strong>The deploy-mode caveat:</strong> a few keys describe the launch itself — <code>spark.executor.instances</code>, <code>spark.executor.memory</code>, <code>spark.driver.memory</code> — and cannot reliably be changed programmatically after the driver has started (in client mode the driver JVM already exists). Set those through <code>spark-submit</code> flags or the defaults file; reserve <code>.config(...)</code> for runtime keys such as <code>spark.sql.shuffle.partitions</code>. Choosing the master is also inseparable from deploy mode: <strong>client</strong> mode runs the driver where you submit (console attached), <strong>cluster</strong> mode launches it inside the cluster (lower network latency, no attached console).</p>
 </div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> every Spark program starts with one line of ceremony — a singleton SparkSession built with <code>.appName</code> (any name), <code>.master("local[3]")</code> (three local threads, i.e., your machine), and key-value <code>.config</code> entries. The session is your handle to everything that follows, starting with DataFrames and schemas.</p>
@@ -839,6 +997,55 @@ events_df.printSchema()</code></pre>
  |-- price: float (nullable = true)
  |-- vendor: string (nullable = true)</code></pre>
   <p>Sense-check: same data, same three columns — the only difference from Example 2 is that the type information lives in a reusable object outside the constructor instead of inside it.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — The Schema Type System Past <code>StringType</code> and <code>FloatType</code>:</strong> Sections 10.7.2–10.7.3 argue that explicit schemas are <em>needed</em> for complex types, then demonstrate only two scalar types — and quietly store the event timestamp as a <code>StringType</code>. The full type system is what makes that argument concrete. Three layers matter in practice:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Type family</th>
+        <th>Types</th>
+        <th>Choosing between them</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Integer widths</strong></td>
+        <td><code>ByteType</code> (8-bit), <code>ShortType</code> (16-bit), <code>IntegerType</code> (signed 32-bit), <code>LongType</code> (signed 64-bit)</td>
+        <td>Pick by range, not by habit: a port number fits <code>IntegerType</code>, a millisecond epoch or a 64-bit ID needs <code>LongType</code> — overflowing a 32-bit counter in a long-running stream silently wraps or fails</td>
+      </tr>
+      <tr>
+        <td><strong>Floating point and money</strong></td>
+        <td><code>FloatType</code> (single precision), <code>DoubleType</code> (double precision), <code>DecimalType(precision, scale)</code></td>
+        <td><code>FloatType</code> for amounts is the lecture demo's simplification: binary floating point cannot represent most decimal prices exactly, so money columns belong in <code>DecimalType</code> (e.g. precision 10, scale 2 for a 8-digit integer part and cents), and aggregates over measurements in <code>DoubleType</code></td>
+      </tr>
+      <tr>
+        <td><strong>Dates and times</strong></td>
+        <td><code>DateType</code>, <code>TimestampType</code>, <code>TimestampNTZType</code> (timestamp without timezone), <code>BooleanType</code>, <code>BinaryType</code></td>
+        <td>The events demo's timestamp-as-string defeats time arithmetic, window functions, and chronological sorting semantics; declaring <code>TimestampType</code> makes the engine compare and bucket by instant, not by characters</td>
+      </tr>
+      <tr>
+        <td><strong>Nested (complex) types</strong></td>
+        <td><code>ArrayType(elementType)</code>, <code>MapType(keyType, valueType)</code>, and a nested <code>StructType</code> as a field type</td>
+        <td>These are precisely the “complex types” Section 10.7.5 says implicit schemas cannot express cleanly: a tag list is an array, vendor attributes are a map, an embedded address is a struct inside the row struct</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Nullability is part of the type declaration:</strong> every <code>StructField</code> takes a third argument, <code>nullable</code> (default <code>True</code>) — <code>StructField(name, dataType, nullable=True)</code> — plus optional <code>metadata</code>. Declaring <code>nullable=False</code> on a key column such as a transaction ID turns “may this be null?” from a runtime surprise into a schema constraint the reader can enforce when parsing.</p>
+  <pre><code>from pyspark.sql.types import (
+    StructType, StructField, StringType, LongType,
+    DecimalType, TimestampType, ArrayType, MapType,
+)
+
+schema = StructType([
+    StructField("event_id", LongType(), False),
+    StructField("ts", TimestampType(), False),
+    StructField("amount", DecimalType(10, 2), True),
+    StructField("tags", ArrayType(StringType()), True),
+    StructField("attrs", MapType(StringType(), StringType()), True),
+])</code></pre>
+  <p>Read this against the lecture's three-field example: the column <em>names</em> are unchanged in spirit, but every lesson from Section 10.7.5 is now visible in the types — a non-null 64-bit key, a real timestamp, exact decimal money, and nested types that an inline type string cannot describe readably.</p>
 </div>
 <h3 id="10.7.4-student-questions-and-answers">10.7.4 Student Questions and Answers</h3>
 <div class="important-note">
@@ -966,6 +1173,94 @@ print(result)</code></pre>
   </ul>
   <p>In the example, the chain <code>parallelize</code> → <code>reduceByKey</code> → <code>collect</code> does nothing at all until <code>collect</code> is reached. That is when the engine looks at the whole plan and runs it. If the <code>collect()</code> were missing, <code>result</code> would be a plan, not a list — print it and you would see an RDD description, not the numbers.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Rest of the Transformation and Action Taxonomy:</strong> The lecture's working vocabulary is <code>map</code>, <code>filter</code>, <code>reduceByKey</code>, <code>groupByKey</code>, and <code>collect</code>. That is 5 operations out of the canonical RDD families every Spark program draws on:</p>
+  <p><strong>Transformations beyond the lecture</strong> (all lazy, all return a new RDD):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Transformation</th>
+        <th>Meaning</th>
+        <th>Dependency</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>flatMap(func)</code></td>
+        <td>Like <code>map</code>, but each input element yields 0..n outputs — the word-count step that turns one line into many <code>(word, 1)</code> pairs</td>
+        <td>Narrow (Section 10.9)</td>
+      </tr>
+      <tr>
+        <td><code>mapPartitions(func)</code> / <code>mapPartitionsWithIndex</code></td>
+        <td><code>func</code> runs once per partition over an iterator, instead of once per element — the efficient place to open a database connection or load a model per partition</td>
+        <td>Narrow</td>
+      </tr>
+      <tr>
+        <td><code>sample(withReplacement, fraction, seed)</code></td>
+        <td>Draws a fraction of the elements; the seed makes the draw reproducible</td>
+        <td>Narrow</td>
+      </tr>
+      <tr>
+        <td><code>union</code>, <code>intersection</code>, <code>distinct</code></td>
+        <td>Set operations over datasets; <code>distinct</code> deduplicates values across the whole dataset</td>
+        <td><code>union</code> narrow; <code>intersection</code>/<code>distinct</code> wide (require a shuffle)</td>
+      </tr>
+      <tr>
+        <td><code>sortByKey</code>, <code>join</code>, <code>cogroup</code></td>
+        <td>Key-value families: global sort by key, equi-join of two pair RDDs, and grouping two pair RDDs by key together</td>
+        <td>Wide</td>
+      </tr>
+      <tr>
+        <td><code>aggregateByKey</code>, <code>combineByKey</code>, <code>mapValues</code>, <code>keys</code></td>
+        <td>The general aggregation machinery (<code>zeroValue</code> + <code>seqOp</code> + <code>combOp</code>) of which <code>reduceByKey</code> is the special case, plus value-only mapping that leaves keys untouched</td>
+        <td><code>mapValues</code>/<code>keys</code> narrow; the aggregations wide, with map-side combining</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Actions beyond the lecture</strong> (each fires a job and returns a value to the driver, or writes output): <code>reduce(func)</code> (aggregate all elements to one value returned to the driver), <code>count</code> / <code>countByKey</code>, <code>first</code>, <code>take(n)</code> and <code>takeOrdered(n)</code> (fetch only the first/smallest <code>n</code> — the safe way to inspect a large RDD, versus a full <code>collect()</code>), <code>foreach</code> / <code>foreachPartition</code> (run a side-effecting function per element/partition, e.g. writing to an external system), and the <code>saveAs*</code> family that writes the dataset out. Two warnings attach to this list: <code>collect()</code> pulls the entire dataset to the single driver process (bounded by the driver result-size limit, 1 GB by default — an out-of-memory trap on big data), and mutations written inside a <code>foreach</code> closure modify only the serialized copy on the executor, not the driver's variable; shared aggregation across executors requires an <strong>accumulator</strong>, and a read-only value wanted on every executor is a <strong>broadcast variable</strong>.</p>
+</div>
+
+<div class="example-box">
+  <p><strong>Worked Trace — Why <code>reduceByKey</code> Shuffles Less: the Map-Side Combiner:</strong> Section 10.8.2 states that <code>reduceByKey</code> combines values “before and during the shuffle.” Here is that sentence as arithmetic. Take a key-counting job over two partitions, each holding three pairs:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Step</th>
+        <th><code>groupByKey</code> path</th>
+        <th><code>reduceByKey</code> path</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Partition 1 holds</td>
+        <td colspan="2"><code>(a,1), (b,1), (a,1)</code></td>
+      </tr>
+      <tr>
+        <td>Partition 2 holds</td>
+        <td colspan="2"><code>(a,1), (a,1), (b,1)</code></td>
+      </tr>
+      <tr>
+        <td>Local step before any network traffic</td>
+        <td>None — all 6 records are written to shuffle output as-is</td>
+        <td>Each partition combines locally: P1 becomes <code>(a,2), (b,1)</code>; P2 becomes <code>(a,2), (b,1)</code></td>
+      </tr>
+      <tr>
+        <td>Records crossing the network</td>
+        <td><strong>6</strong> — every input pair travels</td>
+        <td><strong>4</strong> — one pre-combined record per key per partition</td>
+      </tr>
+      <tr>
+        <td>Final combine</td>
+        <td>Lists per key: <code>a → [1,1,1,1]</code>, then sum</td>
+        <td><code>a: 2 + 2 = 4</code>, <code>b: 1 + 1 = 2</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p>The toy ratio (4 versus 6) understates the effect: with a million duplicate keys in one partition, <code>reduceByKey</code> still shuffles only one record per distinct key per partition, while <code>groupByKey</code> shuffles all million and materializes them as one giant list. That is the mechanical content of the official guidance that grouping <em>in order to aggregate</em> should use <code>reduceByKey</code> or <code>aggregateByKey</code> — they yield much better performance precisely because the combine happens map-side.</p>
+  <p><strong>Persistence, the other half of laziness:</strong> by default a transformed RDD is recomputed from its lineage on every action. Calling <code>persist()</code> (alias <code>cache()</code>) instead stores its partitions — in memory by default (<code>MEMORY_ONLY</code>), or <code>MEMORY_AND_DISK</code>, serialized variants, or <code>DISK_ONLY</code> — so later actions reuse them. Persisting pays when an RDD feeds several actions (the iterative workloads of Section 10.2.3); it costs memory space and a write on first computation, so unpersist when done (<code>unpersist()</code>). If lineage itself becomes too long or its source may disappear, <strong>checkpointing</strong> writes the RDD to reliable storage and truncates the lineage graph there — a recomputation from a checkpoint never walks back beyond it.</p>
+</div>
+
 <div class="warning-box">
   <p><strong>The beginner trap:</strong> a pipeline with only transformations produces no output — nothing is computed until an action fires. Forgetting the final action (like <code>collect()</code>) is the classic "my Spark code does nothing" bug.</p>
 </div>
@@ -1083,6 +1378,39 @@ print(result)</code></pre>
   <p><strong>Final totals: Chennai 5000, Hyderabad 5500, Bangalore 1200.</strong> Sense-check: every row was counted exactly once — 2000 + 3000 = 5000 Chennai total matches the sum of the two Chennai rows — and the shuffle is precisely the step a narrow transformation never needs.</p>
 </div>
 <p>Real-world: group-by-city totals across a distributed click or transaction log is exactly the pattern behind dashboards that show regional sums; the reshuffle cost is why such queries get tuned in production.</p>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — The Formal Test: Partition Dependency and the Stage Boundary:</strong> Sections 10.9.1–10.9.3 define narrow/wide by intuition (“needs other partitions”). The operational definition the DAG scheduler actually uses is a statement about <em>partition dependencies</em>:</p>
+  <p>\[ \text{narrow: } \text{output partition } p \text{ depends on exactly one input partition} \qquad \text{wide: } p \text{ depends on many input partitions} \]</p>
+  <p>A one-to-one dependency (<code>map</code>, <code>filter</code>) and even a one-to-many dependency (<code>flatMap</code>: one input partition may produce many output partitions, but each output partition still traces to one input) are narrow. A many-to-many dependency — <code>groupByKey</code>, <code>distinct</code>, <code>sortByKey</code>, a key join — forces data to be repartitioned by key before the next operation can run: that exchange is the <strong>shuffle</strong>, and it is also the <strong>stage boundary</strong> in the execution model of Section 10.3.5's addition. Narrow stages are pipelined and fused into the tasks of one stage; a wide dependency ends the stage, writes shuffle output to disk, and starts a new stage whose tasks fetch and combine it. Counting stages in the UI is therefore a direct readout of how many shuffles a job contains.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Operation</th>
+        <th>Dependency</th>
+        <th>Partition count effect</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>repartition(n)</code></td>
+        <td>Wide — full shuffle with (hash) redistribution of records</td>
+        <td>Can increase <em>or</em> decrease the partition count, and rebalances data evenly across the new partitions</td>
+      </tr>
+      <tr>
+        <td><code>coalesce(n)</code></td>
+        <td>Narrow — merges existing partitions locally, no data exchange</td>
+        <td>Can only <em>decrease</em> the count, and may leave partitions uneven (merged partitions inherit their sizes); <code>coalesce(n, shuffle=True)</code> degrades to a full <code>repartition</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Choosing between them is a correctness-of-shape question:</strong> preparing for a wide aggregation needs an even <code>repartition</code>; shrinking an RDD before <code>collect()</code> or a final write usually wants the free, shuffle-less <code>coalesce</code> — but never as a way to <em>add</em> parallelism, which it structurally cannot do.</p>
+</div>
+
+<div class="warning-box">
+  <p><strong>Pitfall — Skew: When One Key Defeats the Shuffle:</strong> Partitioning by key sends every record with the same key to one reducer. If one key dominates — say a single festival-city tag carries most of a day's transactions, unlike the balanced Chennai/Bangalore example in Section 10.9.4 — that one task receives a disproportionate share of the data while every other task idles, then spills to disk or runs out of memory, and the whole stage waits on the straggler. <strong>Adding partitions does not fix single-key skew</strong>: all records for the hot key still hash to exactly one partition. The standard remedies attack the key itself: <em>salting</em> (append a random suffix to the hot key, aggregate the salted keys — now spread across partitions — then strip the suffix and re-aggregate), a map-side partial aggregation before the shuffle (the combiner of Section 10.8.3's addition, which shrinks each partition's contribution for the hot key), or, for joins, broadcasting the small side so no key-based repartitioning of the large side happens at all. Diagnose skew first — by counting records per key or per partition — because salting a balanced key only adds a second aggregation for nothing.</p>
+</div>
+
 <h3 id="10.9.5-student-questions-and-answers">10.9.5 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> Maybe a wide transformation is when multiple values, more than one value, are transformed, like X and Y where I transform X as well as Y. A student guessed that wide transformations transform several values. <strong>A:</strong> That is not the definition. The key is not how many values you transform; it is whether the transformation depends on data frames from other partitions. If I have DF1 on machine 1 with city and amount, and a partial data frame on another machine, then to compute group by city with sum I need to bring all Chennai rows together, and that requires reshuffling of these individual data frames across partitions. Wherever that kind of reshuffling is required, such transformations are called wide transformations. The definition is whether data from other partitions is needed. A narrow transformation, on the other hand, does not require data sets from the other partitions.</p>

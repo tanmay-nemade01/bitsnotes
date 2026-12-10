@@ -624,6 +624,36 @@
   <p>The verbal description that goes with this formula: "the default Hadoop distributed file system has three-fold replication at a given time," and "it is an XML file; you can just go and change this — I want four, I want five." So the replication factor is a setting, not a law of nature. Changing it changes the storage bill too: a file of size \(S\) occupies \(r \times S\) bytes across the cluster, so \(r = 3\) triples the raw storage cost while buying you the ability to lose two copies of any block and still read the file.</p>
 </div>
 <p>This is what a distributed file system means — distributed storage. It is the fundamental principle of big data systems. HDFS (the Hadoop Distributed File System) is a big data file system, written in Java, based on Google's GFS (Google File System), and rooted in work at Yahoo and Google. It provides redundant storage for massive amounts of data. It is written once and optimized for large file reads. Files are split into blocks at load time, blocks are spread across many machines, and each block is replicated across multiple machines.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — a second redundancy scheme: erasure coding.</strong> Section 12.5.2 presented replication as <em>the</em> way to survive node loss, and priced it honestly: a file of size \(S\) costs \(r \times S\). Production HDFS offers a cheaper-storage alternative for warm and cold data that is rarely read: <strong>erasure coding (EC)</strong>. The data of a stripe is split into \(k\) data blocks, \(m\) parity blocks are computed from them (for example with Reed–Solomon), and the stripe is stored as \(k + m\) blocks on distinct DataNodes. Any \(k\) surviving blocks of the stripe reconstruct the whole stripe, so the stripe tolerates the loss of any \(m\) blocks:</p>
+  <p>\[ \text{EC storage} = S \times \frac{k + m}{k}, \qquad \text{tolerates loss of any } m \text{ blocks} \]</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Scheme</th>
+        <th>Storage for logical size \(S\)</th>
+        <th>Failure tolerance</th>
+        <th>Cost paid instead</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Replication, \(r = 3\)</td>
+        <td>\(3S\) — 200% overhead over the data</td>
+        <td>Loses a block only when all 3 copies are gone</td>
+        <td>Storage and network for three full copies; but every copy is read-ready with no computation</td>
+      </tr>
+      <tr>
+        <td>Erasure coding RS(6,3) — the HDFS default EC policy</td>
+        <td>\(S \times \frac{9}{6} = 1.5S\) — at most 50% overhead</td>
+        <td>Any 3 of the 9 blocks of a stripe may be lost and the stripe is rebuilt</td>
+        <td>Encoding/decoding CPU on clients and DataNodes, a wider placement (a minimum of 9 DataNodes for RS(6,3)) and more cross-rack traffic on reads and rebuilds</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked sense-check:</strong> take six blocks of data. Replication at \(r = 3\) stores \(6 \times 3 = 18\) blocks of disk. RS(6,3) stores the 6 data blocks plus 3 parity blocks — 9 blocks — for the same logical data and a comparable tolerance (any 3 blocks lost). That halving of the storage bill is why EC is aimed at datasets that are stored a lot and read little, while hot data that is read constantly still favours plain copies: a replica is served directly, an EC block must sometimes be decoded from its stripe-mates first. HDFS states both policies per directory, so a cluster typically mixes replicated hot directories with erasure-coded cold ones rather than choosing one scheme for everything.</p>
+</div>
 <h3 id="12.5.3-worked-example-splitting-a-file-into-five-blocks">12.5.3 Worked Example: Splitting a File into Five Blocks</h3>
 <div class="example-box">
   <p><strong>Worked example — one input file, five blocks, three copies each.</strong> The professor worked the example live on the diagram.</p>
@@ -683,6 +713,13 @@
 <p>The payoff can be stated with numbers. A job that runs in 10 minutes on one machine can run in 1 minute when its work is spread across the cluster — a ten-fold speedup. Written as a ratio, with \(T_1\) the time on one machine and \(T_n\) the time on \(n\) machines:</p>
 <p>\[ S = \frac{T_1}{T_n} = \frac{10 \text{ minutes}}{1 \text{ minute}} = 10 \]</p>
 <p>where \(S\) is the speedup. This is the idealized number: it assumes the work divides perfectly and nothing extra is paid for coordination. In practice the shuffle step costs time and network bandwidth, so the real speedup is smaller than the ideal — but the principle stands: the same work, spread, finishes faster. Ten tasks on ten processors, those processors possibly in different places, is the lecture's standing picture of distributed processing.</p>
+
+<div class="key-concept">
+  <p><strong>Inside the shuffle — the combiner and the partitioner.</strong> The pipeline above leaves two control points unnamed, and both decide how much data the shuffle actually moves. The <strong>combiner</strong> is an optional local pre-reducer: after a mapper sorts its output by key, the framework may run the reduce function on that mapper alone, so partial results are aggregated <em>before</em> anything crosses the network. The output type must match the reducer's input/output types, and the function must be associative and commutative (summation qualifies; a running average taken naïvely does not — combine sum and count instead, then divide once).</p>
+  <p><strong>Worked trace — intermediate reduction.</strong> Suppose one mapper emits \((car,1), (car,1), (bus,1), (car,1), (bus,1), (car,1)\) — six pairs. Without a combiner all six pairs are shuffled. With a combiner the mapper first collapses its own sorted output to \((car,4), (bus,2)\) — two pairs shuffled, a \(\frac{6-2}{6} \approx 67\%\) reduction in pairs from this mapper. Across many mappers the saving compounds: a word that occurs 10,000 times on one node crosses the network once as \((word, 10000)\) instead of 10,000 times as \((word, 1)\). The final reducer then sums far fewer values, and the global answer is unchanged because partial sums add:</p>
+  <p>\[ \text{total}(k) = \sum_{\text{mappers } j} \text{partial}_j(k) \]</p>
+  <p>The <strong>partitioner</strong> decides the other axis: which reducer receives which key. The default hashes the key into one of the \(R\) reduce partitions, \(\text{partition}(k) = \text{hash}(k) \bmod R\), which guarantees that every value for a given key reaches the same reducer. Two consequences follow. First, the number of reducers is a tuning knob, not a detail: too few underuses the cluster, too many adds scheduling and merge overhead per task. Second, hashing cannot cure a genuinely skewed key distribution — if 90% of records carry the single key <code>Toyota</code>, the reducer owning that hash partition receives 90% of the intermediate data while the others idle, and the job finishes at the speed of that one reducer no matter how many machines the cluster has. That failure mode, <em>key skew</em>, is diagnosed by watching per-reducer input sizes and fixed by re-keying (for example salting the hot key into several sub-keys and combining twice) — not by adding reducers.</p>
+</div>
 <h3 id="12.6.3-worked-example-word-count">12.6.3 Worked Example: Word Count</h3>
 <div class="example-box">
   <p><strong>Worked example — word count on nine words.</strong> The worked example ran on a small input, small enough to follow by hand.</p>
@@ -879,6 +916,53 @@
   </tbody>
 </table>
 <p>The world is moving toward quantum computing, GPU-accelerated systems, and high-intensity CPUs and memory, and in-memory computing is where that trend lands: the more work you can keep in the fast levels, the less time you pay on the slow ones.</p>
+
+<div class="key-concept">
+  <p><strong>The hierarchy, quantified.</strong> The table above orders the levels qualitatively; the textbook heuristic cache hierarchy (Fundamentals of Data Engineering, Table 6-1) prices the same ladder in orders of magnitude. Figures are approximate and hardware-dependent, but their <em>ratios</em> are the lesson:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Level</th>
+        <th>Approximate fetch latency</th>
+        <th>Approximate bandwidth</th>
+        <th>Approximate price</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>CPU cache (registers are faster still, inside the core)</td>
+        <td>\(1\) nanosecond</td>
+        <td>\(1\) TB/s</td>
+        <td>Not sold separately — part of the processor</td>
+      </tr>
+      <tr>
+        <td>RAM (main memory)</td>
+        <td>\(0.1\) microseconds \(\approx 100\) ns</td>
+        <td>\(100\) GB/s</td>
+        <td>\(\approx 10\) USD/GB</td>
+      </tr>
+      <tr>
+        <td>SSD (local flash storage)</td>
+        <td>\(0.1\) milliseconds</td>
+        <td>\(4\) GB/s</td>
+        <td>\(\approx 0.20\) USD/GB</td>
+      </tr>
+      <tr>
+        <td>HDD (magnetic disk)</td>
+        <td>\(4\) milliseconds</td>
+        <td>\(300\) MB/s</td>
+        <td>\(\approx 0.03\) USD/GB</td>
+      </tr>
+      <tr>
+        <td>Object storage (cloud, remote)</td>
+        <td>\(100\) milliseconds</td>
+        <td>\(10\) GB/s</td>
+        <td>\(\approx 0.02\) USD/GB per month</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reading the ratios:</strong> one RAM access costs roughly \(\frac{100\ \text{ns}}{1\ \text{ns}} = 100\) cache accesses; one SSD access costs about \(1{,}000\) RAM accesses (\(0.1\ \text{ms} / 0.1\ \mu\text{s}\)); one remote object-storage fetch costs about \(10^{8}\) cache accesses (\(100\ \text{ms} = 10^{8}\ \text{ns}\)). That is the arithmetic underneath both halves of this lecture: Spark's in-memory bet pays because it replaces repeated disk-tier waits with RAM-tier waits, and the warning box above about DRAM price is the other side of the same table — RAM at roughly 10 USD/GB is about 300× the per-GB price of an HDD, so systems keep the <em>working set</em> in memory for the job's lifetime and release it afterwards rather than pinning it permanently.</p>
+</div>
 <h3 id="12.8.2-why-in-memory-computing">12.8.2 Why In-Memory Computing</h3>
 <p>In-memory computing means computing on the system itself: you do not go to the network to fetch something; everything happens inside the machine. Data goes into the cache — control injection, automatic calculations — gets processed, and comes back.</p>
 <div class="important-note">
@@ -1160,6 +1244,38 @@
   <p>The flow: the <strong>driver</strong> (control point) receives your program and builds the execution plan; the <strong>cluster manager</strong> (resource negotiator — YARN in the Hadoop world) assigns the tasks; the <strong>workers</strong> (slave nodes) run the tasks on their partitions; results flow back to the driver. It increases the workers' memory size, caches jobs, and executes faster.</p>
   <p>That is the Apache Spark framework in one picture: driver, cluster manager, workers, RDD partitions, DAG scheduling, in-memory processing.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Inside a Spark job — stages, the shuffle boundary, and plans that revise themselves.</strong> The driver does not ship your whole program as one unit. Transformations are recorded lazily as a lineage graph, and only an action (a <code>collect</code>, <code>count</code>, <code>save</code>) triggers execution. Spark then cuts the graph into <em>stages</em> at shuffle boundaries: one stage is a chain of narrow operations (such as <code>map</code> and <code>filter</code>) that run partition-by-partition with no data exchange, and a <em>wide</em> operation — a shuffle such as <code>groupByKey</code> or a join — ends the stage.</p>
+  <p>That boundary is where the money goes. A shuffle redistributes data so keys are co-located, and it is expensive because it combines disk I/O, data serialization, and network I/O: map-side tasks sort their output by target partition and write it, reduce-side tasks fetch the relevant blocks, and if the in-memory structures do not fit in heap they spill to disk, paying extra I/O and garbage-collection cost. This is the Spark counterpart of the MapReduce shuffle cost named in section 12.6.2 — in-memory computing removes the disk write between steps that stay narrow, but a wide dependency still forces data across machines.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>What it optimises</th>
+        <th>Concrete default / behaviour</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Statistics-driven plan choice (Spark SQL)</td>
+        <td>Choosing join strategies and partition counts before execution, from per-node row estimates taken from source metadata (counts, min/max), the catalog after <code>ANALYZE TABLE</code>, or runtime measurements</td>
+        <td>Missing or inaccurate statistics produce poor plans — the estimate, not the code, is often the bug</td>
+      </tr>
+      <tr>
+        <td>Adaptive Query Execution (AQE)</td>
+        <td>Re-optimising the plan <em>mid-execution</em> with runtime statistics: coalescing tiny post-shuffle partitions, converting a sort-merge join to a broadcast hash join (dropping the sort and reading shuffle files locally), or to a shuffled hash join when every side is small enough</td>
+        <td>Enabled by default since Spark 3.2; a small join side is broadcast automatically below the default \(10\) MB threshold</td>
+      </tr>
+      <tr>
+        <td>Skew handling</td>
+        <td>Splitting a skewed shuffle partition into roughly evenly sized tasks instead of letting one task straggle</td>
+        <td>A partition counts as skewed by default when it is larger than \(5\times\) the median partition <em>and</em> larger than \(256\) MB</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why this belongs in this section:</strong> skew here is the same disease as the hot-key partitioner in section 12.6.2, seen from the engine side — one partition holding a disproportionate share of the records decides the job's finish time. The difference is who fixes it: in MapReduce the programmer re-keys the data, while Spark SQL with AQE detects the skewed partition at runtime and splits it. Notice also what did <em>not</em> change: the driver still collects only final results, workers still run one task per partition, and a shuffle still has to move the data — adaptation chooses <em>how</em> the work is laid out, it does not abolish locality.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap + bridge:</strong> Spark Core is the in-memory parallel engine; RDDs split data sets into partitions handed to workers, with the formula partition size ≈ N / workers; Spark Streaming, MLlib, Spark SQL, and GraphX sit on top; and the driver-cluster manager-workers trio runs the whole show. The lecture now turns from processing stored data to data that never stops arriving — stream processing.</p>
 </div>
@@ -1210,6 +1326,38 @@
   </tbody>
 </table>
 <p>The key concepts across all of them: the resilient distributed data set, splitting the job, using Spark queries correctly, and Spark Streaming.</p>
+
+<div class="key-concept">
+  <p><strong>Which clock? Event time, watermarks, and windows.</strong> Section 12.11.1 defined streaming as processing data as it arrives, but "arrives" hides a choice between three different times attached to every event (Fundamentals of Data Engineering, Types of Time): <strong>event time</strong> — when the event actually happened at its source; <strong>ingestion time</strong> — when it entered the pipeline; and <strong>processing time</strong> — when an operator actually computed on it (with processing <em>duration</em> measured separately). A window computed on processing time is simple and fast, but depends on arrival speed and outages, so the same input replayed later gives a different answer; a window on event time gives consistent results regardless of arrival order, at the price of having to wait for stragglers.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Window type</th>
+        <th>Shape</th>
+        <th>Typical question it answers</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Tumbling</td>
+        <td>Fixed size, no overlap — consecutive disjoint windows</td>
+        <td>"Transactions per minute, minute by minute"</td>
+      </tr>
+      <tr>
+        <td>Sliding</td>
+        <td>Fixed size, advancing by a smaller hop — windows overlap</td>
+        <td>"Rolling 5-minute average, updated every minute"</td>
+      </tr>
+      <tr>
+        <td>Session</td>
+        <td>Variable length, bounded by a gap of inactivity</td>
+        <td>"One user's visit, from first click to 30 idle minutes"</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>The watermark — how a window knows it may close.</strong> An event-time operator cannot wait forever for late events, so the stream itself carries progress markers: a <em>watermark</em> \(W(t)\) declares that event time in that stream has reached \(t\), meaning no further elements with timestamp \(t' \le t\) are expected. When the watermark passes a window's end, the window fires and its aggregate is emitted. With parallel inputs the operator's event-time clock is the <em>minimum</em> of its inputs' watermarks, so one slow partition holds every window open — correct, but a latency hazard.</p>
+  <p><strong>Worked trace.</strong> Take a tumbling 10-second event-time window \([0,10)\) counting transactions, with watermarks generated as \(\text{max event time seen} - 2\) seconds of allowed lateness. Events arrive with event times \(3, 7, 12, 5\): the first three advance the watermark to \(12 - 2 = 10\), which reaches the window end, so \([0,10)\) fires with count \(2\) (the events at \(3\) and \(7\); the event at \(12\) belongs to \([10,20)\)). The fourth event, timestamp \(5\), now arrives <em>after</em> its window fired — it is late, and is handled by an explicit policy (dropped, counted in a side output, or merged if allowed lateness extends the window) rather than silently changing the already-emitted result. That three-way choice — wait longer (higher latency, fewer lates), fire on time (lower latency, more lates dropped), or retract/update (correct but downstream must handle revisions) — is the central tuning decision in every stateful stream processor named in the table above, and it is invisible if streaming is described only as "process it as it comes".</p>
+</div>
 <div class="warning-box">
   <p><strong>When streaming is not the right tool:</strong> streaming adds machinery — engines, ingestion, state management — so the reference material's advice is to adopt true real-time streaming only after a business use case justifies the trade-offs. Model training and weekly reporting work fine as batch. The question to ask: do we need the answer within a second of the event, or would a micro-batch (say every minute) be good enough? The professor's framing stays true either way: streaming is processing as it comes, and the movie example shows exactly how.</p>
 </div>
