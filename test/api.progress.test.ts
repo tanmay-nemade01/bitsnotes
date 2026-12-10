@@ -4,7 +4,10 @@ vi.mock('../src/utils/notesLoader', () => ({
   listCatalog: vi.fn(async () => [
     {
       subject: 'NLP',
-      lectures: [{ folderName: 'Lecture_01', name: 'Lecture 1', displayTitle: 'Lecture 1 Title' }],
+      lectures: [
+        { folderName: 'Lecture_01', name: 'Lecture 1', displayTitle: 'Lecture 1 Title', slug: 'lecture-1' },
+        { folderName: 'Lecture_02', name: 'Lecture 2', displayTitle: 'Lecture 2 Title', slug: 'lecture-2' },
+      ],
     },
   ]),
 }));
@@ -138,5 +141,33 @@ describe('Progress APIs', () => {
     const bootData = await bootRes.json();
     expect(bootData.progress.topicProgress).toHaveLength(1);
     expect(bootData.progress.topicProgress[0].topicId).toBe('9.1');
+  });
+
+  it('uses real catalog totals and includes lastRead in summary responses', async () => {
+    await markReadPost(makeContext({
+      method: 'POST',
+      url: BASE + '/api/progress/mark-read',
+      origin: BASE,
+      user: testUser,
+      body: { subject: 'NLP', lecture: 'Lecture_01', readPct: 90 },
+    }));
+
+    const listRes = await listGet(makeContext({
+      method: 'GET',
+      url: BASE + '/api/progress/list',
+      user: testUser,
+    }));
+    expect(listRes.status).toBe(200);
+    const listData = await listRes.json();
+    expect(listData.summary.NLP).toEqual({ read: 1, total: 2, percent: 50 });
+    expect(listData.lastRead).toMatchObject({
+      subject: 'NLP',
+      lecture: 'Lecture_01',
+      readPct: 90,
+      nextLecture: {
+        title: 'Lecture 2 Title',
+        url: '/view/nlp/lecture-2',
+      },
+    });
   });
 });

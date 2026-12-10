@@ -52,6 +52,7 @@ export interface PublicComment {
   score: number;
   isOwn: boolean;
   isAdmin: boolean;
+  isSupporter?: boolean;
   createdAt: number;
 }
 
@@ -64,7 +65,7 @@ export interface ListResult {
 
 const PAGE_SIZE = 20;
 
-function toPublic(row: CommentRow, opts?: { isOwn?: boolean; isAdmin?: boolean }): PublicComment {
+function toPublic(row: CommentRow, opts?: { isOwn?: boolean; isAdmin?: boolean; isSupporter?: boolean }): PublicComment {
   return {
     id: row.id,
     pageType: row.page_type,
@@ -77,6 +78,7 @@ function toPublic(row: CommentRow, opts?: { isOwn?: boolean; isAdmin?: boolean }
     score: row.score,
     isOwn: opts?.isOwn ?? false,
     isAdmin: opts?.isAdmin ?? false,
+    isSupporter: opts?.isSupporter ?? false,
     createdAt: row.created_at,
   };
 }
@@ -217,13 +219,24 @@ export async function listComments(
     }
   }
 
+  const supporterNames = new Set<string>();
+  try {
+    const supRows = await db.prepare('SELECT LOWER(TRIM(name)) AS lname FROM supporters').all<{ lname: string }>();
+    for (const r of supRows.results ?? []) {
+      if (r.lname) supporterNames.add(r.lname);
+    }
+  } catch {
+    // supporters table optional in minimal test DBs
+  }
+
   const last = page[page.length - 1];
   const nextCursor = hasMore && last ? btoa(`${last.created_at}:${last.id}`) : null;
 
   return {
     comments: page.map((r) => toPublic(r, {
       isOwn: opts.ownIds ? opts.ownIds.has(r.id) : false,
-      isAdmin: r.author_user_id ? adminIds.has(r.author_user_id) : false
+      isAdmin: r.author_user_id ? adminIds.has(r.author_user_id) : false,
+      isSupporter: supporterNames.has(r.display_name.trim().toLowerCase()),
     })),
     total: totalRow?.c ?? 0,
     nextCursor,

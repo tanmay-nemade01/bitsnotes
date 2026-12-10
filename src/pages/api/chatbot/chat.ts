@@ -119,6 +119,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
     lectureFolder?: string;
     query?: string;
     includeTextbook?: boolean;
+    stream?: boolean;
     request_id?: string;
     conversation_id?: string;
     turn_index?: number;
@@ -587,13 +588,14 @@ export const POST: APIRoute = async ({ locals, request }) => {
   const MAX_COMPLETION_TOKENS = 6000;
   const MAX_CONTINUATIONS = 2;
 
+  const wantStream = body.stream === true;
   const openrouterHeaders = {
     'Content-Type': 'application/json',
     'Authorization': `Bearer ${openrouterKey}`,
     'HTTP-Referer': 'https://bitsnotes.com',
     'X-Title': 'BitsNotes AI Study Assistant',
   };
-  const openrouterBody = (msgs: Array<{ role: string; content: string }>) =>
+  const openrouterBody = (msgs: Array<{ role: string; content: string }>, streamFlag = false) =>
     JSON.stringify({
       models: modelConfig.models,
       messages: msgs,
@@ -601,15 +603,16 @@ export const POST: APIRoute = async ({ locals, request }) => {
       // like a person, not a spec sheet (0.3 read as stiff and clipped).
       temperature: 0.6,
       max_tokens: MAX_COMPLETION_TOKENS,
-      // Include token usage so per-request cost data lands in admin analytics.
-      usage: { include: true },
+      ...(streamFlag
+        ? { stream: true, stream_options: { include_usage: true } }
+        : { usage: { include: true } }),
     });
 
   try {
     const orResponse = await fetch(OPENROUTER_CHAT_URL, {
       method: 'POST',
       headers: openrouterHeaders,
-      body: openrouterBody(upstreamMessages),
+      body: openrouterBody(upstreamMessages, wantStream),
     });
 
     if (!orResponse.ok) {
@@ -623,6 +626,121 @@ export const POST: APIRoute = async ({ locals, request }) => {
         refund: reserved,
       });
       return jsonResponse({ error: 'Chatbot is under heavy use, please try again later.' }, 503);
+    }
+
+    // ─── Opt-in SSE Streaming Mode ───────────────────────────────────────
+    if (wantStream && orResponse.body) {
+      const upstreamBody = orResponse.body;
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+
+      const sseStream = new ReadableStream({
+        async start(controller) {
+          const emit = (payload: object) => {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+          };
+
+          let rawContent = '';
+          let usedModel = modelConfig.models[0] || null;
+          let promptTokens = 0;
+          let completionTokens = 0;
+          let upstreamError = false;
+
+          emit({ type: 'meta', requestId, sources: relatedSources });
+
+          const reader = upstreamBody.getReader();
+          let buffer = '';
+
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+
+              const lines = buffer.split(/\r?\n/);
+              buffer = lines.pop() ?? '';
+
+              for (const rawLine of lines) {
+                const line = rawLine.trim();
+                if (!line || line.startsWith(':')) continue;
+                if (!line.startsWith('data:')) continue;
+                const dataStr = line.slice(5).trim();
+                if (dataStr === '[DONE]') continue;
+
+                let parsed: Record<string, any>;
+                try {
+                  parsed = JSON.parse(dataStr);
+                } catch {
+                  continue;
+                }
+
+                if (parsed?.error) {
+                  upstreamError = true;
+                  break;
+                }
+
+                if (typeof parsed.model === 'string' && parsed.model.trim()) {
+                  usedModel = parsed.model.trim();
+                }
+
+                const pt = tokenCount(parsed?.usage?.prompt_tokens);
+                const ct = tokenCount(parsed?.usage?.completion_tokens);
+                if (pt !== null) promptTokens = pt;
+                if (ct !== null) completionTokens = ct;
+
+                const delta = parsed?.choices?.[0]?.delta?.content;
+                if (typeof delta === 'string' && delta.length > 0) {
+                  rawContent += delta;
+                  emit({ type: 'delta', content: delta });
+                }
+              }
+
+              if (upstreamError) break;
+            }
+          } catch (streamErr) {
+            console.error('[chatbot/chat] Stream read error:', streamErr);
+            upstreamError = true;
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {}
+          }
+
+          const cleaned = normalizeAssistantReply(rawContent);
+          const finalContent = cleaned || rawContent.trim();
+
+          if (!finalContent) {
+            await markRequestError(db, requestId, {
+              errorCode: upstreamError ? 'upstream_error' : 'empty_response',
+              httpStatus: 502,
+              model: usedModel,
+              latencyMs: Date.now() - startedAt,
+              refund: reserved,
+            });
+            emit({ type: 'error', error: 'Chatbot is under heavy use, please try again later.' });
+          } else {
+            await markRequestSuccess(db, requestId, {
+              model: usedModel,
+              promptTokens: promptTokens || null,
+              completionTokens: completionTokens || null,
+              latencyMs: Date.now() - startedAt,
+            });
+            emit({ type: 'done', requestId });
+          }
+
+          controller.close();
+        },
+      });
+
+      return new Response(sseStream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Accel-Buffering': 'no',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
     }
 
     const data = (await orResponse.json()) as Record<string, any>;
@@ -719,6 +837,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
     return jsonResponse({
       choices: [{ message: { role: 'assistant', content: assistantContent } }],
       _sources: relatedSources,
+      _requestId: requestId,
     }, 200);
   } catch (err) {
     console.error('[chatbot/chat] Proxy error:', err);

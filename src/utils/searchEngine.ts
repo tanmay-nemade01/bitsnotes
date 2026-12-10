@@ -1,5 +1,10 @@
 // src/utils/searchEngine.ts - High performance client-side search engine with stop-words optimization and lazy search
 
+export interface SearchSectionEntry {
+  title: string;
+  slug: string;
+}
+
 export interface RawSearchItem {
   type?: 'note' | 'blog' | 'bit' | string;
   title: string;
@@ -9,6 +14,7 @@ export interface RawSearchItem {
   topicTitle?: string;
   text?: string;
   snippet?: string;
+  sections?: SearchSectionEntry[];
 }
 
 export interface PreparedSearchItem extends RawSearchItem {
@@ -105,6 +111,7 @@ export function toPublicSearchItem(item: any): any {
     topicTitle: item.topicTitle || '',
     text,
     snippet: item.snippet || text.slice(0, 300),
+    sections: Array.isArray(item.sections) ? item.sections : undefined,
   };
 }
 
@@ -160,10 +167,41 @@ function countOccurrences(text: string, term: string, maxCount = 5): number {
  * Executes optimized search over prepared index.
  * Handles lazy character thresholds and stop word filtering automatically.
  */
+export function findMatchingSection(
+  item: Pick<RawSearchItem, 'sections'>,
+  rawQuery: string,
+): SearchSectionEntry | null {
+  if (!Array.isArray(item.sections) || item.sections.length === 0) return null;
+  const { cleanQuery, meaningfulTerms, allTerms, isPureStopWords } = tokenizeQuery(rawQuery || '');
+  const terms = isPureStopWords ? allTerms : meaningfulTerms;
+  if (!cleanQuery && terms.length === 0) return null;
+
+  let best: SearchSectionEntry | null = null;
+  let bestScore = 0;
+
+  for (const sec of item.sections) {
+    if (!sec?.title || !sec?.slug) continue;
+    const lower = sec.title.toLowerCase();
+    let score = 0;
+    if (cleanQuery.length >= 2 && lower.includes(cleanQuery)) {
+      score += 10;
+    }
+    for (const term of terms) {
+      if (lower.includes(term)) score += 3;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = sec;
+    }
+  }
+  return best;
+}
+
 export function executeSearch(
   preparedIndex: PreparedSearchItem[],
   rawQuery: string,
-  maxResults = 20
+  maxResults = 20,
+  opts?: { subject?: string },
 ): SearchResult {
   const trimmed = rawQuery.trim();
   if (!trimmed) {
@@ -190,8 +228,11 @@ export function executeSearch(
 
   const matchedItems: SearchMatch[] = [];
 
+  const subjectFilter = opts?.subject?.trim().toLowerCase() || '';
+
   for (let i = 0; i < preparedIndex.length; i++) {
     const item = preparedIndex[i];
+    if (subjectFilter && item._subjectLower !== subjectFilter) continue;
     let score = 0;
     let termsMatchedCount = 0;
 

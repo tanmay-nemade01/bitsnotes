@@ -15,14 +15,48 @@ import {
   makeLectureKey,
   LectureVisibilityUnavailableError,
 } from '../lib/lectureVisibility';
-import { toPublicSearchItem } from '../utils/searchEngine';
+import { toPublicSearchItem, type SearchSectionEntry } from '../utils/searchEngine';
+import { slugify } from '../utils/lectureDisplay';
 
 export const prerender = false;
 
 let devCachedIndex: any[] | null = null;
 let devCachedManifestVersion: string | null = null;
 
-function extractSearchableNoteText(html: string, topicTitle?: string): { text: string; snippet: string } {
+function extractSectionsFromHtml(html: string, meta: any): SearchSectionEntry[] {
+  const sections: SearchSectionEntry[] = [];
+  const seen = new Set<string>();
+  const headingRe = /<(h2|h3)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = headingRe.exec(html)) !== null && sections.length < 25) {
+    const attrs = m[2] || '';
+    const rawTitle = m[3].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!rawTitle || rawTitle.length > 120) continue;
+    const idMatch = attrs.match(/\bid=["']([^"']+)["']/i);
+    const slug = idMatch ? idMatch[1] : slugify(rawTitle);
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    sections.push({ title: rawTitle, slug });
+  }
+  if (sections.length === 0 && meta && Array.isArray(meta.sections)) {
+    for (const sec of meta.sections.slice(0, 25)) {
+      if (sec?.title) {
+        const slug = slugify(sec.title);
+        if (slug && !seen.has(slug)) {
+          seen.add(slug);
+          sections.push({ title: String(sec.title).slice(0, 120), slug });
+        }
+      }
+    }
+  }
+  return sections;
+}
+
+function extractSearchableNoteText(
+  html: string,
+  topicTitle?: string,
+  metaOverride?: any,
+): { text: string; snippet: string; sections: SearchSectionEntry[] } {
   const parts: string[] = [];
   if (topicTitle) parts.push(topicTitle);
 
@@ -32,22 +66,37 @@ function extractSearchableNoteText(html: string, topicTitle?: string): { text: s
   const descMatch = html.match(/<meta\s+name=["']description["']\s+content=["']([\s\S]*?)["']/i);
   if (descMatch && descMatch[1]) parts.push(descMatch[1]);
 
+  let meta = metaOverride || null;
   const metaMatch = html.match(/<script\s+[^>]*id=["']lecture-metadata["'][^>]*>([\s\S]*?)<\/script>/i);
-  if (metaMatch) {
+  if (!meta && metaMatch) {
     try {
-      const meta = JSON.parse(metaMatch[1].trim());
-      if (Array.isArray(meta.sections)) {
-        for (const sec of meta.sections) {
-          if (sec.title) parts.push(sec.title);
-        }
-      }
+      meta = JSON.parse(metaMatch[1].trim());
     } catch {}
+  }
+
+  if (meta) {
+    if (Array.isArray(meta.sections)) {
+      for (const sec of meta.sections) {
+        if (sec.title) parts.push(sec.title);
+      }
+    }
+    if (Array.isArray(meta.keyConcepts)) {
+      parts.push(meta.keyConcepts.slice(0, 12).join(' '));
+    }
+    if (typeof meta.summary === 'string' && meta.summary) {
+      parts.push(meta.summary.slice(0, 400));
+    }
+  }
+
+  const sections = extractSectionsFromHtml(html, meta);
+  for (const s of sections) {
+    parts.push(s.title);
   }
 
   const text = parts.join(' ').replace(/\s+/g, ' ').trim();
   const snippet = (descMatch && descMatch[1]) || (parts.length > 0 ? parts[0] : '');
 
-  return { text, snippet: snippet.slice(0, 300) };
+  return { text, snippet: snippet.slice(0, 300), sections };
 }
 
 function cleanHtmlText(html: string): string {
@@ -157,7 +206,11 @@ export const GET: APIRoute = async (context) => {
         const content = await getLectureContent(subject.subject, lecture.folderName);
         if (content) {
           const title = lecture.displayTitle || lecture.name;
-          const { text, snippet } = extractSearchableNoteText(content.htmlContent, lecture.topicTitle);
+          const { text, snippet, sections } = extractSearchableNoteText(
+            content.htmlContent,
+            lecture.topicTitle,
+            content.metadata,
+          );
 
           index.push({
             type: 'note',
@@ -169,6 +222,7 @@ export const GET: APIRoute = async (context) => {
             topicTitle: lecture.topicTitle || '',
             text,
             snippet,
+            sections,
           });
         }
       }

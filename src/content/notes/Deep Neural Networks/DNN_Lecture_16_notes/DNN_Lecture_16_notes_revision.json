@@ -1,0 +1,273 @@
+{
+  "version": 1,
+  "subject": "Deep Neural Networks",
+  "lecture": "DNN_Lecture_16_notes",
+  "title": "Lecture 16 · Transformer Architectures and Optimization",
+  "timeMinutes": 5,
+  "tldr": [
+    "Encoder-only understands bidirectionally; decoder-only generates autoregressively from left context only.",
+    "MLM masks tokens bidirectionally; CLM predicts every next token from left context.",
+    "LoRA freezes pretrained weights, trains low-rank BA; momentum carries velocity through local minima."
+  ],
+  "items": [
+    {
+      "topic": "16.1 Encoder and Decoder — Purpose and Intuition",
+      "tier": 1,
+      "facts": [
+        "Encoder maps N tokens to context vectors; encoder never generates text.",
+        "Encoder output: per-token vectors or aggregated [CLS].",
+        "Decoder predicts y_t from previous tokens and context c, autoregressively.",
+        "Decoder-only: c empty, START token seeds loop; greedy or top-k selects tokens."
+      ],
+      "formulas": [
+        "\\[ c=f_{\\text{enc}}(x_1,\\ldots,x_N) \\]",
+        "\\[ y_t=f_{\\text{dec}}(y_1,\\ldots,y_{t-1},c) \\]"
+      ]
+    },
+    {
+      "topic": "16.2 Attention Mechanisms — Recap",
+      "tier": 1,
+      "facts": [
+        "Self-attention: Q,K,V all projected from same input sequence X.",
+        "Scaling by sqrt(d_k) prevents near-one-hot softmax, vanishing gradients.",
+        "Self-attention alone is permutation-invariant; shuffled tokens score identically.",
+        "Positional encoding adds p_i to x_i; sinusoidal values bounded [-1,1].",
+        "Multi-head: h heads dimension d_k=d_model/h, concatenated, projected W_O."
+      ],
+      "formulas": [
+        "\\[ \\text{Attention}(Q,K,V)=\\text{softmax}(QK^T/\\sqrt{d_k})V \\]",
+        "\\[ p_{i,2j}=\\sin(i/10000^{2j/d_{\\text{model}}}),\\quad p_{i,2j+1}=\\cos(i/10000^{2j/d_{\\text{model}}}) \\]",
+        "\\[ \\text{MultiHead}(X)=\\text{Concat}(\\text{head}_1,\\ldots,\\text{head}_h)W_O \\]"
+      ]
+    },
+    {
+      "topic": "16.3 Encoder Architecture Components",
+      "tier": 1,
+      "facts": [
+        "LayerNorm per-token: zero-mean, unit-variance; learnable γ,β scale/shift; ε avoids division-zero.",
+        "Pre-LN before sub-layer smoother than post-LN deep stacks.",
+        "Residual: learn residual only; identity path carries gradients directly.",
+        "Stacking preserves shape; BERT-base N=12, BERT-large N=24 layers."
+      ],
+      "formulas": [
+        "\\[ \\text{LayerNorm}(x)=\\gamma\\odot(x-\\mu)/\\sigma+\\beta \\]",
+        "\\[ \\text{Output}=\\text{SubLayer}(x)+x \\]"
+      ],
+      "pitfall": "LayerNorm is per-token features; BatchNorm is per-feature across batch."
+    },
+    {
+      "topic": "16.4 Decoder Architecture Components",
+      "tier": 1,
+      "facts": [
+        "Mask Mij: 0 if j≤i, -∞ if j>i; future softmax weights zero.",
+        "Cross-attention: Q from decoder; K,V from encoder output; no mask.",
+        "Decoder block: masked self-attention, cross-attention, feed-forward; ~33% more parameters.",
+        "Output: linear d_model to vocabulary V, softmax; greedy or top-k sampling."
+      ],
+      "formulas": [
+        "\\[ \\text{MaskedAttention}(Q,K,V)=\\text{softmax}(QK^T/\\sqrt{d_k}+M)V \\]",
+        "\\[ \\text{CrossAttention}(Q_{\\text{dec}},K_{\\text{enc}},V_{\\text{enc}})=\\text{softmax}(Q_{\\text{dec}}K_{\\text{enc}}^T/\\sqrt{d_k})V_{\\text{enc}} \\]"
+      ],
+      "pitfall": "Unmasked training leaks future tokens: perfect loss, failed inference generation."
+    },
+    {
+      "topic": "16.5 Architecture Selection",
+      "tier": 1,
+      "facts": [
+        "No new text: encoder-only; separate source transformed: encoder-decoder.",
+        "Prompt continuation only: decoder-only; output generated continuation.",
+        "Training parallel masked; inference encoder cached once, decoder sequential fed-back."
+      ],
+      "table": {
+        "columns": [
+          "Architecture",
+          "Output",
+          "Attention"
+        ],
+        "rows": [
+          [
+            "Encoder-only",
+            "Label",
+            "Bidirectional"
+          ],
+          [
+            "Decoder-only",
+            "Continuation",
+            "Causal masked"
+          ],
+          [
+            "Encoder-decoder",
+            "Transformed sequence",
+            "Both"
+          ]
+        ]
+      }
+    },
+    {
+      "topic": "16.6 Pre-training Encoder-Only Models — Masked Language Modeling",
+      "tier": 1,
+      "facts": [
+        "MLM masks 10–30% tokens, predicts bidirectional context; loss cross-entropy masked positions only.",
+        "Selected tokens: 80% [MASK], 10% random, 10% unchanged.",
+        "[CLS] prepended, accumulates sequence through all layers; softmax classifies h_[CLS].",
+        "Padding mask zero-weights empty positions; [MASK] is prediction target.",
+        "BERT-base 110M/12 layers, BERT-large 340M/24; RoBERTa drops next-sentence-prediction; DistilBERT 97%, 40% fewer parameters."
+      ],
+      "formulas": [
+        "\\[ P(w_i|x_1,\\ldots,\\text{[MASK]}_i,\\ldots,x_n) \\]",
+        "\\[ P(\\text{class}|\\text{input})=\\text{softmax}(Wh_{[\\text{CLS}]}+b) \\]"
+      ],
+      "pitfall": "Always-[MASK] training breaks fine-tuning: downstream inputs contain no [MASK]."
+    },
+    {
+      "topic": "16.7 Pre-training Decoder-Only Models — Autoregressive Task",
+      "tier": 1,
+      "facts": [
+        "CLM predicts x_t from x_1..x_{t-1} only; causal mask blocks future.",
+        "Every token predicted, cross-entropy summed; every text token training example unlabeled.",
+        "Prompts continue: chat, code, creative writing, dialogue generation.",
+        "GPT scales 117M to estimated 1.7T+; LLaMA: 7B,13B,33B,65B parameters."
+      ],
+      "formulas": [
+        "\\[ \\mathcal{L}=-\\sum_{t=1}^{n}\\log P(x_t|x_1,\\ldots,x_{t-1}) \\]"
+      ],
+      "table": {
+        "columns": [
+          "Feature",
+          "MLM",
+          "CLM"
+        ],
+        "rows": [
+          [
+            "Context",
+            "Bidirectional",
+            "Left only"
+          ],
+          [
+            "Predicted",
+            "Masked tokens only",
+            "Every next token"
+          ],
+          [
+            "Model type",
+            "Encoder-only",
+            "Decoder-only"
+          ]
+        ]
+      },
+      "pitfall": "Plausible-continuation objective causes hallucination, repetition loops; no factuality check."
+    },
+    {
+      "topic": "16.8 Pre-training Encoder-Decoder Models",
+      "tier": 2,
+      "facts": [
+        "Pre-training: corrupt, encode, decode reconstruction; objectives infilling, denoising, translation.",
+        "BART: delete/mask/permute corruption; cross-entropy versus original X label, self-supervised.",
+        "T5: every task text-to-text; MT5 covers 101 languages.",
+        "T5 sentinel spans: decoder regenerates only dropped spans, sentinel-terminated."
+      ]
+    },
+    {
+      "topic": "16.9 Transfer Learning and Fine-Tuning for Transformers",
+      "tier": 1,
+      "facts": [
+        "Scope factors similarity, data, compute: similar+small top; different+large full.",
+        "LoRA freezes W, trains BA only, r<<d; A random, B zero initialization.",
+        "x→h: frozen W plus trainable BA.",
+        "d=4096, r=16: full 16.8M parameters; LoRA 131K, 128x reduction.",
+        "LoRA benefits: 70B single GPU, faster training, swappable task adapters."
+      ],
+      "formulas": [
+        "\\[ h=Wx+BAx,\\quad \\Delta W=BA,\\quad B\\in\\mathbb{R}^{d\\times r},\\quad A\\in\\mathbb{R}^{r\\times d} \\]"
+      ],
+      "pitfall": "Rank r=64 or 128 approaches full fine-tuning cost; start r=8 or 16."
+    },
+    {
+      "topic": "16.10 Vision Transformers",
+      "tier": 2,
+      "facts": [
+        "ViT: P×P patches flattened P^2C projected d_model; 224×224×3/16×16 =196 tokens.",
+        "ViT positional embeddings learned per patch, added before encoder.",
+        "Classification encoder-only [CLS] MLP softmax; captioning encoder-decoder cross-attention.",
+        "Smaller patches multiply tokens: 14×14 gives 256, 8×8 gives 784 tokens."
+      ],
+      "formulas": [
+        "\\[ \\text{Patches}=(H/P)\\times(W/P),\\quad \\text{patch}\\in\\mathbb{R}^{P^2\\cdot C} \\]"
+      ],
+      "table": {
+        "columns": [
+          "Aspect",
+          "CNN",
+          "ViT"
+        ],
+        "rows": [
+          [
+            "Locality",
+            "Local receptive fields",
+            "Every patch attends all"
+          ],
+          [
+            "Data needs",
+            "Small datasets",
+            "Large datasets"
+          ],
+          [
+            "Global relations",
+            "May miss long-range",
+            "Strong from start"
+          ]
+        ]
+      }
+    },
+    {
+      "topic": "16.11 Emerging Trends",
+      "tier": 2,
+      "facts": [
+        "Multimodal token stream: text sub-words, image patches, audio spectrogram patches.",
+        "Interleaved sequence; cross-modal attention learns during feature extraction.",
+        "Standard attention O(n^2); sparse restricts queries to key subsets.",
+        "Sparse patterns sliding-window/dilated/global+local/random; critical 100K+ tokens."
+      ]
+    },
+    {
+      "topic": "16.12 Introduction to Optimization",
+      "tier": 1,
+      "facts": [
+        "Minimize J(W); surface traps local minima, saddles, plateaus, valleys.",
+        "η=0.1 overshoots oscillates; η=0.00001 extremely slow convergence.",
+        "Mini-batch B=32,64,128: standard speed/noise balance deep learning.",
+        "Momentum β=0.9 or 0.99 remembers history; η sets step size.",
+        "Adam: momentum plus RMSProp plus bias correction; default transformer optimizer."
+      ],
+      "formulas": [
+        "\\[ W_{t+1}=W_t-\\eta\\nabla J(W_t) \\]",
+        "\\[ v_t=\\beta v_{t-1}+(1-\\beta)\\nabla J(W_t),\\quad W_{t+1}=W_t-\\eta v_t \\]"
+      ],
+      "table": {
+        "columns": [
+          "Variant",
+          "Instances/update",
+          "Trajectory"
+        ],
+        "rows": [
+          [
+            "Batch",
+            "All N",
+            "Smooth, slowest"
+          ],
+          [
+            "Mini-batch",
+            "Batch B",
+            "Oscillating, medium"
+          ],
+          [
+            "SGD",
+            "One instance",
+            "Very noisy, fastest/update"
+          ]
+        ]
+      },
+      "pitfall": "η too high explodes loss NaN; start 0.001 or 0.0001, increase if stable."
+    }
+  ]
+}
