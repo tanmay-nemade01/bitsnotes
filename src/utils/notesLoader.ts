@@ -184,6 +184,7 @@ let lastFetchedTime = 0;
 
 let devManifestCache: NotesManifest | null = null;
 let devLastFetchedTime = 0;
+let devManifestInFlight: Promise<NotesManifest> | null = null;
 
 export async function getManifest(): Promise<NotesManifest> {
   const now = Date.now();
@@ -195,10 +196,20 @@ export async function getManifest(): Promise<NotesManifest> {
     if (devManifestCache && (now - devLastFetchedTime < 300000)) {
       return devManifestCache;
     }
-    const manifest = await buildLocalManifest();
-    devManifestCache = manifest;
-    devLastFetchedTime = now;
-    return manifest;
+    if (!devManifestInFlight) {
+      devManifestInFlight = buildLocalManifest()
+        .then((manifest) => {
+          devManifestCache = manifest;
+          devLastFetchedTime = Date.now();
+          devManifestInFlight = null;
+          return manifest;
+        })
+        .catch((err) => {
+          devManifestInFlight = null;
+          throw err;
+        });
+    }
+    return devManifestInFlight;
   }
 
   // Production: fetch from R2 with 30-second in-memory TTL cache.
@@ -281,19 +292,21 @@ async function buildLocalManifest(): Promise<NotesManifest> {
 
       // Load HTML and look for companion JSON
       const jsonKey = `/src/content/notes/${subjectName}/${lectureFolder}/${fileName}.json`;
-      let metadata = null;
+      let metadata: Record<string, any> | null = null;
       if (jsonFiles[jsonKey]) {
         try {
-          metadata = await resolveGlobEntry(jsonFiles[jsonKey]);
+          metadata = await resolveGlobEntry<Record<string, any>>(jsonFiles[jsonKey]);
         } catch (err: any) {
           console.error(`[notesLoader] Error loading local json for ${subjectName}/${lectureFolder}:`, err.message);
         }
       }
 
       let htmlContent: string | null = null;
-      try {
-        htmlContent = (await resolveGlobEntry<string>(htmlFiles[key])) || null;
-      } catch { /* optional */ }
+      if (!metadata || (!metadata.topicTitle && !metadata.title)) {
+        try {
+          htmlContent = (await resolveGlobEntry<string>(htmlFiles[key])) || null;
+        } catch { /* optional */ }
+      }
 
       if (!metadata && htmlContent) {
         metadata = extractEmbeddedMetadata(htmlContent);

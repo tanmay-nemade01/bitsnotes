@@ -143,6 +143,10 @@ const learningResourceSchema = {
                 <span>Tap a card to mark it done</span>
               </div>
             </div>
+            <div class="rev-tier-filter" role="group" aria-label="Filter revision cards">
+              <button type="button" class="rev-tier-btn" data-rev-tier-filter="all" aria-pressed="true">All</button>
+              <button type="button" class="rev-tier-btn" data-rev-tier-filter="1" aria-pressed="false">Must know</button>
+            </div>
             <button
               type="button"
               id="rev-print-btn"
@@ -182,7 +186,7 @@ const learningResourceSchema = {
               )}
 
               {entry.sheet.items.map((item, itemIndex) => (
-                <article class="rev-card" id={`rev-${sheetIndex + 1}-${itemIndex + 1}`}>
+                <article class="rev-card" id={`rev-${sheetIndex + 1}-${itemIndex + 1}`} data-rev-tier={String(item.tier)}>
                   <header class="rev-card-head">
                     <div class="rev-cram-check">
                       <input
@@ -271,7 +275,7 @@ const learningResourceSchema = {
 
           <p class="rev-cram-footnote">
             Revision sheets are condensed from the full lecture notes. They are a memory aid,
-            not a replacement for the lecture. Progress is saved on this device.
+            not a replacement for the lecture. Progress saves on this device and syncs when signed in.
           </p>
         </>
       )}
@@ -288,7 +292,16 @@ const learningResourceSchema = {
       var boxes = Array.prototype.slice.call(root.querySelectorAll('[data-rev-key]'));
       var fill = document.getElementById('rev-progress-fill');
       var text = document.getElementById('rev-progress-text');
+      var tierBtns = Array.prototype.slice.call(root.querySelectorAll('[data-rev-tier-filter]'));
       var saved = {};
+
+      var stateEl = document.getElementById('auth-state-data');
+      var hasSession = Boolean(
+        (stateEl && stateEl.dataset && stateEl.dataset.user) ||
+        (function () { try { return sessionStorage.getItem('bitsnotes-user'); } catch (e) { return null; } })() ||
+        document.cookie.indexOf('__session') !== -1 ||
+        document.cookie.indexOf('__rt') !== -1
+      );
 
       try {
         saved = JSON.parse(localStorage.getItem(storeKey) || '{}') || {};
@@ -296,11 +309,43 @@ const learningResourceSchema = {
         saved = {};
       }
 
+      function visibleBoxes() {
+        if (!root.classList.contains('rev-must-know-only')) return boxes;
+        return boxes.filter(function (box) {
+          var card = box.closest('.rev-card');
+          return !card || card.getAttribute('data-rev-tier') !== '2';
+        });
+      }
+
       function updateProgress() {
-        var done = boxes.filter(function (box) { return box.checked; }).length;
-        var pct = boxes.length ? Math.round((done / boxes.length) * 100) : 0;
+        var active = visibleBoxes();
+        var done = active.filter(function (box) { return box.checked; }).length;
+        var pct = active.length ? Math.round((done / active.length) * 100) : 0;
         if (fill) fill.style.width = pct + '%';
-        if (text) text.textContent = done + ' of ' + boxes.length + ' cards revised';
+        if (text) text.textContent = done + ' of ' + active.length + ' cards revised';
+      }
+
+      var pendingSync = {};
+      var syncTimer = null;
+      function flushSync() {
+        if (!hasSession) return;
+        var keys = Object.keys(pendingSync);
+        if (!keys.length) return;
+        var items = keys.map(function (k) { return { cardKey: k, checked: Boolean(pendingSync[k]) }; });
+        pendingSync = {};
+        fetch('/api/revision/progress', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ subject: subject, items: items }),
+        }).catch(function () {});
+      }
+
+      function scheduleSync(key, checked) {
+        if (!hasSession) return;
+        pendingSync[key] = checked;
+        clearTimeout(syncTimer);
+        syncTimer = setTimeout(flushSync, 350);
       }
 
       boxes.forEach(function (box) {
@@ -311,6 +356,44 @@ const learningResourceSchema = {
           try {
             localStorage.setItem(storeKey, JSON.stringify(saved));
           } catch (e) {}
+          updateProgress();
+          scheduleSync(key, box.checked);
+        });
+      });
+
+      if (hasSession) {
+        fetch('/api/revision/progress?subject=' + encodeURIComponent(subject), {
+          credentials: 'same-origin',
+        })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (data) {
+            if (!data || !data.checked) return;
+            var changed = false;
+            Object.keys(data.checked).forEach(function (k) {
+              if (data.checked[k] && !saved[k]) {
+                saved[k] = true;
+                changed = true;
+              }
+            });
+            if (changed) {
+              try { localStorage.setItem(storeKey, JSON.stringify(saved)); } catch (e) {}
+            }
+            boxes.forEach(function (box) {
+              var k = box.getAttribute('data-rev-key') || '';
+              if (saved[k]) box.checked = true;
+            });
+            updateProgress();
+          })
+          .catch(function () {});
+      }
+
+      tierBtns.forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var onlyMustKnow = btn.getAttribute('data-rev-tier-filter') === '1';
+          root.classList.toggle('rev-must-know-only', onlyMustKnow);
+          tierBtns.forEach(function (b) {
+            b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+          });
           updateProgress();
         });
       });

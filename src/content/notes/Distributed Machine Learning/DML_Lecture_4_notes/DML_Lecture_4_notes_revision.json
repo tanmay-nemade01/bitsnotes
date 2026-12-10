@@ -1,0 +1,169 @@
+{
+  "version": 1,
+  "subject": "Distributed Machine Learning",
+  "lecture": "DML_Lecture_4_notes",
+  "title": "Lecture 04 · Pipeline Parallelism Architectures in Distributed Machine Learning",
+  "timeMinutes": 5,
+  "tldr": [
+    "Pipeline parallelism: layers split across p GPUs; data split into m micro-batches.",
+    "Bubble fraction (p-1)/(m+p-1); GPipe memory O(m) versus 1F1B O(p).",
+    "Interleaving cuts bubble by about 1/v; DualPipe bidirectional streams approach zero bubble."
+  ],
+  "items": [
+    {
+      "topic": "4.1.1 Problem Formulation and Distributed Hardware Setup",
+      "tier": 1,
+      "facts": [
+        "p GPUs: GPU 0 to GPU p-1, dedicated high-bandwidth memory each.",
+        "m micro-batches F1-Fm flow sequentially through stages.",
+        "Chunks C1-Cp: contiguous sequential layer partitions, one per stage.",
+        "Stage j (GPU j) executes chunk C_{j+1}.",
+        "Bubble: idle slot, GPU waiting on dependencies, no work."
+      ],
+      "pitfall": "Data parallelism replicates model; pipeline parallelism partitions layers sequentially."
+    },
+    {
+      "topic": "4.1.2 Mathematical Formulation of Pipeline Bubbles",
+      "tier": 1,
+      "facts": [
+        "p stages/GPUs; m micro-batches; t_step: single forward/backward duration.",
+        "S_total=p x T; S_idle counts idle-indicator slots cluster-wide.",
+        "p-1: warmup fill time; m+p-1: normalized total makespan.",
+        "Assumes equal stage times; negligible/hidden inter-GPU communication.",
+        "Larger m lowers bubble; retains in-flight activations (memory tradeoff)."
+      ],
+      "formulas": [
+        "\\[ F_{\\text{bubble}} = \\frac{p-1}{m+p-1} \\]",
+        "\\[ \\text{Bubble Ratio} = \\frac{S_{\\text{idle}}}{S_{\\text{total}}} \\]"
+      ],
+      "pitfall": "m=1000 forcing bubble to zero causes activation OOM.",
+      "check": {
+        "q": "p=4, m=32 theoretical bubble fraction?",
+        "a": "3/35, approximately 8.57%."
+      }
+    },
+    {
+      "topic": "4.2.1 Core Principle and Forward Pass Progression",
+      "tier": 1,
+      "facts": [
+        "GPipe: every forward pass completes before any backward starts.",
+        "Stage j retains activations for all m micro-batches until backward.",
+        "S_act: one micro-batch activation bytes on one stage.",
+        "Accumulate gradients over m micro-batches, then globally update weights."
+      ],
+      "formulas": [
+        "\\[ M_{\\text{activations}}^{\\text{GPipe}} = m \\times S_{\\text{act}} \\]",
+        "\\[ M_{\\text{peak}}^{\\text{GPipe}} = \\mathcal{O}(m) \\]"
+      ],
+      "pitfall": "GPU 0 waits idle late-forward; updating it early violates chain rule."
+    },
+    {
+      "topic": "4.2.2 Mathematical Formulation of Gradients and Loss Backpropagation",
+      "tier": 1,
+      "facts": [
+        "k=1..m micro-batches; j=0..p-1 stages.",
+        "a_k^(j) via f_j(chunk C_{j+1}); W_j weights; x_k input.",
+        "Final loss L_k: prediction a_k^(p-1) vs label y_k.",
+        "delta_k^(j): loss gradient wrt activation a_k^(j).",
+        "Adjoints flow reverse p-1 to 0; eta: positive learning rate."
+      ],
+      "formulas": [
+        "\\[ a_k^{(j)} = f_j(a_k^{(j-1)}; W_j) \\]",
+        "\\[ \\nabla_{W_j} \\mathcal{L}_k = \\delta_k^{(j)} \\frac{\\partial f_j}{\\partial W_j} \\]",
+        "\\[ W_j \\leftarrow W_j - \\eta \\sum_{k=1}^m \\nabla_{W_j} \\mathcal{L}_k \\]"
+      ]
+    },
+    {
+      "topic": "4.2.6 Activation Checkpointing and the Recomputation Trade-off",
+      "tier": 2,
+      "facts": [
+        "Discard intermediates; regenerate from checkpoints during backward replay.",
+        "Lossless: gradients exactly match full retention.",
+        "L layers/stage; s activation bytes/layer.",
+        "Optimal k*=sqrt(L): memory 2s sqrt(L), O(sqrt(L)).",
+        "Cost: one extra forward replay (about 2x forward work)."
+      ],
+      "formulas": [
+        "\\[ M_{\\text{ckpt}}(k) = \\left(\\frac{L}{k} + k\\right)s \\]"
+      ],
+      "table": {
+        "columns": ["Strategy", "Peak memory", "Extra forward"],
+        "rows": [
+          ["Full retention", "L s = O(L)", "None"],
+          ["Periodic interval k", "(L/k + k) s", "One replay/segment"],
+          ["Optimal k*=sqrt(L)", "2 s sqrt(L)", "About 2x forward"]
+        ]
+      }
+    },
+    {
+      "topic": "4.3 1F1B (One Forward, One Backward) Architecture",
+      "tier": 1,
+      "facts": [
+        "Final stage: backward immediately after F1 forward completes.",
+        "Phases: warmup, steady 1F1B alternation, cooldown drain.",
+        "Warmup: GPU0 runs p forwards priming pipeline.",
+        "Steady state: alternate one forward, one backward per GPU.",
+        "In-flight awaiting backward: at most p per GPU.",
+        "Peak: p S_act = O(p) vs GPipe m S_act = O(m)."
+      ],
+      "formulas": [
+        "\\[ M_{\\text{activations}}^{\\text{1F1B}} = p \\times S_{\\text{act}} \\]"
+      ],
+      "table": {
+        "columns": ["Feature", "GPipe", "1F1B"],
+        "rows": [
+          ["Backward rule", "all-forward-then-all-backward", "alternate after warmup"],
+          ["Peak memory", "O(m)", "O(p)"],
+          ["Bubble p=4,m=4", "40.91% (18/44)", "36.36% (16/44)"]
+        ]
+      },
+      "pitfall": "1F1B caps memory; p-1 warmup/cooldown bubbles remain."
+    },
+    {
+      "topic": "4.4 Interleaved 1F1B Pipeline Parallelism",
+      "tier": 1,
+      "facts": [
+        "v>=2 virtual stages/GPU; non-contiguous chunks per GPU.",
+        "GPU 0: C_1, C_5; GPU 1: C_2, C_6; GPU 2: C_3, C_7; GPU 3: C_4, C_8 (p=4, v=2).",
+        "Forward loops C1-C4, then C5-C8; backward reverses exactly.",
+        "Chunk time t_chunk=t_step/v; handover divides by v.",
+        "Bubble approx (1/v)(p-1)/m; v=2 halves warmup bubble.",
+        "Transfers: v p-1 per micro-batch vs p-1 standard."
+      ],
+      "formulas": [
+        "\\[ t_{\\text{chunk}} = \\frac{t_{\\text{step}}}{v} \\]",
+        "\\[ F_{\\text{bubble}}^{\\text{interleaved}} \\approx \\frac{1}{v} \\times \\frac{p-1}{m} \\]"
+      ],
+      "pitfall": "Unequal dense/MoE chunks imbalance stages; PCIe may negate gains."
+    },
+    {
+      "topic": "4.5 DualPipe: Bidirectional Dual-Stream Pipelining",
+      "tier": 1,
+      "facts": [
+        "Stream A: forward 0 to p-1, backward p-1 to 0.",
+        "Stream B reverses A: forward p-1 to 0, backward 0 to p-1.",
+        "t1 both boundaries start: GPU0 F_A1, GPU p-1 F_B1.",
+        "p=4: all GPUs active by t2 (unidirectional: t4).",
+        "W_j(t) in {F_Ak, B_Ak, F_Bk', B_Bk'}: four atomic tasks/GPU.",
+        "Needs full-duplex NVLink/InfiniBand and symmetric chunk complexity."
+      ],
+      "formulas": [
+        "\\[ \\mathcal{W}_j(t) \\in \\{F_{A,k}, B_{A,k}, F_{B,k'}, B_{B,k'}\\} \\]",
+        "\\[ \\lim_{m \\to \\infty} F_{\\text{bubble}}^{\\text{DualPipe}} \\approx 0 \\]"
+      ],
+      "pitfall": "Not 100% utilized: t1 startup, drain bubbles remain; traffic contention possible."
+    },
+    {
+      "topic": "Key Industry Applications",
+      "tier": 2,
+      "facts": [
+        "DeepSeek-V3 (2024): 671B parameters; 37B activated/token; MoE.",
+        "MLA: low-rank latent KV-cache compression, longer context.",
+        "MoE: token routed to specialized experts; fraction active.",
+        "Megatron-LM: 1F1B/interleaved; GPT-3 175B, NLG 530B.",
+        "DeepSpeed-Pipe: 1F1B with checkpointing, offloading, ZeRO partitioning.",
+        "Links: NVLink 900GB/s-1.8TB/s/GPU; InfiniBand 400/800Gbps."
+      ]
+    }
+  ]
+}

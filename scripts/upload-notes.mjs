@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { renderMathInHtml, containsMath } from '../src/utils/mathRender.ts';
 
@@ -8,6 +8,13 @@ const BUCKET_NAME = 'bitsnotes';
 const NOTES_DIR = path.join(process.cwd(), 'src/content/notes');
 const CACHE_FILE = path.join(process.cwd(), '.notes-upload-cache.json');
 const STAGING_DIR = path.join(process.cwd(), '.notes-staging');
+const WRANGLER_BIN = path.join(process.cwd(), 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+
+const DEFAULT_CONCURRENCY = 30;
+const BULK_CHUNK_SIZE = 200; // Commit cache after every <=200 files so large syncs are resumable
+const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+const RATE_LIMIT_BUDGET = 1050; // Safety margin under Cloudflare's 1,200 req / 5 min API limit
+const MAX_CHUNK_RETRIES = 2;
 
 // Colors for console output
 const GREEN = '\x1b[32m';
@@ -16,9 +23,39 @@ const RED = '\x1b[31m';
 const BOLD = '\x1b[1m';
 const RESET = '\x1b[0m';
 
-const FORCE_UPLOAD = process.argv.includes('--force') || process.argv.includes('-f');
+const ARGS = process.argv.slice(2);
+const FORCE_UPLOAD = ARGS.includes('--force') || ARGS.includes('-f');
+const DRY_RUN = ARGS.includes('--dry-run');
+
+function parseConcurrency() {
+  let raw = process.env.UPLOAD_CONCURRENCY;
+  for (let i = 0; i < ARGS.length; i++) {
+    const arg = ARGS[i];
+    if (arg === '--concurrency') {
+      raw = ARGS[i + 1];
+      break;
+    }
+    if (arg.startsWith('--concurrency=')) {
+      raw = arg.slice('--concurrency='.length);
+      break;
+    }
+  }
+  if (raw === undefined) return DEFAULT_CONCURRENCY;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    console.error(`${RED}Invalid --concurrency value "${raw}". Expected a positive integer >= 1.${RESET}`);
+    process.exit(1);
+  }
+  return parsed;
+}
+
+const CONCURRENCY = parseConcurrency();
+
 if (FORCE_UPLOAD) {
   console.log(`${YELLOW}Force mode enabled: Bypassing cache checks for all files.${RESET}\n`);
+}
+if (DRY_RUN) {
+  console.log(`${YELLOW}Dry-run mode enabled: No files will be written to disk or uploaded to R2.${RESET}\n`);
 }
 
 // ─── Cache & MD5 Helpers ──────────────────────────────────────────────────────
@@ -63,7 +100,6 @@ function updateCacheEntry(key, hash) {
     }
   }
   uploadCache[key] = hash;
-  saveCache();
 }
 
 // ─── Metadata Helpers ────────────────────────────────────────────────────────
@@ -373,10 +409,12 @@ for (const subjectName of subjectFolders) {
       order: 999,
       semester: null,
     };
-    try {
-      fs.writeFileSync(subjectJsonPath, JSON.stringify(subjectMeta, null, 2) + '\n', 'utf-8');
-      console.log(`${GREEN}Created template ${subjectJsonPath}. Update semester/description if needed.${RESET}`);
-    } catch { /* ignore write failure */ }
+    if (!DRY_RUN) {
+      try {
+        fs.writeFileSync(subjectJsonPath, JSON.stringify(subjectMeta, null, 2) + '\n', 'utf-8');
+        console.log(`${GREEN}Created template ${subjectJsonPath}. Update semester/description if needed.${RESET}`);
+      } catch { /* ignore write failure */ }
+    }
   }
 
   // Queue subject.json for upload to R2 if changed
@@ -459,8 +497,12 @@ for (const subjectName of subjectFolders) {
     const expectedUrl = `https://bitsnotes.com/view/${subjectSlug}/${catalogEntry.slug}`;
     const { updated: fixedHtml, fixed } = autoFixCanonicalAndOgUrls(currentHtmlContent, expectedUrl);
     if (fixed) {
-      console.log(`${YELLOW}Auto-fixed canonical/og:url in ${subjectName}/${lectureFolder}/${htmlFile}${RESET}`);
-      fs.writeFileSync(htmlPath, fixedHtml, 'utf-8');
+      if (DRY_RUN) {
+        console.log(`${YELLOW}[Dry run] Would auto-fix canonical/og:url in ${subjectName}/${lectureFolder}/${htmlFile}${RESET}`);
+      } else {
+        console.log(`${YELLOW}Auto-fixed canonical/og:url in ${subjectName}/${lectureFolder}/${htmlFile}${RESET}`);
+        fs.writeFileSync(htmlPath, fixedHtml, 'utf-8');
+      }
       currentHtmlContent = fixedHtml;
     }
 
@@ -607,11 +649,34 @@ for (const subjectName of subjectFolders) {
     if (kwMatch && kwMatch[1]) parts.push(kwMatch[1]);
     const descMatch = currentHtmlContent.match(/<meta\s+name=["']description["']\s+content=["']([\s\S]*?)["']/i);
     if (descMatch && descMatch[1]) parts.push(descMatch[1]);
+
+    const sections = [];
+    const seenSlugs = new Set();
+    const headingRe = /<(h2|h3)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+    let hMatch;
+    while ((hMatch = headingRe.exec(currentHtmlContent)) !== null && sections.length < 25) {
+      const attrs = hMatch[2] || '';
+      const rawTitle = hMatch[3].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!rawTitle || rawTitle.length > 120) continue;
+      const idMatch = attrs.match(/\bid=["']([^"']+)["']/i);
+      const secSlug = idMatch ? idMatch[1] : slugify(rawTitle);
+      if (!secSlug || seenSlugs.has(secSlug)) continue;
+      seenSlugs.add(secSlug);
+      sections.push({ title: rawTitle, slug: secSlug });
+      parts.push(rawTitle);
+    }
+
     if (metadata) {
       if (Array.isArray(metadata.sections)) {
         for (const sec of metadata.sections) {
           if (sec.title) parts.push(sec.title);
         }
+      }
+      if (Array.isArray(metadata.keyConcepts)) {
+        parts.push(metadata.keyConcepts.slice(0, 12).join(' '));
+      }
+      if (typeof metadata.summary === 'string' && metadata.summary) {
+        parts.push(metadata.summary.slice(0, 400));
       }
     }
     const cleanText = parts.join(' ').replace(/\s+/g, ' ').trim();
@@ -626,7 +691,8 @@ for (const subjectName of subjectFolders) {
       slug: catalogEntry.slug,
       topicTitle: catalogEntry.topicTitle || '',
       text: cleanText,
-      snippet: snippet.slice(0, 300)
+      snippet: snippet.slice(0, 300),
+      sections
     });
   }
 
@@ -766,83 +832,228 @@ const searchIndexPath = path.join(process.cwd(), '.search-index.json');
 fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf-8');
 fs.writeFileSync(searchIndexPath, JSON.stringify(searchIndex), 'utf-8');
 
-// Manifest and Search Index are ALWAYS uploaded
+// Manifest and Search Index are ALWAYS uploaded last, after all content batches succeed
+const finalIndexFiles = [
+  {
+    localPath: manifestPath,
+    remoteKey: 'notes-manifest.json',
+    contentType: 'application/json',
+  },
+  {
+    localPath: searchIndexPath,
+    remoteKey: 'search-index.json',
+    contentType: 'application/json',
+  },
+];
 
-uploadQueue.push({
-  localPath: manifestPath,
-  remoteKey: 'notes-manifest.json',
-  contentType: 'application/json'
-});
-
-uploadQueue.push({
-  localPath: searchIndexPath,
-  remoteKey: 'search-index.json',
-  contentType: 'application/json'
-});
-
+const totalQueuedCount = uploadQueue.length + finalIndexFiles.length;
 console.log(`Found ${subjects.length} subjects and ${totalLectures} lectures.`);
 console.log(`Smart Sync Status: ${skippedCount} file(s) are already up-to-date and skipped.`);
-console.log(`Queueing ${uploadQueue.length} files (including manifest & search index) to upload to R2 bucket "${BUCKET_NAME}"...\n`);
+console.log(
+  `Queueing ${totalQueuedCount} files (${uploadQueue.length} content + ${finalIndexFiles.length} index) ` +
+  `to upload to R2 bucket "${BUCKET_NAME}" at concurrency ${CONCURRENCY}...\n`
+);
 
-// ─── Concurrency-Limited Uploader ──────────────────────────────────────────
+// ─── Bulk Parallel Uploader (wrangler r2 bulk put) ───────────────────────────
 
-async function runWithLimit(limit, items, fn) {
-  const results = [];
-  const executing = new Set();
-  let count = 0;
-
-  for (const item of items) {
-    count++;
-    const currentCount = count;
-    const p = Promise.resolve().then(() => fn(item, currentCount, items.length));
-    results.push(p);
-    executing.add(p);
-    
-    const clean = () => executing.delete(p);
-    p.then(clean, clean);
-
-    if (executing.size >= limit) {
-      await Promise.race(executing);
-    }
-  }
-  return Promise.all(results);
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-const CONCURRENCY_LIMIT = 8;
-
-async function uploadFile(item, index, total) {
-  const percent = Math.round((index / total) * 100);
-  console.log(`[${index}/${total}] (${percent}%) Uploading ${item.remoteKey}...`);
-  
-  const cmd = `npx wrangler r2 object put "${BUCKET_NAME}/${item.remoteKey}" --file "${item.localPath}" --ct "${item.contentType}" --remote`;
-  try {
-    execSync(cmd, { stdio: 'ignore' });
-    
-    // Save successful upload to local cache with stale key cleanup
-    if (item.hash) {
-      updateCacheEntry(item.remoteKey, item.hash);
+function buildBulkBatches(items, chunkSize) {
+  const byType = new Map();
+  for (const item of items) {
+    const ct = item.contentType || 'application/octet-stream';
+    if (!byType.has(ct)) byType.set(ct, []);
+    byType.get(ct).push(item);
+  }
+  const batches = [];
+  for (const [contentType, group] of byType) {
+    for (let i = 0; i < group.length; i += chunkSize) {
+      batches.push({ contentType, items: group.slice(i, i + chunkSize) });
     }
-  } catch (err) {
-    console.error(`${RED}Failed to upload ${item.remoteKey}: ${err.message}${RESET}`);
-    throw err;
+  }
+  return batches;
+}
+
+function runWranglerBulkPut({ manifestFile, contentType, concurrency }) {
+  const args = [
+    'r2', 'bulk', 'put', BUCKET_NAME,
+    '--filename', manifestFile,
+    '--content-type', contentType,
+    '--concurrency', String(concurrency),
+    '--remote',
+    '--force',
+  ];
+
+  const useLocalBin = fs.existsSync(WRANGLER_BIN);
+  const cmd = useLocalBin ? process.execPath : 'npx';
+  const cmdArgs = useLocalBin ? [WRANGLER_BIN, ...args] : ['wrangler', ...args];
+  const spawnOpts = {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    ...(useLocalBin ? {} : { shell: process.platform === 'win32' }),
+  };
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, cmdArgs, spawnOpts);
+    let stderrBuf = '';
+
+    child.stdout.on('data', (chunk) => {
+      process.stdout.write(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderrBuf += chunk.toString();
+      process.stderr.write(chunk);
+    });
+    child.on('error', (err) => {
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`wrangler r2 bulk put exited with code ${code}${stderrBuf ? `: ${stderrBuf.trim()}` : ''}`));
+      }
+    });
+  });
+}
+
+const rateLimitState = {
+  windowStartMs: 0,
+  requestsInWindow: 0,
+};
+
+async function uploadBatches(batches, { concurrency, label }) {
+  if (batches.length === 0) return;
+
+  fs.mkdirSync(STAGING_DIR, { recursive: true });
+  const batchPrefix = label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+
+  for (let i = 0; i < batches.length; i++) {
+    const batch = batches[i];
+    const batchNum = i + 1;
+
+    if (rateLimitState.requestsInWindow > 0) {
+      const elapsed = Date.now() - rateLimitState.windowStartMs;
+      if (elapsed >= RATE_LIMIT_WINDOW_MS) {
+        rateLimitState.windowStartMs = 0;
+        rateLimitState.requestsInWindow = 0;
+      } else if (rateLimitState.requestsInWindow + batch.items.length > RATE_LIMIT_BUDGET) {
+        const waitMs = (rateLimitState.windowStartMs + RATE_LIMIT_WINDOW_MS - Date.now()) + 2000;
+        if (waitMs > 0) {
+          console.log(
+            `${YELLOW}API rate-limit pacing: pausing ${Math.ceil(waitMs / 1000)}s ` +
+            `(${rateLimitState.requestsInWindow}/${RATE_LIMIT_BUDGET} requests used in current 5-min window)...${RESET}`
+          );
+          await sleep(waitMs);
+        }
+        rateLimitState.windowStartMs = 0;
+        rateLimitState.requestsInWindow = 0;
+      }
+    }
+
+    const bulkManifestPath = path.join(STAGING_DIR, `bulk-${batchPrefix}-${batchNum}.json`);
+    const entries = batch.items.map((item) => ({ key: item.remoteKey, file: item.localPath }));
+    fs.writeFileSync(bulkManifestPath, JSON.stringify(entries), 'utf-8');
+
+    console.log(
+      `[${label} Batch ${batchNum}/${batches.length}] Uploading ${batch.items.length} ` +
+      `${batch.contentType} file(s) (concurrency ${concurrency})...`
+    );
+
+    let lastErr = null;
+    for (let attempt = 1; attempt <= MAX_CHUNK_RETRIES + 1; attempt++) {
+      try {
+        if (rateLimitState.windowStartMs === 0) {
+          rateLimitState.windowStartMs = Date.now();
+        }
+        await runWranglerBulkPut({
+          manifestFile: bulkManifestPath,
+          contentType: batch.contentType,
+          concurrency,
+        });
+        rateLimitState.requestsInWindow += batch.items.length;
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        rateLimitState.requestsInWindow += batch.items.length;
+        if (attempt > MAX_CHUNK_RETRIES) break;
+
+        const isRateLimit = /429|too many requests|rate.?limit/i.test(err.message);
+        const backoffMs = isRateLimit
+          ? Math.max(60_000, rateLimitState.windowStartMs ? (rateLimitState.windowStartMs + RATE_LIMIT_WINDOW_MS - Date.now() + 2000) : 60_000)
+          : 5000 * attempt;
+
+        console.warn(
+          `${YELLOW}${label} batch ${batchNum} attempt ${attempt}/${MAX_CHUNK_RETRIES + 1} failed ` +
+          `(${isRateLimit ? 'rate-limited' : 'error'}); retrying in ${Math.ceil(backoffMs / 1000)}s...${RESET}`
+        );
+        await sleep(backoffMs);
+        if (isRateLimit) {
+          rateLimitState.windowStartMs = 0;
+          rateLimitState.requestsInWindow = 0;
+        }
+      }
+    }
+
+    if (lastErr) {
+      throw lastErr;
+    }
+
+    let updatedCache = false;
+    for (const item of batch.items) {
+      if (item.hash) {
+        updateCacheEntry(item.remoteKey, item.hash);
+        updatedCache = true;
+      }
+    }
+    if (updatedCache) {
+      saveCache();
+    }
   }
 }
 
 try {
-  if (uploadQueue.length > 2) {
-    // Only notes + manifest + search index
-    await runWithLimit(CONCURRENCY_LIMIT, uploadQueue, uploadFile);
-  } else if (uploadQueue.length === 2) {
-    // Only manifest + search index need upload, meaning no notes changed!
-    console.log(`No notes files have changed. Uploading updated manifest and search index...`);
-    await runWithLimit(CONCURRENCY_LIMIT, uploadQueue, uploadFile);
-  }
-  console.log(`\n${GREEN}${BOLD}Success! Sync to R2 completed successfully.${RESET}\n`);
+  const contentBatches = buildBulkBatches(uploadQueue, BULK_CHUNK_SIZE);
+  const finalBatches = buildBulkBatches(finalIndexFiles, BULK_CHUNK_SIZE);
 
-  // Run canonical URL verification script after upload completes
-  execSync('node scripts/verify-canonical-urls.mjs', { stdio: 'inherit' });
+  if (DRY_RUN) {
+    console.log(`${BOLD}Dry-run upload plan:${RESET}`);
+    if (contentBatches.length === 0) {
+      console.log('  Content batches: none (all note files are up-to-date).');
+    } else {
+      contentBatches.forEach((b, idx) => {
+        const sample = b.items.slice(0, 2).map((item) => item.remoteKey).join(', ');
+        console.log(
+          `  [Content Batch ${idx + 1}/${contentBatches.length}] ${b.items.length} file(s) ` +
+          `(${b.contentType}) e.g. ${sample}${b.items.length > 2 ? ', ...' : ''}`
+        );
+      });
+    }
+    finalBatches.forEach((b, idx) => {
+      console.log(
+        `  [Final Index Batch ${idx + 1}/${finalBatches.length}] ${b.items.length} file(s) ` +
+        `(${b.contentType}): ${b.items.map((item) => item.remoteKey).join(', ')}`
+      );
+    });
+    console.log(`\n${GREEN}${BOLD}Dry run completed. No uploads or canonical verification performed.${RESET}\n`);
+  } else {
+    if (contentBatches.length > 0) {
+      await uploadBatches(contentBatches, { concurrency: CONCURRENCY, label: 'Content' });
+    } else {
+      console.log(`No notes files have changed. Uploading updated manifest and search index...`);
+    }
+
+    await uploadBatches(finalBatches, { concurrency: CONCURRENCY, label: 'Index' });
+    console.log(`\n${GREEN}${BOLD}Success! Sync to R2 completed successfully.${RESET}\n`);
+
+    // Run canonical URL verification script after upload completes
+    execSync('node scripts/verify-canonical-urls.mjs', { stdio: 'inherit' });
+  }
 } catch (err) {
-  console.error(`\n${RED}${BOLD}Sync completed with errors.${RESET}`);
+  console.error(`\n${RED}${BOLD}Sync completed with errors:${RESET} ${err.message}`);
+  process.exitCode = 1;
 } finally {
   // Clean up temporary files and staging directory
   if (fs.existsSync(manifestPath)) fs.unlinkSync(manifestPath);

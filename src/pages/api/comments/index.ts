@@ -18,10 +18,11 @@ import { getEnv, json, badRequest, tooMany, serverError, getUser } from '../../.
 import { validateOrigin, csrfForbidden } from '../../../lib/auth/csrf';
 import { verifyTurnstile } from '../../../lib/auth/turnstile';
 import { getClientIp } from '../../../lib/apiHelpers';
-import { listComments, createComment, resolveParent } from '../../../lib/comments';
+import { listComments, createComment, resolveParent, getCommentById } from '../../../lib/comments';
 import { validateCommentBody, moderateSubmission, MAX_JSON_BYTES, MIN_FILL_MS } from '../../../lib/commentsValidation';
 import { listLectures, listSubjects } from '../../../utils/notesLoader';
 import { getPublishedPosts } from '../../../utils/blogLoader';
+import { slugify } from '../../../utils/lectureDisplay';
 import { sha256Hex } from '../../../lib/auth/crypto';
 import { getHiddenSubjectNames, SubjectVisibilityUnavailableError } from '../../../lib/subjectVisibility';
 import {
@@ -278,6 +279,53 @@ export const POST: APIRoute = async (context) => {
     if (mod.status === 'pending') {
       return json({ success: true, id: comment.id, status: 'pending', token: null }, 202);
     }
+
+    // Best-effort reply notification email to signed-in parent author
+    if (v.parentId && env.SEND_EMAIL) {
+      try {
+        const parent = await getCommentById(env.DB, v.parentId);
+        if (parent?.author_user_id && parent.author_user_id !== authorUserId) {
+          const parentUser = await env.DB
+            .prepare('SELECT email, display_name FROM users WHERE id = ? AND status = ?')
+            .bind(parent.author_user_id, 'active')
+            .first<{ email: string; display_name: string | null }>();
+          if (parentUser?.email) {
+            const baseUrl = (env.APP_BASE_URL || 'https://bitsnotes.com').replace(/\/$/, '');
+            const pageUrl =
+              (v.pageType as string) === 'blog'
+                ? `${baseUrl}/blog/${encodeURIComponent(v.subject)}#comment-${comment.id}`
+                : v.pageType === 'subject'
+                  ? `${baseUrl}/subject/${encodeURIComponent(slugify(v.subject))}#comment-${comment.id}`
+                  : `${baseUrl}/view/${encodeURIComponent(slugify(v.subject))}/${encodeURIComponent(slugify(v.lecture || ''))}#comment-${comment.id}`;
+            const sender = 'noreply@bitsnotes.com';
+            const mime = [
+              `Message-ID: <${crypto.randomUUID()}@bitsnotes.com>`,
+              `From: BitsNotes <${sender}>`,
+              `To: ${parentUser.email}`,
+              `Subject: New reply to your comment on ${v.subject}`,
+              `MIME-Version: 1.0`,
+              `Content-Type: text/plain; charset=UTF-8`,
+              ``,
+              `Hi ${parentUser.display_name || 'there'},`,
+              ``,
+              `${v.displayName} replied to your comment on ${v.subject}:`,
+              ``,
+              `"${v.body.slice(0, 400)}"`,
+              ``,
+              `View the thread: ${pageUrl}`,
+            ].join('\r\n');
+            const cfEmail = await import('cloudflare:email').catch(() => null);
+            const EmailMsg = (globalThis as any).EmailMessage || cfEmail?.EmailMessage;
+            if (EmailMsg) {
+              await env.SEND_EMAIL.send(new EmailMsg(sender, parentUser.email, mime));
+            }
+          }
+        }
+      } catch (notifyErr) {
+        console.warn('[comments] Reply email notification skipped:', notifyErr);
+      }
+    }
+
     return json({ success: true, id: comment.id, status: 'published', token, parentId: comment.parentId }, 201);
   } catch (err: any) {
     return serverError('Failed to post comment');

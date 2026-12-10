@@ -1,0 +1,214 @@
+{
+  "version": 1,
+  "subject": "Distributed Machine Learning",
+  "lecture": "DML_Lecture_6_notes",
+  "title": "Lecture 06 · Quantization, Fine-Tuning, and Low-Rank Adaptation",
+  "timeMinutes": 5,
+  "tldr": [
+    "After slicing, leftover cost is bits per weight and gradient stored and shipped.",
+    "Quantization cuts 7B FP32 weights from 28GB to INT8 7GB; bits lost stay lost.",
+    "LoRA freezes W, trains A and B, with r much smaller than d."
+  ],
+  "items": [
+    {
+      "topic": "6.1.2 What Must Be Stored and Moved",
+      "tier": 1,
+      "facts": [
+        "Model slicing places stages on GPUs; data slicing makes mini-batches.",
+        "Activations flow forward; last stage computes loss L; gradient g_w for weight w travels backward.",
+        "Per step stored and shipped: weights, gradients, optimizer buffers, activations.",
+        "Bottleneck: interconnect slower than device math; full gradient tensors dominate time.",
+        "Recomputation deletes activation, rebuilds from input; costs about one extra forward pass."
+      ],
+      "formulas": [
+        "\\[ g_{w} = \\frac{\\partial L}{\\partial w} \\]"
+      ]
+    },
+    {
+      "topic": "6.2.2 Mathematical Formulation of FP32",
+      "tier": 1,
+      "facts": [
+        "FP32: s sign, E 8-bit exponent, M 23-bit mantissa; bias 127.",
+        "x uses hidden 1: 1+M/2^23.",
+        "Normal: E not 0 or 255; E=0 subnormal, E=255 infinity/NaN.",
+        "-3.14: s=1, E=128, M=4781507; scale 2^(128-127)=2."
+      ],
+      "formulas": [
+        "\\[ x = (-1)^{s} \\cdot 2^{E-127} \\cdot \\left(1 + \\frac{M}{2^{23}}\\right) \\]"
+      ],
+      "pitfall": "Sign 1 negative; divisor 2^23."
+    },
+    {
+      "topic": "6.2.4 FP16, BF16, and TF32 Variants",
+      "tier": 1,
+      "facts": [
+        "FP16 1/5/10, bias 15: -3.14 becomes -3.138671875.",
+        "BF16 1/8/7, bias 127: FP32 range, less fraction detail.",
+        "TF32 19 bits 1/8/10: FP32 exponent, FP16 fraction.",
+        "INT8 [-128,+127]; 4-bit signed maximum positive 7."
+      ],
+      "table": {
+        "columns": [
+          "Format",
+          "Bits S/E/M",
+          "Bias"
+        ],
+        "rows": [
+          [
+            "FP16",
+            "1/5/10",
+            "15"
+          ],
+          [
+            "BF16",
+            "1/8/7",
+            "127"
+          ],
+          [
+            "TF32",
+            "1/8/10",
+            "127"
+          ]
+        ]
+      },
+      "pitfall": "BF16 divisor 128, not FP16 1024."
+    },
+    {
+      "topic": "6.3.2 Memory and Bandwidth for a 7 Billion Parameter Model",
+      "tier": 1,
+      "facts": [
+        "Quantize gradient, ship short packet, optionally dequantize; cannot invent unsent bits.",
+        "FP32 4 bytes/value: 7B weights 28GB. FP16 14GB, 2x, negligible.",
+        "INT8 7GB, 4x; drop under 1 percent. INT4 ratio 8x, 1-2 percent drop for edge.",
+        "Trade-off: less memory/bandwidth, faster training; weaker updates."
+      ],
+      "table": {
+        "columns": [
+          "Format",
+          "Memory",
+          "Saving"
+        ],
+        "rows": [
+          [
+            "FP32",
+            "28GB",
+            "1x"
+          ],
+          [
+            "FP16",
+            "14GB",
+            "2x"
+          ],
+          [
+            "INT8",
+            "7GB",
+            "4x"
+          ]
+        ]
+      },
+      "pitfall": "INT8 is 4x, not 8x."
+    },
+    {
+      "topic": "6.3.4 INT8 Scaling Formula and Worked Example for 0.65",
+      "tier": 1,
+      "facts": [
+        "Grid [-128,+127]; scale s=127 sent with packet q.",
+        "Quantize x=0.65: round(82.55)=83; send 83.",
+        "83/127=0.6535433071; error 0.0035433071 above 0.65.",
+        "Residual accumulates across billions weights, steps; learning drifts."
+      ],
+      "formulas": [
+        "\\[ q = \\mathrm{round}(x \\cdot s), \\qquad s = 127 \\]",
+        "\\[ \\hat{x} = \\frac{q}{s} \\]"
+      ],
+      "pitfall": "83/127 recovered, not original 0.65."
+    },
+    {
+      "topic": "6.4.3 Layer Freezing, Feature Extraction, Partial and Full Fine-Tuning",
+      "tier": 1,
+      "facts": [
+        "Fine-tuning trains weights on company data; quantization shortens encoding.",
+        "Feature extraction: frozen backbone, head only. Partial: unfreeze 1-3 layers.",
+        "Full: all weights trainable; replace 1000-class head if needed.",
+        "Full fits ResNet/BERT-base, not chat-scale; 512-feature 3-label head trains 1539."
+      ]
+    },
+    {
+      "topic": "6.5.2 Mathematical Formulation",
+      "tier": 1,
+      "facts": [
+        "LoRA freezes W; trains A, B only. r much smaller than d.",
+        "BA shapes: B is d x r, A is r x d.",
+        "Input x, output y: y=Wx+(alpha/r)BAx; Wx frozen.",
+        "alpha/r keeps adapter stable; not learning rate.",
+        "Library default: B zero, A small Gaussian; deltaW=0 at step 0."
+      ],
+      "formulas": [
+        "\\[ W' = W + BA \\]",
+        "\\[ y = Wx + \\frac{\\alpha}{r}(BA)x \\]"
+      ],
+      "pitfall": "W stays frozen in LoRA."
+    },
+    {
+      "topic": "6.5.3 Worked Examples of Parameter Counts",
+      "tier": 2,
+      "facts": [
+        "Per matrix: 2dr trainable, not d squared.",
+        "100x100, r=2: 400 trained; 4% of 10000.",
+        "512 x 512, rank 1: 1024 learnable values versus 262144 full values.",
+        "Saving: 95.3% optimizer states vs dense."
+      ],
+      "pitfall": "Large r: 2dr approaches d squared."
+    },
+    {
+      "topic": "6.6.1 Retrieval-Augmented Generation Is External Memory",
+      "tier": 1,
+      "facts": [
+        "RAG retrieves external documents for q; W frozen.",
+        "RAG: q plus retrieve(q); no weight update.",
+        "Fine-tuning uses W+BA on x; skill baked into weights.",
+        "Prompting changes request only; tire boxes need trained localization."
+      ],
+      "formulas": [
+        "\\[ \\hat{y}_{\\mathrm{RAG}} = f_{W}\\big(q, \\mathrm{retrieve}(q)\\big) \\]",
+        "\\[ \\hat{y}_{\\mathrm{FT}} = f_{W+BA}(x) \\]"
+      ],
+      "table": {
+        "columns": [
+          "Tool",
+          "Knowledge",
+          "Weight update"
+        ],
+        "rows": [
+          [
+            "Prompting",
+            "Request text",
+            "None"
+          ],
+          [
+            "RAG",
+            "External database",
+            "None"
+          ],
+          [
+            "LoRA",
+            "Adapter BA",
+            "A,B only"
+          ]
+        ]
+      },
+      "pitfall": "LoRA bakes skill; RAG fetches text."
+    },
+    {
+      "topic": "6.7.2 Do Not Delete Layers; Collapse Redundant Filters",
+      "tier": 2,
+      "facts": [
+        "Pruning zeroes redundant weights/filters; fewer parameters.",
+        "Keep-tests magnitude/similarity/dropout: failed 18.3 becomes 0.",
+        "Filters learn, not layer: 34 filters, 3x3, 306 parameters.",
+        "Near-duplicate 64/128 filters: keep one, drop rest."
+      ],
+      "pitfall": "Deleting layer is not pruning."
+    }
+  ]
+}

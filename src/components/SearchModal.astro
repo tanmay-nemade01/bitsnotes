@@ -13,6 +13,11 @@
       <button type="button" id="search-modal-clear" class="search-modal-clear hidden" aria-label="Clear search">✕</button>
       <kbd class="search-modal-esc-badge">ESC</kbd>
     </div>
+
+    <!-- Contextual Subject Filter Bar -->
+    <div id="search-modal-filter-bar" class="search-modal-filter-bar hidden">
+      <button type="button" id="search-subject-filter-chip" class="search-filter-chip" aria-pressed="false"></button>
+    </div>
     
     <!-- Results / Body -->
     <div id="search-modal-results" class="search-modal-results">
@@ -276,6 +281,70 @@
     overflow: hidden;
   }
 
+  :global(.search-result-section) {
+    font-size: 11px;
+    color: var(--accent);
+    font-weight: 600;
+    margin-top: 1px;
+  }
+
+  .search-modal-filter-bar {
+    padding: 8px var(--space-4);
+    border-bottom: 1px solid var(--border);
+    background-color: var(--bg-subtle);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .search-modal-filter-bar.hidden {
+    display: none;
+  }
+
+  .search-filter-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background-color: var(--bg);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all var(--duration-fast) var(--ease-out);
+  }
+  .search-filter-chip[aria-pressed='true'] {
+    border-color: var(--accent);
+    background-color: var(--accent-subtle);
+    color: var(--accent);
+  }
+
+  :global(.search-recent-wrap) {
+    margin-top: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 6px;
+    max-width: 440px;
+  }
+
+  :global(.search-recent-pill) {
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background-color: var(--bg-subtle);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all var(--duration-fast) var(--ease-out);
+  }
+  :global(.search-recent-pill:hover) {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
   :global(.search-result-right) {
     display: flex;
     align-items: center;
@@ -358,6 +427,7 @@
   import {
     prepareSearchIndex,
     executeSearch,
+    findMatchingSection,
     getSearchTitle,
     getSearchSnippet,
     escapeHtml,
@@ -391,9 +461,73 @@
     const input = document.getElementById('search-modal-input') as HTMLInputElement;
     const clearBtn = document.getElementById('search-modal-clear');
     const resultsContainer = document.getElementById('search-modal-results');
+    const filterBar = document.getElementById('search-modal-filter-bar');
+    const filterChip = document.getElementById('search-subject-filter-chip');
     let lastActiveElement: HTMLElement | null = null;
+    let activeSubjectFilter = '';
+    const RECENT_KEY = 'bitsnotes-recent-searches';
 
     if (!backdrop || !input || !resultsContainer) return;
+
+    function detectPageSubject(): string {
+      const lecEl = document.getElementById('lecture-content');
+      if (lecEl && lecEl.dataset.subject) return lecEl.dataset.subject;
+      const m = window.location.pathname.match(/^\/(?:subject|view|revise)\/([^/]+)/);
+      if (m && m[1]) {
+        const pathSlug = decodeURIComponent(m[1]).toLowerCase();
+        if (searchIndex) {
+          const hit = searchIndex.find((it) => it.subject && slugify(it.subject) === pathSlug);
+          if (hit) return hit.subject;
+        }
+        const h1 = document.querySelector('main h1');
+        if (h1 && h1.textContent) return h1.textContent.trim().replace(/^Revise\s+/i, '');
+      }
+      return '';
+    }
+
+    function syncFilterBar() {
+      if (!filterBar || !filterChip) return;
+      const subj = detectPageSubject();
+      if (!subj) {
+        activeSubjectFilter = '';
+        filterBar.classList.add('hidden');
+        return;
+      }
+      filterBar.classList.remove('hidden');
+      const isOn = activeSubjectFilter.toLowerCase() === subj.toLowerCase();
+      filterChip.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+      filterChip.textContent = isOn ? `Searching only in: ${subj} ✕` : `This subject only (${subj})`;
+    }
+
+    function getRecentSearches(): string[] {
+      try {
+        const parsed = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]');
+        return Array.isArray(parsed) ? parsed.filter((s) => typeof s === 'string' && s.trim()) : [];
+      } catch {
+        return [];
+      }
+    }
+
+    function saveRecentSearch(q: string) {
+      const clean = q.trim();
+      if (clean.length < 2) return;
+      const next = [clean, ...getRecentSearches().filter((s) => s.toLowerCase() !== clean.toLowerCase())].slice(0, 5);
+      try {
+        localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+      } catch {}
+    }
+
+    if (filterChip && !(filterChip as HTMLElement).dataset.bound) {
+      (filterChip as HTMLElement).dataset.bound = 'true';
+      filterChip.addEventListener('click', () => {
+        const subj = detectPageSubject();
+        if (!subj) return;
+        activeSubjectFilter = activeSubjectFilter ? '' : subj;
+        syncFilterBar();
+        if (input!.value.trim()) performSearch(input!.value.trim());
+        input!.focus();
+      });
+    }
 
     function openModal() {
       lastActiveElement = document.activeElement as HTMLElement;
@@ -409,8 +543,9 @@
       document.body.classList.add('overflow-hidden');
       resultsList = [];
       activeIndex = -1;
+      syncFilterBar();
       renderDefaultState();
-      fetchSearchIndex();
+      fetchSearchIndex().then(() => syncFilterBar());
     }
 
     function closeModal() {
@@ -427,6 +562,12 @@
     }
 
     function renderDefaultState() {
+      const recent = getRecentSearches();
+      const recentHtml = recent.length
+        ? `<div class="search-recent-wrap" aria-label="Recent searches">${recent
+            .map((q) => `<button type="button" class="search-recent-pill" data-recent-query="${escapeHtml(q)}">${escapeHtml(q)}</button>`)
+            .join('')}</div>`
+        : '';
       resultsContainer!.innerHTML = `
         <div class="search-modal-empty-state">
           <svg class="w-8 h-8 text-[var(--text-muted)] mb-2" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
@@ -434,6 +575,7 @@
           </svg>
           <p class="font-semibold text-[var(--text)]">Search lecture notes</p>
           <p class="text-xs text-[var(--text-muted)] max-w-[280px] mt-0.5">Find topics, formulas, concepts, and quiz questions across all subjects instantly.</p>
+          ${recentHtml}
         </div>
       `;
     }
@@ -485,7 +627,7 @@
         return;
       }
 
-      const res = executeSearch(searchIndex, query, 20);
+      const res = executeSearch(searchIndex, query, 20, activeSubjectFilter ? { subject: activeSubjectFilter } : undefined);
 
       if (res.status === 'empty') {
         resultsList = [];
@@ -515,20 +657,26 @@
       resultsContainer!.innerHTML = resultsList.map((item, idx) => {
         const isBlog = item.type === 'blog';
         const isBit = item.type === 'bit';
+        const matchedSec = (!isBlog && !isBit) ? findMatchingSection(item, query) : null;
+        const hash = matchedSec ? `#${encodeURIComponent(matchedSec.slug)}` : '';
         const url = isBlog
           ? `/blog/${encodeURIComponent(item.slug)}`
           : isBit
             ? `/bits/${encodeURIComponent(item.slug)}`
-            : `/view/${encodeURIComponent(slugify(item.subject))}/${encodeURIComponent(item.slug || item.folderName || '')}`;
+            : `/view/${encodeURIComponent(slugify(item.subject))}/${encodeURIComponent(item.slug || item.folderName || '')}${hash}`;
         const highlightedTitle = getSearchTitle(item.title, query);
         const snippet = getSearchSnippet(item.text || item._previewSnippet || '', query);
         const badgeText = escapeHtml(isBlog ? 'BLOG' : isBit ? 'BITS' : item.subject);
+        const sectionHint = matchedSec
+          ? `<span class="search-result-section">→ ${escapeHtml(matchedSec.title)}</span>`
+          : '';
         
         return `
           <a href="${url}" class="search-modal-result-item" data-astro-prefetch data-search-index="${idx}">
             <div class="search-result-left">
               <span class="search-result-subject">${badgeText}</span>
               <span class="search-result-title">${highlightedTitle}</span>
+              ${sectionHint}
               <p class="search-result-snippet">${snippet}</p>
             </div>
             <div class="search-result-right">
@@ -575,12 +723,24 @@
       });
     }
 
-    // Handle results list click programmatically to avoid layout/propagation conflicts
+    // Handle results list & recent pills click programmatically
     resultsContainer.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
+      const recentBtn = target.closest('.search-recent-pill') as HTMLButtonElement | null;
+      if (recentBtn) {
+        const rq = recentBtn.dataset.recentQuery || '';
+        if (rq) {
+          input!.value = rq;
+          if (clearBtn) clearBtn.classList.remove('hidden');
+          performSearch(rq);
+          input!.focus();
+        }
+        return;
+      }
       const link = target.closest('.search-modal-result-item') as HTMLAnchorElement;
       if (link) {
         e.preventDefault();
+        saveRecentSearch(input!.value);
         const url = link.getAttribute('href');
         if (url) {
           closeModal();
@@ -646,6 +806,7 @@
             e.preventDefault();
             const activeItem = resultsContainer!.querySelector(`.search-modal-result-item[data-search-index="${activeIndex}"]`) as HTMLAnchorElement;
             if (activeItem) {
+              saveRecentSearch(input!.value);
               const url = activeItem.getAttribute('href');
               if (url) {
                 closeModal();
@@ -661,6 +822,17 @@
     document.addEventListener('pointerover', handlePointerOver, { passive: true });
     document.addEventListener('focusin', handleFocusIn, { passive: true });
     document.addEventListener('keydown', handleKeyDown);
+
+    // Wire WebSite SearchAction URL (`/?q=...`)
+    try {
+      const initialQuery = new URLSearchParams(window.location.search).get('q')?.trim();
+      if (initialQuery) {
+        openModal();
+        input!.value = initialQuery;
+        if (clearBtn) clearBtn.classList.remove('hidden');
+        performSearch(initialQuery);
+      }
+    } catch {}
 
     // Clean up event listeners on page swap to prevent leaks
     document.addEventListener('astro:before-swap', () => {

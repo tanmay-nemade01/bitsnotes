@@ -456,6 +456,83 @@
     return '';
   }
 
+  function chatSlugify(text) {
+    return String(text || '')
+      .toLowerCase()
+      .trim()
+      .replace(/[\s_]+/g, '-')
+      .replace(/[^\w\-]+/g, '')
+      .replace(/\-\-+/g, '-')
+      .replace(/^-+/, '')
+      .replace(/-+$/, '');
+  }
+
+  function attachFeedbackBar(msgDiv, requestId) {
+    if (!msgDiv || !requestId || msgDiv.querySelector('.bn-rlhf-bar')) return;
+
+    var bar = document.createElement('div');
+    bar.className = 'bn-rlhf-bar';
+    bar.innerHTML =
+      '<span>Helpful?</span>' +
+      '<button type="button" class="bn-rlhf-btn" data-rating="1" aria-pressed="false" title="Helpful">👍</button>' +
+      '<button type="button" class="bn-rlhf-btn" data-rating="-1" aria-pressed="false" title="Needs improvement">👎</button>' +
+      '<span class="bn-rlhf-status"></span>' +
+      '<div class="bn-rlhf-chips hidden">' +
+        '<button type="button" class="bn-rlhf-chip" data-reason="hallucinated">Hallucinated</button>' +
+        '<button type="button" class="bn-rlhf-chip" data-reason="too_vague">Too vague</button>' +
+        '<button type="button" class="bn-rlhf-chip" data-reason="out_of_syllabus">Out of syllabus</button>' +
+        '<button type="button" class="bn-rlhf-chip" data-reason="confusing">Confusing</button>' +
+      '</div>';
+
+    var upBtn = bar.querySelector('[data-rating="1"]');
+    var downBtn = bar.querySelector('[data-rating="-1"]');
+    var statusEl = bar.querySelector('.bn-rlhf-status');
+    var chipsWrap = bar.querySelector('.bn-rlhf-chips');
+
+    function sendFeedback(rating, reason) {
+      fetch('/api/chatbot/feedback', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId: requestId, rating: rating, reason: reason || null }),
+      }).catch(function () {});
+    }
+
+    upBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      upBtn.setAttribute('aria-pressed', 'true');
+      downBtn.setAttribute('aria-pressed', 'false');
+      if (chipsWrap) chipsWrap.classList.add('hidden');
+      if (statusEl) statusEl.textContent = 'Thanks!';
+      sendFeedback(1, null);
+    });
+
+    downBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      downBtn.setAttribute('aria-pressed', 'true');
+      upBtn.setAttribute('aria-pressed', 'false');
+      if (chipsWrap) chipsWrap.classList.remove('hidden');
+      if (statusEl) statusEl.textContent = 'What missed?';
+      sendFeedback(-1, null);
+    });
+
+    if (chipsWrap) {
+      chipsWrap.querySelectorAll('.bn-rlhf-chip').forEach(function (chip) {
+        chip.addEventListener('click', function (e) {
+          e.stopPropagation();
+          var reason = chip.getAttribute('data-reason');
+          chipsWrap.querySelectorAll('.bn-rlhf-chip').forEach(function (c) {
+            c.setAttribute('aria-pressed', c === chip ? 'true' : 'false');
+          });
+          if (statusEl) statusEl.textContent = 'Feedback saved';
+          sendFeedback(-1, reason);
+        });
+      });
+    }
+
+    msgDiv.appendChild(bar);
+  }
+
   // Attach code copy & message copy actions to a message element
   function attachBubbleCopyActions(msgDiv, bubble, fullText) {
     if (!bubble) return;
@@ -693,6 +770,14 @@
           '<span class="bn-chip-icon">📖</span>' +
           '<span class="bn-chip-text">Textbook companion insights</span>' +
         '</button>' +
+        '<button type="button" class="bn-starter-chip" data-prompt="Explain the hardest concept in this lecture simply with an everyday analogy, as if I am stuck.">' +
+          '<span class="bn-chip-icon">🧩</span>' +
+          '<span class="bn-chip-text">Explain like I\'m stuck</span>' +
+        '</button>' +
+        '<button type="button" class="bn-starter-chip" data-prompt="Let\'s do teach-it-back mode: ask me to explain one key concept from this lecture in my own words, then grade what I covered and what I missed.">' +
+          '<span class="bn-chip-icon">🎓</span>' +
+          '<span class="bn-chip-text">Teach it back</span>' +
+        '</button>' +
       '</div>';
 
     container.appendChild(welcomeDiv);
@@ -786,9 +871,13 @@
     var mainView = document.getElementById('bn-chat-view-main');
     var settingsView = document.getElementById('bn-chat-view-settings');
     var backBtn = document.getElementById('bn-chat-back-btn');
+    var settingsAvatar = document.getElementById('bn-chat-settings-avatar');
 
     if (backBtn) {
       backBtn.style.display = bitsnotesUser ? 'flex' : 'none';
+    }
+    if (settingsAvatar) {
+      settingsAvatar.style.display = bitsnotesUser ? 'none' : 'flex';
     }
 
     updateBitsNotesAccountPanel();
@@ -802,16 +891,22 @@
     var loggedOut = document.getElementById('bn-bitsnotes-logged-out');
     var footer = document.getElementById('bn-bitsnotes-footer');
     var usernameEl = document.getElementById('bn-bitsnotes-username');
+    var titleEl = document.getElementById('bn-chat-settings-title');
+    var subtitleEl = document.getElementById('bn-chat-settings-subtitle');
 
     if (bitsnotesUser) {
       if (loggedIn) loggedIn.classList.remove('hidden');
       if (loggedOut) loggedOut.classList.add('hidden');
       if (footer) footer.classList.remove('hidden');
       if (usernameEl) usernameEl.textContent = bitsnotesUser.displayName || bitsnotesUser.email || 'User';
+      if (titleEl) titleEl.textContent = 'BitsNotes AI';
+      if (subtitleEl) subtitleEl.textContent = 'Account & access';
     } else {
       if (loggedIn) loggedIn.classList.add('hidden');
       if (loggedOut) loggedOut.classList.remove('hidden');
       if (footer) footer.classList.add('hidden');
+      if (titleEl) titleEl.textContent = 'BitsNotes AI';
+      if (subtitleEl) subtitleEl.textContent = 'AI Study Assistant';
     }
   }
 
@@ -960,14 +1055,22 @@
       label.className = 'bn-sources-label';
       label.textContent = 'Sources: ';
       footer.appendChild(label);
+      var subjSlug = chatSlugify(getSubjectName());
       sources.forEach(function (s, idx) {
         if (idx > 0) footer.appendChild(document.createTextNode(' · '));
-        var chip = document.createElement('span');
         var isTextbook = s && s.kind === 'textbook';
-        chip.className = 'bn-source-chip' + (isTextbook ? ' bn-source-chip-textbook' : '');
-        chip.textContent = (isTextbook ? '📖 ' : '') + (s.title || s.folderName || 'Related lecture');
-        chip.title = (isTextbook ? 'Textbook: ' : '') + (s.title || '') + (s.folderName ? ' (' + s.folderName + ')' : '');
-        footer.appendChild(chip);
+        var el;
+        if (!isTextbook && s && s.slug && subjSlug) {
+          el = document.createElement('a');
+          el.href = '/view/' + encodeURIComponent(subjSlug) + '/' + encodeURIComponent(s.slug);
+          el.setAttribute('data-astro-prefetch', '');
+        } else {
+          el = document.createElement('span');
+        }
+        el.className = 'bn-source-chip' + (isTextbook ? ' bn-source-chip-textbook' : '');
+        el.textContent = (isTextbook ? '📖 ' : '') + (s.title || s.folderName || 'Related lecture');
+        el.title = (isTextbook ? 'Textbook: ' : '') + (s.title || '') + (s.folderName ? ' (' + s.folderName + ')' : '');
+        footer.appendChild(el);
       });
       bubble.appendChild(footer);
     } catch (e) {}
@@ -980,13 +1083,14 @@
     });
 
     var turnIndex = nextTurnIndex();
+    var reqId = generateChatId();
 
     try {
       var res = await fetch('/api/chatbot/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          request_id: generateChatId(),
+          request_id: reqId,
           conversation_id: getConversationId(),
           turn_index: turnIndex,
           page_url: window.location.pathname + window.location.search,
@@ -994,6 +1098,7 @@
           lectureFolder: getLectureFolderName(),
           query: userQuery,
           includeTextbook: isTextbookEnabled(),
+          stream: true,
           messages: rollingMessages
         }),
       });
@@ -1028,6 +1133,109 @@
         return;
       }
 
+      var contentType = res.headers.get('Content-Type') || '';
+      if (contentType.indexOf('text/event-stream') !== -1 && res.body && res.body.getReader) {
+        var container = document.getElementById('bn-chatbot-messages');
+        if (!container) return;
+
+        var msgDiv = document.createElement('div');
+        msgDiv.className = 'bn-msg assistant bn-msg-streaming';
+        var bubble = document.createElement('div');
+        bubble.className = 'bn-msg-bubble';
+        var contentDiv = document.createElement('div');
+        contentDiv.className = 'bn-msg-content';
+        var cursor = document.createElement('span');
+        cursor.className = 'bn-streaming-cursor';
+        cursor.setAttribute('aria-hidden', 'true');
+        bubble.appendChild(contentDiv);
+        bubble.appendChild(cursor);
+        msgDiv.appendChild(bubble);
+        container.appendChild(msgDiv);
+        container.scrollTop = container.scrollHeight;
+
+        var streamSources = [];
+        var streamReqId = reqId;
+        var accumulated = '';
+        var rafScheduled = false;
+        var streamErrored = false;
+
+        function paintPartial() {
+          rafScheduled = false;
+          var textToRender = accumulated.replace(/^UserSafety\s*:\s*safe\s*(\n+|$)/i, '');
+          var fenceCount = (textToRender.match(/```/g) || []).length;
+          if (fenceCount % 2 === 1) textToRender += '\n```';
+          contentDiv.innerHTML = renderMarkdown(textToRender);
+          container.scrollTop = container.scrollHeight;
+        }
+
+        var reader = res.body.getReader();
+        var decoder = new TextDecoder();
+        var sseBuffer = '';
+
+        while (true) {
+          var chunkRes = await reader.read();
+          if (chunkRes.done) break;
+          sseBuffer += decoder.decode(chunkRes.value, { stream: true });
+          var sseLines = sseBuffer.split(/\r?\n/);
+          sseBuffer = sseLines.pop() || '';
+
+          for (var sIdx = 0; sIdx < sseLines.length; sIdx++) {
+            var rawL = sseLines[sIdx].trim();
+            if (!rawL || rawL.indexOf('data:') !== 0) continue;
+            var jsonStr = rawL.slice(5).trim();
+            var evt;
+            try { evt = JSON.parse(jsonStr); } catch (e) { continue; }
+
+            if (evt.type === 'meta') {
+              if (evt.requestId) streamReqId = evt.requestId;
+              if (Array.isArray(evt.sources)) streamSources = evt.sources;
+            } else if (evt.type === 'delta' && typeof evt.content === 'string') {
+              accumulated += evt.content;
+              if (!rafScheduled) {
+                rafScheduled = true;
+                requestAnimationFrame(paintPartial);
+              }
+            } else if (evt.type === 'error') {
+              streamErrored = true;
+            }
+          }
+        }
+
+        msgDiv.classList.remove('bn-msg-streaming');
+        if (cursor && cursor.parentNode) cursor.remove();
+
+        var finalReply = accumulated.replace(/^UserSafety\s*:\s*safe\s*(\n+|$)/i, '').trim();
+        if (streamErrored && !finalReply) {
+          msgDiv.remove();
+          if (conversationHistory.length > 0 && conversationHistory[conversationHistory.length - 1].role === 'user') {
+            conversationHistory.pop();
+          }
+          saveConversationHistory();
+          appendMessage('system', '⚠️ <strong>Chatbot is under heavy use, please try again later.</strong>', true);
+          return;
+        }
+
+        if (!finalReply) {
+          finalReply = 'I am ready to help! Please ask any question about these lecture notes.';
+        }
+
+        contentDiv.innerHTML = renderMarkdown(finalReply);
+        typesetElement(contentDiv);
+        attachBubbleCopyActions(msgDiv, bubble, finalReply);
+        if (streamSources && streamSources.length > 0) {
+          appendSourcesFooter(streamSources, bubble);
+        }
+        attachFeedbackBar(msgDiv, streamReqId);
+        container.scrollTop = container.scrollHeight;
+
+        conversationHistory.push({ role: 'assistant', content: finalReply });
+        if (conversationHistory.length > 20) {
+          conversationHistory = conversationHistory.slice(-20);
+        }
+        saveConversationHistory();
+        return;
+      }
+
       var data = await res.json();
       var reply = '';
       if (data.choices && data.choices[0] && data.choices[0].message) {
@@ -1050,7 +1258,13 @@
 
       // Stream assistant response with transformer typewriter animation
       await new Promise(function (resolve) {
-        streamAssistantMessage(reply, data._sources, resolve);
+        streamAssistantMessage(reply, data._sources, function () {
+          var container = document.getElementById('bn-chatbot-messages');
+          var msgs = container ? container.querySelectorAll('.bn-msg.assistant') : [];
+          var lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
+          if (lastMsg) attachFeedbackBar(lastMsg, data._requestId || reqId);
+          resolve();
+        });
       });
 
     } catch (err) {
@@ -1258,11 +1472,100 @@
     }
   });
 
+  // ─── Selection "Ask AI about this" floating pill ───────────────────────
+  var selectionAskBtn = null;
+  var pendingSelectedQuote = '';
+
+  function removeSelectionAskBtn() {
+    if (selectionAskBtn && selectionAskBtn.parentNode) {
+      selectionAskBtn.parentNode.removeChild(selectionAskBtn);
+    }
+    selectionAskBtn = null;
+  }
+
+  function handleLectureSelection() {
+    var lectureEl = document.getElementById('lecture-content');
+    if (!lectureEl) {
+      removeSelectionAskBtn();
+      return;
+    }
+    var sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      removeSelectionAskBtn();
+      return;
+    }
+    var text = sel.toString().trim();
+    if (text.length < 10 || text.length > 600) {
+      removeSelectionAskBtn();
+      return;
+    }
+    var range = sel.getRangeAt(0);
+    var ancestor = range.commonAncestorContainer;
+    var anchorEl = ancestor.nodeType === 1 ? ancestor : ancestor.parentElement;
+    if (!anchorEl || !lectureEl.contains(anchorEl)) {
+      removeSelectionAskBtn();
+      return;
+    }
+
+    var rect = range.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      removeSelectionAskBtn();
+      return;
+    }
+
+    pendingSelectedQuote = text;
+    if (!selectionAskBtn) {
+      selectionAskBtn = document.createElement('button');
+      selectionAskBtn.type = 'button';
+      selectionAskBtn.className = 'bn-selection-ask-btn';
+      selectionAskBtn.textContent = '✨ Ask AI';
+      selectionAskBtn.addEventListener('mousedown', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      });
+      selectionAskBtn.addEventListener('click', function (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        var quote = pendingSelectedQuote;
+        removeSelectionAskBtn();
+        openPanelWithFreshUser();
+        setTimeout(function () {
+          var inputEl = document.getElementById('bn-chatbot-input');
+          if (inputEl && quote) {
+            inputEl.value = 'Explain this part from the lecture notes:\n> "' + quote + '"\n\n';
+            inputEl.style.height = 'auto';
+            inputEl.style.height = Math.min(inputEl.scrollHeight, 130) + 'px';
+            inputEl.focus();
+          }
+        }, 120);
+      });
+      document.body.appendChild(selectionAskBtn);
+    }
+
+    var top = Math.max(12, rect.top - 40);
+    var left = Math.min(window.innerWidth - 110, Math.max(12, rect.left + rect.width / 2 - 44));
+    selectionAskBtn.style.top = top + 'px';
+    selectionAskBtn.style.left = left + 'px';
+  }
+
+  if (!window.__bnChatbotSelectionBound) {
+    window.__bnChatbotSelectionBound = true;
+    document.addEventListener('mouseup', function () {
+      setTimeout(handleLectureSelection, 10);
+    });
+    document.addEventListener('mousedown', function (e) {
+      if (selectionAskBtn && e.target !== selectionAskBtn) {
+        removeSelectionAskBtn();
+      }
+    });
+  }
+
   // Reset chatbot UI state before Astro view-transition swaps.
   if (!window.__bnChatbotSwapCleanupBound) {
     window.__bnChatbotSwapCleanupBound = true;
     document.addEventListener('astro:before-swap', function () {
       stopActiveStream();
+      removeSelectionAskBtn();
       document.body.classList.remove('bn-chatbot-open');
       var panel = document.getElementById('bn-chatbot-panel');
       if (panel) {

@@ -1,0 +1,219 @@
+{
+  "version": 1,
+  "subject": "SQL",
+  "lecture": "SQL_Lecture_47_notes",
+  "title": "Lecture 47 · Extended PostgreSQL",
+  "timeMinutes": 4,
+  "tldr": [
+    "PostgreSQL B-tree ordering is customised with an operator class: canonicalize SSN tail-first, compare as integer -1/0/1, then index.",
+    "fare_taxi: INITCOND 5 once per group, SFUNC per row, FINALFUNC per group; trips pay 36.00 and 17.50.",
+    "Traps: text '-1' comparator rejected; flagfall inside SFUNC charges 5 per row, not once per group."
+  ],
+  "items": [
+    {
+      "topic": "47.1.1 Why a plain index cannot order by the tail of a value",
+      "tier": 1,
+      "facts": [
+        "Operator class binds ordering operators and comparison function to one type and access method.",
+        "Plain B-tree compares stored ssn text from first character; leading digits dominate.",
+        "Custom index compares canonical key; last four digits dominate, stored rows unchanged.",
+        "Build order: fn_fix_ssn, ssn_compare, operator class, CREATE INDEX idx_ssn."
+      ],
+      "table": {
+        "columns": [
+          "Dimension",
+          "Plain B-tree",
+          "Custom tail-first"
+        ],
+        "rows": [
+          [
+            "Compared value",
+            "Stored string",
+            "Canonical key"
+          ],
+          [
+            "Sort priority",
+            "Leading digits",
+            "Tail first"
+          ],
+          [
+            "Partial-tail lookup",
+            "Scan then filter",
+            "Index tail-first"
+          ],
+          [
+            "Extra objects",
+            "None",
+            "2 functions + class"
+          ]
+        ]
+      }
+    },
+    {
+      "topic": "47.1.2 Canonicalizing function fn_fix_ssn",
+      "tier": 1,
+      "facts": [
+        "fn_fix_ssn(s): substring(s,8) then replace(substring(s,1,7),'-','').",
+        "Positions 1-based including dashes: 1-7 prefix AAA-BB-, 8-11 tail CCCC; key shape CCCCAAAAA.",
+        "111-11-0100 gives 010011111; 222-22-0120 gives 012022222.",
+        "LANGUAGE sql IMMUTABLE required; only immutable functions may appear in index definitions."
+      ],
+      "formulas": [
+        "\\[ canonical(s) = substring(s, 8) \\text{ followed by } replace(substring(s, 1, 7), \\text{-}, \\text{empty}) \\]"
+      ],
+      "pitfall": "Malformed values without dashes at 4 and 7 pick wrong characters; validate shape before indexing."
+    },
+    {
+      "topic": "47.1.3 Three-way comparison function ssn_compare",
+      "tier": 1,
+      "facts": [
+        "cmp(a,b): c(a) before c(b) gives -1; after gives 1; otherwise 0.",
+        "111-11-0100 vs 222-22-0120 gives -1; reversed gives 1; identical gives 0.",
+        "B-tree comparator must return integer -1/0/1; text '-1' is rejected despite identical digits."
+      ],
+      "formulas": [
+        "\\[ cmp(a, b) = -1 \\text{ when } c(a) < c(b), \\text{ } 1 \\text{ when } c(a) > c(b), \\text{ } 0 \\text{ otherwise} \\]"
+      ]
+    },
+    {
+      "topic": "47.1.4 Operator class and B-tree index build",
+      "tier": 1,
+      "facts": [
+        "opclass_ssn_ops1 FOR TYPE text USING btree; FUNCTION 1 is ssn_compare(text,text).",
+        "CREATE INDEX idx_ssn ON ssn (ssn opclass_ssn_ops1); unnamed column silently uses default ordering.",
+        "No DEFAULT on opclass_ssn_ops1: plain CREATE INDEX still uses default text class.",
+        "Operator family groups compatible classes, may hold loose cross-type operators; class is minimum bundle."
+      ],
+      "table": {
+        "columns": [
+          "Strategy",
+          "Operator"
+        ],
+        "rows": [
+          [
+            "1",
+            "less than"
+          ],
+          [
+            "2",
+            "less or equal"
+          ],
+          [
+            "3",
+            "equal"
+          ],
+          [
+            "4",
+            "greater or equal"
+          ],
+          [
+            "5",
+            "greater than"
+          ]
+        ]
+      }
+    },
+    {
+      "topic": "47.1.5 Planner control and reading EXPLAIN output",
+      "tier": 2,
+      "facts": [
+        "enable_seqscan ON allows Seq Scan; OFF steers to index scans; SHOW reads it, SET changes session only.",
+        "Index Scan using idx_ssn + Index Cond proves custom path; Seq Scan on ssn means bypassed.",
+        "OFF is demo-only for tiny tables; restore SET enable_seqscan = ON immediately afterward."
+      ]
+    },
+    {
+      "topic": "47.2.1 Aggregate anatomy: initcond, stype, sfunc, finalfunc",
+      "tier": 1,
+      "facts": [
+        "INITCOND opening state; STYPE state type; SFUNC per-row fold; FINALFUNC per-group finish.",
+        "fare_taxi: INITCOND 5, STYPE numeric, SFUNC taxi_all_rows, FINALFUNC taxi_trip_sum.",
+        "Symbols: state_0 opening dollars; km_k row-k kilometers; rate 2.5/km; n group rows."
+      ],
+      "formulas": [
+        "\\[ fare(g) = 5 + 2.5 \\times \\sum_{i \\in g} km_i \\]"
+      ],
+      "table": {
+        "columns": [
+          "Piece",
+          "Role",
+          "Value"
+        ],
+        "rows": [
+          [
+            "INITCOND",
+            "Opening state",
+            "5"
+          ],
+          [
+            "STYPE",
+            "State type",
+            "numeric"
+          ],
+          [
+            "SFUNC",
+            "Per-row fold",
+            "taxi_all_rows"
+          ],
+          [
+            "FINALFUNC",
+            "Per-group finish",
+            "taxi_trip_sum"
+          ]
+        ]
+      }
+    },
+    {
+      "topic": "47.2.2 Taxi-fare scenario and sample table",
+      "tier": 2,
+      "facts": [
+        "taxi(id_trip int, kilometer numeric); trip1: 3.5,4.2,1.2,3.5 km; trip2: 1.8,3.2 km, interleaved.",
+        "Flagfall 5 dollars once per trip; rate 2.5 dollars per kilometer.",
+        "Acceptance fares: trip1 36.00 (12.4 km), trip2 17.50 (5.0 km); GROUP BY id_trip required."
+      ]
+    },
+    {
+      "topic": "47.2.3 Row-level transition function",
+      "tier": 1,
+      "facts": [
+        "taxi_all_rows(state,km,rate) numeric inputs, numeric result, LANGUAGE sql IMMUTABLE, once per row.",
+        "km * rate is leg fare, computed before adding running state; past carried forward.",
+        "Swapping km and rate silently errs: all inputs numeric, no type error raised.",
+        "Order-sensitive folds need in-call ORDER BY; outer ORDER BY orders result rows only."
+      ],
+      "formulas": [
+        "\\[ new\\_state(state, km, rate) = state + km \\times rate \\]"
+      ],
+      "pitfall": "Flagfall 5 inside SFUNC charges per row; trip 2 becomes 27.50 instead of 17.50."
+    },
+    {
+      "topic": "47.2.4 Group-level final function",
+      "tier": 2,
+      "facts": [
+        "taxi_trip_sum(final_state) returns final_state unchanged; runs once per group, twice for two trips.",
+        "FINALFUNC sees finished total only, never individual rows; per-row math belongs in SFUNC.",
+        "FINALFUNC extensions: round(final_state,2), surcharge, discount threshold, display cast; SFUNC untouched."
+      ],
+      "pitfall": "Flagfall in FINALFUNC as well as INITCOND charges 5 twice."
+    },
+    {
+      "topic": "47.2.5 CREATE AGGREGATE and full-query use",
+      "tier": 1,
+      "facts": [
+        "CREATE AGGREGATE fare_taxi(numeric,numeric) (INITCOND='5', STYPE=numeric, SFUNC=taxi_all_rows, FINALFUNC=taxi_trip_sum).",
+        "Call fare_taxi(kilometer,2.5) with GROUP BY id_trip ORDER BY id_trip; one argument raises arity error.",
+        "Cross-check 5+2.5*sum(kilometer) GROUP BY id_trip returns same 36.00 and 17.50 as fare_taxi."
+      ],
+      "pitfall": "Omitting GROUP BY collapses trips into one fare; bare INITCOND 5 (unquoted) fails registration."
+    },
+    {
+      "topic": "Key Industry Applications",
+      "tier": 2,
+      "facts": [
+        "Last-four-digits lookup in fraud, telecom, service desks motivates tail-first indexes over full scans.",
+        "Case-insensitive, locale-aware, unit-normalized search reuses canonicalize-then-compare; only rewrite function changes.",
+        "Fixed charge plus per-unit rate (fare, utility, parcel) matches INITCOND plus per-row SFUNC shape."
+      ]
+    }
+  ]
+}

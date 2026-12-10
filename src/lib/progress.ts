@@ -49,12 +49,26 @@ export async function listProgress(
   return result.results ?? [];
 }
 
+export interface LastReadSummary {
+  subject: string;
+  subjectSlug: string;
+  lecture: string;
+  lectureSlug: string;
+  displayTitle: string;
+  readPct: number;
+  lastReadAt: number;
+  nextLecture: { title: string; url: string } | null;
+}
+
 /**
  * Get overall progress summary across all subjects.
+ * When `catalogTotals` is provided (mapping subject name -> total lecture count),
+ * uses the real catalog denominator rather than only counting opened lectures.
  */
 export async function getProgressSummary(
   db: AuthDb,
   userId: string,
+  catalogTotals?: Record<string, number>,
 ): Promise<Record<string, { read: number; total: number; percent: number }>> {
   const result = await db.prepare(
     'SELECT subject, lecture, read_pct FROM reading_progress WHERE user_id = ?',
@@ -71,12 +85,39 @@ export async function getProgressSummary(
     }
   }
 
+  // Build case-insensitive catalog lookup if provided
+  let lowerTotals: Record<string, number> | null = null;
+  if (catalogTotals) {
+    lowerTotals = {};
+    for (const [k, v] of Object.entries(catalogTotals)) {
+      lowerTotals[k.toLowerCase()] = v;
+    }
+  }
+
   // Calculate percentages
-  for (const subj of Object.values(bySubject)) {
-    subj.percent = subj.total > 0 ? Math.round((subj.read / subj.total) * 100) : 0;
+  for (const [subjName, subj] of Object.entries(bySubject)) {
+    if (lowerTotals) {
+      const catTotal = lowerTotals[subjName.toLowerCase()];
+      if (typeof catTotal === 'number' && catTotal > 0) {
+        subj.total = Math.max(catTotal, subj.read);
+      }
+    }
+    subj.percent = subj.total > 0 ? Math.min(100, Math.round((subj.read / subj.total) * 100)) : 0;
   }
 
   return bySubject;
+}
+
+/**
+ * Get the user's most recently read lecture across all subjects.
+ */
+export async function getLastReadLecture(
+  db: AuthDb,
+  userId: string,
+): Promise<ReadingProgress | null> {
+  return db.prepare(
+    'SELECT user_id, subject, lecture, read_pct, last_read_at FROM reading_progress WHERE user_id = ? ORDER BY last_read_at DESC LIMIT 1',
+  ).bind(userId).first<ReadingProgress>();
 }
 
 /**
