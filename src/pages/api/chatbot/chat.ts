@@ -565,13 +565,13 @@ export const POST: APIRoute = async ({ locals, request }) => {
     .filter(Boolean)
     .join('\n\n');
 
-  // 4. Construct rolling upstream conversation turns (max 6 turns)
+  // 4. Construct rolling upstream conversation turns (max 8 turns)
   const conversationTurns = body.messages
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-    .slice(-6)
+    .slice(-8)
     .map((m) => ({
       role: m.role as 'user' | 'assistant',
-      content: (m.content as string).slice(0, 2000),
+      content: (m.content as string).slice(0, 6000),
     }));
 
   const upstreamMessages = [
@@ -599,9 +599,8 @@ export const POST: APIRoute = async ({ locals, request }) => {
     JSON.stringify({
       models: modelConfig.models,
       messages: msgs,
-      // 0.6 keeps grounding solid while letting the tutor persona sound
-      // like a person, not a spec sheet (0.3 read as stiff and clipped).
-      temperature: 0.6,
+      // 0.5 balances technical precision with natural, engaging explanations.
+      temperature: 0.5,
       max_tokens: MAX_COMPLETION_TOKENS,
       ...(streamFlag
         ? { stream: true, stream_options: { include_usage: true } }

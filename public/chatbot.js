@@ -269,7 +269,7 @@
     processed = processed.replace(/\*\*([^\*\n]+?)\*\*/g, '<strong>$1</strong>');
     processed = processed.replace(/(^|[^\*])\*(?!\s)([^\*\n]+?)(?<!\s)\*(?!\*)/g, '$1<em>$2</em>');
 
-    // 8. Block-level parsing: Headings, Lists, Tables, and Paragraphs
+    // 8. Block-level parsing: Headings, Blockquotes, Lists, Tables, and Paragraphs
     var lines = processed.split('\n');
     var inUl = false;
     var inOl = false;
@@ -277,6 +277,7 @@
     var tableRows = [];
     var blocks = [];
     var paraLines = [];
+    var bqLines = [];
 
     function flushParagraph() {
       if (paraLines.length === 0) return;
@@ -285,6 +286,15 @@
         blocks.push('<p>' + content + '</p>');
       }
       paraLines = [];
+    }
+
+    function flushBlockquote() {
+      if (bqLines.length === 0) return;
+      var content = bqLines.join('<br/>').trim();
+      if (content) {
+        blocks.push('<blockquote class="bn-blockquote">' + content + '</blockquote>');
+      }
+      bqLines = [];
     }
 
     function closeLists() {
@@ -337,6 +347,7 @@
       // Blank line handling
       if (!trimmed) {
         flushParagraph();
+        flushBlockquote();
         if (inTable) flushTable();
         if (inUl && !isNextNonEmptyLineListItem(i + 1, 'ul')) closeLists();
         if (inOl && !isNextNonEmptyLineListItem(i + 1, 'ol')) closeLists();
@@ -346,6 +357,7 @@
       // Skip standalone horizontal rule lines
       if (/^(?:---|\*\*\*|___)$/.test(trimmed)) {
         flushParagraph();
+        flushBlockquote();
         closeLists();
         if (inTable) flushTable();
         continue;
@@ -354,6 +366,7 @@
       // Stashed block token on its own line (code block or display math)
       if (/^___BN_BLOCK_\d+___$/.test(trimmed)) {
         flushParagraph();
+        flushBlockquote();
         closeLists();
         if (inTable) flushTable();
         blocks.push(trimmed);
@@ -364,6 +377,7 @@
       var isTableRow = trimmed.length > 2 && trimmed.indexOf('|') !== -1 && (trimmed.startsWith('|') || trimmed.endsWith('|'));
       if (isTableRow) {
         flushParagraph();
+        flushBlockquote();
         closeLists();
         inTable = true;
         var cells = trimmed.split('|');
@@ -378,8 +392,19 @@
         flushTable();
       }
 
-      // Headings (# to ####)
-      var hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+      // Blockquote line (escaped '>' becomes '&gt;')
+      var bqMatch = trimmed.match(/^&gt;\s?(.*)$/);
+      if (bqMatch) {
+        flushParagraph();
+        closeLists();
+        bqLines.push(bqMatch[1]);
+        continue;
+      } else if (bqLines.length > 0) {
+        flushBlockquote();
+      }
+
+      // Headings (# to ######)
+      var hMatch = trimmed.match(/^(#{1,6})\s+(.*)$/);
       if (hMatch) {
         flushParagraph();
         closeLists();
@@ -418,6 +443,7 @@
     }
 
     flushParagraph();
+    flushBlockquote();
     closeLists();
     if (inTable) flushTable();
 
@@ -1078,7 +1104,7 @@
 
   // ─── Server Proxy Submission & Streaming Output ───────────────────────
   async function handleBitsNotesSubmit(userQuery) {
-    var rollingMessages = conversationHistory.slice(-6).map(function (m) {
+    var rollingMessages = conversationHistory.slice(-8).map(function (m) {
       return { role: m.role, content: m.content };
     });
 
