@@ -1198,15 +1198,9 @@
         var decoder = new TextDecoder();
         var sseBuffer = '';
 
-        while (true) {
-          var chunkRes = await reader.read();
-          if (chunkRes.done) break;
-          sseBuffer += decoder.decode(chunkRes.value, { stream: true });
-          var sseLines = sseBuffer.split(/\r?\n/);
-          sseBuffer = sseLines.pop() || '';
-
-          for (var sIdx = 0; sIdx < sseLines.length; sIdx++) {
-            var rawL = sseLines[sIdx].trim();
+        function processSseLines(lines) {
+          for (var sIdx = 0; sIdx < lines.length; sIdx++) {
+            var rawL = lines[sIdx].trim();
             if (!rawL || rawL.indexOf('data:') !== 0) continue;
             var jsonStr = rawL.slice(5).trim();
             var evt;
@@ -1225,6 +1219,19 @@
               streamErrored = true;
             }
           }
+        }
+
+        while (true) {
+          var chunkRes = await reader.read();
+          if (chunkRes.done) break;
+          sseBuffer += decoder.decode(chunkRes.value, { stream: true });
+          var sseLines = sseBuffer.split(/\r?\n/);
+          sseBuffer = sseLines.pop() || '';
+          processSseLines(sseLines);
+        }
+        sseBuffer += decoder.decode();
+        if (sseBuffer.trim()) {
+          processSseLines(sseBuffer.split(/\r?\n/));
         }
 
         msgDiv.classList.remove('bn-msg-streaming');

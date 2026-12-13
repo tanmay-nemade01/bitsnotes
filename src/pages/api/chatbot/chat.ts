@@ -30,6 +30,7 @@ import {
   buildCompanionBlock,
   buildCurrentLectureBlock,
   buildRelatedBlock,
+  buildRetrievalQuery,
   buildZeroSignalBlock,
   getCompanionSnippets,
   getCurrentLectureContext,
@@ -211,6 +212,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
     MAX_STORED_QUESTION_LENGTH
   );
   const query = rawQuery.slice(0, 1000);
+  const retrievalQuery = buildRetrievalQuery(query, body.messages);
   const includeTextbook = body.includeTextbook !== false;
 
   if (!rawQuery) {
@@ -437,7 +439,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
         lectureContext = await getCurrentLectureContext({
           subject,
           lectureFolder: excludeFolder,
-          query,
+          query: retrievalQuery,
         });
       }
     } catch (err) {
@@ -446,12 +448,12 @@ export const POST: APIRoute = async ({ locals, request }) => {
 
     // 2. Intent-gated auxiliary retrieval
     const needRelated = shouldRetrieveRelated({
-      query,
+      query: retrievalQuery,
       hasHighConfidenceMatch: lectureContext.hasHighConfidenceMatch,
     });
 
     const needCompanion = shouldRetrieveCompanion({
-      query,
+      query: retrievalQuery,
       includeTextbook,
       hasHighConfidenceMatch: lectureContext.hasHighConfidenceMatch,
       isLectureContextSparse: !lectureContext.text || lectureContext.text.length < 400,
@@ -466,10 +468,10 @@ export const POST: APIRoute = async ({ locals, request }) => {
     try {
       const [lectureSnippets, companionSnippets] = await Promise.all([
         needRelated && subject && excludeFolder
-          ? getRelatedSnippets({ subject, excludeFolder, query })
+          ? getRelatedSnippets({ subject, excludeFolder, query: retrievalQuery })
           : Promise.resolve([]),
         needCompanion && subject
-          ? getCompanionSnippets({ subject, query })
+          ? getCompanionSnippets({ subject, query: retrievalQuery })
           : Promise.resolve([]),
       ]);
       lectureSnippetCount = lectureSnippets.length;
@@ -543,7 +545,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
   const relatedWasRetrieved = needRelated && Boolean(subject && excludeFolder);
   const companionWasRetrieved = needCompanion && Boolean(subject);
   const zeroSignal = isZeroSignalQuery({
-    query,
+    query: retrievalQuery,
     hasHighConfidenceMatch: lectureContext.hasHighConfidenceMatch,
     relatedRetrieved: relatedWasRetrieved,
     relatedCount: lectureSnippetCount,
@@ -580,12 +582,12 @@ export const POST: APIRoute = async ({ locals, request }) => {
   ];
 
   // ─── Proxy to OpenRouter ─────────────────────────────────────────────
-  // Completion ceiling: generous enough that real answers (worked quizzes,
-  // derivations, code walkthroughs — up to ~4500 words) finish naturally.
+  // Completion ceiling: generous enough that reasoning models + rich
+  // explanations finish naturally without hitting a token wall mid-sentence.
   // No user should ever see an answer cut mid-sentence: if a length wall
   // is hit (ours or the model's own output limit), the answer is continued
-  // seamlessly before being served.
-  const MAX_COMPLETION_TOKENS = 6000;
+  // seamlessly before being served (in both buffered and SSE modes).
+  const MAX_COMPLETION_TOKENS = 12000;
   const MAX_CONTINUATIONS = 2;
 
   const wantStream = body.stream === true;
@@ -631,7 +633,6 @@ export const POST: APIRoute = async ({ locals, request }) => {
     if (wantStream && orResponse.body) {
       const upstreamBody = orResponse.body;
       const encoder = new TextEncoder();
-      const decoder = new TextDecoder();
 
       const sseStream = new ReadableStream({
         async start(controller) {
@@ -643,22 +644,51 @@ export const POST: APIRoute = async ({ locals, request }) => {
           let usedModel = modelConfig.models[0] || null;
           let promptTokens = 0;
           let completionTokens = 0;
+          let finishReason = '';
           let upstreamError = false;
 
           emit({ type: 'meta', requestId, sources: relatedSources });
 
-          const reader = upstreamBody.getReader();
-          let buffer = '';
+          async function consumeSseStream(
+            streamBody: ReadableStream<Uint8Array>,
+            opts: { isContinuation: boolean; baseSnapshot: string }
+          ): Promise<{
+            emitted: string;
+            segFinishReason: string;
+            segPromptTokens: number;
+            segCompletionTokens: number;
+            segUpstreamError: boolean;
+          }> {
+            const reader = streamBody.getReader();
+            const segDecoder = new TextDecoder();
+            let buffer = '';
+            let emitted = '';
+            let leadBuffer = '';
+            let leadFlushed = !opts.isContinuation;
+            let segFinishReason = '';
+            let segPromptTokens = 0;
+            let segCompletionTokens = 0;
+            let segUpstreamError = false;
 
-          try {
-            while (true) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              buffer += decoder.decode(value, { stream: true });
+            const pushChunkText = (delta: string) => {
+              if (!leadFlushed) {
+                leadBuffer += delta;
+                if (leadBuffer.length >= 120) {
+                  const trimmedLead = stripLeadingOverlap(opts.baseSnapshot, leadBuffer);
+                  leadFlushed = true;
+                  leadBuffer = '';
+                  if (trimmedLead) {
+                    emitted += trimmedLead;
+                    emit({ type: 'delta', content: trimmedLead });
+                  }
+                }
+              } else {
+                emitted += delta;
+                emit({ type: 'delta', content: delta });
+              }
+            };
 
-              const lines = buffer.split(/\r?\n/);
-              buffer = lines.pop() ?? '';
-
+            const processLines = (lines: string[]) => {
               for (const rawLine of lines) {
                 const line = rawLine.trim();
                 if (!line || line.startsWith(':')) continue;
@@ -674,7 +704,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
                 }
 
                 if (parsed?.error) {
-                  upstreamError = true;
+                  segUpstreamError = true;
                   break;
                 }
 
@@ -684,25 +714,119 @@ export const POST: APIRoute = async ({ locals, request }) => {
 
                 const pt = tokenCount(parsed?.usage?.prompt_tokens);
                 const ct = tokenCount(parsed?.usage?.completion_tokens);
-                if (pt !== null) promptTokens = pt;
-                if (ct !== null) completionTokens = ct;
+                if (pt !== null) segPromptTokens = pt;
+                if (ct !== null) segCompletionTokens = ct;
+
+                const fr = parsed?.choices?.[0]?.finish_reason;
+                if (typeof fr === 'string' && fr) {
+                  segFinishReason = fr;
+                }
 
                 const delta = parsed?.choices?.[0]?.delta?.content;
                 if (typeof delta === 'string' && delta.length > 0) {
-                  rawContent += delta;
-                  emit({ type: 'delta', content: delta });
+                  pushChunkText(delta);
                 }
               }
+            };
 
-              if (upstreamError) break;
-            }
-          } catch (streamErr) {
-            console.error('[chatbot/chat] Stream read error:', streamErr);
-            upstreamError = true;
-          } finally {
             try {
-              reader.releaseLock();
-            } catch {}
+              while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += segDecoder.decode(value, { stream: true });
+
+                const lines = buffer.split(/\r?\n/);
+                buffer = lines.pop() ?? '';
+                processLines(lines);
+
+                if (segUpstreamError) break;
+              }
+              if (!segUpstreamError) {
+                buffer += segDecoder.decode();
+                if (buffer.trim()) {
+                  processLines(buffer.split(/\r?\n/));
+                }
+              }
+            } catch (streamErr) {
+              console.error('[chatbot/chat] Stream read error:', streamErr);
+              segUpstreamError = true;
+            } finally {
+              try {
+                reader.releaseLock();
+              } catch {}
+            }
+
+            // Flush any short continuation lead buffer (< 120 chars)
+            if (!leadFlushed && leadBuffer) {
+              const trimmedLead = stripLeadingOverlap(opts.baseSnapshot, leadBuffer);
+              if (trimmedLead) {
+                emitted += trimmedLead;
+                emit({ type: 'delta', content: trimmedLead });
+              }
+            }
+
+            return {
+              emitted,
+              segFinishReason,
+              segPromptTokens,
+              segCompletionTokens,
+              segUpstreamError,
+            };
+          }
+
+          const firstSeg = await consumeSseStream(upstreamBody, {
+            isContinuation: false,
+            baseSnapshot: '',
+          });
+          rawContent += firstSeg.emitted;
+          finishReason = firstSeg.segFinishReason;
+          promptTokens += firstSeg.segPromptTokens;
+          completionTokens += firstSeg.segCompletionTokens;
+          upstreamError = firstSeg.segUpstreamError;
+
+          // Auto-continuation for SSE streams cut off by length or mid-stream drop
+          for (
+            let i = 0;
+            rawContent.trim().length > 0 &&
+            (finishReason === 'length' || (upstreamError && !finishReason)) &&
+            i < MAX_CONTINUATIONS;
+            i++
+          ) {
+            try {
+              const contResponse = await fetch(OPENROUTER_CHAT_URL, {
+                method: 'POST',
+                headers: openrouterHeaders,
+                body: openrouterBody(
+                  [
+                    ...upstreamMessages,
+                    { role: 'assistant', content: rawContent },
+                    {
+                      role: 'user',
+                      content:
+                        'Your previous message was cut off mid-output. Continue seamlessly from the exact point where it stopped — do not repeat any text, do not apologize, do not restart. Complete the explanation cleanly, then stop.',
+                    },
+                  ],
+                  true
+                ),
+              });
+              if (!contResponse.ok || !contResponse.body) break;
+
+              finishReason = '';
+              upstreamError = false;
+              const contSeg = await consumeSseStream(contResponse.body, {
+                isContinuation: true,
+                baseSnapshot: rawContent,
+              });
+              promptTokens += contSeg.segPromptTokens;
+              completionTokens += contSeg.segCompletionTokens;
+              finishReason = contSeg.segFinishReason;
+              upstreamError = contSeg.segUpstreamError;
+              if (!contSeg.emitted) break;
+              rawContent += contSeg.emitted;
+            } catch (contErr) {
+              console.error('[chatbot/chat] SSE continuation failed (serving what we have):', contErr);
+              break;
+            }
           }
 
           const cleaned = normalizeAssistantReply(rawContent);

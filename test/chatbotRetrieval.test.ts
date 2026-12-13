@@ -6,6 +6,7 @@ import {
   buildCompanionBlock,
   buildCurrentLectureBlock,
   buildRelatedBlock,
+  buildRetrievalQuery,
   cleanHtmlToText,
   cleanPlainText,
   deriveChapterTitle,
@@ -546,6 +547,27 @@ describe('chatbotRetrieval (lean cross-lecture RAG)', () => {
       expect(terms).toContain('sharing');
       expect(terms).not.toContain('difference');
     });
+
+    it('extracts uppercase single-letter technical symbols and strips confusion follow-up words', () => {
+      expect(getContentTerms('What is this Q, K and V here? Explain in simple terms.')).toEqual([
+        'q',
+        'k',
+        'v',
+      ]);
+      expect(getContentTerms("Nope, didn't understand. Explain better.")).toEqual([]);
+    });
+
+    it('inherits prior topic query for contentless follow-ups via buildRetrievalQuery', () => {
+      const history = [
+        { role: 'user', content: 'What is this Q, K and V here? Explain in simple terms.' },
+        { role: 'assistant', content: 'Q, K, V are Query, Key, Value vectors...' },
+        { role: 'user', content: "Nope, didn't understand. Explain better." },
+      ];
+      expect(buildRetrievalQuery("Nope, didn't understand. Explain better.", history)).toBe(
+        'What is this Q, K and V here? Explain in simple terms.'
+      );
+      expect(buildRetrievalQuery('How does KV caching help?', history)).toBe('How does KV caching help?');
+    });
   });
 
   describe('multi-window body extraction', () => {
@@ -601,6 +623,20 @@ describe('chatbotRetrieval (lean cross-lecture RAG)', () => {
         ['4.7 Mixture of Experts (MoE) vs. Dense Transformers']
       );
       expect(out).toContain('DeepSeek-V3 activates 37B of 671B parameters');
+    });
+
+    it('matches single-letter technical symbols on word boundaries without hitting substrings', () => {
+      const decoy = 'This sequence uses an equation for kv-less decoding and vector packing. '.repeat(600); // ~42K chars
+      const target =
+        '4.6 Scaled Dot-Product Attention projects tokens into Query (Q), Key (K), and Value (V) vectors to compute softmax(Q K^T / sqrt(d)) V.';
+      const text = `${decoy} ${target}`;
+
+      const out = extractMultiWindowText(
+        text,
+        'What is this Q, K and V here? Explain in simple terms.',
+        12000
+      );
+      expect(out).toContain('Query (Q), Key (K), and Value (V)');
     });
   });
 
@@ -762,9 +798,11 @@ describe('chatbotRetrieval (lean cross-lecture RAG)', () => {
   });
 
   describe('lean system prompt builders', () => {
-    it('buildBaseSystemPrompt produces clean tutoring prompt without exam tips or cramped word caps', () => {
+    it('buildBaseSystemPrompt produces intuition-first prompt without exam tips or cramped word caps', () => {
       const prompt = buildBaseSystemPrompt('Data Warehousing');
       expect(prompt).toContain('Data Warehousing');
+      expect(prompt).toContain('Intuition First, Math Last');
+      expect(prompt).toContain('When a Student Is Still Confused');
       expect(prompt).not.toContain('Exam tip');
       expect(prompt).not.toContain('⚡');
       expect(prompt).not.toContain('150 and 400 words');
@@ -779,7 +817,7 @@ describe('chatbotRetrieval (lean cross-lecture RAG)', () => {
       // recite them — the #1 cause of "dumps lecture text word by word".
       expect(prompt).toContain('TEACH in your own words');
       expect(prompt).toContain('Formatting');
-      expect(prompt.length).toBeLessThan(2400);
+      expect(prompt.length).toBeLessThan(2800);
     });
 
     it('buildCurrentLectureBlock formats lecture context as primary ground truth', () => {
