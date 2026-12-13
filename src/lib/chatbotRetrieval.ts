@@ -1154,10 +1154,10 @@ function setCompanionIndexCache(subject: string, chapters: CompanionChapter[], t
  */
 export function deriveChapterTitle(fileName: string): string {
   let t = (fileName || '').replace(/\.txt$/i, '').trim();
-  // Strip leading source-book tag: T1_, R12_, T1 _ , etc.
-  t = t.replace(/^[TR]\d+[-_\s]+/i, '');
-  // Strip leading chapter/section number tag: Ch01_, Chapter_10_, Lecture_3_, LN-1-, Chapter 1, etc.
-  t = t.replace(/^(Ch|Chapter|Lecture|LN)[-_\s]*\d+[-_\s]*/i, '');
+  // Strip leading source-book tag: T1_, R12_, T1 _ , T (1).djvu _ , etc.
+  t = t.replace(/^[TR](?:\d+|\s*\(\d+\)(?:\.[a-z0-9]+)?)[-_\s]+/i, '');
+  // Strip leading chapter/section number tag: Ch01_, Chapter_10_, Lecture_3_, LN-1-, 10_, etc.
+  t = t.replace(/^(?:(?:Ch|Chapter|Lecture|LN)[-_\s]*\d+[-_\s]*|\d+[-_]+)/i, '');
   t = t.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
   return t || fileName;
 }

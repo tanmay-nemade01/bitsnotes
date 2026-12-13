@@ -141,6 +141,14 @@ describe('chatbotRetrieval (lean cross-lecture RAG)', () => {
         expect(deriveChapterTitle('T2 _ Appendix 1 Notes on Basic Probability Theory.txt')).toBe(
           'Appendix 1 Notes on Basic Probability Theory'
         );
+        expect(deriveChapterTitle('T (1) _ Chapter 01 - Overview of Machine Learning Systems.txt')).toBe(
+          'Overview of Machine Learning Systems'
+        );
+        expect(deriveChapterTitle('T (1).djvu _ Chapter 01 - Introduction.txt')).toBe('Introduction');
+        expect(deriveChapterTitle('R1_10_Tuples.txt')).toBe('Tuples');
+        expect(deriveChapterTitle('R1 _ ReAct - Synergizing Reasoning and Acting in Language Models.txt')).toBe(
+          'ReAct Synergizing Reasoning and Acting in Language Models'
+        );
       });
 
       it('falls back to the raw filename when nothing prettifiable remains', () => {

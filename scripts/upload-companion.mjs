@@ -52,10 +52,14 @@ const PREVIEW_CHARS = 1200;
 // Folder DDA was renamed from DSDA to avoid confusion.
 
 const FOLDER_SUBJECTS = {
+  AAI: ['Agentic AI'],
   ACI: ['Artificial Computational Intelligence'],
+  ACNS: ['API-driven Cloud Native Solutions'],
+  AIS: ['Architecting AI Systems'],
   AMTCS: ['AI & ML Techniques for Cyber Security'],
   ASM: ['Advanced Statistical Methods'],
   BDA: ['Big Data Analytics', 'Big Data Systems'],
+  CAI: ['Conversational AI'],
   CS: ['Cyber Security'],
   CV: ['Computer Vision'],
   DDA: ['Database Design and Applications'],
@@ -67,12 +71,17 @@ const FOLDER_SUBJECTS = {
   DSA: ['Data Structures and Algorithms'],
   DVI: ['Data Visualization and Interpretation'],
   DWH: ['Data Warehousing'],
+  GNN: ['Graph Neural Networks'],
   IR: ['Information Retrieval'],
   ISM: ['Introduction to Statistical Methods'],
   ITD: ['Introduction to Devops'],
+  LLMGAI: ['Large Language Models for Generative AI'],
   MFML: ['Mathematical Foundations for Machine Learning'],
   ML: ['Machine Learning'],
+  MLOPS: ['MLOps'],
+  MLSO: ['ML System Optimization (MLSO)'],
   NLP: ['Natural Language Processing'],
+  NLPA: ['Natural Language Processing Applications'],
   OODAP: ['Object Oriented Design, Analysis and Programming Architecture'],
   OS: ['Operating Systems'],
   QC: ['Quantum Computing'],
@@ -90,8 +99,8 @@ const FOLDER_SUBJECTS = {
 
 function deriveChapterTitle(fileName) {
   let t = (fileName || '').replace(/\.txt$/i, '').trim();
-  t = t.replace(/^[TR]\d+[-_\s]+/i, '');
-  t = t.replace(/^(Ch|Chapter|Lecture|LN)[-_\s]*\d+[-_\s]*/i, '');
+  t = t.replace(/^[TR](?:\d+|\s*\(\d+\)(?:\.[a-z0-9]+)?)[-_\s]+/i, '');
+  t = t.replace(/^(?:(?:Ch|Chapter|Lecture|LN)[-_\s]*\d+[-_\s]*|\d+[-_]+)/i, '');
   t = t.replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim();
   return t || fileName;
 }
@@ -101,8 +110,8 @@ function cleanPlainText(text) {
 }
 
 function extractBookTag(fileName) {
-  const m = fileName.match(/^([TR]\d+)[-_\s]/i);
-  return m ? m[1].toUpperCase() : '';
+  const m = fileName.match(/^([TR])\s*\(?(\d+)\)?(?:\.[a-z0-9]+)?[-_\s]/i);
+  return m ? `${m[1].toUpperCase()}${m[2]}` : '';
 }
 
 // ─── Cache & MD5 ──────────────────────────────────────────────────────────
@@ -272,19 +281,24 @@ function queueFile(localPath, remoteKey, contentType, hash) {
 
 const indexPaths = [];
 for (const [subject, payload] of subjects) {
+  const chaptersMeta = payload.chapters.map(({ id, title, book, preview, offset, length }) => ({
+    id, title, book, preview, offset, length,
+  }));
+  const indexHash = crypto
+    .createHash('md5')
+    .update(JSON.stringify({ version: 2, subject, bundle: 'bundle.json', chapters: chaptersMeta }))
+    .digest('hex');
   const indexObj = {
     version: 2,
     subject,
     updatedAt: new Date().toISOString(),
     bundle: 'bundle.json',
-    chapters: payload.chapters.map(({ id, title, book, preview, offset, length }) => ({
-      id, title, book, preview, offset, length,
-    })),
+    chapters: chaptersMeta,
   };
   const indexPath = path.join(tmpDir, `${crypto.createHash('md5').update(subject).digest('hex')}.json`);
   fs.writeFileSync(indexPath, JSON.stringify(indexObj), 'utf-8');
   indexPaths.push(indexPath);
-  queueFile(indexPath, `companion/${subject}/index.json`, 'application/json', getFileMd5(indexPath));
+  queueFile(indexPath, `companion/${subject}/index.json`, 'application/json', indexHash);
   queueFile(payload.bundlePath, `companion/${subject}/bundle.json`, 'application/json', getFileMd5(payload.bundlePath));
 }
 
