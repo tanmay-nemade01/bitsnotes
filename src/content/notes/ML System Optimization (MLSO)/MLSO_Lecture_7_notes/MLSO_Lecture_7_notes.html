@@ -53,11 +53,11 @@
   "sections": [
     {
       "title": "Support Vector Machines, the Dual Problem, and the Kernel Trick",
-      "description": "Why the primal SVM cost grows with record count, how the dual form stores pairwise scores, and how the kernel trick computes lifted similarity cheaply, worked for points giving 576 both ways."
+      "description": "Primal soft-margin SVM, why the dual QP creates the n×n kernel matrix during training, the kernel trick worked for 576, parallel kernel GEMM, SMO caching, Cascade SVM, RFF/Pegasos, and scaling to 10⁶ samples."
     },
     {
       "title": "Distributed Training: Parameter Servers, Rings, Synchronous and Asynchronous SGD",
-      "description": "Mini-batch SGD at scale, parameter servers versus rings, synchronous barriers versus asynchronous staleness, critical batch size, and which algorithms parallelise well."
+      "description": "Gradient descent foundations and conditioning, data-parallel GD, mini-batch SGD, parameter servers versus rings, sync/async staleness, communication reduction, critical batch size with 64-GPU worked solution, and parallelization suitability."
     },
     {
       "title": "K-Means Foundations, the Objective, and Lloyd's Algorithm",
@@ -82,6 +82,10 @@
     {
       "title": "Key Industry Applications",
       "description": "Where these parallel and accelerated methods are used in practice."
+    },
+    {
+      "title": "References and Resources",
+      "description": "Twelve foundational papers cited in Session 6 on SVMs, SMO, Cascade SVM, SGD, linear scaling, 1-bit SGD, LIBSVM, RFF, Pegasos, Parameter Servers, Hogwild!, and critical batch size."
     }
   ],
   "prerequisites": [
@@ -206,43 +210,70 @@
 <div class="important-note">
   <p><strong>Hook:</strong> Why would a classifier ever refuse to look at most of its training points? For a support vector machine (SVM), the points far from the boundary have already done their job. The boundary is decided by the few points that sit closest to it.</p>
 </div>
-<p>A <em>support vector machine</em> (SVM) is a classifier that draws a boundary between two classes and pays most attention to the points closest to that boundary. Those boundary points are the <em>support vectors</em>. The starting point for the optimization story is a cost problem in the <em>primal</em> problem, meaning the original form that works directly with every record and every feature.</p>
-<h3 id="7.1.1" class="subsection-title">7.1.1 Why the Primal Form Becomes Expensive</h3>
-<p>Take a dataset with \(N\) records and \(D\) features, where \(N\) is the number of rows and \(D\) is the number of columns. With \(N = 1000\) and \(D = 500\), a computation that compares records against each other grows very fast. Ignoring \(D\) for a first look, pairwise comparison scales as \(N^2\). For \(N = 1000\), that is \(1000 \times 1000 = 10^6\) comparisons. Scale the dataset to \(1\) million records and the count becomes \((10^6)^2 = 10^{12}\) computations. Keeping \(D\) in the count gives the fuller form \(N^2 D\), and the usual assumption behind the simpler \(N^2\) story is that \(D\) is smaller than the record count.</p>
-<p>This cost is the reason SVMs are often described with a preference the other way round from many other methods: a very high feature count causes little trouble, but the record count should be small. A small dataset with lots of features is fine. A huge dataset is the problem.</p>
-<p>Memory grows with the same count. If one feature value is stored as FP32, that is one <em>float32</em> value using \(4\) bytes. More comparisons mean more values stored and more memory traffic, so time and memory rise together.</p>
-<div class="key-concept">
-  <p><strong>Formalize — where the record count bites:</strong> The primal form works with the full record-by-feature table. A pairwise step touches one pair of records for each of about \(N^2\) pairs, and each pair touches \(D\) features, giving \(N^2 D\) feature operations. Doubling \(N\) from \(1{,}000\) to \(2{,}000\) multiplies that pairwise count by four, even if \(D\) stays fixed. Doubling \(D\) only doubles it. That asymmetry is the whole motivation for the dual form in Section 7.1.2: record count hurts quadratically, feature count only linearly.</p>
-</div>
-<p>A concrete sense check helps. With \(N = 1000\) and \(D = 500\), the fuller count is \(1000^2 \times 500 = 5 \times 10^8\) feature operations for one pairwise pass. With \(N = 10^6\) records, the pair count alone is \(10^{12}\), before any feature factor is applied. No amount of per-operation cleverness removes two orders of magnitude from a quadratic term at that scale. The algorithm's shape, not just its speed, has to change.</p>
-<div class="warning-box">
-  <p><strong>Scope:</strong> This counting argument assumes a method that really does compare pairs of records. It is a statement about the primal pairwise workload, not about every possible SVM solver. If a solver avoids the all-pairs step, the \(N^2 D\) count no longer describes it. The dual form below is exactly such a change of shape.</p>
-</div>
-<h3 id="7.1.2" class="subsection-title">7.1.2 What the Dual Problem Changes</h3>
-<p>The <em>dual problem</em> is a reworked form of the same SVM problem that looks at pairs of points through inner products. Points far from the boundary carry little information about where the boundary should sit. The dual form concentrates on data close to the support vector line, the critical boundary points.</p>
-<p>In plain terms, instead of processing thousands of details for every data point against every other point, the dual form stores <em>pairwise similarity scores</em> between a few critical boundary points. Similarity here means a dot product between two point vectors. With very few samples and a huge number of features, this shrinks memory a lot compared with storing and comparing everything in the primal form.</p>
-<p>Think of border guards at a checkpoint. The guards in the middle of a crowd tell you little about where the fence line must run. The guards standing right on the line are the ones that fix its position. The dual form keeps scores for the line guards — the support vectors — and lets the rest go. The analogy breaks in one place: in the dual form the kept scores are not discarded after use. They are the working storage of the solver, and Section 7.1.3 is about computing those scores cheaply.</p>
+<p>Before covering SVMs and distributed training, note the <strong>three shapes of parallel ML work</strong>:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Algorithm Family</th>
+      <th>Unit of Work</th>
+      <th>10× Data Multiplier</th>
+      <th>Primary Bottleneck</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Kernel SVM (dual)</td><td>Pairs of samples (\(n^2\))</td><td>\(\times 100\)</td><td>Memory (\(n \times n\) kernel matrix)</td></tr>
+    <tr><td>Full-batch Gradient Descent</td><td>All samples per step</td><td>\(\times 10\)</td><td>Network (all-reduce every step)</td></tr>
+    <tr><td>Mini-batch SGD</td><td>Random batch of size \(B\)</td><td>\(\times 1\) per step</td><td>Gradient noise vs. batch size</td></tr>
+  </tbody>
+</table>
+<p>A <em>support vector machine</em> (SVM) [1] finds a maximum-margin hyperplane separating two classes while allowing margin violations via slack variables \(\xi_i\). For classification (SVC; SVR uses an \(\varepsilon\)-insensitive loss), the <strong>primal soft-margin optimization problem</strong> is:</p>
+<p>\[ \min_{w, b, \xi} \;\frac{1}{2}\|w\|^2 + C \sum_{i=1}^{n} \xi_i \quad \text{s.t.} \quad y_i(w \cdot x_i + b) \ge 1 - \xi_i, \;\; \xi_i \ge 0 \]</p>
+<p>Here \(w\) is the normal vector, \(b\) is the bias, \(C\) penalizes violations, and the margin width between \(w \cdot x + b = \pm 1\) is \(2 / \|w\|\).</p>
+<h3 id="7.1.1" class="subsection-title">7.1.1 Why the Dual Kernel Matrix Becomes Expensive During Training</h3>
+<p><strong>Key distinction (primal vs. dual cost):</strong> During <strong>training</strong>, it is the <strong>dual problem</strong> — <em>not</em> the primal — that builds the dense \(n \times n\) kernel matrix \(K(x_i, x_j)\) over <strong>all pairs</strong> of training samples, because you do not know which points are support vectors (\(\alpha_i &gt; 0\)) until the dual quadratic program (QP) finishes! That costs \(T_K = O(n^2 d)\) compute and \(M_K = O(n^2)\) memory. Non-support vectors drop out only at <strong>prediction time</strong> (\(O(n_{\mathrm{SV}} d)\) per query). The dual's advantage is having \(n\) variables \(\alpha_i\) independent of feature dimension \(d\) (enabling the kernel trick for huge or infinite \(\phi\)) and being a convex QP — explicitly <em>trading a huge feature space for an \(n \times n\) kernel matrix</em>.</p>
+<p>Pricing dense \(K \in \mathbb{R}^{n \times n}\) in <strong>FP64 (8 bytes/entry)</strong> gives \(M_K = 8n^2\) bytes (symmetry halves unique entries to \(n(n+1)/2\); in FP32, \(4n^2\) bytes):</p>
+<table>
+  <thead>
+    <tr>
+      <th>Samples \(n\)</th>
+      <th>Entries \(n^2\)</th>
+      <th>FP64 Memory (\(8n^2\))</th>
+      <th>Hardware Reality</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>\(10^4\)</td><td>\(10^8\)</td><td>0.8 GB</td><td>Fits easily in laptop RAM</td></tr>
+    <tr><td>\(10^5\)</td><td>\(10^{10}\)</td><td><strong>80 GB</strong></td><td>Fills an entire 80 GB GPU</td></tr>
+    <tr><td>\(10^6\)</td><td>\(10^{12}\)</td><td><strong>8 TB</strong></td><td>Exceeds single-node memory (4 TB in FP32)</td></tr>
+  </tbody>
+</table>
+<h3 id="7.1.2" class="subsection-title">7.1.2 The Dual QP, RBF Kernel, and Prediction Cost</h3>
+<p>The <strong>dual SVM QP</strong> maximizes over \(n\) Lagrange multipliers \(\alpha_i\) (convex QP, guaranteed global optimum):</p>
+<p>\[ \max_{\alpha} \;\sum_{i=1}^{n} \alpha_i - \frac{1}{2}\sum_{i,j=1}^{n} \alpha_i \alpha_j y_i y_j K(x_i, x_j) \quad \text{s.t.} \quad 0 \le \alpha_i \le C, \;\; \sum_{i=1}^{n} \alpha_i y_i = 0 \]</p>
+<p>Common kernels include linear, polynomial, and the <strong>RBF (Gaussian) kernel</strong> \(K(x, x') = \exp(-\gamma \|x - x'\|^2)\). Worked check: for \(x = (1, 2), x' = (2, 0), \gamma = 0.5\), \(\|x - x'\|^2 = 1 + 4 = 5\), so \(K = e^{-2.5} \approx \mathbf{0.082}\). Once trained, prediction evaluates only the support vectors (\(\alpha_i &gt; 0\)):</p>
+<p>\[ f(x) = \operatorname{sign}\!\left(\sum_{i \in \mathrm{SV}} \alpha_i y_i K(x_i, x) + b\right) \quad \text{in } O(n_{\mathrm{SV}} d) \]</p>
+<p>Think of border guards at a checkpoint: only the guards on the fence line (support vectors) determine the prediction once training ends — though during <em>training</em>, the dual QP must evaluate pairwise similarities over all training pairs before it knows which points become support vectors.</p>
 <figure class="visual-intuition">
-  <svg viewBox="0 0 500 180" role="img" aria-label="Dual SVM workflow" xmlns="http://www.w3.org/2000/svg">
+  <svg viewBox="0 0 500 180" role="img" aria-label="Dual SVM training kernel matrix versus prediction support vectors" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <marker id="fig71-flow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748b" />
       </marker>
     </defs>
-    <rect x="20" y="55" width="120" height="65" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="2" />
-    <text x="80" y="82" fill="#1e3a8a" font-size="13px" font-weight="bold" text-anchor="middle">All records</text>
-    <text x="80" y="100" fill="#64748b" font-size="11px" text-anchor="middle">Primal N by D table</text>
-    <line x1="140" y1="87" x2="185" y2="87" stroke="#2563eb" stroke-width="2" marker-end="url(#fig71-flow)" />
+    <rect x="20" y="55" width="125" height="65" rx="8" fill="#eff6ff" stroke="#2563eb" stroke-width="2" />
+    <text x="82" y="82" fill="#1e3a8a" font-size="12px" font-weight="bold" text-anchor="middle">Training: Dual QP</text>
+    <text x="82" y="100" fill="#64748b" font-size="11px" text-anchor="middle">All pairs: n×n K</text>
+    <line x1="145" y1="87" x2="188" y2="87" stroke="#2563eb" stroke-width="2" marker-end="url(#fig71-flow)" />
     <rect x="190" y="55" width="130" height="65" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="2" />
-    <text x="255" y="82" fill="#14532d" font-size="13px" font-weight="bold" text-anchor="middle">Boundary points</text>
-    <text x="255" y="100" fill="#64748b" font-size="11px" text-anchor="middle">Support vectors only</text>
-    <line x1="320" y1="87" x2="365" y2="87" stroke="#2563eb" stroke-width="2" marker-end="url(#fig71-flow)" />
-    <rect x="370" y="55" width="110" height="65" rx="8" fill="#faf5ff" stroke="#9333ea" stroke-width="2" />
-    <text x="425" y="82" fill="#581c87" font-size="13px" font-weight="bold" text-anchor="middle">Pairwise scores</text>
-    <text x="425" y="100" fill="#64748b" font-size="11px" text-anchor="middle">Kernel values K</text>
-    <text x="250" y="155" fill="#334155" font-size="12px" text-anchor="middle">Storage follows the few boundary points, not every record.</text>
+    <text x="255" y="82" fill="#14532d" font-size="12px" font-weight="bold" text-anchor="middle">Solved αᵢ &gt; 0</text>
+    <text x="255" y="100" fill="#64748b" font-size="11px" text-anchor="middle">Support vectors found</text>
+    <line x1="320" y1="87" x2="363" y2="87" stroke="#2563eb" stroke-width="2" marker-end="url(#fig71-flow)" />
+    <rect x="365" y="55" width="115" height="65" rx="8" fill="#faf5ff" stroke="#9333ea" stroke-width="2" />
+    <text x="422" y="82" fill="#581c87" font-size="12px" font-weight="bold" text-anchor="middle">Predict: O(n_SV·d)</text>
+    <text x="422" y="100" fill="#64748b" font-size="11px" text-anchor="middle">Non-SVs drop out</text>
+    <text x="250" y="155" fill="#334155" font-size="12px" text-anchor="middle">Training builds n×n K; only prediction uses the sparse support vectors.</text>
   </svg>
-  <figcaption><strong>Figure 7.1:</strong> The dual form replaces the full record table with pairwise scores between the few points that fix the boundary.</figcaption>
+  <figcaption><strong>Figure 7.1:</strong> The dual trades feature dimension \(d\) for an \(n \times n\) kernel matrix during training; non-support vectors drop out only at prediction time.</figcaption>
 </figure>
 <h3 id="7.1.3" class="subsection-title">7.1.3 The Kernel Trick: Similarity in a Higher Dimension Without Moving There</h3>
 <p>The dual form needs dot products between pairs of points. The <em>kernel trick</em> is a shortcut for that: it computes the similarity two points <em>would</em> have in a much higher dimension, without actually moving the points into that dimension or storing the new coordinates.</p>
@@ -273,19 +304,54 @@
   <p><strong>Exam note:</strong> This kernel trick computation is explicitly the kind of question to expect in the exam. Work the lifted dot product term by term, then work the kernel in one line, and state that both give \(576\). The pair of routes checking each other is the point of the question.</p>
   <p><strong>Recap and bridge:</strong> Small record counts with many features suit the dual form, and the kernel trick makes its pairwise scores cheap. The next topic, distributed training, asks a different question: once the model is too big for one machine, how do many workers share updates without waiting forever or drifting apart?</p>
 </div>
-<p>Real-world: the kernel trick is what lets a dual SVM work with feature counts in the hundreds or thousands while keeping only pairwise scores between boundary points, instead of storing lifted copies of every record. Text classification and older spam filters are the classic shape: vocabularies give thousands of features, while the records that fix the boundary are far fewer.</p>
+<p>Real-world: the kernel trick lets a dual SVM handle high feature counts without materializing lifted vectors — though training still pays the \(n \times n\) kernel matrix cost.</p>
+
+<h3 id="7.1.5" class="subsection-title">7.1.5 Parallel Kernel Computation, SMO Caching, and Cascade SVM</h3>
+<p><strong>Parallel kernel matrix (upper-triangular tiling):</strong> Exploiting symmetry \(K(x_i, x_j) = K(x_j, x_i)\), \(P\) workers compute only the upper triangle in \(T_{\mathrm{parallel}} = O\!\left(\frac{n^2 d}{2P}\right)\). For RBF kernels, pairwise distances reduce to <strong>GEMM</strong>: \(\|x_i - x_j\|^2 = \|x_i\|^2 + \|x_j\|^2 - 2 x_i^\top x_j\) (tile size \(t\): \(2td\) reads for \(t^2\) outputs; diagonal tiles need load balancing). At \(n = 10^5, d = 100, P = 8\) GPUs, each GPU evaluates \(6.25 \times 10^{10}\) terms.</p>
+<p><strong>SMO [2] &amp; LRU kernel row caching:</strong> Sequential Minimal Optimization keeps a <em>sequential outer loop</em> updating two multipliers \((\alpha_i, \alpha_j)\) at a time, while parallelizing the inner gradient update in \(O(nd) + O(n/P)\) (with LIBSVM-style <strong>shrinking</strong> [7]). An LRU cache of budget \(M_{\mathrm{cache}}\) stores \(R = \lfloor M_{\mathrm{cache}} / (s\,n) \rfloor\) kernel rows, reducing recomputation to \(2(1 - h)\,n\,d\) (for \(n = 10^5, d = 100\), FP32, 4 GB cache = 10,000 rows = 10%; at hit rate \(h = 0.9\), work drops from \(2 \times 10^7\) to \(2 \times 10^6\) + \(1.8 \times 10^5\) reads).</p>
+<p><strong>Cascade SVM [3]:</strong> Partition data into \(P\) subsets, solve small SVMs in parallel, merge only support vectors through \(\log_2 P\) binary layers, and run a feedback pass for global optimality:</p>
+<p>\[ T_{\mathrm{cascade}} \approx \left(\frac{n}{P}\right)^2 d + \sum_{l=1}^{\log_2 P} (2\,n_{\mathrm{SV},l})^2 d \]</p>
+<p>For \(n = 10^6, d = 100, P = 16\): full kernel = \(10^{14}\), one partition = \(3.9 \times 10^{11}\) (<strong>256× less</strong>), all 16 partitions = \(6.25 \times 10^{12}\) (<strong>16× less</strong>), and layer 2 at 10% SVs = \(1.6 \times 10^{10}\). (Performance degrades if the SV fraction rises toward 50%.)</p>
+
+<h3 id="7.1.6" class="subsection-title">7.1.6 Random Fourier Features, Pegasos, and Scaling to \(10^6\) Samples</h3>
+<p><strong>Random Fourier Features (RFF) [8] &amp; Pegasos [9]:</strong> Approximate the RBF kernel via an explicit \(D\)-dimensional cosine map (\(\omega_k \sim \mathcal{N}(0, 2\gamma I), b_k \sim U[0, 2\pi]\), shared random seed across workers) and train a linear SVM with Pegasos subgradient steps (Nyström is the data-dependent alternative):</p>
+<p>\[ z(x) = \sqrt{\frac{2}{D}}\Big[\cos(\omega_1^\top x + b_1),\,\dots,\,\cos(\omega_D^\top x + b_D)\Big], \qquad z(x)^\top z(x') \approx K(x, x') \]</p>
+<p>\[ w \leftarrow (1 - \eta\lambda)w + \eta y_i z(x_i)\,[y_i w^\top z(x_i) &lt; 1] \]</p>
+<table>
+  <thead>
+    <tr>
+      <th>Method (\(n = 10^6, d = 100, D = 1{,}000\))</th>
+      <th>Kernel / Feature Cost</th>
+      <th>Memory Footprint</th>
+      <th>Approximation Error (\(1/\sqrt{D}\))</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Exact RBF dual (FP32)</td><td>\(10^{14}\) FLOPs</td><td>4 TB (8 TB FP64)</td><td>0 (exact)</td></tr>
+    <tr><td>16-way Cascade SVM</td><td>~16× less at layer 1</td><td>31.3 GB / GPU (fits!)</td><td>Exact after feedback pass</td></tr>
+    <tr><td>RFF (\(D = 100 / 1{,}000 / 10{,}000\))</td><td>1000× less compute</td><td>2000× less memory</td><td>0.100 / 0.032 / 0.010</td></tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked 8-GPU RBF SVM scaling problem (\(n = 10^6, d = 100\), 8 × 80 GB = 640 GB GPU VRAM):</strong> (a) Exact FP32 matrix needs <strong>4 TB</strong> (does not fit in 640 GB). (b) GEMM upper-triangle compute: \(\frac{n(n+1)}{2} \cdot 2d = 10^{14}\text{ FLOPs} \implies \frac{10^{14}}{8 \times 2 \times 10^{13}} \approx \mathbf{0.63\text{ s}}\) (fast compute, blocked by memory). (c) 16-way Cascade fits at <strong>31.3 GB/GPU</strong>. (d) RFF with \(D = 2{,}000\) takes <strong>8 GB</strong>, maps in <strong>0.02 s</strong>, and runs \(4 \times 10^9\) FLOPs/epoch — the practical winner at \(10^6+\) samples.</p>
+</div>
 
 <h2 id="7.2" class="section-title">7.2 Distributed Training: Parameter Servers, Rings, Synchronous and Asynchronous SGD</h2>
 <div class="important-note">
   <p><strong>Hook:</strong> A model with a million parameters on \(1024\) GPUs finishes a training step in seconds only if the workers agree on what "the model" currently is. Every design in this topic is a different answer to that agreement cost: a central hub, a ring, a barrier, or no barrier at all.</p>
 </div>
+<h3 id="7.2.0" class="subsection-title">7.2.0 Gradient Descent Foundations, Conditioning, and Data-Parallel GD</h3>
+<p>Full-batch gradient descent [4] minimizes \(J(\theta) = \frac{1}{n}\sum_{i=1}^n L(f(x_i, \theta), y_i)\) via \(\theta_{t+1} = \theta_t - \eta \nabla J(\theta_t)\). On \(J(\theta) = \theta^2\), \(\theta_t = (1 - 2\eta)^t \theta_0\) requires \(0 &lt; \eta &lt; 2/L\) for stability (decay schedule \(\eta_t = \eta_0 / (1 + t/T)\)). For \(L\)-smooth, \(\mu\)-strongly convex losses with condition number \(\kappa = L / \mu\), error shrinks as \((1 - 1/\kappa)^t\), needing \(t \approx \kappa \ln(1/\varepsilon)\) iterations: at \(\kappa = 1{,}000, \varepsilon = 10^{-6}\), that takes <strong>13,816 iterations (345 s at 25 ms/iter)</strong>, whereas feature rescaling (\(\kappa = 1\)) converges in <strong>1 iteration</strong>.</p>
+<p>One full gradient costs \(T_{\mathrm{grad}} = n(c_f + c_b) \approx 3nc_f\) (for MSE, \(\nabla J = \frac{2}{n} X^\top (X\theta - y)\), or \(4 \times 10^9\) ops/iter at \(n = 10^6, d = 10^3\)). Under SPMD data parallelism, <strong>pitfall for unequal shards:</strong> sum local gradient sums and divide by total \(n\) — do <em>not</em> average local averages! Per-iteration time and compute-to-communication ratio are:</p>
+<p>\[ T_{\mathrm{iter}}(P) = \frac{T_{\mathrm{grad}}}{P} + \frac{2(P - 1)}{P}\frac{m}{B} + 2(P - 1)\alpha, \qquad r(P) = \frac{T_{\mathrm{grad}} / P}{T_{\mathrm{AR}}} \]</p>
+<p>Linear regression scales nicely (\(0.4\text{ s} \to 25\text{ ms}\) on \(P = 16, S \approx 16\)), whereas a deep net (\(T_{\mathrm{grad}} = 1\text{ s}, m = 4\text{ GB}, B = 50\text{ GB/s}\)) spends <strong>91% of its step in communication at \(P = 64\)</strong> (\(S = 5.8\)).</p>
 <p>Training a large model spreads work over many workers. Two organizing shapes come up again and again: a hub-and-spoke <em>parameter server</em>, and a <em>ring</em> where each worker passes work to its neighbour. Two timing choices sit on top of those shapes: <em>synchronous</em> updates, where everyone waits at a barrier, and <em>asynchronous</em> updates, where nobody waits.</p>
 <h3 id="7.2.1" class="subsection-title">7.2.1 Stochastic Gradient Descent and the Mini-Batch Idea</h3>
 <p><em>Gradient descent</em> updates model parameters using every training record. <em>Stochastic gradient descent</em> (SGD) instead picks a small random group of records, computes a gradient from that group, and updates. A <em>mini-batch</em> is that small group used for one update. The forward pass makes a prediction, the backward pass computes the gradient, and the parameters move a step along it.</p>
 <p>Picture an online store improving its service from customer feedback. With \(1{,}000{,}000\) customers, polling everyone is painful: some respond, some do not, and the data volume is huge. Polling \(500\) or \(5{,}000\) people and adjusting the strategy from that sample is the mini-batch idea applied to a business. The same trade-off appears in both settings. Too small a sample cannot support a claim about the whole population. You cannot take feedback from two people and say the population behaves that way. A sample of \(5{,}000\) is workable, and exit polls in an election and exit interviews in an organisation run on the same small-sample logic.</p>
 <p>The cost of sampling is noise. Feedback from a small poll can be imprecise, and a small training batch gives a noisy gradient. That noise is normal SGD behaviour, not a bug, and controlling it becomes a central design question for parallel training.</p>
 <div class="key-concept">
-  <p><strong>Purpose:</strong> SGD with mini-batches exists because a full gradient over every record is too slow to compute before each update. One mini-batch gradient is cheap and points roughly downhill. Many cheap, roughly-right steps beat one expensive exact step during early training. The price is noise in each step's direction, which Section 7.2.5 turns into a measurable quantity called the critical batch size.</p>
+  <p><strong>SGD math &amp; Linear Scaling Rule [5].</strong> A mini-batch gradient \(g_B = \frac{1}{|B|}\sum_{i \in B} \nabla L_i(\theta)\) is unbiased (\(\mathbb{E}[g_B] = \nabla J(\theta)\)) with variance \(\operatorname{Var}[g_B] = \sigma^2 / |B|\) (noise falls as \(1/\sqrt{|B|}\); without replacement scales by \((n - |B|)/(n - 1)\)), and noise helps escape saddle points. On ImageNet (\(n = 1{,}281{,}167\)), batch size \(|B| = 32 / 256 / 8{,}192\) gives \(\lceil n/|B| \rceil = \mathbf{40{,}037 / 5{,}005 / 157}\) steps/epoch. Scaling batch size by \(k\) uses the <strong>Linear Scaling Rule</strong> \(\eta = k\,\eta_0\) with 5-epoch linear warm-up (enabling ResNet-50 on ImageNet in <strong>1 hour on 256 GPUs</strong> [5]).</p>
 </div>
 <h3 id="7.2.2" class="subsection-title">7.2.2 The Parameter Server: Great for Sparse Data, a Bottleneck Under Load</h3>
 <p>In the parameter server model, one central system holds the model parameters. Every worker computes locally and sends its update to the centre, then pulls the current model back. The centre is the hub and the workers are the spokes.</p>
@@ -325,6 +391,11 @@
 <div class="warning-box">
   <p><strong>Scope:</strong> Ring all-reduce fits when workers are similar and the network between neighbours is fast, as inside one GPU server or one accelerator pod. Across sites with uneven links, the slowest link in the circle sets the round time for everyone. The equal-bandwidth property holds only while every hop can carry its share at the same rate.</p>
 </div>
+<div class="key-concept">
+  <p><strong>Bandwidth cost: Parameter Server vs. Ring All-Reduce.</strong> For \(G\) GPUs, \(S\) parameter servers [10], model size \(m\), and per-link bandwidth \(B\):</p>
+  <p>\[ T_{\mathrm{PS}} = \frac{2\,G\,m}{S\,B}, \qquad T_{\mathrm{ring}} = \frac{2(G - 1)}{G}\,\frac{m}{B} \]</p>
+  <p>For \(m = 400\text{ MB}, G = 32, B = 10\text{ GB/s}\): <strong>Ring all-reduce = 0.078 s</strong>, vs. <strong>PS (\(S = 1\)) = 2.56 s</strong>, <strong>PS (\(S = 8\)) = 0.32 s</strong>, and <strong>PS (\(S = 32\)) = 0.08 s</strong>.</p>
+</div>
 <h3 id="7.2.4" class="subsection-title">7.2.4 Synchronous Versus Asynchronous SGD, Staleness, and Hogwild</h3>
 <p>In <em>synchronous SGD</em>, a barrier at every step means all workers finish before anyone updates. One slow worker shuts down everyone. In <em>asynchronous SGD</em>, there is no barrier: as soon as any worker finishes computing its gradient, it pushes the update to the shared model parameters, mostly through a parameter server, grabs the latest version, and starts its next batch. It is like a no-waiting assembly line.</p>
 <p>The gain is throughput. One rough example moves from \(2.67\) updates per second to \(3.67\) updates per second, a gain of \(1\) update per second, described as \(37.5\%\) faster. On a \(1024\) GPU system, with \(24\) slow GPUs among them, that kind of gain is very large, because anything can go wrong on some GPU in a fleet that size. A middle option, <em>stale synchronous parallel</em> (SSP), waits for some time and then takes a decision.</p>
@@ -333,7 +404,14 @@
 <p>\[ \text{gradient used at step } t \text{ was computed from parameters at step } t - \tau \]</p>
 <p>Here \(\tau\) is a non-negative integer count of steps, so \(\tau \ge 0\). A small \(\tau\) means the gradient is only slightly out of date. A large \(\tau\) means the update direction was chosen for a model that no longer exists.</p>
 <p>Think of five people editing one \(500\)-page proposal in shared office software. One person works slowly, locally, on version one, while the other four have already saved version \(2.5\). By the time the slow editor uploads, the work may already be done by someone else. That wasted, duplicated effort is staleness in asynchronous training.</p>
-<p>Staleness grows as the worker count grows. Moving from \(8\) GPUs to \(800\) GPUs keeps increasing it. One set of numbers makes the growth concrete: with \(4\) GPUs, staleness is \(3\). At \(16\) GPUs it has risen, and the rise is not linear, since four times the GPUs brought about five times the staleness in that example. At \(64\) GPUs, staleness is very high. Applying gradients computed from old weights adds noise. Training can overshoot, destabilise, or diverge instead of converging.</p>
+<p>For synchronous data-parallel SGD with effective batch \(|B| = G \cdot b\), step time is \(T_{\mathrm{step}} = \max_k T_{\mathrm{fb},k}(b) + T_{\mathrm{AR}}(m)\). For a 1 B-parameter FP32 model (\(m = 4\text{ GB}\), 8 nodes @ 50 GB/s): \(T_{\mathrm{AR}} = 0.14\text{ s}\) and \(T_{\mathrm{fb}} = 0.30\text{ s} \implies 0.44\text{ s}\); halving \(b\) cuts step time only to \(0.15 + 0.14 = 0.29\text{ s}\) (1.5×, not 2×). Three techniques reduce SGD communication:</p>
+<ul>
+  <li><strong>Backward-pass overlap:</strong> \(T_{\mathrm{step}} \approx T_f + \max(T_b, T_{\mathrm{AR}})\) — overlapping all-reduce with backprop cuts \(0.1 + 0.2 + 0.14 = 0.44\text{ s}\) to <strong>0.30 s</strong> (<strong>1.47× faster</strong>).</li>
+  <li><strong>Gradient compression [6]:</strong> \(T_{\mathrm{AR}} \propto \frac{m \cdot \text{bits per value}}{32}\) — FP16 cuts \(0.14\text{ s} \to 0.07\text{ s}\) (fully hidden behind backprop); <strong>1-bit SGD with error feedback</strong> cuts 32× to <strong>4.4 ms</strong>.</li>
+  <li><strong>Local SGD:</strong> synchronize weights only every \(H\) local steps.</li>
+</ul>
+<p>Asynchronous SGD updates \(\theta_{t+1} = \theta_t - \eta \nabla L_{i_t}(\theta_{t-\tau_t})\). With 3 workers at 1.0 s and 1 straggler at 1.5 s, throughput jumps from <strong>2.67 to 3.67 updates/s</strong> (+37.5%). In Hogwild! [11], touching \(s = 100\) of \(m = 10^6\) parameters gives only \(s^2/m = 0.01\) (<strong>1%</strong> collision overlap).</p>
+<p>Staleness grows <strong>linearly</strong> with worker count \(G\): <strong>\(\tau \approx G - 1\)</strong> (\(G = 4 \to \tau \approx 3\); \(G = 16 \to \tau \approx 15\); \(G = 64 \to \tau \approx 63\)). Note that the ratio \(15 / 3 = 5\) comes simply from the \(-1\) offset in \(G - 1\), not from nonlinear growth! Applying stale gradients adds noise and can destabilize training.</p>
 <p>An extreme asynchronous design is <em>Hogwild</em>. Hogwild lets workers overwrite shared memory without locks, a lock-free update where anybody writes anywhere, first come first served. It works well when the model is sparse, as in recommendation engines where speed means outputs in milliseconds. The reason it can work is that two workers rarely collide on exactly the same parameter at the same time.</p>
 <p>The collision count can be estimated with a simple probability model. Let \(M\) be the total number of parameters, and let \(S\) be the number of parameters one update touches. Choosing which \(S\) parameters an update touches at random, the chance that one specific touched parameter is also touched by another update is about \(S / M\). The expected number of shared parameters between two updates is then the touched count times that chance:</p>
 <p>\[ \text{expected shared parameters} = S \times \frac{S}{M} = \frac{S^2}{M} \]</p>
@@ -344,11 +422,24 @@
 </div>
 <h3 id="7.2.5" class="subsection-title">7.2.5 Critical Batch Size: The Tipping Point for Noise</h3>
 <p>Adding more data or more GPUs to each training step helps only up to a point. The <em>critical batch size</em> is the exact tipping point where adding more data, or more workers per step, stops saving time and starts wasting money. It follows a Goldilocks idea: a larger batch adds little value once the batch is big enough, while a smaller batch becomes very noisy.</p>
-<p>The exit poll example shows the test. Suppose the critical batch size is \(500\) people, drawn as a mix of college students, working people, young families, and retired people, asked whom they voted for between two parties \(A\) and \(B\). Double the poll from \(500\) to \(1000\) and the accuracy changes dramatically, so far fewer polling rounds are needed to feel confident about the winner. That means \(1000\) is the critical batch size. Go from \(1000\) to \(2000\) and accuracy does not change. So the sweet spot sits at \(1000\): if polling \(1000\) people and polling \(10{,}000\) people give almost the same result, polling \(10{,}000\) wastes effort.</p>
+<p>The exit poll example shows the test. Suppose the starting batch size is \(500\) people, drawn as a mix of college students, working people, young families, and retired people, asked whom they voted for between two parties \(A\) and \(B\). Double the poll from \(500\) to \(1000\) and the accuracy changes dramatically, so far fewer polling rounds are needed to feel confident about the winner. That means \(1000\) is the critical batch size (\(B_{\mathrm{noise}} = 1{,}000\)). Go from \(1000\) to \(2000\) and accuracy does not change. So the sweet spot sits at \(1000\): if polling \(1000\) people and polling \(10{,}000\) people give almost the same result, polling \(10{,}000\) wastes effort.</p>
 <p>The formula compares two things. The numerator says how noisy and contradictory individual training samples are. The denominator says how strong and clear the true downhill direction is, and \(G\) in the denominator is that gradient direction. In mathematical form, \(B_{\text{noise}}\) is the gradient noise scale, the critical batch size, \(\Sigma\) summarises the spread of per-sample gradients, and \(\|G\|^2\) is the squared length of the average gradient.</p>
 <p>\[ B_{\text{noise}} = \frac{\operatorname{Tr}(\Sigma)}{\|G\|^2} \]</p>
 <p>Here \(\operatorname{Tr}(\Sigma)\) is the trace of \(\Sigma\), the sum of its diagonal entries. The trace adds up the gradient variance along every parameter direction, so it is the total per-sample noise in one number. The denominator \(\|G\|^2\) is the squared length of the true average gradient \(G\). A worked numeric case makes the ratio concrete. Suppose \(\operatorname{Tr}(\Sigma) = 200\) and \(\|G\|^2 = 0.2\). Then \(B_{\text{noise}} = 200 / 0.2 = \mathbf{1000}\). That \(1000\) matches the exit-poll sweet spot: batch sizes near \(1000\) average the noise down to the signal level. If the data become twice as contradictory, so \(\operatorname{Tr}(\Sigma) = 400\) with the same \(G\), then \(B_{\text{noise}} = 400 / 0.2 = \mathbf{2000}\), and the needed batch doubles. If instead the true gradient strengthens to \(\|G\|^2 = 0.8\) with the original noise, then \(B_{\text{noise}} = 200 / 0.8 = \mathbf{250}\), and a much smaller batch already points downhill reliably.</p>
-<p>A worked data parallel example on \(64\) GPUs is set as an exercise to compute with this formula. The practical reading is simple: a huge numerator means individual samples disagree a lot, so a large batch is needed to average the noise down. A large gradient means the signal is strong, so a smaller batch already points downhill reliably.</p>
+<p>Under the OpenAI noise-scale law [12], steps \(S\) and total examples \(E\) needed to reach target accuracy trade off around \(B_{\mathrm{noise}} = \operatorname{tr}(\Sigma) / \|G\|^2\):</p>
+<p>\[ S = S_{\min}\!\left(1 + \frac{B_{\mathrm{noise}}}{B}\right), \qquad E = E_{\min}\!\left(1 + \frac{B}{B_{\mathrm{noise}}}\right) \]</p>
+<p>For \(B_{\mathrm{noise}} = 1{,}000\): \(B = 100 \implies 11\,S_{\min}\); \(B = 1{,}000 \implies 2\,S_{\min},\,2\,E_{\min}\); \(B = 10{,}000 \implies 1.1\,S_{\min},\,11\,E_{\min}\). Empirically, two batch sizes \(B_s &lt; B_b\) estimate both terms directly:</p>
+<p>\[ \|G\|^2 \approx \frac{B_b \|G_{B_b}\|^2 - B_s \|G_{B_s}\|^2}{B_b - B_s}, \qquad \operatorname{tr}(\Sigma) \approx \frac{\|G_{B_s}\|^2 - \|G_{B_b}\|^2}{1/B_s - 1/B_b} \]</p>
+<div class="example-box">
+  <p><strong>Full worked 64-GPU data-parallel SGD solution (\(10^8\) params, \(m = 400\text{ MB}, b = 64, T_{\mathrm{fb}} = 0.2\text{ s}, G = 64\), 25 GB/s ring, \(n = 1{,}281{,}167, B_{\mathrm{noise}} = 4{,}096\)):</strong></p>
+  <ul>
+    <li><strong>(a) All-reduce &amp; step time:</strong> \(T_{\mathrm{AR}} = 2\frac{63}{64}\frac{0.4}{25} = \mathbf{31.5\text{ ms}}\); serial step = \(\mathbf{0.2315\text{ s}}\); overlapped step = \(\mathbf{0.200\text{ s}}\).</li>
+    <li><strong>(b) Effective batch:</strong> \(|B| = 64 \times 64 = \mathbf{4{,}096} = B_{\mathrm{noise}}\).</li>
+    <li><strong>(c) One epoch (313 steps):</strong> <strong>72.5 s</strong> serial / <strong>62.6 s</strong> overlapped.</li>
+    <li><strong>(d) Scaling to 256 GPUs (\(|B| = 16{,}384\)):</strong> \(\frac{S(4096)}{S(16384)} = \frac{2}{1.25} = \mathbf{1.6\times}\) fewer steps to target for \(4\times\) GPUs (<strong>40% efficiency</strong>, \(E = 5E_{\min}\), 2.5× samples; contrast 4× fewer steps/epoch \(313 \to 79\)).</li>
+    <li><strong>(e) Parameter server (\(S = 8\)):</strong> \(T_{\mathrm{PS}} = \frac{2(64)(0.4)}{8(25)} = \mathbf{0.256\text{ s}}\) (<strong>8× slower</strong> than ring!).</li>
+  </ul>
+</div>
 <div class="example-box">
   <p><strong>Worked check — the exit poll tipping point:</strong> At \(500\) respondents the winner call is still shaky. Doubling the sample to \(1000\) sharpens accuracy sharply, so confidence arrives in far fewer rounds. Pushing further, to \(2000\) and beyond, barely moves the result at all. Sense check: the gain concentrates below the sweet spot and vanishes above it, which is exactly the tipping-point shape the critical batch size names.</p>
 </div>
@@ -363,36 +454,35 @@
   <thead>
     <tr>
       <th>Algorithm</th>
-      <th>Data movement per step</th>
-      <th>Parallel fit</th>
+      <th>Data Parallelism</th>
+      <th>Task Parallelism</th>
+      <th>Cluster-Friendly</th>
+      <th>GPU-Friendly</th>
+      <th>Key Reason</th>
     </tr>
   </thead>
   <tbody>
+    <tr><td>kNN</td><td>Excellent</td><td>Low</td><td>Yes (merge \(k\))</td><td>Excellent (GEMM)</td><td>Independent \(O(nd)\) distances</td></tr>
+    <tr><td>SGD / GD</td><td>Great</td><td>Low</td><td>Yes (ring AR)</td><td>Excellent</td><td>Linear batch/gradient sum</td></tr>
+    <tr><td>Random forest</td><td>Good</td><td>High (trees)</td><td>Yes (replicate)</td><td>Good (oblivious)</td><td>Trees independent until vote</td></tr>
+    <tr><td>K-means</td><td>Excellent</td><td>Low</td><td>Yes (centroid sum)</td><td>Excellent</td><td>Only \(k \cdot d\) centroids reduced</td></tr>
+    <tr><td>Decision tree</td><td>Moderate</td><td>Low–mod</td><td>Moderate</td><td>Good (histograms)</td><td>Level sync &amp; \(2^\ell\) histograms</td></tr>
+    <tr><td>SVM (dual / SMO)</td><td>Limited</td><td>Cascade only</td><td>Cascade/RFF only</td><td>Kernel GEMM only</td><td>\(n \times n\) kernel &amp; coupled \(\alpha\)</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead>
     <tr>
-      <td>SGD / gradient methods</td>
-      <td>One gradient per mini-batch</td>
-      <td>Great</td>
+      <th>Method</th>
+      <th>Independent Unit</th>
+      <th>Must Synchronize</th>
+      <th>Scaling Limit</th>
     </tr>
-    <tr>
-      <td>Random forest</td>
-      <td>Trees independent until voting</td>
-      <td>Good</td>
-    </tr>
-    <tr>
-      <td>K-means</td>
-      <td>Centroid sums per iteration</td>
-      <td>Excellent</td>
-    </tr>
-    <tr>
-      <td>Decision tree</td>
-      <td>Data at each split node</td>
-      <td>Moderate</td>
-    </tr>
-    <tr>
-      <td>SVM with SMO</td>
-      <td>Constant working-set updates</td>
-      <td>Okay, then bandwidth-bound</td>
-    </tr>
+  </thead>
+  <tbody>
+    <tr><td>SVM</td><td>Kernel tiles / cascade splits</td><td>\(\alpha\) updates / SV merge</td><td>\(O(n^2)\) memory (solved by RFF)</td></tr>
+    <tr><td>Full-batch GD</td><td>Sample gradients</td><td>Exact average every step</td><td>Network bandwidth (91% comm)</td></tr>
+    <tr><td>Mini-batch SGD</td><td>Micro-batch gradients</td><td>All-reduce every step</td><td>Critical batch size \(B_{\mathrm{noise}}\)</td></tr>
   </tbody>
 </table>
 <div class="key-takeaway">
@@ -692,12 +782,28 @@
 <h2 id="key-industry-applications" class="section-title">Key Industry Applications</h2>
 <ul>
   <li>Recommendation engines are the running example for sparse, speed-critical updates. The parameter server model and Hogwild both suit them, because updates touch few parameters and answers are needed in milliseconds, with about one million concurrent users and recommendations for \(500{,}000\) people. The expected collision count \(S^2 / M\) from Section 7.2.4 is the reason lock-free updates stay safe here: sparse touches rarely land on the same parameter twice.</li>
-  <li>SVM dual form and the kernel trick serve high-feature, low-sample problems. Boundary points carry the decision, pairwise scores replace full comparisons, and \(K(\mathbf{a}, \mathbf{b}) = (\mathbf{a} \cdot \mathbf{b} + 1)^2\) style kernels avoid building lifted vectors. SMO and Cascade SVM are the named parallel SVM trainers, limited by bandwidth.</li>
+  <li>SVM dual form and the kernel trick trade high feature dimension \(d\) for an \(n \times n\) kernel matrix during training (\(8n^2\) B in FP64; \(4n^2\) B in FP32); non-support vectors drop out only at prediction time (\(O(n_{\mathrm{SV}} d)\)). Cascade SVM, kernel row caching, and Random Fourier Features escape the \(O(n^2)\) wall at \(10^6+\) samples.</li>
   <li>Delivery hub placement for Amazon, Flipkart, Instamart, Zepto, and Swiggy is K-means under a business name. Ten million customers, eight hubs, nearest-hub assignment, and average-position updates. Hubs within \(5\) to \(6\) kilometres support fast delivery, now taking about \(30\) minutes under load instead of the original \(10\) minutes.</li>
   <li>Lloyd's algorithm inside scikit-learn is the production form of K-means. Elkan's algorithm pays when centroids are far apart and memory allows stored bounds. Mini-batch K-means pays when the dataset is huge and a sample suffices, accepting noise. Hartigan-Wong pays as a final local refinement after Lloyd's converges.</li>
   <li>Distributed training at \(1024\) GPU scale needs the synchronous and asynchronous choice made deliberately. Synchronous SGD wastes the fleet on stragglers. Asynchronous SGD buys throughput with staleness, measured by \(\tau\), and critical batch size analysis decides how much data each step can use before extra data stops helping.</li>
   <li>Shared-memory processes in Python, one row-major dataset, and standardised features are the single-machine version of the same story: split the records, keep communication out of the distance loop, and respect the Amdahl ceiling \(S(W) = 1 / ((1 - f) + f / W)\) set by whatever sequential fraction remains.</li>
 </ul>
+
+<h2 id="references" class="section-title">References and Resources</h2>
+<ol>
+  <li><strong>[1]</strong> C. Cortes and V. Vapnik, "Support-vector networks," <em>Machine Learning</em>, vol. 20, 1995, pp. 273–297.</li>
+  <li><strong>[2]</strong> J. C. Platt, "Sequential minimal optimization: A fast algorithm for training support vector machines," Microsoft Research Tech. Rep. MSR-TR-98-14, 1998.</li>
+  <li><strong>[3]</strong> H. P. Graf et al., "Parallel support vector machines: The Cascade SVM," <em>NeurIPS</em>, 2005.</li>
+  <li><strong>[4]</strong> L. Bottou, F. E. Curtis, and J. Nocedal, "Optimization methods for large-scale machine learning," <em>SIAM Review</em>, vol. 60, no. 2, 2018.</li>
+  <li><strong>[5]</strong> P. Goyal et al., "Accurate, large minibatch SGD: Training ImageNet in 1 hour," <em>arXiv:1706.02677</em>, 2017.</li>
+  <li><strong>[6]</strong> F. Seide et al., "1-bit stochastic gradient descent and its application to data-parallel distributed training of speech DNNs," <em>Interspeech</em>, 2014.</li>
+  <li><strong>[7]</strong> C.-C. Chang and C.-J. Lin, "LIBSVM: A library for support vector machines," <em>ACM TIST</em>, vol. 2, no. 3, 2011.</li>
+  <li><strong>[8]</strong> A. Rahimi and B. Recht, "Random features for large-scale kernel machines," <em>NeurIPS</em>, 2007.</li>
+  <li><strong>[9]</strong> S. Shalev-Shwartz, Y. Singer, and N. Srebro, "Pegasos: Primal estimated sub-gradient solver for SVM," <em>ICML</em>, 2007.</li>
+  <li><strong>[10]</strong> M. Li et al., "Scaling distributed machine learning with the parameter server," <em>USENIX OSDI</em>, 2014.</li>
+  <li><strong>[11]</strong> B. Recht et al., "Hogwild!: A lock-free approach to parallelizing stochastic gradient descent," <em>NeurIPS</em>, 2011.</li>
+  <li><strong>[12]</strong> S. McCandlish, J. Kaplan, D. Amodei, and OpenAI Dota Team, "An empirical model of large-batch training," <em>arXiv:1812.06162</em>, 2018.</li>
+</ol>
     </main>
   </div>
 </body>

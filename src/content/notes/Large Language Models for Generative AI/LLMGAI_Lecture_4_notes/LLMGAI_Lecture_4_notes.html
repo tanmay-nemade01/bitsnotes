@@ -201,6 +201,27 @@
   <li>INT8 means integer with 8 bits per number.</li>
   <li>NF4 means NormalFloat with 4 bits per number.</li>
 </ul>
+<table>
+  <thead>
+    <tr>
+      <th>Format</th>
+      <th>Bits</th>
+      <th>Type</th>
+      <th>Range (Exponent)</th>
+      <th>Precision (Mantissa)</th>
+      <th>Primary Use Case</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>FP32</td><td>32</td><td>Float</td><td>Huge (8 bits)</td><td>High (23 bits)</td><td>Old standard, "gold" reference</td></tr>
+    <tr><td>BF16</td><td>16</td><td>Float</td><td>Huge (8 bits)</td><td>Low (7 bits)</td><td>Modern training (stable)</td></tr>
+    <tr><td>FP16</td><td>16</td><td>Float</td><td>Small (5 bits)</td><td>Medium (10 bits)</td><td>Mixed-precision training, inference</td></tr>
+    <tr><td>INT8</td><td>8</td><td>Integer</td><td>N/A (uses scale)</td><td>N/A (256 steps)</td><td>Fast inference</td></tr>
+    <tr><td>FP8</td><td>8</td><td>Float</td><td>Tiny (4–5 bits)</td><td>Tiny (2–3 bits)</td><td>Newest, very fast training/inference</td></tr>
+    <tr><td>NF4</td><td>4</td><td>Float</td><td>N/A (16 values)</td><td>N/A (non-uniform)</td><td>QLoRA fine-tuning (storage)</td></tr>
+    <tr><td>INT4</td><td>4</td><td>Integer</td><td>N/A (uses scale)</td><td>N/A (16 steps)</td><td>Fast inference (extreme)</td></tr>
+  </tbody>
+</table>
 <p>In a floating point number, some bits are reserved for the exponent. Other bits are reserved for the mantissa. Model weights were once stored in FP32 as a matter of routine. Model size then kept growing. People started trying newer types such as BF16 and FP16, which are widely used today for training and inference.</p>
 <p>The exact bit layout of FP16, BF16, and FP32 is not needed here. What matters is the practical meaning. A lower precision number uses less memory. It also carries less fine detail. That trade-off is the heart of quantization.</p>
 <div class="key-concept">
@@ -252,7 +273,7 @@
 <p>Quantization is not just chopping bits off a number. Moving from 32 bits to 16 bits, or from 16 bits to 4 bits, needs an algorithm. That algorithm needs some constants to do the conversion well.</p>
 <p>Those constants are computed block by block. Weights are divided into blocks of 64. A set of constants is computed for each block. With billions of weights, the constants themselves become huge in number.</p>
 <p>For scale: a 7 billion weight model has \(7 \times 10^9 / 64 \approx 109\) million blocks of 64 weights. Even one set of constants per block then means over a hundred million stored constant values before the weights themselves are counted.</p>
-<p>Double quantization means quantizing those constants as well. The constants are stored at lower precision too. The QLoRA experiments reported a saving of about 3 GB from this step. Three gigabytes is a huge saving when memory is the limiting factor — it can be the difference between a job that OOMs (runs out of memory) and a job that starts at all.</p>
+<p>Double quantization means quantizing those constants as well. Each block of 64 weights needs an FP32 scale constant (<strong>0.5 bits/param</strong> overhead). Quantizing these constants to 8-bit cuts overhead to <strong>~0.127 bits/param</strong>, saving <strong>~3 GB on a 65B model</strong> (and ~0.33 GB on a 7B model). That saving can be the difference between a job that OOMs (runs out of memory) and a job that starts at all.</p>
 <div class="key-concept">
   <p><strong>Double quantization quantizes the quantizer.</strong> The first quantization stores weights in 4 bits using per-block constants. The second quantization stores those constants themselves at lower precision. Nothing about the model changes; only the bookkeeping overhead of quantization shrinks.</p>
 </div>
@@ -262,7 +283,7 @@
   <p><strong>Q:</strong> What is the virtual memory concept from an operating system? <strong>A:</strong> If physical memory is not enough, help is taken from secondary storage. Memory is stored in pages. When a page is required, it is loaded into memory and processed. Otherwise it stays on disk. That is paging. The same idea at the model scale: work with the page you need now, and keep the rest in the larger, slower store until it is called for.</p>
 </div>
 <p>In computing-system language this idea is often called unified memory. CPU RAM and GPU RAM can be combined for training, fine-tuning, or inference. GPU RAM is small compared with CPU RAM. Combining them gives a larger pool to work from.</p>
-<p>With paged optimizers, pages of weights or optimizer state are loaded on demand. Only the page needed for the current step sits in the fast memory. The rest stays in the larger, slower store. The same paging idea returns later in paged attention for serving.</p>
+<p>With paged optimizers, pages of optimizer state are offloaded to CPU RAM via <strong>CUDA unified memory</strong> during GPU memory spikes (such as long sequences), preventing out-of-memory crashes. Only the page needed for the current step sits in fast GPU memory. The same paging idea returns later in paged attention for serving.</p>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Paging trades speed for capacity. Loading a page from the slower store takes time, so paging rescues a job that would otherwise fail for lack of memory, but it does not make that job fast. It is a capacity tool, not a speed tool.</p>
 </div>
@@ -276,13 +297,13 @@
   <p><strong>Hook:</strong> Why train a giant model by keeping almost all of it frozen and untouched? Because the knowledge is already in the frozen weights. QLoRA only needs to steer that knowledge toward a new task, and steering needs far less memory than rewriting every weight.</p>
 </div>
 <h3 id="4.2.1" class="subsection-title">4.2.1 End-to-End Procedure</h3>
-<p>QLoRA is LoRA on a quantized base model. There are two parts. One part is the pre-trained base model, which is kept frozen. The other part is the pair of LoRA matrices, which are trained.</p>
+<p>QLoRA (Dettmers et al., 2023) is LoRA on a 4-bit quantized base model, famously fine-tuning a <strong>65B model on a single 48 GB GPU</strong> while matching 16-bit fine-tuning performance. Its <strong>NF4</strong> format places its 16 levels at normal-distribution quantiles (densest near zero). There are two parts: the frozen 4-bit base model and the small trainable LoRA matrices.</p>
 <div class="key-concept">
   <p><strong>Purpose and parts:</strong> The frozen 4-bit base model supplies pre-trained knowledge. The small trainable LoRA matrices supply task-specific change. Freezing the base is what makes the memory saving possible, because frozen weights need no gradients and no optimizer state.</p>
 </div>
 <p>The base model is loaded at 4-bit precision in NF4 format. Its weights are not updated during fine-tuning. This is the source of the memory saving. A model with tens or hundreds of billions of parameters can be loaded in 4 bits even on a smaller GPU.</p>
 <p>Real-world: Model families such as Llama and Qwen come in variants from about 0.5 billion parameters up to 300 or 400 billion parameters. Larger models have more capacity. Loading a 160 GB model in full precision needs very large memory. Loading it in 4 bits needs far less.</p>
-<p>The LoRA matrices are attached and initialized in the usual LoRA way. The B matrix starts at zero. The A matrix starts with random normally distributed numbers. These matrices are kept at 16-bit precision, either BF16 or FP16.</p>
+<p>The LoRA matrices are attached and initialized in the usual LoRA way. The B matrix starts at zero. The A matrix starts with random normally distributed numbers. These matrices are kept at 16-bit precision—<strong>BF16 by default, or FP16 on GPUs without BF16 support (such as T4)</strong>.</p>
 <p>Starting B at zero matters. At the first step, the LoRA path contributes nothing, so the model behaves exactly like the pre-trained base model. Training then grows the adjustment from zero, rather than disturbing the base model with random noise at the start.</p>
 <p>Training then runs a forward pass and a backward pass. The standard layer equation is output equals input times weight. In words, the output of a layer is the input multiplied by the weights.</p>
 <p>\[ \text{output} = XW \]</p>
@@ -314,7 +335,7 @@
   </svg>
   <figcaption><strong>Figure 4.2:</strong> Weights stay stored at 4 bits. Each layer briefly dequantizes to 16 bits for the forward computation, uses the result, and discards the temporary copy.</figcaption>
 </figure>
-<p>During the backward pass, the mechanism is standard LoRA. Gradient updates happen only in the LoRA path. The pre-trained weights receive no gradient update. Because those weights are not touched, no dequantization is needed for them in the backward pass.</p>
+<p>During the backward pass, the mechanism is standard LoRA with on-the-fly dequantization. <strong>Gradients still flow backward through the frozen base weights</strong> (which are dequantized on the fly to BF16 for the backward matrix multiplication, then discarded again) so gradients reach earlier layers' LoRA adapters. However, no weight gradients or optimizer states are stored for \(W\)—only the LoRA weights \(A\) and \(B\) are updated.</p>
 <p>Memory saving is the huge advantage here. Fine-tuning a very large model becomes possible on hardware that could not hold the model in 16 bits. Even a GPU smaller than the full-precision model size can fine-tune it this way.</p>
 <div class="example-box">
   <p><strong>Worked memory check:</strong> A 7 billion weight base stored at 16 bits needs \(7 \times 10^9 \times 16 / 8 = 14\) GB for weights alone. Stored at 4-bit NF4 it needs \(7 \times 10^9 \times 4 / 8 = 3.5\) GB. The frozen base therefore fits in roughly one quarter of the 16-bit storage, and the gap widens for larger models: a model family variant described as a 160 GB full-precision load drops to a few tens of gigabytes at 4 bits. <strong>Sense-check:</strong> only the stored copy shrinks; temporary 16-bit copies exist during each forward computation and are then discarded.</p>
@@ -361,9 +382,7 @@
   <p><strong>Hook:</strong> Training is expensive, and several fine-tuned versions of one base model may already exist — one good at chat, one at code, one at mathematics. Can their weights simply be blended into a single model that keeps a share of each skill?</p>
 </div>
 <h3 id="4.3.1" class="subsection-title">4.3.1 Weighted Averaging Worked Example</h3>
-<p>Model merging combines several models into one. Take different versions of the same base model. For example, take a chat variant, a base variant, and a code variant of the same 7 billion parameter family. Each model has all the layers and all the weights.</p>
-<p>Merging means combining the weights, because weights are numbers. Corresponding layer weights are combined number by number. The merged model then carries the capabilities of all three: chat, mathematics, and code.</p>
-<p>The first method, shown in the Model Soups work, is simple linear weighted averaging. Each model gets a coefficient. The merged weight is the weighted sum of the individual weights.</p>
+<p>Model merging combines several compatible fine-tuned models into one. For example, take <strong>Llama 2 chat (7B), Llemma (7B, mathematics), and CodeLlama (7B)</strong>—three specialized 7B models sharing the same Llama 2 base. Corresponding layer weights are combined number by number, producing a single 7B chat/code/math model. As shown in <strong>Model Soups</strong> (Wortsman et al., 2022), averaging weights improves accuracy and robustness <em>without increasing inference time</em> (unlike ensembling, serving cost stays fixed at one model).</p>
 <p>In general form, for models with weights \(W_1, W_2, \ldots, W_M\) and coefficients \(\alpha_1, \ldots, \alpha_M\) that sum to 1, the merged weight is:</p>
 <p>\[ W_{\text{merged}} = \sum_{i=1}^{M} \alpha_i W_i \]</p>
 <p>Here each \(W_i\) is the weight of model \(i\) at one corresponding position, and \(\alpha_i\) is the share given to that model. The coefficients summing to 1 keep the merged value on the same scale as the original weights.</p>
@@ -371,7 +390,7 @@
 <p>\[ W_{\text{merged}} = 0.5 \times 0.12 + 0.5 \times 0.06 \]</p>
 <p>Here \(0.12\) is a weight value from the first model and \(0.06\) is the corresponding weight value from the second model. The coefficient \(0.5\) is applied to each model.</p>
 <div class="example-box">
-  <p><strong>Worked computation:</strong> \(0.12 \times 0.5 = 0.06\). Then \(0.06 \times 0.5 = 0.03\). Adding them gives \(0.06 + 0.03 = \mathbf{0.09}\). So the merged weight is <strong>0.09</strong>. <strong>Sense-check:</strong> 0.09 lies between 0.06 and 0.12, exactly where an equal blend of the two values should lie.</p>
+  <p><strong>Worked computation (2-layer weight averaging, \(\alpha = 0.5\) each):</strong> At a single entry, \(0.12 \times 0.5 + 0.06 \times 0.5 = 0.06 + 0.03 = \mathbf{0.09}\). Across two tiny layers: Layer 1 averages \(\begin{bmatrix}0.12 &amp; 0.07 \\ 0.05 &amp; \dots\end{bmatrix}\) and \(\begin{bmatrix}0.06 &amp; 0.10 \\ 0.13 &amp; \dots\end{bmatrix}\) → \(\begin{bmatrix}0.09 &amp; 0.085 \\ 0.09 &amp; \dots\end{bmatrix}\); Layer 2 averages \(\begin{bmatrix}0.05 &amp; 0.12 \\ 0.13 &amp; \dots\end{bmatrix}\) and \(\begin{bmatrix}0.56 &amp; 0.81 \\ 0.23 &amp; \dots\end{bmatrix}\) → \(\begin{bmatrix}0.305 &amp; 0.465 \\ 0.18 &amp; \dots\end{bmatrix}\). Every merged entry sits midway between its two parents.</p>
 </div>
 <p>The same arithmetic extends to three models with equal shares of \(1/3\). Suppose the corresponding weights are 0.12, 0.06, and 0.18. Then the merged weight is \((0.12 + 0.06 + 0.18) / 3 = 0.36 / 3 = 0.12\), which again sits between the smallest and largest inputs.</p>
 <figure class="visual-intuition">
@@ -459,7 +478,7 @@
 <p>Masked self-attention uses only previous tokens. The next token is hidden by masking. Masked positions are set so that attention cannot look at them. A decoder is autoregressive in nature, meaning it predicts the next word. While predicting, it must not look into the future of the training data. It looks at past words only, computes self-attention over them, and produces the output.</p>
 <p>That masking rule is what makes training match generation. During training, the full target sentence is present, so the model must be prevented from peeking at the answer token it is supposed to predict. The mask enforces that prevention position by position: token \(t\) may use tokens \(1\) through \(t\) and nothing later.</p>
 <p>Cross-attention is an extra attention used only in the encoder-decoder architecture. It connects the decoder to the encoder output. In the classical diagram, the encoder has input embeddings, position encoding, and \(N\) layers of multi-head self-attention with a feed-forward network. The decoder has masked multi-head attention, then cross-attention to the encoder, then a feed-forward network.</p>
-<p>In a decoder-only architecture, the cross-attention layer is absent. There is no encoder output to attend to. Only masked self-attention and the feed-forward network remain, repeated layer after layer.</p>
+<p>In a decoder-only architecture, the cross-attention layer is absent. There is no encoder output to attend to. Only masked self-attention and the feed-forward network remain, repeated layer after layer. Looking at the original Vaswani et al. (2017) Transformer block, four <strong>places for improvements</strong> drive modern LLMs: <strong>Positional Encoding</strong>, <strong>Attention</strong>, <strong>Layer Norm</strong>, and <strong>Feed Forward</strong>.</p>
 <p>A common mix-up is worth stating directly. Self-attention is not encoder-only, and it is not decoder-only. Both sides use it. The encoder uses the bidirectional form. The decoder uses the masked form. Cross-attention is separate, and decoder-only models do not have it.</p>
 <table>
   <thead>
@@ -516,7 +535,7 @@
 <p>A simplified GPT-1 style architecture shows the decoder-only block in full. Text is tokenized first. Each token gets a token embedding and a position embedding.</p>
 <p>Then each block has two sublayers. The first sublayer is masked multi-head self-attention, followed by layer normalization and a skip connection. This is the attention sublayer. The second sublayer is the feed-forward network, also with normalization and a skip connection. This is the feed-forward sublayer.</p>
 <p>After the blocks, a head makes the prediction. In GPT-1 there was a text prediction head and a task classifier head. In general large language model terms this final part is called the language modeling head. The blocks just named — token embedding, position embedding, masked multi-head attention, normalization, skip connections, and feed-forward network — are the building blocks of the decoder-only architecture.</p>
-<p>The order inside one block is worth fixing in memory, because later sections zoom into each piece. Step one: add token and position embeddings. Step two: run masked multi-head attention, normalize, and add the skip connection. Step three: run the feed-forward network, normalize, and add the skip connection. Step four: repeat the block many times, then apply the language modelling head to predict the next token.</p>
+<p>The order inside one original Post-Norm block is worth fixing in memory: step one adds token and position embeddings; step two runs masked multi-head attention, <strong>adds the skip connection, and applies normalization</strong>; step three runs the feed-forward network, <strong>adds the skip connection, and applies normalization</strong>; step four repeats the block many times and applies the language modelling head. (Modern Pre-Norm placement, covered in Section 4.8, moves normalization before each sublayer.)</p>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> The skip connection carries the block input forward around each sublayer. Confusing the skip path with the sublayer path is at the root of the pre-norm versus post-norm question in Section 4.8, where exactly the normalization sits relative to that addition changes gradient flow.</p>
 </div>
@@ -548,7 +567,7 @@
 <div class="example-box">
   <p><strong>Tiny numeric trace:</strong> Suppose token 3 has raw scores \(2\) and \(0\) against tokens 1 and 2, and \(d_k = 4\), so the scale is \(\sqrt{4} = 2\). Scaled scores are \(2/2 = 1\) and \(0/2 = 0\). Softmax gives weights \(e^1/(e^1 + e^0) \approx 0.731\) and \(1/(e^1 + 1) \approx 0.269\). If \(V_1 = [1, 0]\) and \(V_2 = [0, 1]\), the output is \(0.731[1,0] + 0.269[0,1] = \mathbf{[0.731,\ 0.269]}\). <strong>Sense-check:</strong> the weights sum to 1, and the output leans toward \(V_1\) because token 1 scored higher.</p>
 </div>
-<p>In the decoder, one extra step sits before softmax. Future positions are masked, so their scores are set aside and receive zero weight. Token 3 therefore attends only to tokens 1, 2, and itself, never to tokens that have not happened yet.</p>
+<p>In the decoder, one extra step sits before softmax. Future positions are masked, so their scores receive zero weight. Token 3 therefore attends only to tokens 1, 2, and itself. During training, the entire \(N \times N\) lower-triangular causal attention matrix (e.g., for <code>"My name is Maarten"</code>) is computed in one parallel pass.</p>
 <h3 id="4.5.3" class="subsection-title">4.5.3 Dimensions and Worked Example</h3>
 <p>Dimensions make the computation concrete. Let \(N\) be the input sequence length, meaning the number of tokens. Let \(D\) be the model dimension, which is the same as the embedding dimension. Every token is a vector of length \(D\).</p>
 <p>The input matrix \(X\) has shape \(N\) by \(D\). Each query vector has length \(d_k\). Each value vector has length \(d_v\). The number of heads is written \(h\).</p>
@@ -586,7 +605,7 @@
     <line x1="260" y1="100" x2="295" y2="95" stroke="#9333ea" stroke-width="2" marker-end="url(#fig45-flow-arrow)" />
     <line x1="260" y1="155" x2="295" y2="108" stroke="#9333ea" stroke-width="2" marker-end="url(#fig45-flow-arrow)" />
     <rect x="425" y="70" width="65" height="50" rx="8" fill="#fff7ed" stroke="#ea580c" stroke-width="2" />
-    <text x="457" y="92" fill="#7c2d12" font-size="12px" font-weight="bold" text-anchor="middle">W_O</text>
+    <text x="457" y="92" fill="#7c2d12" font-size="12px" font-weight="bold" text-anchor="middle">W<tspan dy="3" font-size="9px">O</tspan></text>
     <text x="457" y="108" fill="#64748b" font-size="11px" text-anchor="middle">Project</text>
     <line x1="395" y1="95" x2="425" y2="95" stroke="#ea580c" stroke-width="2" marker-end="url(#fig45-flow-arrow)" />
   </svg>
@@ -596,14 +615,56 @@
 <p>Multi-head attention divides the input representation into heads. Each head has its own query, key, and value. Each head works on a certain aspect of the input. In language terms, one head may work on syntax rules while another works on meaning. Every head tries to learn some pattern of the language.</p>
 <p>The head outputs are concatenated. That concatenated result is multiplied by an output projection matrix \(W_O\). This step restores the input dimension. The input was \(N\) by \(D\). After concatenation the width may not equal \(D\). The projection brings it back to \(N\) by \(D\).</p>
 <p>This projection is learnable. Reducing or raising a dimension is not done by simply deleting or adding bits. Some interaction must be preserved, and a learned matrix preserves it. Wherever such up or down projection matrices appear in transformers or LoRA, they are learnable matrices.</p>
-<p>The learnable matrices of an attention layer are \(W_Q\), \(W_K\), \(W_V\), and \(W_O\). Those four matrices hold the attention layer weights.</p>
-<h3 id="4.5.5" class="subsection-title">4.5.5 Student Questions and Answers</h3>
+<p>Formally, each head computes \(\operatorname{head}_i = \operatorname{SelfAttention}(Q_i, K_i, V_i) = \operatorname{softmax}(\operatorname{mask}(Q_i K_i^\top / \sqrt{d_k})) V_i\), and multi-head attention combines all \(h\) heads via concatenation (\(\oplus\)) followed by the learned output projection \(W^O \in \mathbb{R}^{(h d_v) \times d_{\text{model}}}\):</p>
+<p>\[ \operatorname{MultiHeadAttention}(X) = (\operatorname{head}_1 \oplus \operatorname{head}_2 \oplus \cdots \oplus \operatorname{head}_h) W^O \]</p>
+<p>\(W^O\) serves two roles: it mixes information across all heads into every output dimension, and it restores width \(d_{\text{model}}\) so residual addition works. The learnable matrices of an attention layer are \(W_Q\), \(W_K\), \(W_V\), and \(W_O\).</p>
+<h3 id="4.5.5" class="subsection-title">4.5.5 Worked Numerical Examples: Self-Attention and Multi-Head Attention</h3>
+<div class="example-box">
+  <p><strong>Worked Example A — Self-Attention on "Cats eat fish" (\(N = 3,\; d_{\text{model}} = 2,\; d_k = 2\), bidirectional).</strong></p>
+  <p><em>Step 1 (Embeddings \(X\)):</em> <code>Cats</code> → \([1,0]\), <code>eat</code> → \([0,1]\), <code>fish</code> → \([1,1]\).</p>
+  <p>\[ X = \begin{bmatrix} 1 &amp; 0 \\ 0 &amp; 1 \\ 1 &amp; 1 \end{bmatrix}, \quad W_Q = \begin{bmatrix} 1 &amp; 0 \\ 0 &amp; 1 \end{bmatrix}, \quad W_K = \begin{bmatrix} 1 &amp; 1 \\ 0 &amp; 1 \end{bmatrix}, \quad W_V = \begin{bmatrix} 2 &amp; 0 \\ 0 &amp; 3 \end{bmatrix} \]</p>
+  <p><em>Step 2 (Projections):</em></p>
+  <p>\[ Q = X W_Q = \begin{bmatrix} 1 &amp; 0 \\ 0 &amp; 1 \\ 1 &amp; 1 \end{bmatrix}, \quad K = X W_K = \begin{bmatrix} 1 &amp; 1 \\ 0 &amp; 1 \\ 1 &amp; 2 \end{bmatrix}, \quad V = X W_V = \begin{bmatrix} 2 &amp; 0 \\ 0 &amp; 3 \\ 2 &amp; 3 \end{bmatrix} \]</p>
+  <p><em>Steps 3–4 (Raw scores and scale by \(\sqrt{d_k} = \sqrt{2} \approx 1.414\)):</em></p>
+  <p>\[ Q K^\top = \begin{bmatrix} 1 &amp; 0 &amp; 1 \\ 1 &amp; 1 &amp; 2 \\ 2 &amp; 1 &amp; 3 \end{bmatrix} \quad \xrightarrow{\div \sqrt{2}} \quad \begin{bmatrix} 0.71 &amp; 0.00 &amp; 0.71 \\ 0.71 &amp; 0.71 &amp; 1.41 \\ 1.41 &amp; 0.71 &amp; 2.12 \end{bmatrix} \]</p>
+  <p><em>Step 5 (Row-wise Softmax → Attention Matrix \(A\)):</em> row 1 (<code>Cats</code>): \([2.03, 1.00, 2.03] \div 5.06 = [0.40, 0.20, 0.40]\); row 2 (<code>eat</code>): \([2.03, 2.03, 4.10] \div 8.16 = [0.25, 0.25, 0.50]\); row 3 (<code>fish</code>): \([4.10, 2.03, 8.33] \div 14.46 = [0.28, 0.14, 0.58]\). Every row sums to \(1.00\); <code>eat</code> attends 50% to <code>fish</code>, 25% to <code>Cats</code>, and 25% to itself.</p>
+  <p><em>Step 6 (Output \(A \cdot V\)):</em> For <code>eat</code>: \(0.25[2,0] + 0.25[0,3] + 0.50[2,3] = [1.50, 2.25]\).</p>
+  <p>\[ \text{Output} = A \cdot V = \begin{bmatrix} 1.60 &amp; 1.80 \\ 1.50 &amp; 2.25 \\ 1.72 &amp; 2.16 \end{bmatrix} \]</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked Example B — Multi-Head Attention on "Red apple" (\(N = 2,\; d_{\text{model}} = 4,\; h = 2,\; d_k = 2\)).</strong></p>
+  <p><em>Steps 1–2 (Input \(X\) and projected \(Q, K, V\), bar marks Head 1 | Head 2 split):</em> <code>Red</code> → \([1,0,2,1]\), <code>apple</code> → \([0,1,1,3]\). In real implementations we project the full embeddings via \(W_Q, W_K, W_V\) first and then split \(Q, K, V\)—we do not slice raw embeddings.</p>
+  <p>\[ Q = \begin{bmatrix} 2 &amp; 0 &amp; \mid &amp; 1 &amp; 1 \\ 0 &amp; 2 &amp; \mid &amp; 3 &amp; 0 \end{bmatrix}, \quad K = \begin{bmatrix} 1 &amp; 2 &amp; \mid &amp; 2 &amp; 0 \\ 2 &amp; 1 &amp; \mid &amp; 0 &amp; 2 \end{bmatrix}, \quad V = \begin{bmatrix} 1 &amp; 0 &amp; \mid &amp; 4 &amp; 2 \\ 0 &amp; 3 &amp; \mid &amp; 1 &amp; 5 \end{bmatrix} \]</p>
+  <p><em>Step 3–4 (Per-head attention, \(\sqrt{d_k} = \sqrt{2} \approx 1.414\)):</em></p>
+  <p><strong>Head 1 (modifier–noun):</strong> \(Q_1 K_1^\top = \begin{bmatrix} 2 &amp; 4 \\ 4 &amp; 2 \end{bmatrix} \xrightarrow{\div \sqrt{2}} \begin{bmatrix} 1.41 &amp; 2.83 \\ 2.83 &amp; 1.41 \end{bmatrix} \xrightarrow{\text{softmax}} A_1 = \begin{bmatrix} 0.20 &amp; 0.80 \\ 0.80 &amp; 0.20 \end{bmatrix}\), \(\text{Head}_1 = A_1 V_1 = \begin{bmatrix} 0.20 &amp; 2.40 \\ 0.80 &amp; 0.60 \end{bmatrix}\).</p>
+  <p><strong>Head 2 (self-identity):</strong> \(Q_2 K_2^\top = \begin{bmatrix} 2 &amp; 2 \\ 6 &amp; 0 \end{bmatrix} \xrightarrow{\div \sqrt{2}} \begin{bmatrix} 1.41 &amp; 1.41 \\ 4.24 &amp; 0.00 \end{bmatrix} \xrightarrow{\text{softmax}} A_2 = \begin{bmatrix} 0.50 &amp; 0.50 \\ 0.99 &amp; 0.01 \end{bmatrix}\), \(\text{Head}_2 = A_2 V_2 = \begin{bmatrix} 2.50 &amp; 3.50 \\ 3.97 &amp; 2.03 \end{bmatrix}\).</p>
+  <p><em>Steps 5–6 (Concatenate \(Z\) and output projection \(W_O\)):</em></p>
+  <p>\[ Z = \begin{bmatrix} 0.20 &amp; 2.40 &amp; 2.50 &amp; 3.50 \\ 0.80 &amp; 0.60 &amp; 3.97 &amp; 2.03 \end{bmatrix}, \quad W_O = \begin{bmatrix} 1 &amp; 0 &amp; 1 &amp; 0 \\ 0 &amp; 1 &amp; 0 &amp; 0 \\ 1 &amp; 0 &amp; 0 &amp; 1 \\ 0 &amp; 1 &amp; 0 &amp; 1 \end{bmatrix}, \quad Z W_O = \begin{bmatrix} 2.70 &amp; 5.90 &amp; 0.20 &amp; 6.00 \\ 4.77 &amp; 2.63 &amp; 0.80 &amp; 6.00 \end{bmatrix} \]</p>
+  <p>Compute cost is virtually identical to single-head attention of full width \(d_{\text{model}} = 4\).</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Stage</th>
+      <th>Tensor Shape (\(N \times d\))</th>
+      <th>Purpose</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Input \(X\)</td><td>\(2 \times 4\)</td><td>Initial token embeddings</td></tr>
+    <tr><td>Projected \(Q, K, V\)</td><td>\(2 \times 4\)</td><td>Linearly projected queries, keys, and values</td></tr>
+    <tr><td>Per-Head \(Q_i, K_i, V_i\)</td><td>\(2 \times (2 \times 2)\)</td><td>Split across \(h = 2\) heads of width \(d_k = 2\)</td></tr>
+    <tr><td>Concatenated \(Z\)</td><td>\(2 \times 4\)</td><td>Parallel head outputs stitched side by side</td></tr>
+    <tr><td>Final Output (\(Z W_O\))</td><td>\(2 \times 4\)</td><td>Cross-head features mixed; ready for residual addition</td></tr>
+  </tbody>
+</table>
+<h3 id="4.5.6" class="subsection-title">4.5.6 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> The concatenation of the 8 head shapes is not clear. Is concatenation the same as addition? <strong>A:</strong> No. Concatenation is not addition. In addition, values would be summed into the same shape. In concatenation, the head outputs are placed side by side. Eight outputs of width 64 placed side by side give width 512. That is why the symbol used is not an addition symbol.</p>
 </div>
 <p>Addition would merge widths 64 and 64 into width 64. Concatenation keeps both blocks and merges widths into 128. Keeping the blocks separate is what preserves each head's separate pattern until \(W_O\) mixes them.</p>
 <div class="important-note">
-  <p><strong>Q:</strong> Each head gets different context from 64 dimensions. How does a head learn a different pattern? <strong>A:</strong> Think of a simple toy representation. Let dimension 1 mean living thing, dimension 2 mean male, dimension 3 mean food, and dimension 4 mean object. The word king gets a high value for living thing and a low value for food. Queen is also a living thing, so that dimension is high for her too. Apple and orange get high values for food and low values for male. Now scale this up. In a 512 dimensional representation, each dimension carries some characteristic of the token. Split 512 into 8 groups of 64. One head can learn patterns about living beings. Another head can learn patterns about gender. Another can learn patterns about food. The projection matrices do the learning during training. At runtime the token embedding from the previous layer is divided across the heads. So for the word king, the head tracking the male pattern gives a high output, while the food head gives a low output. Context such as bank versus river bank only becomes available once a sentence is processed.</p>
+  <p><strong>Q:</strong> Each head gets different context from 64 dimensions. How does a head learn a different pattern? <strong>A:</strong> Think of a simple toy representation. Let dimension 1 mean living thing, dimension 2 mean male, dimension 3 mean food, and dimension 4 mean object. The word king gets a high value for living thing and a low value for food. Queen is also a living thing, so that dimension is high for her too. Apple and orange get high values for food and low values for male. Now scale this up. In a 512 dimensional representation, each dimension carries some characteristic of the token. Split 512 into 8 groups of 64. One head can learn patterns about living beings. Another head can learn patterns about gender. Another can learn patterns about food. The projection matrices do the learning during training. In implementation, we project the full input \(X\) through \(W_Q, W_K, W_V\) first (or per-head \(W_i^Q, W_i^K, W_i^V\)) and split the resulting \(Q, K, V\) across heads rather than slicing raw embeddings directly. So for the word king, the head tracking the male pattern gives a high output, while the food head gives a low output. Context such as bank versus river bank only becomes available once a sentence is processed.</p>
 </div>
 <p>Dimension confusion is the usual source of errors here. Redoing these few steps with pen and paper, tracking \(N\), \(D\), \(d_k\), and \(d_v\) at each step, makes query, key, and value shapes clear. The input to the first multi-head layer is the token embedding. For later layers, the input comes from the previous layer.</p>
 <div class="key-takeaway">
@@ -635,7 +696,7 @@
 <p>Here \(\operatorname{RMS}(x)\) is the root mean square of the token vector across its dimensions, and \(g\) is the single learnable scale parameter. The small constant \(\epsilon\) is added inside the root, under the square root with the mean of squares, so division stays safe when the vector is all zeros.</p>
 <p>For the same toy vector \(x = [2, 4, 4, 4]\): mean of squares is \((4 + 16 + 16 + 16)/4 = 52/4 = 13\), so RMS is \(\sqrt{13} \approx 3.61\). Dividing gives \([2/3.61, 4/3.61, 4/3.61, 4/3.61] \approx [0.55, 1.11, 1.11, 1.11]\) before scaling by \(g\). Note the difference from layer normalization: these values do not average to zero, and they are not shifted to do so.</p>
 <p>The idea is to control the magnitude of the numbers. One activation may be very small and another very large. RMSNorm brings magnitudes into a reasonable range. It does not force the values to center at zero mean. Experiments reported RMSNorm as 7 to 64 percent faster than layer normalization, with no observed loss in accuracy.</p>
-<p>Almost all large language models today use RMSNorm instead of layer normalization. A hidden vector with very high variance, with values like 0 and 38 mixed together, comes out with mean and variance in a reasonable range after RMSNorm. The mean is not forced to zero and the variance is not forced to one.</p>
+<p>Almost all large language models today use <strong>RMSNorm</strong> (Llama 1–3, Mistral, Qwen 2/2.5/3, DeepSeek-V2/V3, Gemma), whereas older models such as GPT-2 and BERT used <strong>LayerNorm</strong>. Because normalization runs per token across its \(D\) features, it does not depend on batch size or sequence length. On the sample vector \([5.61, 14.32, 0.00, 34.88, 38.70, 11.29]\) (mean \(17.47\), variance \(207.91\)), <strong>LayerNorm</strong> yields \([-0.82, -0.22, -1.21, 1.21, 1.47, -0.43]\) (mean \(0.00\), variance \(1.00\)), while <strong>RMSNorm</strong> yields \([0.25, 0.63, 0.00, 1.54, 1.71, 0.50]\) (mean \(0.77\), variance \(0.41\)).</p>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 200" role="img" aria-label="Normalization brings wide-ranging values onto a common scale" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -715,8 +776,8 @@
 </div>
 <h3 id="4.7.2" class="subsection-title">4.7.2 Dimensions and Parameter Count</h3>
 <p>The feed-forward network has two matrices. \(W_1\) takes the input from the attention output and expands it to a hidden size \(d_{ff}\). \(W_2\) brings it back to \(D\). The verbal form is: first linear layer, nonlinearity, second linear layer, with no softmax at the end.</p>
-<p>\[ \operatorname{FFN}(x) = W_2 \, \phi(W_1 x) \]</p>
-<p>Here \(x\) is the block input after attention, \(W_1\) is the first linear matrix of shape \(D\) by \(d_{ff}\), \(\phi\) is the nonlinearity between the layers, and \(W_2\) is the second linear matrix of shape \(d_{ff}\) by \(D\). Bias terms are not shown in this form; many modern designs omit biases in these matrices, and the lecture's verbal account does not include them. The output layer has no nonlinear transformation. It is a plain linear layer.</p>
+<p>\[ \operatorname{FFN}(x) = \operatorname{ReLU}(x W_1 + b_1) W_2 + b_2 \]</p>
+<p>Here \(x\) is the row vector after attention, \(W_1 \in \mathbb{R}^{d \times d_{ff}}\) expands it, \(W_2 \in \mathbb{R}^{d_{ff} \times d}\) projects it back, and modern models swap ReLU for GELU or SiLU and often omit biases \(b_1, b_2\). The output layer has no nonlinear transformation—it is a plain linear layer.</p>
 <p>In the original transformer, \(D = 512\) and \(d_{ff} = 2048\). So the input layer has 512 neurons, the hidden layer has 2048 neurons, and the output layer has 512 neurons again. \(W_1\) has shape \(512\) by \(2048\). \(W_2\) has shape \(2048\) by \(512\).</p>
 <div class="example-box">
   <p><strong>Parameter count, step by step:</strong> Attention has four matrices \(W_Q, W_K, W_V, W_O\). With \(h\) heads each of dimension \(D/h\), the query projection across all heads is \(D \times D\), so each of \(W_Q, W_K, W_V, W_O\) holds \(D^2\) parameters in the vanilla setting. Total attention parameters: \(4D^2\).</p>
@@ -737,7 +798,7 @@
     <line x1="140" y1="87" x2="180" y2="87" stroke="#3b82f6" stroke-width="2" marker-end="url(#fig47-flow-arrow)" />
     <rect x="185" y="45" width="125" height="85" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="2" />
     <text x="247" y="80" fill="#92400e" font-size="12px" font-weight="bold" text-anchor="middle">Hidden layer</text>
-    <text x="247" y="98" fill="#64748b" font-size="11px" text-anchor="middle">d_ff = 2048</text>
+    <text x="247" y="98" fill="#64748b" font-size="11px" text-anchor="middle">d<tspan dy="3" font-size="9px">ff</tspan><tspan dy="-3"> = 2048</tspan></text>
     <text x="247" y="114" fill="#64748b" font-size="11px" text-anchor="middle">Nonlinearity inside</text>
     <line x1="310" y1="87" x2="350" y2="87" stroke="#3b82f6" stroke-width="2" marker-end="url(#fig47-flow-arrow)" />
     <rect x="355" y="60" width="110" height="55" rx="8" fill="#f0fdf4" stroke="#16a34a" stroke-width="2" />
@@ -780,7 +841,7 @@
 <p>\[ y = x + \operatorname{Sublayer}\left(\operatorname{Norm}(x)\right) \]</p>
 <p>Here \(\operatorname{Norm}(x)\) rescales the input before processing, \(\operatorname{Sublayer}\) works on the normalized copy, and the addition at the end adds the original, unnormalized \(x\) back.</p>
 <p>The skip connection then carries the original, unnormalized input. The normalized input is not what gets added at the end. So the forward path keeps an untouched copy of the input, and the backward pass has a clean direct path for gradients. No gradient passes through the normalization layer on that path.</p>
-<p>Mathematically, post-norm normalizes the processed output of the sublayer. Pre-norm normalizes only the input to the sublayer. The change was adopted because experiments showed better accuracy and training behavior. Llama 3 at 8 billion parameters uses RMSNorm with pre-norm: the input to each layer is first normalized, then processed. Models up to about 7 billion parameters retained post-norm placement in some designs, using RMSNorm after the layer while keeping normalization inside the skip connection, so the direct path is preserved there as well. The common direction in modern architectures is to keep normalization inside the skip connection, with a direct path in both forward and backward passes.</p>
+<p>Mathematically, post-norm normalizes the processed output of the sublayer, whereas pre-norm normalizes only the input to the sublayer (Xiong et al., 2020). <strong>Llama 3</strong> uses RMSNorm with pre-norm. <strong>OLMo 2 7B</strong> places RMSNorm after the sublayer but still <em>inside</em> the residual branch—\(x \leftarrow x + \operatorname{Norm}(\operatorname{Sublayer}(x))\)—preserving the clean skip path. <strong>Gemma 2 and Gemma 3</strong> use a hybrid (sandwich) placement: \(x \leftarrow x + \operatorname{Norm}(\operatorname{Sublayer}(\operatorname{Norm}(x)))\). In deep Pre-Norm stacks, the unnormalized residual stream can grow with depth so later layers contribute less; a <strong>Final Norm</strong> before the LM head restores a fixed scale so output logit magnitudes do not blow up like an uncontrolled softmax temperature.</p>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 210" role="img" aria-label="Post-norm blocks the skip path while pre-norm keeps a clean gradient highway" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -801,7 +862,10 @@
     <line x1="335" y1="62" x2="365" y2="62" stroke="#3b82f6" stroke-width="2" marker-end="url(#fig48-flow-arrow)" />
     <rect x="370" y="45" width="100" height="35" rx="6" fill="#f0fdf4" stroke="#16a34a" stroke-width="2" />
     <text x="420" y="67" fill="#14532d" font-size="11px" font-weight="bold" text-anchor="middle">Sublayer</text>
-    <path d="M 240 62 L 260 62 L 260 120 L 420 120" fill="none" stroke="#16a34a" stroke-width="2.5" marker-end="url(#fig48-flow-arrow)" />
+    <path d="M 240 62 L 260 62 L 260 120 L 455 120 L 455 77" fill="none" stroke="#16a34a" stroke-width="2.5" marker-end="url(#fig48-flow-arrow)" />
+    <line x1="470" y1="62" x2="482" y2="62" stroke="#3b82f6" stroke-width="1.5" />
+    <circle cx="455" cy="62" r="11" fill="#f0fdf4" stroke="#16a34a" stroke-width="2" />
+    <text x="455" y="66" fill="#14532d" font-size="13px" font-weight="bold" text-anchor="middle">+</text>
     <text x="375" y="105" fill="#16a34a" font-size="11px" text-anchor="middle">Clean skip path carries x around Norm</text>
     <text x="250" y="160" fill="#334155" font-size="12px" text-anchor="middle">Pre-norm keeps normalization inside the branch, off the direct path.</text>
     <text x="250" y="180" fill="#334155" font-size="12px" text-anchor="middle">Post-norm applies normalization after the addition, on the direct path.</text>
@@ -828,12 +892,25 @@
       <td>Clean and untouched</td>
     </tr>
     <tr>
+      <td>Residual stream</td>
+      <td>Re-normalized every layer (well-scaled)</td>
+      <td>Never normalized; grows with depth (needs <strong>Final Norm</strong> before LM head)</td>
+    </tr>
+    <tr>
+      <td>Training behaviour</td>
+      <td>Large gradients near output at init; needs LR warm-up, deep stacks diverge easily</td>
+      <td>Stable without warm-up; tolerates higher LR (Xiong et al., 2020)</td>
+    </tr>
+    <tr>
       <td>Used by</td>
       <td>Original transformer, BERT</td>
-      <td>Current large language models, e.g. Llama 3 with RMSNorm</td>
+      <td>Llama 3, Qwen, DeepSeek, Mistral (OLMo 2 / Gemma 2–3 use hybrid variants)</td>
     </tr>
   </tbody>
 </table>
+<div class="example-box">
+  <p><strong>Sample exam question (&gt;100-layer decoder-only LLM):</strong> You are designing a decoder-only LLM with over 100 layers and want stable training with lower computation. Which normalization strategy should you choose and why? <strong>Answer:</strong> Choose <strong>RMSNorm + Pre-Norm</strong>. RMSNorm drops the mean and \(\beta\) (one reduction instead of two, faster), and Pre-Norm keeps a clean identity gradient highway so deep stacks train stably without warm-up and tolerate a higher LR. At 100+ layers, add a <strong>Final Norm before the LM head</strong> to prevent residual-stream growth from inflating logits, and optionally consider hybrid placement (OLMo 2, Gemma 3) for extra stability.</p>
+</div>
 <h3 id="4.8.3" class="subsection-title">4.8.3 Student Questions and Answers</h3>
 <div class="important-note">
   <p><strong>Q:</strong> In Llama 3 and Llama 2, what is the main benefit of normalizing the input directly instead of not passing through normalization? <strong>A:</strong> Nothing is done by the user at run time. This is architecture design. The user does not normalize any input when using a model. The design choice is between controlling the output scale and controlling the input scale. Pre-norm controls the input that goes to the sublayer. That is the same idea as feature scaling in machine learning, where feature scaling is done on the input first. Normalization here is that scaling process applied to the input.</p>
@@ -855,12 +932,12 @@
 <p>\[ \operatorname{ReLU}(x) = \max(0, x) \]</p>
 <p>Here \(x\) is the input value. The ReLU graph changes sharply at 0. Leaky ReLU and other variants soften that kink. GELU and the swish function soften it further. The difference between them is how smooth the change near zero is.</p>
 <p>GELU multiplies the input by a standard Gaussian cumulative distribution function.</p>
-<p>\[ \operatorname{GELU}(x) = x \Phi(x) \]</p>
-<p>Here \(x\) is the input and \(\Phi(x)\) is the standard Gaussian cumulative distribution function, the probability that a standard normal variable falls below \(x\). GELU is smoother than ReLU, but it is more costly to compute. GPT-2 and GPT-3 style models use GELU. Smooth gradients everywhere also avoid the dying ReLU problem.</p>
+<p>\[ \operatorname{GELU}(x) = x \Phi(x) = x \cdot \frac{1}{2}\left[1 + \operatorname{erf}\!\left(\frac{x}{\sqrt{2}}\right)\right] \]</p>
+<p>Here \(x\) is the input and \(\Phi(x)\) is the standard Gaussian CDF. GELU is smoother than ReLU and used in <strong>BERT, GPT-2/3, and Gemma</strong>. Smooth gradients everywhere also avoid the dying ReLU problem.</p>
 <p>The dying ReLU problem is worth naming. With ReLU, a unit whose input stays negative outputs 0 and receives gradient 0, so it can stop learning forever. GELU and swish pass a small non-zero signal for negative inputs from the smooth factor, so units keep a gradient path and rarely die completely.</p>
 <p>The swish function replaces the Gaussian cumulative distribution with a sigmoid.</p>
 <p>\[ \operatorname{Swish}(x) = x \sigma(x) \]</p>
-<p>Here \(\sigma(x)\) is the sigmoid of \(x\), \(\sigma(x) = 1 / (1 + e^{-x})\). Swish is a little less smooth than GELU. From an engineering point of view it is a practical choice because it is faster and cheaper to compute. Models in the Llama family use swish as the activation function. In many texts swish is also called SiLU, the sigmoid linear unit.</p>
+<p>Here \(\sigma(x) = 1 / (1 + e^{-x})\) is the sigmoid. SiLU / Swish offers a curve nearly identical to GELU while being cheaper to compute, making it the engineering favorite in <strong>Llama, Qwen, DeepSeek, Mistral, GPT-OSS, and Sarvam</strong>.</p>
 <div class="example-box">
   <p><strong>Worked values:</strong> At \(x = -1\): ReLU gives 0; GELU gives \(-1 \times \Phi(-1) \approx -1 \times 0.159 = -0.159\); swish gives \(-1 \times \sigma(-1) \approx -1 \times 0.269 = -0.269\). At \(x = 0\): all three give 0. At \(x = 1\): ReLU gives 1; GELU gives \(1 \times 0.841 = 0.841\); swish gives \(1 \times 0.731 = 0.731\). At \(x = 2\): ReLU gives 2; GELU gives \(2 \times 0.977 \approx 1.955\); swish gives \(2 \times 0.881 \approx 1.762\). <strong>Sense-check:</strong> for large positive \(x\) all three approach the identity \(x\), and below zero GELU and swish keep small negative outputs where ReLU gives exactly 0.</p>
 </div>
@@ -888,10 +965,8 @@
 <h3 id="4.9.2" class="subsection-title">4.9.2 Gated Linear Units: SwiGLU and GEGLU</h3>
 <p>The modern feed-forward network is gated. The gated linear unit, GLU, has two common forms. SwiGLU is GLU with the swish function. GEGLU is GLU with GELU. The diagram change is easy to see once it is drawn.</p>
 <p>The input \(x\) goes through \(W_1\) and then the nonlinear activation. That activated path acts as a gate. The same input also passes through a second weight, written \(V\) in the source notation, with no nonlinearity. The gate path controls how much of this value path passes forward. A final linear layer \(W_2\) then produces the output.</p>
-<p>\[ \operatorname{GatedFFN}(x) = W_2 \left( \phi(xW_1) \odot (xV) \right) \]</p>
-<p>Here \(xW_1\) is the input through the first weight matrix, \(\phi\) is the gating activation such as swish or GELU, \(xV\) is the input through the value-side weight matrix \(V\), and \(\odot\) means element-wise multiplication. This \(V\) is the feed-forward value-side matrix and is distinct from the attention value matrix of Section 4.5. The gate controls, per dimension of the hidden vector, how much of the value passes through. This is the same gating idea known from recurrent networks, where a gate decides what to forget and what to let through.</p>
-<p>Because the gate has learnable parameters, it learns per dimension how much of each feature passes. Feature selection is therefore built into the gated feed-forward network implicitly. All current large language models use this gated form in practice.</p>
-<p>Three matrices are now involved, \(W\), \(V\), and \(W_1\) in the verbal listing, plus the output \(W_2\). Parameter count is kept the same as the ungated design on purpose. If \(d_{ff}\) stayed at its original value while a third matrix was added, the count would rise. So \(d_{ff}\) is shrunk to compensate. Only \(d_{ff}\) can be reduced, because \(D\) is fixed by the model dimension. Reducing \(d_{ff}\) here means splitting the dimension budget across the gated paths, not reducing the number of learnable parameters overall. The total count stays fixed by design. The exact \(d_{ff}\) differs from architecture to architecture, and each model configuration states which gating activation it uses.</p>
+<p>\[ \operatorname{FFN}(x) = \left(\operatorname{act}(x W) \odot (x V)\right) W_2 \]</p>
+<p>Here <strong>three matrices</strong> are involved: \(W\) (<code>gate_proj</code>), \(V\) (<code>up_proj</code>), and \(W_2\) (<code>down_proj</code>), where \(\odot\) denotes element-wise multiplication (distinct from the attention value matrix). <strong>SwiGLU</strong> (\(\operatorname{act} = \operatorname{SiLU}\)) powers Llama, Qwen, Mistral, GPT-OSS, and DeepSeek (every MoE expert); <strong>GeGLU</strong> (\(\operatorname{act} = \operatorname{GELU}\)) powers Gemma. Because a third matrix is added, parameter count is kept equal to the ungated design by shrinking \(d_{ff}\) (since \(D\) is fixed by the model dimension).</p>
 <div class="example-box">
   <p><strong>Worked compensation:</strong> Take \(D = 768\) and an ungated hidden size \(d_{ff} = 3072\). Ungated count: \(2 \times 768 \times 3072 = 4{,}718{,}592\) parameters in \(W_1\) and \(W_2\) together. The gated design has three matrices (\(W_1\), \(V\), \(W_2\)) of width \(d_g\) each. Setting \(3 \times 768 \times d_g = 4{,}718{,}592\) gives \(d_g = 4{,}718{,}592 / 2304 = \mathbf{2048}\). So the gated hidden width shrinks from 3072 to 2048 and the total parameter count is unchanged. <strong>Sense-check:</strong> \(2048 = (2/3) \times 3072\), exactly the factor needed when two matrices become three at fixed total budget.</p>
 </div>
@@ -908,12 +983,17 @@
 
 <h2 id="key-industry-applications" class="section-title">Key Industry Applications</h2>
 <p>Real-world: QLoRA fine-tuning loads a huge pre-trained base model in 4-bit NF4 and trains only small LoRA adapters at 16-bit precision. This makes fine-tuning models of 80 GB to 160 GB and far larger feasible on smaller GPUs, because the 4-bit copy stays in memory while only temporary 16-bit copies are used for the forward pass. A 7 billion weight model, for scale, drops from about 28 GB in FP32 to about 3.5 GB in NF4 storage.</p>
-<p>Real-world: Double quantization saves about 3 GB by quantizing the quantization constants stored per block of 64 weights. With roughly 109 million blocks in a 7 billion weight model, those constants are a memory line item of their own, and compressing them matters when memory decides whether a job runs at all.</p>
+<p>Real-world: Double quantization cuts per-block FP32 scale overhead from 0.5 bits/param to ~0.127 bits/param, saving <strong>about 3 GB on a 65B model</strong> (~0.33 GB on a 7B model). With roughly 109 million blocks of 64 weights in a 7B model, compressing quantization bookkeeping matters whenever memory decides whether a job fits.</p>
 <p>Real-world: Paged optimizers and unified memory combine CPU RAM with GPU RAM. Pages are loaded on demand, and the same paging idea appears in paged attention inside serving engines. The operating-system paging idea — keep only the needed page resident, leave the rest on the slower store — is what lets one job use a pool larger than fast memory alone.</p>
 <p>Real-world: Model merging with mergekit and community models on Hugging Face combines chat, code, and mathematics variants of the same base model into one deployed model, instead of deploying three separate models. The blend costs one offline averaging pass and then serves as a single ordinary model.</p>
 <p>Real-world: RMSNorm replaced layer normalization in almost all current large language models because it was reported as 7 to 64 percent faster with no observed accuracy loss. It drops the mean-centring step, keeps one learnable scale, and controls magnitude only.</p>
 <p>Real-world: Feed-forward layers dominate parameter counts, at \(8D^2\) against \(4D^2\) for attention in the vanilla setting. They are therefore the main target for quantization and for mixture of experts. Compressing or routing the feed-forward layers addresses the largest block of weights in the model.</p>
 <p>Real-world: Models in the GPT-2 and GPT-3 lineage used GELU activations. Models in the Llama family use swish, and current large language models use gated feed-forward networks such as SwiGLU. The activation and gating choices are part of each published model configuration, so they are read directly from the model card before fine-tuning or merging.</p>
+<p><strong>References and Resources:</strong></p>
+<ul>
+  <li>Textbooks: Alammar &amp; Grootendorst, <em>Hands-On Large Language Models</em> (Ch. 3, 12); Jurafsky &amp; Martin, <em>Speech and Language Processing</em> (Ch. 7, 10); Raschka, <em>Build a Large Language Model (From Scratch)</em> (Ch. 4).</li>
+  <li>Key papers: Dettmers et al. (2023), <em>QLoRA</em>; Wortsman et al. (2022), <em>Model Soups</em>; Vaswani et al. (2017), <em>Attention Is All You Need</em>; Zhang &amp; Sennrich (2019), <em>RMSNorm</em>; Xiong et al. (2020), <em>On Layer Normalization in the Transformer Architecture</em>; Hendrycks &amp; Gimpel (2016), <em>GELU</em>; Elfwing et al. (2018) / Ramachandran et al. (2017), <em>SiLU / Swish</em>; Shazeer (2020), <em>GLU Variants Improve Transformer</em>.</li>
+</ul>
     </main>
   </div>
 </body>

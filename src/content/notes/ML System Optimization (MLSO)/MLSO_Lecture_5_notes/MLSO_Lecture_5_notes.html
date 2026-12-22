@@ -74,6 +74,10 @@
     {
       "title": "Key Industry Applications",
       "description": "How cluster scaling, specialised accelerators, and parallel KNN connect to production machine learning systems."
+    },
+    {
+      "title": "References and Resources",
+      "description": "Fourteen foundational references cited in Session 4 on α–β modeling, Gustafson's law, TPUs, systolic arrays, Edge TPU, energy costs, kNN, and FAISS."
     }
   ],
   "prerequisites": [
@@ -185,7 +189,7 @@
 <div class="important-note">
   <p><strong>Hook:</strong> Add more computers to a job. Why does the job sometimes stop getting faster, even though every new computer can compute quickly?</p>
 </div>
-<p>A <em>cluster</em> is a group of <strong>independent computers</strong> linked by a network and used as one system for a shared job. Each computer is a full system on its own. It has its own memory, its own disk, and often its own accelerator. Machines can sit in one room or in different places. Once racks of machines are interconnected, they act as one large system for a shared job, but no node shares another node's local memory by default.</p>
+<p>A <em>cluster</em> is a group of <strong>independent computers</strong> linked by a network and used as one system for a shared job (a <strong>distributed-memory MIMD</strong> architecture): each node owns a private address space (\(M_1 \neq M_2 \neq \dots \neq M_N\)) with no cross-node load/store, exchanging data explicitly via messages (\(\mathrm{Node}_i \xrightarrow{\text{message}} \mathrm{Node}_j\)).</p>
 <p>That last fact is the whole design problem. In a multi-core machine, cores share memory closely, so a core can read data written by a neighbouring core at memory speed. In a cluster, each node keeps local memory, and data must travel over the network to reach another node. The travel takes time, it takes energy, and it can wait in queues behind other traffic. A useful everyday picture is a set of separate workshops linked by one road. Each workshop can work alone easily. Moving parts between workshops is never free, and the road becomes the limit when every workshop needs parts from every other workshop at the same time.</p>
 <p>Real-world connections already show this trade-off. Nodes are often linked with InfiniBand, a fast interconnect built for this traffic. InfiniBand is fast, but it costs a lot to buy and cable. Ethernet is cheaper and more common. Even a link quoted at 100 GB/s feels slow for modern training jobs, because a large training run must move weights, gradients, and activations again and again. A switch or interconnect connects all nodes. Each node may hold more than one GPU. A node may also have many CPU cores and threads. Memory size need not match across nodes. Heterogeneity is common, and design must cope with it: a fast node waiting for a slow node wastes the fast node's time.</p>
 <h3 id="5.1.1" class="subsection-title">5.1.1 Communication Time Model</h3>
@@ -204,20 +208,17 @@
 </div>
 <p>The flag-fall analogy breaks in one place: a taxi road does not saturate in the same way. A network link does saturate. When load passes what the link can carry, queues form at switches, delays rise sharply, and the simple \(\alpha + \beta M\) form stops describing the wait. Treat the model as the uncongested case, and treat congestion as an extra, growing cost on top of it.</p>
 <div class="example-box">
-  <p><strong>Worked example — why message size matters.</strong> Use the lecture value \(\alpha = 2\) microseconds. Take an illustrative transfer rate \(\beta = 0.001\) microseconds per byte, which means one byte takes one nanosecond to move once the transfer starts.</p>
+  <p><strong>Worked example — the \(\alpha\text{--}\beta\) crossover [1] (InfiniBand-class link):</strong> Take \(\alpha = 2\,\mu\text{s}\) and bandwidth \(50\text{ GB/s}\) (\(\beta = 1 / (50 \times 10^9) = 0.02\text{ ns/B}\)). The latency and bandwidth terms are equal at the crossover message size:</p>
+  <p>\[ m^* = \frac{\alpha}{\beta} = \frac{2 \times 10^{-6}\text{ s}}{0.02 \times 10^{-9}\text{ s/B}} = \mathbf{100\text{ KB}} \]</p>
   <ul>
-    <li>A tiny message of \(M = 1{,}000\) bytes: \(\beta M = 0.001 \times 1{,}000 = 1\) microsecond. Total communication time is \(2 + 1 = \mathbf{3}\) <strong>microseconds</strong>. Latency is two thirds of the total.</li>
-    <li>One thousand such tiny messages sent one by one: \(1{,}000 \times 3 = \mathbf{3{,}000}\) <strong>microseconds</strong>.</li>
-    <li>The same bytes packed into one message of \(M = 1{,}000{,}000\) bytes: \(\beta M = 1{,}000\) microseconds, plus one latency payment of \(2\) microseconds, for a total of \(\mathbf{1{,}002}\) <strong>microseconds</strong>.</li>
+    <li><strong>\(m = 1\text{ KB}\) (latency-bound, \(m &lt; m^*\)):</strong> \(T = 2\,\mu\text{s} + 0.02\,\mu\text{s} = \mathbf{2.02\,\mu\text{s}}\). Startup latency dominates — send fewer, larger messages (e.g., bucket gradients).</li>
+    <li><strong>\(m = 100\text{ MB}\) (bandwidth-bound, \(m &gt; m^*\)):</strong> \(T = 2\,\mu\text{s} + 2{,}000\,\mu\text{s} \approx \mathbf{2.0\text{ ms}}\). Transfer time dominates — only more bandwidth or less data helps.</li>
   </ul>
-  <p>Packing cut the moving time to about one third in this example. The sense-check is that the arithmetic bytes did not change. Only the repeated latency payments disappeared.</p>
 </div>
 <div class="warning-box">
   <p><strong>Scope:</strong> The fixed-plus-per-byte form fits one uncongested transfer well. It fails when the link saturates, when many senders contend for one path, or when a message is split across several hops and pays latency at each hop. In those cases queueing time must be added, and queueing can grow much faster than message size.</p>
 </div>
-<p>A worked value used in the lecture was \(\alpha = 2\) microseconds. With a fixed latency, small messages suffer. Each small transfer still pays \(\alpha\). Large messages pay less latency per byte. Large messages also risk filling the link. Bandwidth then becomes choked, and time rises sharply once the link saturates.</p>
-<p>There is a trade-off. Small messages repeatedly pay latency. Large messages use bandwidth well. A sweet spot balances the two costs. In the example given, the sweet spot was about \(10\) megabytes. The exact value depends on \(\alpha\), \(\beta\), and hardware, so treat \(10\) megabytes as an example scale, not a universal constant.</p>
-<p>A new design question follows at once. What if the real data is smaller than \(10\) megabytes? One option is to pack related data together. Packing can build one message near the sweet spot. Packing then sends that combined message in one transfer. This packing choice is a core cluster design task.</p>
+<p>With \(\alpha = 2\,\mu\text{s}\) and \(\beta = 0.02\text{ ns/B}\), the latency–bandwidth balance point is <strong>\(m^* = \alpha / \beta = 100\text{ KB}\)</strong> (not 10 MB — always derive \(m^*\) from the actual link's \(\alpha\) and bandwidth). Left of \(m^*\), pack small items together (e.g., gradient bucketing); right of \(m^*\), compress or send less data.</p>
 <p>Think of two extreme habits. Sending many tiny messages wastes time on latency. Sending one huge message can block the network. Good systems pick message sizes with care. They also reduce how often nodes must talk. Reducing talk frequency often matters more than making each talk a little faster, because every talk also forces waiting and agreement between nodes.</p>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 220" role="img" aria-label="Communication time grows with message size" xmlns="http://www.w3.org/2000/svg">
@@ -279,14 +280,14 @@
 <div class="example-box">
   <p><strong>Worked example — gains that shrink as hardware grows.</strong> Moving from 8 to 32 nodes gained only about 5 seconds.</p>
   <ul>
-    <li>At \(N = 8\): \(T(8) = 100/8 + 2\log_2 8 = 12.5 + 2 \times 3 = \mathbf{18.5}\) <strong>seconds</strong>.</li>
-    <li>At \(N = 32\): \(T(32) = 100/32 + 2\log_2 32 = 3.125 + 2 \times 5 = \mathbf{13.125}\) <strong>seconds</strong>.</li>
-    <li>The gain is \(18.5 - 13.125 = 5.375\) seconds, about \(\mathbf{5}\) <strong>seconds</strong>, even though hardware grew four times.</li>
+    <li>At \(N = 8\): \(T(8) = 100/8 + 2\log_2 8 = 12.5 + 6 = \mathbf{18.5\text{ s}}\), giving \(S(8) = 100/18.5 \approx \mathbf{5.4}\).</li>
+    <li>At \(N = 32\): \(T(32) = 100/32 + 2\log_2 32 = 3.125 + 10 = \mathbf{13.125\text{ s}}\), giving \(S(32) \approx \mathbf{7.6}\).</li>
+    <li>At \(N = 64\): \(T(64) = 100/64 + 2\log_2 64 = 1.56 + 12 = \mathbf{13.6\text{ s}}\) — <em>slower</em> than at 32 nodes!</li>
   </ul>
-  <p>The model also predicts where the gain stops. Setting the change in \(T(N)\) to zero gives an optimum near \(N = 35\) nodes, which matches the stated optimum. The useful range in that example sat near \(20\) to \(30\) nodes, and about \(24\) nodes still gave a decent result. Without overheads, \(80\) nodes might look attractive on paper. With overheads in the model, \(T(80) = 1.25 + 2\log_2 80 \approx 13.9\) seconds, which is worse than at the optimum. Past the sweet spot, extra nodes add cost with little gain, and can even add total time.</p>
+  <p>The curve reaches its single minimum near <strong>\(N \approx 35\)</strong>, then climbs monotonically as communication overtakes compute.</p>
 </div>
 <figure class="visual-intuition">
-  <svg viewBox="0 0 500 220" role="img" aria-label="Run time falls then rises as nodes grow" xmlns="http://www.w3.org/2000/svg">
+  <svg viewBox="0 0 500 220" role="img" aria-label="Strong-scaling time falls to a single minimum then rises monotonically" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <marker id="fig52-arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748b" />
@@ -296,13 +297,13 @@
     <line x1="70" y1="190" x2="70" y2="30" stroke="#64748b" stroke-width="1.5" marker-end="url(#fig52-arrow)" />
     <text x="455" y="202" fill="#475569" font-size="12px" text-anchor="end">Nodes N</text>
     <text x="62" y="24" fill="#475569" font-size="12px" text-anchor="start">Time T(N)</text>
-    <path d="M 90 45 Q 210 165 290 125 Q 380 95 435 110" fill="none" stroke="#2563eb" stroke-width="2.5" />
-    <circle cx="290" cy="125" r="4" fill="#ef4444" />
-    <text x="290" y="148" fill="#dc2626" font-size="12px" font-weight="bold" text-anchor="middle">useful range</text>
-    <text x="150" y="60" fill="#2563eb" font-size="12px" font-weight="bold">compute falls</text>
-    <text x="380" y="95" fill="#0d9488" font-size="12px" font-weight="bold">overhead takes over</text>
+    <path d="M 85 38 Q 160 148 275 152 Q 360 154 445 128" fill="none" stroke="#2563eb" stroke-width="2.5" />
+    <circle cx="275" cy="152" r="4.5" fill="#ef4444" />
+    <text x="275" y="138" fill="#dc2626" font-size="12px" font-weight="bold" text-anchor="middle">Min near N ≈ 35</text>
+    <text x="145" y="62" fill="#2563eb" font-size="12px" font-weight="bold">compute falls</text>
+    <text x="385" y="118" fill="#0d9488" font-size="12px" font-weight="bold">comm rises (T64=13.6s)</text>
   </svg>
-  <figcaption><strong>Figure:</strong> Under strong scaling the compute term falls with \(N\) while communication grows, so run time flattens and can turn upward past the useful range.</figcaption>
+  <figcaption><strong>Figure:</strong> Under strong scaling, \(T(N) = 100/N + 2\log_2 N\) falls to one minimum near \(N \approx 35\), then rises monotonically as communication dominates.</figcaption>
 </figure>
 <h3 id="5.2.2" class="subsection-title">5.2.2 Weak Scaling and Gustafson's Law</h3>
 <p>Now change what is held fixed. In <em>weak scaling</em>, the problem grows with the hardware. The problem grows proportionally with the number of processors, so each processor keeps about the same local amount of work. Total problem size rises in proportion to \(N\). Run time should stay roughly constant in the ideal case.</p>
@@ -322,7 +323,7 @@
   </ul>
   <p>The second number is not a refutation of the first. It measures a job about \(32\) times larger. The sense-check is to ask what stayed fixed: in the first row the job stayed fixed, in the second row the per-processor share stayed fixed.</p>
 </div>
-<p>A chart was read as time rising, then stabilising near \(N = 64\). That shape fits weak scaling. Work grows with nodes, so early time can rise. Later growth slows when overheads settle into a pattern. The exact curve depends on the algorithm and overheads, and a flat line must never be read as free progress: the machine is doing more total work in the same time.</p>
+<p>Under weak scaling (Gustafson [2]), ideal time stays \(T(N) = T(1)\), and real time adds communication: \(T(N) = T(1) + T_{\text{comm}}(N)\), with weak-scaling efficiency \(E_{\text{weak}}(N) = T(1) / T(N)\). With \(T(N) = 100 + 2\log_2 N\), at \(N = 64\) we get \(T(64) = 112\text{ s}\) and \(E_{\text{weak}}(64) = 100 / 112 = \mathbf{89\%}\). At \(p = 0.95, N = 64\), Gustafson gives \(S_{\text{scaled}}(64) = 0.05 + 0.95 \times 64 = \mathbf{60.9}\) (versus Amdahl's ceiling of \(20\)).</p>
 <p>Amdahl's law came from an era focused on single speedup. Gustafson's law fits large clusters better. Clusters were not the setting for the older law. Modern systems trade a fixed job for a larger job. That shift is why weak scaling now matters so much for training larger models on larger data.</p>
 <table>
   <thead>
@@ -368,11 +369,10 @@
 <p><em>Makespan</em> is the time when the last worker finishes. It is set by the slowest node. If core \(C_1\), \(C_2\), and \(C_3\) get unequal shares, the slowest sets the finish time. One stated case had the slowest node carrying \(20\%\) more work. Cutting its load is a direct fix. A \(25\%\) load cut for that node was raised as a target.</p>
 <p>The verbal form is: compute divided by \(N\), plus communication, plus imbalance. We write the makespan model below:</p>
 <p>\[T_{\text{makespan}} = \frac{T_{\text{compute}}}{N} + T_{\text{communication}} + T_{\text{imbalance}}\]</p>
-<p>Here \(T_{\text{compute}}\) is total compute time before splitting. \(T_{\text{communication}}\) is time spent moving data. \(T_{\text{imbalance}}\) is extra time from the slowest node.</p>
+<p>In general, cluster performance obeys \(\text{Performance} = f(\text{compute, memory, communication, load balance})\), with total cluster cores \(C_{\text{total}} = N_{\text{nodes}} \times (\mathrm{CPU}_{\text{cores}} + \mathrm{GPU}_{\text{cores}})\), improved along four levers: raising compute capacity, lowering memory latency, reducing communication, and balancing workload evenly.</p>
+<p>Here \(T_{\text{compute}}\) is total compute time before splitting, \(T_{\text{communication}}\) covers network transfers, and \(T_{\text{imbalance}}\) is extra delay from the slowest node.</p>
 <div class="example-box">
-  <p><strong>Worked example — makespan with the stated values.</strong> One stated set of values was \(6.25\) seconds for the split compute share, \(3\) seconds for communication, and \(1.25\) seconds from the slowest node. The middle value was communication. The last value came from the slowest node.</p>
-  <p>\[ \begin{aligned} T_{\text{makespan}} &= 6.25 + 3 + 1.25 \\ &= \mathbf{10.5} \text{ seconds} \end{aligned} \]</p>
-  <p>The slowest node sets the finish, so trimming its share attacks the last term directly. The sense-check is the ordering \(6.25 < 10.5\): the ideal split alone would finish faster, and the gap is overhead plus imbalance.</p>
+  <p><strong>Worked 16-node cluster example (\(N = 16, T_{\text{compute}} = 100\text{ s}\)):</strong> Balanced compute share is \(100 / 16 = \mathbf{6.25\text{ s}}\); 20% imbalance adds \(\mathbf{1.25\text{ s}}\); communication adds \(\mathbf{3\text{ s}}\). Total makespan is \(T_{\text{total}} = 6.25 + 3 + 1.25 = \mathbf{10.5\text{ s}}\), giving speedup \(S = 100 / 10.5 \approx \mathbf{9.5}\) and efficiency \(E = 9.5 / 16 \approx \mathbf{60\%}\).</p>
 </div>
 <p>Imbalance can be fought by moving work. Small routing work can run on a CPU. Complex math can stay on the GPU. Keeping a tiny router model on the CPU saves GPU time for hard tasks. Dashboards such as Grafana can expose imbalance. Teams can then rebalance work with evidence, for example by watching which nodes finish last across repeated runs.</p>
 <p>Strong scaling also faces synchronization pain. Weak scaling also faces network contention. Contention occurs when many workers share one network path. Efficiency falls as \(N\) rises in both settings. The cause differs, but the lesson matches.</p>
@@ -388,7 +388,7 @@
   <p><strong>Hook:</strong> A voice search takes a few minutes of neural network computation per day, per user. Multiply that by millions of users. At what point does a model problem become a construction problem for whole data centres?</p>
 </div>
 <p>A <em>tensor processing unit</em> (TPU) is an AI accelerator built by Google. It is a <em>domain-specific architecture</em>, meaning hardware built for one family of jobs rather than for all programs. Work on it dates to \(2015\), when the first TPU was deployed in Google data centres. Google faced inference demand at very large scale. Voice search spread to millions of users. Each voice search needed neural network computation. The model was already trained. The task was inference: multiply, add, and produce output.</p>
-<p>Around \(2010\) to \(2012\), supporting a few minutes of daily voice search per user was estimated to double data centre capacity. That estimate turned a model problem into an infrastructure problem. It also became an energy problem and an economic problem. Matrix multiplication cost sat at the centre of the problem. A custom chip for inference was the response, with a goal of far better cost per inference than general-purpose processors.</p>
+<p>Google reported that around <strong>2013</strong>, serving even a few minutes of daily voice search per user on CPUs would have required <strong>doubling its datacenters</strong> [3]. Scaling one \(1{,}000 \times 1{,}000\) matrix multiply (\(10^9\) MACs) across 50 layers and 1,000 inputs/s reaches \(5 \times 10^{13}\) MAC/s \(\approx \mathbf{100\text{ TOPS}}\) — an entire TPU v1's peak! Compare peak MACs per cycle: a CPU core (AVX-512, 2 FMA) = <strong>32 FP32</strong>, an H100 GPU (CUDA cores) = <strong>16,896 FP32</strong>, and a TPU v1 MXU = <strong>65,536 INT8</strong>.</p>
 <p>A dimension example makes cost concrete. A \(1000\) by \(1000\) matrix multiply is common. Each output entry needs \(1000\) multiplications. There are \(1000 \times 1000\) output entries. Total work is \(10^9\) multiply-accumulate operations. That is one billion operations for one such multiply.</p>
 <div class="example-box">
   <p><strong>Worked example — counting matrix work.</strong></p>
@@ -426,9 +426,30 @@
     <text x="177" y="60" fill="#334155" font-size="11px" text-anchor="middle">w11</text>
     <text x="242" y="60" fill="#334155" font-size="11px" text-anchor="middle">w12</text>
     <text x="307" y="60" fill="#334155" font-size="11px" text-anchor="middle">w13</text>
-    <text x="125" y="70" fill="#2563eb" font-size="12px" font-weight="bold" text-anchor="end">inputs</text>
-    <line x1="242" y1="78" x2="242" y2="100" stroke="#2563eb" stroke-width="2" marker-end="url(#fig53-arrow)" />
-    <line x1="242" y1="128" x2="242" y2="150" stroke="#2563eb" stroke-width="2" marker-end="url(#fig53-arrow)" />
+    <text x="177" y="110" fill="#334155" font-size="11px" text-anchor="middle">w21</text>
+    <text x="242" y="110" fill="#334155" font-size="11px" text-anchor="middle">w22</text>
+    <text x="307" y="110" fill="#334155" font-size="11px" text-anchor="middle">w23</text>
+    <text x="177" y="160" fill="#334155" font-size="11px" text-anchor="middle">w31</text>
+    <text x="242" y="160" fill="#334155" font-size="11px" text-anchor="middle">w32</text>
+    <text x="307" y="160" fill="#334155" font-size="11px" text-anchor="middle">w33</text>
+    <line x1="120" y1="55" x2="148" y2="55" stroke="#2563eb" stroke-width="2" marker-end="url(#fig53-arrow)" />
+    <line x1="120" y1="105" x2="148" y2="105" stroke="#2563eb" stroke-width="2" marker-end="url(#fig53-arrow)" />
+    <line x1="120" y1="155" x2="148" y2="155" stroke="#2563eb" stroke-width="2" marker-end="url(#fig53-arrow)" />
+    <text x="112" y="59" fill="#2563eb" font-size="11px" font-weight="bold" text-anchor="end">x1</text>
+    <text x="112" y="109" fill="#2563eb" font-size="11px" font-weight="bold" text-anchor="end">x2</text>
+    <text x="112" y="159" fill="#2563eb" font-size="11px" font-weight="bold" text-anchor="end">x3</text>
+    <line x1="177" y1="75" x2="177" y2="85" stroke="#2563eb" stroke-width="1.5" marker-end="url(#fig53-arrow)" />
+    <line x1="242" y1="75" x2="242" y2="85" stroke="#2563eb" stroke-width="1.5" marker-end="url(#fig53-arrow)" />
+    <line x1="307" y1="75" x2="307" y2="85" stroke="#2563eb" stroke-width="1.5" marker-end="url(#fig53-arrow)" />
+    <line x1="177" y1="125" x2="177" y2="135" stroke="#2563eb" stroke-width="1.5" marker-end="url(#fig53-arrow)" />
+    <line x1="242" y1="125" x2="242" y2="135" stroke="#2563eb" stroke-width="1.5" marker-end="url(#fig53-arrow)" />
+    <line x1="307" y1="125" x2="307" y2="135" stroke="#2563eb" stroke-width="1.5" marker-end="url(#fig53-arrow)" />
+    <line x1="177" y1="175" x2="177" y2="193" stroke="#2563eb" stroke-width="1.5" marker-end="url(#fig53-arrow)" />
+    <line x1="242" y1="175" x2="242" y2="193" stroke="#2563eb" stroke-width="1.5" marker-end="url(#fig53-arrow)" />
+    <line x1="307" y1="175" x2="307" y2="193" stroke="#2563eb" stroke-width="1.5" marker-end="url(#fig53-arrow)" />
+    <text x="177" y="208" fill="#334155" font-size="11px" font-weight="bold" text-anchor="middle">y1</text>
+    <text x="242" y="208" fill="#334155" font-size="11px" font-weight="bold" text-anchor="middle">y2</text>
+    <text x="307" y="208" fill="#334155" font-size="11px" font-weight="bold" text-anchor="middle">y3</text>
     <text x="355" y="110" fill="#334155" font-size="12px">weights fixed in each cell</text>
     <text x="355" y="130" fill="#334155" font-size="12px">partial sums flow down</text>
     <text x="355" y="150" fill="#334155" font-size="12px">inputs stream across</text>
@@ -436,12 +457,56 @@
   <figcaption><strong>Figure:</strong> In a systolic array each cell holds one weight and passes a growing partial sum onward, so data moves in lockstep without repeated trips to memory.</figcaption>
 </figure>
 <p>Version one used a \(256\) by \(256\) grid. That grid has \(256 \times 256 = 65{,}536\) MAC units. Each unit can hold a weight. A \(32\) by \(32\) grid, used as a smaller design example, holds far fewer weights. Small grids must unload and reload weights often. Reloading adds latency. Large grids hold more weights at once, and the first TPU backed its grid with \(24\) MiB of on-chip unified buffer for activations plus \(4\) MiB of 32-bit accumulators for intermediate sums, for \(28\) MiB of on-chip memory in total. Accumulators store intermediate sums until the activation step consumes them.</p>
+<p>For a systolic array [4] with \(n_{\mathrm{MAC}}\) units at frequency \(f\), peak throughput is \(\mathrm{Peak} = 2 \cdot n_{\mathrm{MAC}} \cdot f\): on TPU v1, \(2 \times 65{,}536 \times 700\text{ MHz} \approx \mathbf{92\text{ TOPS}}\). TPU v1 devotes only <strong>~2% of its die area to control logic</strong> [3] (far below general-purpose CPUs). The six major TPU blocks [5] are: <strong>MXU</strong> (systolic array), <strong>VPU</strong> (vector/activations), <strong>Scalar unit</strong> (control/loop indexing), <strong>On-chip memory</strong> (24 MiB Unified Buffer + 4 MiB accumulators in v1), <strong>HBM / DRAM interface</strong>, and <strong>TPU Interconnect</strong> (pod ICI).</p>
+<table>
+  <thead>
+    <tr>
+      <th>Feature</th>
+      <th>CPU</th>
+      <th>GPU</th>
+      <th>TPU</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Design goal</td><td>Low-latency general code</td><td>High-throughput parallel math</td><td>Domain-specific tensor/matrix ops</td></tr>
+    <tr><td>Core architecture</td><td>Few complex cores</td><td>Thousands of SIMT cores</td><td>Systolic array (MXU) + VPU</td></tr>
+    <tr><td>Control overhead</td><td>High (branch pred., OoO)</td><td>Moderate (warp schedulers)</td><td>Minimal (~2% die area in v1)</td></tr>
+    <tr><td>Primary workload</td><td>Control-heavy, ETL, trees</td><td>Training, inference, HPC</td><td>Dense GEMM, transformers</td></tr>
+    <tr><td>Precision focus</td><td>FP64 / FP32 / INT</td><td>FP32 / FP16 / BF16 / FP8</td><td>INT8 / BF16 / FP8 / FP4</td></tr>
+    <tr><td>Memory system</td><td>Large DDR5 + L1–L3</td><td>HBM3 + L2</td><td>HBM / HBM3e + large SRAM</td></tr>
+    <tr><td>Flexibility</td><td>Highest</td><td>High (CUDA / ROCm)</td><td>Narrower (XLA / compiler-driven)</td></tr>
+    <tr><td>Perf / Watt (GEMM)</td><td>Lowest</td><td>High</td><td>Highest (30–80× v1 vs CPU/GPU)</td></tr>
+  </tbody>
+</table>
 <h3 id="5.3.2" class="subsection-title">5.3.2 TPU Generations and Precision</h3>
-<p>The first TPU was for inference, not training. It used only \(8\)-bit integer computation, called INT8. Narrow data is a deliberate design choice for a domain-specific chip: fewer bits per number means more arithmetic units fit in the same area, and less data must move per operation. It had no floating point arithmetic in that first design. Clock speed was \(700\) megahertz. Throughput was \(92\) TOPS on the integer path. TOPS means trillion operations per second, for integer work here. Thermal design power (TDP) was \(75\) watts in full use. It connected through PCIe 3, the host bus, because the host CPU sends its instructions.</p>
-<p>TPU versions \(2\) and \(3\) arrived in \(2017\). They added training support. Version \(2\) offered \(16\) GB of HBM. Version \(3\) offered \(32\) GB of HBM. That \(32\) GB can hold a \(26\) billion parameter model in a rough size sense at 8-bit or mixed precision. Inference with one card gets harder as the KV cache grows. KV cache stores past keys and values for generation. Growth eats memory quickly, because every generated token adds entries that must stay resident while later tokens are produced.</p>
-<p>Later generations raised HBM capacity further and added BF16 support. BF16 is a brain floating point format with \(16\) bits: one sign bit, \(8\) exponent bits, and \(7\) mantissa bits. Its wide exponent range keeps accuracy close to FP32 for many training steps, while the narrower mantissa halves the bytes per number compared with FP32. FP32 support already existed. BF16 helps fine-tuning fit more work in memory, because the same weights occupy half the bytes of FP32.</p>
-<p>Versions \(6\) and \(7\), announced in \(2024\) and \(2025\), raised compute by roughly an order of magnitude from the earlier base quoted in the lecture. Bandwidth rose from \(2{,}765\) GB/s to \(7.4\) TB/s. That is near a threefold rise, since \(7{,}400 / 2{,}765 \approx 2.7\). In \(2026\), versions \(8\)T and \(8\)I were stated. "T" marks a training variant. "I" marks an inference variant. Throughput moved from teraflops into petaflops territory.</p>
-<p>Precision also moved. Work began with INT8. BF16 followed, then FP8, then FP4. FP4 lets a larger model fit in memory. A \(200\) GB model in a wider format can need near \(100\) GB in FP4. HBM sizes such as \(192\) GB and \(288\) GB were mentioned for the newest variants. Divide and fit depends on the exact variant, so check which variant holds which size before planning a deployment.</p>
+<p><strong>TPU v1 (2015, inference-only, INT8):</strong> 700 MHz, <strong>92 TOPS INT8</strong>, <strong>8 GiB DDR3 @ 34 GB/s</strong>, measured power <strong>28 W idle / 40 W busy</strong> (75 W TDP), PCIe 3.0. It ran <strong>15–30× faster than contemporary CPUs and GPUs</strong>, with <strong>30–80× higher performance per watt</strong> [3]. Key lesson: Google estimated GDDR5 memory would have <strong>tripled</strong> achieved performance because v1 was severely bandwidth-bound.</p>
+<p><strong>TPU v2 (2017) &amp; TPU v3 (2018):</strong> <strong>TPU v2</strong> introduced floating-point training, <strong>bfloat16 (BF16)</strong>, and HBM (<strong>45 TFLOPS</strong>, 16 GB HBM @ 600 GB/s, 280 W TDP). <strong>TPU v3 (2018)</strong> scaled to <strong>~123 TFLOPS</strong> (2.7× v2), 32 GB HBM @ 900 GB/s, 450 W liquid-cooled TDP, and pods up to 1,024 chips (~8× pod perf).</p>
+<p><strong>TPU v4 (2021) [7] &amp; TPU v5 (2023) [8]:</strong> v4 reached <strong>275 TFLOPS BF16</strong>, <strong>32 GiB HBM @ 1,200 GB/s</strong>, 7 nm, 1,050 MHz, 128 MiB CMEM + 32 MiB VMEM + 10 MiB spMEM, and 4,096-chip pods wired with <strong>optical circuit switches (OCS)</strong>. v5 split into <strong>v5e</strong> (197 BF16 / 393 INT8, 16 GB @ 819 GB/s) and <strong>v5p</strong> (459 BF16 / 918 INT8, <strong>95 GB HBM @ 2,765 GB/s</strong>, 8,960-chip pods).</p>
+<p><strong>Trillium (v6e, 2024), Ironwood (v7, Apr. 2025) [9], and TPU 8t / 8i (Apr. 2026) [10]:</strong> Trillium reached 918 TFLOPS BF16 (4.7× v5e) with 32 GB @ <strong>1,640 GB/s</strong>. Ironwood (first inference-primary TPU) jumped to 4,614 TFLOPS FP8, <strong>192 GB HBM @ ~7.4 TB/s</strong>, 9,216-chip pods (~42.5 EFLOPS), and 2× perf/W over Trillium. TPU <strong>8t</strong> (training) reaches <strong>12.6 PFLOPS FP4</strong>, 216 GB HBM3e @ 6,528 GB/s (9,600 chips); TPU <strong>8i</strong> (inference) reaches <strong>10.1 PFLOPS FP4</strong>, <strong>288 GB HBM3e @ 8,601 GB/s</strong>, and <strong>384 MB on-chip SRAM</strong> for KV caches. (Avoid comparing raw peak numbers across different precisions without noting INT8 vs. BF16 vs. FP8 vs. FP4.)</p>
+<table>
+  <thead>
+    <tr>
+      <th>Gen (Year)</th>
+      <th>Peak / Chip</th>
+      <th>HBM / Mem</th>
+      <th>Bandwidth</th>
+      <th>Ridge \(I^* = F_{\mathrm{peak}}/B\)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>v1 (2015)</td><td>92 TOPS INT8</td><td>8 GiB DDR3</td><td>34 GB/s</td><td><strong>2,700 ops/B</strong></td></tr>
+    <tr><td>v2 (2017)</td><td>45 TFLOPS BF16</td><td>16 GB HBM</td><td>600 GB/s</td><td>75 ops/B</td></tr>
+    <tr><td>v3 (2018)</td><td>123 TFLOPS BF16</td><td>32 GB HBM</td><td>900 GB/s</td><td>137 ops/B</td></tr>
+    <tr><td>v4 (2021)</td><td>275 TFLOPS BF16</td><td>32 GiB HBM</td><td>1,200 GB/s</td><td><strong>230 ops/B</strong></td></tr>
+    <tr><td>v5e (2023)</td><td>197 TFLOPS BF16</td><td>16 GB HBM</td><td>819 GB/s</td><td>241 ops/B</td></tr>
+    <tr><td>v5p (2023)</td><td>459 TFLOPS BF16</td><td>95 GB HBM</td><td>2,765 GB/s</td><td>166 ops/B</td></tr>
+    <tr><td>v6e Trillium (2024)</td><td>918 TFLOPS BF16</td><td>32 GB HBM</td><td>1,640 GB/s</td><td>560 ops/B</td></tr>
+    <tr><td>v7 Ironwood (2025)</td><td>4,614 TFLOPS FP8</td><td>192 GB HBM</td><td>~7,370 GB/s</td><td><strong>630 ops/B</strong></td></tr>
+    <tr><td>8t (2026)</td><td>12.6 PFLOPS FP4</td><td>216 GB HBM3e</td><td>6,528 GB/s</td><td>1,930 ops/B</td></tr>
+    <tr><td>8i (2026)</td><td>10.1 PFLOPS FP4</td><td>288 GB HBM3e</td><td>8,601 GB/s</td><td><strong>1,170 ops/B</strong></td></tr>
+  </tbody>
+</table>
+<p><strong>Key TPU terms &amp; units:</strong> <strong>MiB</strong> (binary \(2^{20}\) B) vs. <strong>GB</strong> (decimal \(10^9\) B); <strong>VMEM</strong> (vector scratchpad); <strong>spMEM</strong> (scalar/sparse memory); <strong>CMEM</strong> (common/unified SRAM in v4); <strong>TOPS / TFLOPS / PFLOPS / EFLOPS</strong> (trillion / peta / exa ops/s); <strong>TDP</strong> (thermal design power); <strong>HBM / HBM3e</strong>; <strong>OCS</strong> (optical circuit switch). At the edge, <strong>Coral Edge TPU (2018)</strong> [11] delivers <strong>4 TOPS @ 2 W</strong> (INT8, TFLite, USB/M.2/PCIe/SoM), followed by <strong>Pixel Neural Core (2019, Pixel 4)</strong> and <strong>Google Tensor (2021, Pixel 6 SoC)</strong>.</p>
 <p>Bandwidth growth was put near \(250\) times across the evolution. Compute growth was far larger, near \(1000\) times in a rough statement. The lesson is plain. Compute raced ahead while bandwidth stayed the binding limit. A faster engine still waits at the memory door. The per-token count from the opening example shows why: a \(7\) billion parameter model in BF16 stores about \(14\) GB of weights, and producing one token must stream those weights past the arithmetic units. At \(2{,}765\) GB/s, streaming \(14\) GB takes about \(5\) milliseconds, while the \(14\) billion operations themselves take a small fraction of that time on a petaflop-class engine. Arithmetic is ready long before the data arrives.</p>
 <div class="important-note">
   <p><strong>Q:</strong> Are TPUs mainly training or for inference, and does memory bandwidth limit both uses? <strong>A:</strong> Early TPUs were built for inference, with INT8 arithmetic and no training path. Later versions added training support, and the split into training and inference variants follows that history. Memory bandwidth limits both uses, because weights and activations must move between HBM and the MXU efficiently in either case.</p>
@@ -453,7 +518,7 @@
 <div class="warning-box">
   <p><strong>Pitfalls.</strong> Counting INT8 TOPS as if they were floating-point flops overstates training capability. Quoting peak compute without HBM bandwidth hides the streaming limit shown above. Assuming a model fits because parameters fit ignores the KV cache, activations, and optimiser state, each of which needs its own memory.</p>
 </div>
-<p>Real-world: Google production inference on TPU version one was described as \(15\) to \(30\) times faster than CPU inference, at far lower power. A CPU system may need near \(500\) watts where a TPU system needs near \(300\) watts for comparable serving work in the stated account. Massive parallelism with simple control is the source of the gain: one instruction stream drives thousands of identical multiply-adds, so little energy is spent deciding what to do next.</p>
+<p>Real-world: Google production inference on TPU v1 was <strong>15–30× faster than contemporary CPUs and GPUs</strong>, with <strong>30–80× higher performance per watt</strong> [3] (far lower power per serving query). Massive parallelism with simple control (~2% die area) is the source of the gain.</p>
 <p>Edge TPUs use only about \(2\) watts in derived designs. A measured range of \(2.7\) to \(2.9\) watts was stated for a spiking design. That compares with \(550\) watts for a high-end GPU in the same account. The Google Pixel neural core is a low-power, low-latency example aimed at cameras, where a photograph cannot wait for a data centre round trip.</p>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> A TPU wins by holding weights still in a systolic grid and streaming inputs past them, turning memory trips into arithmetic reuse. Compute capacity has grown far faster than the bandwidth that feeds it, so data movement now limits both training and inference. The next section widens the lens from one accelerator to whole systems that mix many kinds of cores.</p>
@@ -466,7 +531,27 @@
 <h3 id="5.4.1" class="subsection-title">5.4.1 From Faster Clocks to Parallel and Efficient Cores</h3>
 <p>Moore's law progress once came from higher clock speed. Higher frequency raised power sharply. That rise is called the <em>power wall</em>. Heat became a hard limit. Speed could no longer come from frequency alone, because doubling the clock more than doubles the energy spent and the heat that must be removed.</p>
 <p>Focus shifted to instructions per cycle. A cycle is one clock tick. More instructions per cycle help without more ticks. Fetch, decode, and branch prediction all matter here, because a core that stalls waiting for the next instruction wastes its tick. Larger caches help too, because a hit in cache avoids a slow trip to memory. More cores help as well, subject to the scaling limits of Section 5.2.</p>
-<p>New phone processors mix core types. <em>P-cores</em> are high performance cores, built to finish a demanding task quickly, even at higher power. <em>E-cores</em> are power efficient cores, built to finish a light task slowly and cheaply. <em>N-cores</em> handle neural work on a dedicated accelerator path. A task fires the core type that fits it. Spiking neural networks use the same energy-first idea. Only needed units fire. Unneeded units stay quiet, and quiet units draw almost no power.</p>
+<p>New phone processors mix core types. <em>P-cores</em> are high performance cores, built to finish a demanding task quickly, even at higher power. <em>E-cores</em> are power efficient cores, built to finish a light task slowly and cheaply. <strong><em>NPUs</em> (Neural Processing Units)</strong> handle neural work on a dedicated accelerator path. Task energy is \(E = P \times t\): running on a CPU core (<strong>15 W × 40 ms = 600 mJ</strong>) uses <strong>30× more energy</strong> than an NPU (<strong>2 W × 10 ms = 20 mJ</strong>).</p>
+<table>
+  <thead>
+    <tr>
+      <th>Vendor</th>
+      <th>Platform / CPU</th>
+      <th>GPU / AI Accelerator (NPU)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Intel</td><td>Core Ultra</td><td>Arc GPU / AI Boost NPU</td></tr>
+    <tr><td>AMD</td><td>Ryzen AI</td><td>Radeon GPU / XDNA 2 NPU</td></tr>
+    <tr><td>Qualcomm</td><td>Snapdragon X (Oryon CPU)</td><td>Adreno GPU / Hexagon NPU</td></tr>
+    <tr><td>Apple</td><td>M-series / A-series</td><td>Apple GPU / Neural Engine</td></tr>
+    <tr><td>Google</td><td>Tensor SoC</td><td>Tensor TPU / Edge TPU</td></tr>
+    <tr><td>NVIDIA</td><td>Grace / Tegra</td><td>Tensor Cores / CUDA GPUs</td></tr>
+    <tr><td>MediaTek</td><td>Dimensity</td><td>Immortalis GPU / APU</td></tr>
+    <tr><td>Samsung</td><td>Exynos</td><td>Xclipse GPU / NPU</td></tr>
+    <tr><td>Huawei</td><td>Kirin / Ascend</td><td>Da Vinci AI Cores</td></tr>
+  </tbody>
+</table>
 <p>Heterogeneous systems already combine CPU, GPU, and NPU. NPU means neural processing unit. A scheduler routes work to the most efficient engine. That routing saves energy. It also lowers heat, which protects sustained performance: a chip that stays cool does not need to slow itself down.</p>
 <div class="example-box">
   <p><strong>Worked example — routing a mixed workload.</strong> Consider a phone handling three jobs at once: a tiny always-on routing check, a burst of camera neural inference, and a short game scene. Route the always-on check to an E-core at low power, the camera inference to the N-core, and reserve P-cores plus the GPU for the short, demanding game burst. The saving is not in any single job. It is in running the \(550\) watt class of engine only for the bursts that need it, while the stated neuromorphic experiments at \(2.7\) to \(2.9\) watts show the opposite extreme: selected units fire and the rest stay dark, a ratio of roughly \(550/2.8 \approx \mathbf{196}\) to \(1\) in power for that stated comparison. The sense-check is caution: those two figures come from different workloads, so the ratio shows the design direction, not a promise for the same job.</p>
@@ -479,8 +564,57 @@
 <p>Bandwidth limits remain even at teraflop speeds. Moving a byte costs energy. Memory design matters as much as compute design, for the same reason Section 5.3 ended on: arithmetic units finish their work long before the next operands arrive.</p>
 <p>The hierarchy runs from disk to registers. A simple order is disk, RAM, cache levels L3, L2, and L1, then compute registers. Each level is smaller, faster, and costlier per byte than the one below it. Reused code or data returns to cache. Unneeded data writes back to main memory. Placement in this hierarchy decides speed, because a hit in L1 costs on the order of a cycle while a trip to RAM or disk costs orders of magnitude more.</p>
 <p>DDR versions illustrate the trade-off. DDR5 is described as always on. DDR4 can be switched off when idle. That control saves energy. Some designs choose DDR4 for that control, even though DDR5 is newer. DDR6 has started to appear. Even DDR6 does not yet give the desired speed. Bandwidth remains the bottleneck. The lesson generalises: a newer memory generation is not automatically the right choice. Power behaviour under idle load can matter more than peak numbers.</p>
-<p>Three buses connect the parts. The <em>address bus</em> carries locations, saying where data lives. The <em>control bus</em> carries commands, saying what operation to perform. The <em>data bus</em> carries values themselves. CPU, memory, and input or output devices join through these paths. Missing any bus breaks the transfer: data cannot move without a destination, a command, and a value path.</p>
-<p>A <em>resource manager</em> oversees the whole system. It handles allocation of cores and memory. It handles load balancing across engines. It handles scheduling of tasks. It handles memory management, including what to cache and where to place data. It needs prediction about future data needs. That prediction guides caching and placement. At scale, this job becomes very hard, because the manager must forecast demand across thousands of nodes while demand itself keeps changing.</p>
+<p><strong>Energy per operation (Horowitz 2014, 45 nm) [12]:</strong> moving bytes dominates arithmetic energy — 8-bit int add costs <strong>0.03 pJ</strong>, 32-bit FP multiply costs <strong>3.7 pJ</strong>, 32-bit 8 KB SRAM read costs <strong>5 pJ</strong>, and 32-bit DRAM read costs <strong>640 pJ</strong> (<strong>~170×</strong> a 32-bit FP multiply).</p>
+<p>Three buses connect the parts (with \(2^n\) addressable bytes for an \(n\)-bit address bus: <strong>32-bit = 4 GiB</strong>, <strong>48-bit = 256 TiB</strong>, <strong>57-bit</strong> virtual on x86-64). Reading address <code>0x1000</code> puts <code>0x1000</code> on the address bus, asserts <code>READ</code> on the control bus, and returns the word on the data bus (modern chips replace shared buses with point-to-point interconnects):</p>
+<table>
+  <thead>
+    <tr>
+      <th>Bus</th>
+      <th>Direction</th>
+      <th>Carries</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Address bus</td><td>Unidirectional (CPU → memory / I/O)</td><td>Memory addresses (\(2^n\) range)</td></tr>
+    <tr><td>Data bus</td><td>Bidirectional</td><td>Actual instruction and data values</td></tr>
+    <tr><td>Control bus</td><td>Bidirectional</td><td>Read/write commands, interrupts, clock/sync</td></tr>
+  </tbody>
+</table>
+<p>A <em>resource manager</em> (e.g., <strong>Slurm</strong>, <strong>Kubernetes</strong>) oversees five resources — CPU cores, GPU threads, memory, network bandwidth, and storage I/O — minimizing makespan \(T_{\mathrm{completion}} = \max(\text{finish times})\) via \(\min\max(T_1, \dots, T_N)\):</p>
+<table>
+  <thead>
+    <tr>
+      <th>Aspect</th>
+      <th>Multi-Core CPU</th>
+      <th>GPU</th>
+      <th>CPU/GPU Cluster</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Load balancing</td><td>Dynamic work-stealing queues</td><td>Even SM / block distribution</td><td>Shard sizing + straggler guard</td></tr>
+    <tr><td>Scheduling</td><td>OS preemptive scheduler</td><td>Hardware warp schedulers</td><td>Slurm / Kubernetes gang sched</td></tr>
+    <tr><td>Memory goal</td><td>Minimize cache misses &amp; false sharing</td><td>Maximize coalescing &amp; SMEM</td><td>Maximize locality, cut traffic</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead>
+    <tr>
+      <th>Dimension</th>
+      <th>CPU</th>
+      <th>GPU</th>
+      <th>Cluster</th>
+      <th>TPU</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Memory model</td><td>Shared RAM + L1–L3</td><td>HBM + shared SMEM</td><td>Distributed private RAM</td><td>HBM + large SRAM</td></tr>
+    <tr><td>Best for</td><td>Control, ETL, small jobs</td><td>Dense parallel training</td><td>Scale past 1 machine</td><td>Huge GEMM / transformers</td></tr>
+    <tr><td>Core count</td><td>Tens–hundreds</td><td>Thousands (SIMT)</td><td>10³–10⁵+ across nodes</td><td>65k+ MACs / MXU</td></tr>
+    <tr><td>Bottleneck</td><td>Memory latency/BW</td><td>HBM BW / occupancy</td><td>Network \(\alpha\text{--}\beta\) &amp; sync</td><td>HBM BW (ridge \(I^*\))</td></tr>
+    <tr><td>Latency</td><td>Lowest</td><td>Medium</td><td>Highest</td><td>Low–medium (batch)</td></tr>
+    <tr><td>Throughput</td><td>Low–medium</td><td>High</td><td>Highest</td><td>Very high (systolic)</td></tr>
+  </tbody>
+</table>
 <p>Balancing is not CPU against GPU alone. It also covers memory against communication. A fast engine starved of data is still slow. System design must balance all paths together: compute rate, memory bandwidth, interconnect bandwidth, and power delivery.</p>
 <div class="important-note">
   <p><strong>Q:</strong> Does quantum computing extend the TPU idea, with qubits replacing bits in the same kind of accelerator? <strong>A:</strong> No. Quantum computing uses qubits, not bits, and a qubit is not a smaller bit. A qubit holds a third kind of state in the stated explanation: superposed and entangled in ways a bit cannot be. Room temperature systems with few qubits were described. Quantum is an entirely different research path, while TPUs are production accelerators. Post-quantum cryptography is a related worry: strong quantum machines might break current cryptography, even AES with \(256\)-bit keys, so AI security is flagged as a growth area for that reason.</p>
@@ -500,12 +634,9 @@
 <div class="important-note">
   <p><strong>Hook:</strong> A model that does no work while training, then does enormous work for every single prediction. Why would anyone design learning that way, and why does it feel slow?</p>
 </div>
-<p><em>K-nearest neighbours</em> (KNN) classifies by distance. It is a <em>lazy learner</em>. Training stores data. Prediction does heavy work. Cost grows as the data set grows. The word lazy describes the training step only: nothing is summarised or compressed in advance, so all the effort is deferred to the moment a query arrives.</p>
-<h3 id="5.5.1" class="subsection-title">5.5.1 Distance Cost and Worked Scale</h3>
-<p>For a query \(y\) and a stored point \(x\), squared distance sums over features. Let \(d\) be the feature count. Let \(x_i\) be feature \(i\) of \(x\). Let \(y_i\) be feature \(i\) of \(y\). Euclidean distance is</p>
-<p>\[d(x, y) = \sqrt{\sum_{i=1}^{d} (x_i - y_i)^2}\]</p>
-<p>Here \(d(x,y)\) is the distance between points \(x\) and \(y\), the sum runs over all \(d\) features from \(i = 1\) to \(i = d\), and each term squares the difference in one feature. The verbal form is: square root of the sum of squared differences. An example used \(d = 1000\). Terms ran from \((x_1 - y_1)^2\) through \((x_{1000} - y_{1000})^2\). Every prediction repeats this sum for stored points.</p>
-<p>Let \(N\) be the number of training samples. Let \(D\) be the feature count, written \(D\) here for data-set width and matching \(d\) for a single query pair. Computing all \(N\) distances costs \(O(ND)\) operations: \(N\) points, each needing \(D\) feature differences. Selecting the neighbours on top of that has two common forms. Sorting all distances costs \(O(N \log N)\), giving a total of \(O(ND + N \log N)\). Partial selection keeps only the \(K\) smallest distances, for example with a size-\(K\) heap, at cost \(O(N \log K)\), giving a total of \(O(ND + N \log K)\). Here \(K\) is the neighbour count. Partial selection avoids sorting every distance, which matters when \(K\) is small and \(N\) is large.</p>
+<p><em>K-nearest neighbours</em> (kNN) [13] is a supervised, non-parametric, instance-based (lazy) learner: training stores the \(O(nd)\) dataset, and prediction computes distances to every stored point. Because squaring is monotonic for non-negative values, <strong>squared Euclidean distance</strong> preserves the exact same neighbor ranking with <strong>no square root</strong>:</p>
+<p>\[ d^2(x, x_i) = \sum_{j=1}^{d} (x_j - x_{ij})^2, \qquad \hat{y}(x) = \frac{1}{k}\sum_{i \in \mathcal{N}_k(x)} y_i \quad \text{(regression)} \]</p>
+<p>After computing distances, finding the \(k\) nearest takes <strong>\(O(nd + n\log n)\)</strong> with a full sort, <strong>\(O(nd + n\log k)\)</strong> with a heap, or <strong>expected \(O(nd + n)\)</strong> with quickselect. At 10 GFLOP/s per core, \(n = 10^6, d = 100\) (\(2 \times 10^8\) FLOPs/query) takes <strong>20 ms/query</strong> — so \(10^4\) queries take <strong>200 s on 1 core</strong> vs. <strong>~12.5 s on 16 cores</strong> (ideal).</p>
 <div class="example-box">
   <p><strong>Worked example — scale of one prediction.</strong> A scale example used \(D = 100\) features. Work per prediction reached about \(10^8\) terms, which means \(N \times D = 10^8\) with \(D = 100\), so \(N = 10^6\) stored samples. Counting a subtraction and a squaring as two operations per term gives about \(2 \times 10^8\) floating point operations per test sample, before the final additions and square roots. The system feels slow for a reason. The algorithm repeats huge work at prediction time: blame directed only at the hardware misses the cause, because the preferred diagnosis is that the inefficient algorithm repeats work for every query instead of summarising it once.</p>
 </div>
@@ -548,6 +679,27 @@
 <h3 id="5.5.3" class="subsection-title">5.5.3 Choosing Hardware for KNN</h3>
 <p>Distance work is matrix-like work. Form the differences between a query block and all stored points, square them, sum along features, and the job becomes regular arithmetic over dense arrays. GPUs suit that work well for large data, because thousands of threads can evaluate distances independently. Multi-core CPUs suit smaller data sets, where the data already fits in memory and launch overhead would dominate. Very large data sets call for clusters, using the horizontal split of Section 5.5.2 across nodes.</p>
 <p>The governing lesson returns to data movement. At every scale, data movement decides performance. Optimising data layout matters as much as arithmetic: storing points so workers read contiguous slices, keeping the query resident on each worker, and merging only \(K\) survivors per worker all cut traffic. A parallel version should match the serial version's output quality. Speed without matching output is not a win, because a faster wrong neighbour set changes predictions.</p>
+<p>Parallel kNN splits distances evenly across \(P\) workers and merges \(P \times k\) candidates in \(\log_2 P\) tree rounds:</p>
+<p>\[ T_{\mathrm{parallel}} \approx \frac{n\,d}{P}, \qquad T_{\mathrm{select}} \approx \frac{n}{P}\log k + k\log_2 P \]</p>
+<p>For \(n = 10^6, k = 10, P = 16\): each worker computes <strong>62,500 distances</strong>, then merges <strong>160 candidates in 4 rounds</strong>. On a tiny toy case of 20 distances across 4 cores, parallel execution takes 5 distance steps + \(\log_2 4 = 2\) merge rounds = 7 steps, giving speedup \(S = \frac{20}{5 + 2} \approx \mathbf{2.9}\) (not 4 — Amdahl's limit from the merge).</p>
+<p><strong>Distances as Matrix Multiplication (GEMM) &amp; FAISS [14]:</strong> Using \(\|x - x_i\|_2^2 = \|x\|_2^2 + \|x_i\|_2^2 - 2 x^\top x_i\), a batch of \(Q\) queries runs as a single \(Q \times d\) by \(d \times n\) GEMM. For \(Q = 1{,}000, n = 10^6, d = 100\) (\(2 \times 10^{11}\) FLOPs), an H100 (67 TFLOPS FP32) finishes in <strong>~3 ms</strong> versus <strong>~20 s</strong> on 1 CPU core (10 GFLOP/s). Small \(n\) stays on CPU because PCIe transfer and launch latency \(\alpha\) outweigh GPU compute. Production libraries such as <strong>FAISS</strong> [14] also add approximate search when exact \(O(nd)\) is too slow.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Subsystem</th>
+      <th>Primary Bottleneck</th>
+      <th>Key Remedy</th>
+      <th>Governing Equation</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Cluster</td><td>Network \(\alpha\text{--}\beta\) &amp; sync</td><td>Pack messages, reduce talk</td><td>\(T = \alpha + \beta M\)</td></tr>
+    <tr><td>TPU / Systolic</td><td>HBM memory bandwidth</td><td>Weight reuse, quantization</td><td>\(I^* = F_{\mathrm{peak}} / B\)</td></tr>
+    <tr><td>Heterogeneous chip</td><td>Power &amp; DRAM energy</td><td>Route to E-core / NPU</td><td>\(E = P \times t\)</td></tr>
+    <tr><td>Resource mgr</td><td>Imbalance &amp; stragglers</td><td>Gang sched, load balance</td><td>\(\min\max(T_1,\dots,T_N)\)</td></tr>
+    <tr><td>kNN</td><td>\(O(nd)\) prediction work</td><td>Batched GEMM, top-\(k\) merge</td><td>\(T_{\mathrm{select}} \approx \frac{n}{P}\log k + k\log_2 P\)</td></tr>
+  </tbody>
+</table>
 <div class="important-note">
   <p><strong>Q:</strong> How would you parallelise KNN, and how should the data be split between workers? <strong>A:</strong> Split the work, then merge. Horizontal split gives each worker some training rows. Vertical split gives each worker some features. MapReduce maps distance work over row slices, then reduces to the best \(K\) neighbours. Voting follows among those \(K\) neighbours.</p>
 </div>
@@ -573,6 +725,24 @@
 <p>Real-world: Open-weight models with Apache or MIT licences were used as starting points. Post-training on accounting material taught debit, credit, balance sheet, and trial balance work, aligned to Indian accounting standards discussed in the course. Retrieval from manuals then supports answers with source text.</p>
 <p>Real-world: Teams use Grafana dashboards to spot imbalance and contention. CPU-side router models save GPU cycles for hard compute, a small routing decision that protects the makespan of Section 5.2.3.</p>
 <p>Real-world: ARM systolic work for vehicles was raised. Approved ARM processors for automotive use were flagged. Array sizes \(32\) by \(32\), \(64\) by \(64\), and \(128\) by \(128\) were named. Fabrication lead time near six months was stated. Tools named were ONNX and TFLite, the usual portable deployment paths for such accelerators.</p>
+
+<h2 id="references" class="section-title">References and Resources</h2>
+<ol>
+  <li><strong>[1]</strong> R. W. Hockney, "The communication challenge for MPP: Intel Paragon and Meiko CS-2," <em>Parallel Computing</em>, vol. 20, no. 3, 1994, pp. 389–398.</li>
+  <li><strong>[2]</strong> J. L. Gustafson, "Reevaluating Amdahl's law," <em>Communications of the ACM</em>, vol. 31, no. 5, 1988, pp. 532–533.</li>
+  <li><strong>[3]</strong> N. P. Jouppi et al., "In-datacenter performance analysis of a tensor processing unit," <em>ISCA</em>, 2017.</li>
+  <li><strong>[4]</strong> H. T. Kung, "Why systolic architectures?," <em>IEEE Computer</em>, vol. 15, no. 1, 1982, pp. 37–46.</li>
+  <li><strong>[5]</strong> N. P. Jouppi et al., "A domain-specific supercomputer for training deep neural networks," <em>CACM</em>, 2020.</li>
+  <li><strong>[6]</strong> N. P. Jouppi et al., "Ten lessons from three generations shaped Google's TPUv4i," <em>ISCA</em>, 2021.</li>
+  <li><strong>[7]</strong> N. P. Jouppi et al., "TPU v4: An optically reconfigurable supercomputer for machine learning," <em>ISCA</em>, 2023.</li>
+  <li><strong>[8]</strong> Google Cloud, <em>Cloud TPU System Architecture Documentation</em> (v5e / v5p / Trillium v6e).</li>
+  <li><strong>[9]</strong> Google Blog, "Ironwood: The first Google TPU for the age of inference," Apr. 2025.</li>
+  <li><strong>[10]</strong> Google Cloud Blog, "Introducing TPU 8t and TPU 8i," Apr. 2026.</li>
+  <li><strong>[11]</strong> Google Coral, <em>Edge TPU Benchmarks and Architecture</em> (4 TOPS @ 2 W).</li>
+  <li><strong>[12]</strong> M. Horowitz, "1.1 Computing's energy problem (and what we can do about it)," <em>IEEE ISSCC</em>, 2014.</li>
+  <li><strong>[13]</strong> T. M. Cover and P. E. Hart, "Nearest neighbor pattern classification," <em>IEEE Trans. Information Theory</em>, 1967.</li>
+  <li><strong>[14]</strong> J. Johnson, M. Douze, and H. Jégou, "Billion-scale similarity search with GPUs," <em>IEEE Trans. Big Data</em>, 2021 (FAISS).</li>
+</ol>
     </main>
   </div>
 </body>
