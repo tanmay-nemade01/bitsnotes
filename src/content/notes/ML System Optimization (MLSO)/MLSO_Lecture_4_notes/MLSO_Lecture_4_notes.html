@@ -81,7 +81,23 @@
     },
     {
       "title": "Random Forests and Ensembles at Scale",
-      "description": "Parallelizing forests, tree-size scaling, bootstrap sampling without copying rows, and recommendation systems."
+      "description": "Parallelizing forests, tree-size scaling, bootstrap sampling without copying rows, feature subsampling, 500-tree planning, OOB error, and recommendation systems."
+    },
+    {
+      "title": "Fast Inference with Oblivious Trees",
+      "description": "Warp divergence in ordinary trees, CatBoost symmetric (oblivious) trees, branch-free bit indexing, and CPU versus GPU inference throughput."
+    },
+    {
+      "title": "Random Forests vs. Gradient Boosting and Strategy Selection",
+      "description": "Sequential residual dependency in boosting, 64-worker forest-versus-boosting comparison, summary table, and extended Brent cost model."
+    },
+    {
+      "title": "Key Industry Applications",
+      "description": "Production applications of parallel and distributed tree methods across audit, fraud, GPU histograms, forests, and recommendation."
+    },
+    {
+      "title": "References and Resources",
+      "description": "Ten foundational papers cited in Session 5 on Brent's theorem, Blelloch scan, LightGBM, XGBoost, LPT, GPU histograms, Random Forests, online bagging, CatBoost, and gradient boosting."
     }
   ],
   "prerequisites": [
@@ -159,7 +175,7 @@
   <p>Split the same job over 1000 people. Each person handles about 3 minutes of validation in the spoken story. Each of 1000 processors then does about \(2 \times 10^9 / 1000 = 2 \times 10^6\) operations. <strong>Adding a processor divides the work. It does not eliminate work. Adding more processors eliminates no total work at all.</strong> The total stays \(2 \times 10^9\) unit operations.</p>
 </div>
 <p>That short sentence is the key correction. The mistaken claim is that adding more processors eliminates total work. The correction is that a processor only takes one share of the same fixed work, so the work is divided and the remaining chain is the <em>span</em>. Sense check: 1000 shares times \(2 \times 10^6\) shares each gives back \(2 \times 10^9\). No operation vanished in that check.</p>
-<p>Wait a moment on the 3 minute story too. If one processor needs \(2 \times 10^9\) unit operations, mass hiring helps only when checks are free to share. A check that needs the last round answer cannot start early. Hiring more clerks does not make a clerk read a stamp that does not exist yet.</p>
+<p>Wait a moment on the 3 minute story too: <strong>1 analyst × 48 hours = 48 worker-hours</strong> versus <strong>1,000 analysts × 2.9 minutes = 48 worker-hours</strong> — nearly a 1,000× elapsed drop. In real systems, three factors erode that ideal gain: <em>synchronization</em> (waiting at meetings/barriers), <em>load imbalance</em> (uneven teams), and <em>communication</em> (moving files across wires). Hiring more clerks does not let a clerk read a stamp that does not exist yet.</p>
 <h3 id="4.1.3" class="subsection-title">4.1.3 Span, critical path, and Brent's theorem</h3>
 <p>After each round, a manager decides what happens next. The next round needs that decision. No worker can skip ahead. The longest chain of dependent operations sets a floor on time. That longest chain is the <em>span</em>. People also call it the critical path. Split the job among many workers. The slowest chain still limits the finish time.</p>
 <p>Here \(W\) is total work in unit operations. Here \(S\) is span, the longest dependent chain. Here \(P\) is the number of workers or processes. Here \(T_P\) is elapsed time with \(P\) workers. In spoken words, Brent's theorem relates total work, critical path, and available processes. A common form is:</p>
@@ -168,6 +184,9 @@
 <p>The lower bound shows both limits at once. Too few workers make \(W/P\) large. Deep dependence makes \(S\) large. The upper bound matches an ideal schedule. An ideal schedule ignores network cost and memory cost. Real runs pay both costs. So real time sits above the ideal line.</p>
 <p>Average parallelism is \(W/S\). That ratio tells how much parallel speed the job allows. If \(P < W/S\), extra workers give near linear speedup. Each new worker cuts elapsed time in a near proportional way. If \(P \ge W/S\), the run becomes span bound. More workers add little speed. Deep trees can reach this wall. Fifty levels make the critical path dominate. A billion operations also raise the same question. A billion processes cannot make a job a billion times faster unless every operation is independent.</p>
 <p>Put numbers on the audit job. Suppose the 20 rounds form a chain. Each round holds \(10^8\) checks. The span is near \(20 \times 10^8 = 2 \times 10^9\) only if each round is one long chain. In practice checks inside one round run in parallel. So the span can be far smaller than the work. That gap, \(W/S\), is the room for speedup. A room with width 1000 lets 1000 workers help. A room with width 10 lets only 10 workers help.</p>
+<p>Under Brent's theorem [1], level-wise tree learning with \(n\) samples, \(d\) features, and \(h\) levels has work \(W\), span \(S\) (including \(O(\log n)\) in-level reductions), and average parallelism \(W/S\):</p>
+<p>\[ W = O(n\,d\,h), \qquad S = O(h \log n), \qquad \frac{W}{S} = O\!\left(\frac{n\,d}{\log n}\right) \]</p>
+<p>Speedup is bounded by \(\min(P, W/S)\). For \(n = 10^6, d = 100, h = 20\): \(W \approx 2 \times 10^9\), \(S \approx 20 \times 20 = 400\), and \(W/S \approx 5 \times 10^6\). At \(P = 1{,}000\), \(W/P = 2 \times 10^6\), so the span term \(S = 400\) adds only <strong>0.02%</strong>.</p>
 <div class="key-concept">
   <p><strong>Scope:</strong> Brent's bound fits unit steps on identical workers with free sharing. Wire delay, slow disks, and unequal workers push real time above the ideal ceiling. The bound still tells you which wall you hit first: work per worker or span chain.</p>
 </div>
@@ -203,8 +222,29 @@
 <h3 id="4.2.1" class="subsection-title">4.2.1 Do not rescan for every threshold</h3>
 <p>Say the task is fraud by transaction amount. Test thresholds at rupees 10,000, rupees 50,000, and rupees 75,000. Rescanning every sample for each threshold wastes work. Sort samples once by amount. Compute cumulative class counts while scanning that sorted order. Reuse those counts for every split test.</p>
 <p>Here \(N_c(k)\) is the count of class \(c\) among the first \(k\) sorted samples. Here \(y_i\) is the class label of sample \(i\). Here \(c\) is one class label, such as fraud or normal. Here \(k\) runs from 1 to the node sample count. In spoken words, cumulative class count equals the sum from \(i=1\) to \(k\) of the test \(y_i\) equals class. In math:</p>
-<p>\[ N_c(k) = \sum_{i=1}^{k} \mathbf{1}[y_i = c] \]</p>
-<p>The indicator \(\mathbf{1}[\cdot]\) is 1 when the test holds and 0 when it fails. So the sum just adds up matching labels. A tiny check shows the shape. Labels in sorted order are 1, 1, 0, 1, 0, 0. For class 1 and \(k=3\), the sum is \(1 + 1 + 0 = 2\). For class 0 and \(k=3\), the sum is \(0 + 0 + 1 = 1\). The two counts add to 3, as they must.</p>
+<p>In math, using sorted-order labels \(y_{(i)}\) and weighted split Gini \(G(k)\) across left/right children of size \(k\) and \(n - k\):</p>
+<p>\[ N_c(k) = \sum_{i=1}^{k} [y_{(i)} = c], \qquad G_L(k) = 1 - \sum_c \left(\frac{N_c(k)}{k}\right)^2, \qquad G(k) = \frac{k}{n} G_L(k) + \frac{n - k}{n} G_R(k) \]</p>
+<p>In parallel, <strong>Blelloch prefix sum (scan)</strong> [2] computes \(N_c(k)\) across \(P\) workers in three phases — (1) local scans (\(n/P\)), (2) scan block totals (\(\log P\)), and (3) add block offsets (\(n/P\)) — giving:</p>
+<p>\[ T_{\mathrm{scan}}(P) = O\!\left(\frac{n}{P} + \log P\right) \]</p>
+<p>All \(d\) features scan independently, followed by a max-reduction over the \(d\) best split candidates.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Sorted position \(k\)</th>
+      <th>\(y_{(k)}\)</th>
+      <th>\(N_1(k)\)</th>
+      <th>Weighted Gini \(G(k)\)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>1</td><td>1</td><td>1</td><td>0.400</td></tr>
+    <tr><td>2</td><td>1</td><td>2</td><td><strong>0.250</strong> (halves parent 0.5)</td></tr>
+    <tr><td>3</td><td>0</td><td>2</td><td>0.444</td></tr>
+    <tr><td>4</td><td>1</td><td>3</td><td><strong>0.250</strong> (halves parent 0.5)</td></tr>
+    <tr><td>5</td><td>0</td><td>3</td><td>0.400</td></tr>
+    <tr><td>6</td><td>0</td><td>3</td><td>0.500 (no split)</td></tr>
+  </tbody>
+</table>
 <div class="key-concept">
   <p>Once sorted, the left child at cut \(k\) has class counts \(N_c(k)\). The parent has total class counts \(N_c\). So the right child needs no new scan: its count for class \(c\) is \(N_c - N_c(k)\). One sorted pass serves every cut.</p>
 </div>
@@ -267,11 +307,11 @@
     </tr>
   </tbody>
 </table>
+<p>In production frameworks, <strong>XGBoost</strong> [4] popularized <em>level-wise</em> growth, while <strong>LightGBM</strong> [3] popularized <em>leaf-wise</em> growth. Leaf-wise reduces training loss faster per leaf, though lower training loss does not guarantee better generalization — so it is usually capped by maximum depth or maximum leaf count.</p>
 <p>Pick level-wise when sync cost and balance matter most. Pick leaf-wise when loss drops fast per split and the tree must stay small.</p>
 <h3 id="4.3.2" class="subsection-title">4.3.2 Worked example: counting synchronization rounds</h3>
 <div class="example-box">
-  <p>A complete balanced binary tree makes counting easy. Say the tree has 256 leaves. Depth-wise growth needs \(\log_2(256) = 8\) synchronization rounds. Check: \(2^8 = 256\), so 8 levels hold 256 leaves.</p>
-  <p>Leaf-wise growth can need many more rounds. In the worst case, each split needs its own sync step. A binary tree with 256 leaves has 255 internal splits. So the worst count is 255 sync rounds. The ratio is \(255/8 \approx 31.875\). People round that to about 32 times more sync rounds. The spoken example lands on the same 32x figure. <strong>Sense check: 255 leaf-wise rounds versus 8 level-wise rounds is a factor near 32.</strong></p>
+  <p>A complete binary tree with \(L\) leaves requires \(N_{\mathrm{sync}} = \log_2 L\) sync rounds under level-wise growth versus \(N_{\mathrm{sync}} = L - 1\) under leaf-wise growth (each round paying at least network latency \(\alpha\)). At <strong>\(L = 256, P = 32\)</strong> with <strong>0.31 ms per sync</strong>: level-wise pays \(8 \times 0.31 = \mathbf{2.5\text{ ms}}\), while leaf-wise pays \(255 \times 0.31 = \mathbf{79\text{ ms}}\) (<strong>32× more</strong> pure latency).</p>
 </div>
 <p>Sync is a bottleneck because answers depend on other nodes. One node waits for a result from another node. Workers sit idle during that wait. That idle time eats the gain from wide parallel hardware. A balanced tree looks easy to sync. A lopsided tree is not.</p>
 <p>Why do internal nodes count to 255? Each split turns one leaf into two leaves. Leaf count grows by 1 per split. Starting from 1 leaf, reaching 256 leaves needs \(256 - 1 = 255\) splits. Each split that needs a global best-leaf pick needs a sync. Level-wise growth groups splits by depth, so 8 syncs cover the same 255 splits.</p>
@@ -338,21 +378,59 @@
     </tr>
     <tr>
       <td>Main wire cost</td>
-      <td>Broadcast of split choices and counts</td>
-      <td>Send of sample routes to feature owners</td>
+      <td>All-reduce histograms for \(2^\ell\) active nodes: \(V_h(\ell) = 2^\ell \cdot d \cdot b \cdot c \cdot s\)</td>
+      <td>Constant 1-bit-per-sample bitmap broadcast: \(V_v = n/8\) bytes</td>
+    </tr>
+    <tr>
+      <td>Memory per worker</td>
+      <td>\(nd / P\)</td>
+      <td>\(nd / P\) + all sample labels</td>
     </tr>
     <tr>
       <td>Load balance</td>
       <td>Easy when rows are even</td>
-      <td>Harder when features differ in cost</td>
+      <td>Uneven if \(P \nmid d\) (some workers get an extra feature)</td>
+    </tr>
+  </tbody>
+</table>
+<p>With \(n = 10^7, d = 200, b = 256, c = 2, s = 4\text{ B}\), one histogram is \(d b c s = \mathbf{409.6\text{ KB}}\) (decimal KB), so row traffic is \(V_h(\ell) = 2^\ell \times 409.6\text{ KB}\) while column traffic stays fixed at \(V_v = 10^7 / 8 = \mathbf{1.25\text{ MB}}\). Row traffic overtakes column traffic starting at <strong>level \(\ell = 2\)</strong> (since \(2^\ell &gt; 1.25 / 0.4096 \approx 3.05\)):</p>
+<table>
+  <thead>
+    <tr>
+      <th>Level \(\ell\)</th>
+      <th>0</th>
+      <th>1</th>
+      <th>2</th>
+      <th>3</th>
+      <th>4</th>
+      <th>5</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>Row \(V_h(\ell)\) (MB)</td>
+      <td>0.41</td>
+      <td>0.82</td>
+      <td><strong>1.64</strong></td>
+      <td>3.28</td>
+      <td>6.55</td>
+      <td>13.11</td>
+    </tr>
+    <tr>
+      <td>Column \(V_v\) (MB)</td>
+      <td>1.25</td>
+      <td>1.25</td>
+      <td>1.25</td>
+      <td>1.25</td>
+      <td>1.25</td>
+      <td>1.25</td>
     </tr>
   </tbody>
 </table>
 <h3 id="4.4.2" class="subsection-title">4.4.2 Locality: keep data near the compute</h3>
 <p>At billions of records, storage design comes first. Central storage sounds simple. Communication over the network then kills the plan. Distributed storage keeps data near compute. That nearness is <em>locality</em>. A worker reads local data fast. A remote read waits on the wire.</p>
 <p>Picture four workers in far places. Two workers link by a 1 GB Ethernet path in the spoken example. A transfer between them takes real time. The waiting worker cannot start. Its GPUs sit idle. The goal is near full use at all times. The spoken target is about \(90\%\) memory use and about \(90\%\) compute use at any moment. Parallelism means more than storage. It means feeding each worker without long waits. Low latency is the objective.</p>
-<p>Row cuts grow traffic fast at deep levels. At level \(m\) a balanced tree has up to \(2^m\) nodes. A broadcast that must reach each node can grow like \(2^m\) in the sketch. Column cuts send less traffic per level. Broadcast size stays smaller. But column cuts can take more memory in the spoken comparison. Load balance also changes. Row cuts balance load with ease. Column cuts balance load with more difficulty. Group-by row cuts can also imbalance load, as the credit card case shows next.</p>
-<p>Read the \(2^m\) form as a node count, not a law of nature. Deep levels have many nodes. Each node may need the split decision. Sending that decision widely costs wire time. Histogram sharing in Section 4.5 shrinks the payload. The payload trick matters more than the exact exponent.</p>
+<p>Row-partitioned all-reduce traffic grows exponentially as \(2^\ell\) because workers must <strong>all-reduce histograms</strong> for all \(N_\ell = 2^\ell\) active nodes at level \(\ell\) (not merely broadcast a split choice). By contrast, column-partitioned workers only broadcast a fixed <strong>\(n/8\)-byte 1-bit-per-sample bitmap</strong> identifying which rows went left or right, owned by the worker holding the winning feature.</p>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Central storage feels safe because one copy is easy to reason about. At scale the network becomes the storage. Workers wait on remote reads and GPUs sit idle. Locality beats central simplicity for large training runs.</p>
 </div>
@@ -376,11 +454,11 @@
 <p>\[ H_{\text{parent}} = H_{\text{small}} + H_{\text{large}} \]</p>
 <p>\[ H_{\text{large}} = H_{\text{parent}} - H_{\text{small}} \]</p>
 <div class="example-box">
-  <p>Put numbers in. \(H_{\text{parent}} = 1000\). \(H_{\text{small}} = 300\). Then \(H_{\text{large}} = 1000 - 300 = 700\). Check: \(300 + 700 = 1000\). Conventional scanning processes 1000 samples. Optimized scanning processes 300 samples. The saving is \((1000 - 300)/1000 = 0.70\), or \(70\%\). Speedup from this step is \(1000/300 \approx 3.33\). The spoken form says 3.x. <strong>Sense check: scanning the small side plus subtracting beats scanning both sides.</strong></p>
+  <p>Put bin-by-bin subtraction numbers in (LightGBM [3]): if a parent histogram bin holds \([9, 6, 12, 3]\) and the smaller child's histogram holds \([4, 1, 5, 0]\), the larger child is obtained with zero sample scans as \([9-4,\, 6-1,\, 12-5,\, 3-0] = [5, 5, 7, 3]\). With \(1{,}000\) parent samples splitting \(300\) (small) and \(700\) (large), scanning only the smaller child cuts sample updates by <strong>70%</strong> (speedup \(1000/300 \approx 3.33\times\)).</p>
 </div>
-<p>The rule follows at once. The smaller child never needs more than half the parent scan. Scan the small side. Subtract to get the large side. Binning makes this work in practice. Put samples into buckets. Build histograms for the small child. Reuse the parent histogram for the rest. If each worker keeps the global parent histogram, it derives the large child local histogram. It needs no extra pass over the large rows.</p>
-<p>The half bound is worth proving in one line. The small child holds at most half the parent samples. So its scan costs at most \(1000/2 = 500\) in the numeric case. The real scan here costs 300, which sits under that bound. Subtraction over bins is cheap. Bins number in the hundreds, while samples number in the thousands or millions.</p>
-<p>Communication also drops. The spoken example puts one bucket histogram at about 400 KB. That size checks out with the cost model in Section 4.5.2. One histogram holds \(200 \times 256 \times 2\) counts. At 4 bytes per count that is \(200 \times 256 \times 2 \times 4 = 409{,}600\) bytes, about 400 KB. Sending a small histogram beats sending raw rows. Memory is the cost. A histogram needs temporary space. Common sense saving beats brute-force scanning here. Avoid work first. That rule drives the whole design.</p>
+<p>Across a tree level with \(N_\ell\) child pairs, total histogram work obeys:</p>
+<p>\[ C_{\mathrm{level}} \le \frac{n\,d}{2} + N_\ell \, d \, b \, c \]</p>
+<p>Because only the smaller child's histogram is built and reduced, <strong>row all-reduce traffic also halves</strong>. The memory price is keeping each parent's <strong>409.6 KB</strong> histogram (\(200 \times 256 \times 2 \times 4\text{ B} = 409{,}600\text{ B}\), decimal KB) until both children finish.</p>
 <div class="key-concept">
   <p>A histogram trades memory for repeated scans. Bins group feature values. Counts per bin and class replace raw rows for split scoring. Small-child subtraction then avoids rescanning the large side. The parent histogram already holds the totals needed for subtraction.</p>
 </div>
@@ -397,10 +475,12 @@
 <p>Let \(\alpha\) be latency per message step, in seconds per hop. Let \(P\) be the worker count. Let \(M\) be message size in bytes. Let \(B_w\) be link bandwidth in bytes per second. In spoken words, ring cost has a latency term \(2(P-1)\alpha\). It also has a data term with \(2(P-1)/P\). A standard form is:</p>
 <p>\[ T_{\text{ring}} \approx 2(P-1)\alpha + 2\frac{P-1}{P}\frac{M}{B_w} \]</p>
 <p>The factor 2 comes from two phases. Scatter-reduce passes partial sums around the ring. All-gather then shares the finished chunks. Each phase takes \(P-1\) hops. Each phase moves \(\frac{P-1}{P}M\) bytes per worker. Adding both phases gives the formula above. A small check helps. With \(P=2\), the data term is \(2 \times \frac{1}{2} \times M/B_w = M/B_w\). Two workers exchange one message worth of data in ring form. That matches expectation.</p>
-<p>Communication crossover means the point where wire time beats compute time. Early levels feel little wire pain. Deep levels feel more pain. Around level 7 or level 8, the spoken example starts to see the communication burden. You cannot name crossover time from one number. You must go level by level.</p>
-<p>Deep levels hurt for a simple reason. Nodes shrink as levels grow. Compute per node falls. But histogram messages stay similar in size. Wire time per level stays high while compute per level drops. At some level the wire term in \(T_{\text{ring}}\) passes the compute term. That crossing is the crossover point.</p>
+<p><strong>Crucial insight — compute per level is FLAT, while row all-reduce DOUBLES every level.</strong> All \(n = 10^7\) samples still belong to some active node at every depth, so histogram compute stays constant at <strong>62.5 ms/level</strong>. Meanwhile, the number of histograms doubles each level (\(2^\ell \times 409.6\text{ KB}\)). With \(\alpha = 5\,\mu\text{s}\), \(B_w = 10\text{ GB/s}\), and ring factor \(2(31)/32 = 62/32\) (latency \(62\alpha = 0.31\text{ ms}\)):</p>
+<p>\[ V(\ell) = 2^\ell \cdot 409.6\text{ KB}, \qquad T_{\mathrm{AR}}(\ell) = 2 \cdot \frac{31}{32} \cdot \frac{V(\ell)}{B_w} + 62\alpha = 0.0794 \cdot 2^\ell + 0.31\text{ ms} \]</p>
+<p>Setting all-reduce time equal to compute gives the exact crossover level:</p>
+<p>\[ 0.0794 \cdot 2^{\ell^*} = 62.5 \implies \ell^* = \log_2 788 \approx \mathbf{9.6} \]</p>
 <figure class="visual-intuition">
-  <svg viewBox="0 0 500 220" role="img" aria-label="Compute versus communication by level" xmlns="http://www.w3.org/2000/svg">
+  <svg viewBox="0 0 500 220" role="img" aria-label="Flat histogram compute versus doubling all-reduce time by level" xmlns="http://www.w3.org/2000/svg">
     <defs>
       <marker id="fig45-arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
         <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#64748b" />
@@ -408,24 +488,32 @@
     </defs>
     <line x1="60" y1="180" x2="460" y2="180" stroke="#64748b" stroke-width="1.5" marker-end="url(#fig45-arrow)" />
     <line x1="70" y1="190" x2="70" y2="25" stroke="#64748b" stroke-width="1.5" marker-end="url(#fig45-arrow)" />
-    <text x="460" y="200" fill="#475569" font-size="12px" text-anchor="end">Tree level</text>
-    <text x="60" y="20" fill="#475569" font-size="12px" text-anchor="start">Time per level</text>
-    <path d="M 90 50 L 250 90 L 430 140" fill="none" stroke="#2563eb" stroke-width="3" />
-    <path d="M 90 130 L 250 125 L 430 60" fill="none" stroke="#0d9488" stroke-width="3" />
-    <text x="120" y="48" fill="#2563eb" font-size="12px" font-weight="bold">Compute falls</text>
-    <text x="350" y="58" fill="#0f766e" font-size="12px" font-weight="bold">Wire pain grows</text>
-    <circle cx="270" cy="108" r="5" fill="#ef4444" />
-    <text x="270" y="95" fill="#ef4444" font-size="12px" font-weight="bold" text-anchor="middle">Crossover</text>
+    <text x="460" y="200" fill="#475569" font-size="12px" text-anchor="end">Tree level (0 to 11)</text>
+    <text x="60" y="20" fill="#475569" font-size="12px" text-anchor="start">Time per level (ms)</text>
+    <line x1="70" y1="120" x2="445" y2="120" stroke="#2563eb" stroke-width="3" />
+    <text x="155" y="110" fill="#2563eb" font-size="12px" font-weight="bold">Compute flat: 62.5 ms</text>
+    <path d="M 80 179 L 200 178 L 280 174 L 330 164 L 370 144 L 395 120 L 420 82 L 440 34" fill="none" stroke="#dc2626" stroke-width="3" />
+    <text x="370" y="45" fill="#dc2626" font-size="12px" font-weight="bold">All-reduce doubles</text>
+    <line x1="395" y1="30" x2="395" y2="180" stroke="#64748b" stroke-width="1.2" stroke-dasharray="4 4" />
+    <circle cx="395" cy="120" r="5" fill="#ef4444" />
+    <text x="388" y="102" fill="#ef4444" font-size="11px" font-weight="bold" text-anchor="end">Crossover l* = 9.6</text>
   </svg>
-  <figcaption><strong>Figure 4.5:</strong> Compute per level drops as nodes shrink. Communication stays high, so wire time crosses compute time at deep levels.</figcaption>
+  <figcaption><strong>Figure 4.5:</strong> Histogram compute stays flat at 62.5 ms across all levels, while row all-reduce time doubles each level and crosses compute at \(\ell^* \approx 9.6\).</figcaption>
 </figure>
-<p>Totals from the spoken worked example: row partitioning takes about 1.08 seconds. Column partitioning takes about 0.84 seconds. Column wins in this case. Less broadcast traffic explains the gap. More workers add racks. More racks add sync pain. Memory, compute, communication, and worker count all trade off. No single metric picks the winner.</p>
+<div class="example-box">
+  <p><strong>Full 12-level comparison (\(n = 10^7, d = 200, b = 256, c = 2, P = 32\)):</strong></p>
+  <ul>
+    <li><strong>Rows (no subtraction):</strong> \(T_{\mathrm{AR}}(6) = 5.4\text{ ms}\), \(T_{\mathrm{AR}}(11) = 162.8\text{ ms}\), total comm \(\sum T_{\mathrm{AR}} = 329\text{ ms}\) + compute \(750\text{ ms}\) = <strong>1.08 s</strong>.</li>
+    <li><strong>Columns:</strong> \(\lceil 200/32 \rceil = 7\) features/worker \(\implies 70\text{ ms}\)/level compute (\(840\text{ ms}\)) + \(0.15\text{ ms}\)/level bitmap (\(1.25\text{ MB}\)) \(\approx\) <strong>0.84 s</strong>.</li>
+    <li><strong>Rows WITH smaller-child subtraction (WINNER):</strong> \(1 + \sum_{\ell=1}^{11} 2^{\ell-1} = 2{,}048\) histograms reduced (half of naive) \(\implies 162.5 + 12(0.31) = 166\text{ ms}\) comm + \(\le 62.5 + 11(31.25) = 406\text{ ms}\) compute \(\le\) <strong>0.57 s</strong>.</li>
+  </ul>
+</div>
 <p>Exam note: at least 50% of questions will be purely mathematical, in the spoken guidance. Questions align closely with worked examples like this cost model. Learn the formulas. Learn when each term dominates. Say which system you pick: tree-based growth, ring-based sharing, row cut, or column cut. Then take the numbers forward.</p>
 <div class="warning-box">
-  <p><strong>Pitfall:</strong> Costing compute alone gives 750 milliseconds and hides the winner. Row total is 1.08 seconds. Column total is 0.84 seconds. The gap lives in broadcast traffic. Always add the ring term before you pick a partition.</p>
+  <p><strong>Pitfall:</strong> Costing compute alone gives 750 milliseconds and hides the winner. Naive rows take 1.08 s and columns take 0.84 s — but <strong>rows with histogram subtraction win decisively at \(\le 0.57\text{ s}\)</strong>. Always add both the ring term and subtraction savings before picking a partition.</p>
 </div>
 <div class="key-takeaway">
-  <p><strong>Takeaway:</strong> Histograms replace rows with bin counts. Smaller-child subtraction scans at most half the parent. Ring all-reduce costs \(2(P-1)\alpha + 2\frac{P-1}{P}\frac{M}{B_w}\). Column cuts won the worked case at 0.84 seconds. Next we balance the subtrees themselves across workers.</p>
+  <p><strong>Takeaway:</strong> Histograms replace rows with bin counts (409.6 KB each). Smaller-child subtraction halves both compute and all-reduce traffic. Across 12 levels, rows + subtraction (\(\le 0.57\text{ s}\)) beat columns (\(0.84\text{ s}\)) and naive rows (\(1.08\text{ s}\)).</p>
 </div>
 
 <h2 id="4.6" class="section-title">4.6 Balancing Subtrees: Makespan and LPT Scheduling</h2>
@@ -445,15 +533,19 @@
 <p>The known guarantee for this rule is a factor of \(4/3 - 1/(3P)\) over the best possible makespan \(C_{\max}^{*}\). In symbols, \(C_{\text{LPT}} \le \left(\frac{4}{3} - \frac{1}{3P}\right) C_{\max}^{*}\). For \(P=3\) the factor is \(4/3 - 1/9 = 11/9 \approx 1.22\). So LPT on 3 workers lands within 22 percent of optimal. The intuition fits the factor. Long tasks start first, so no long task waits at the end. Short tasks fill small gaps.</p>
 <p>Sorting has a cost. Let \(K\) be the number of tasks. Sorting costs \(O(K \log K)\). Assignment with a heap costs about \(O(K \log P)\). Total cost is:</p>
 <p>\[ O(K \log K + K \log P) \]</p>
-<p>A heap keeps worker loads in order. Each assignment pops the lightest worker and pushes its new load. That pop and push cost \(\log P\) each. Sorting dominates when \(K\) is large. For trees, this cost can feel heavy. Learn the concept first. LPT still says: longest first.</p>
+<p>A heap keeps worker loads in order. Each assignment pops the lightest worker and pushes its new load in \(O(\log P)\). For \(k\) subtrees, LPT costs \(O(k \log k + k \log P)\) — <strong>negligible next to building the subtrees themselves</strong> [5]. For a quick toy contrast, scheduling \(\{5, 1, 1, 1, 1, 1\}\) on \(P = 2\) smallest-first finishes at makespan 7, whereas LPT finishes at makespan 5 (optimal).</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> LPT fits identical workers with known task sizes. Mixed GPU speeds break the plain load rule. Then load must be weighed by speed, as in the 300 versus 700 split. Unknown subtree sizes also weaken LPT. Estimate sizes from sample counts first.</p>
 </div>
 <h3 id="4.6.4" class="subsection-title">4.6.4 Worked example: round robin versus LPT</h3>
 <p>Round robin is the naive rule. Task one goes to P1. Task two goes to P2. Task three goes to P3. Task four goes back to P1. Order repeats. Sizes stay unseen. Sizes matter, so makespan suffers.</p>
 <div class="example-box">
-  <p>The spoken uneven-subtree example uses 8 subtrees. Round robin gives a makespan near 17 units. LPT gives a makespan near 15 units. Makespan can use seconds. It can also use plain unit counts in research sketches. The drop from 17 to 15 is the lesson. Order tasks by size. Assign to the least loaded worker. Reuse fast finishers at once.</p>
-  <p>A fresh check shows the same steps with full numbers. Tasks are 9, 8, 7, 6, 5, 4, 3, 2 on 3 workers. Round robin in given order gives loads 18, 15, 11. Makespan is <strong>18</strong>. LPT sorts descending: 9 to P1, 8 to P2, 7 to P3, 6 to P3, 5 to P2, 4 to P1, 3 to P2, 2 to P3. Final loads are 16, 15, 13. Makespan is <strong>16</strong>. Lower bound is \(\max(44/3, 9) = 14.67\). LPT at 16 sits near that bound. Sense check: total work stays 44 in both rules. Only the packing changes.</p>
+  <p><strong>Authoritative 8-subtree worked problem (\(P = 3\) cores, Slide 13):</strong> The top 3 levels take \(6\text{ s}\) serial (\(\to 2.5\text{ s}\) on 3 cores at 80% efficiency). The 8 remaining subtrees cost <strong>\(w = \{9, 7, 6, 5, 5, 4, 3, 3\}\text{ s}\)</strong> (\(\sum w_j = 42\text{ s}\); full serial tree = \(48\text{ s}\)). Lower bound: \(C^* \ge \max(42/3, 9) = \mathbf{14\text{ s}}\).</p>
+  <ul>
+    <li><strong>Round Robin:</strong> loads \(\{17, 15, 10\}\) \(\implies\) makespan \(C = \mathbf{17\text{ s}}\) (P3 idle 7 s). Whole-tree speedup \(S = 48 / (2.5 + 17) = \mathbf{2.46}\).</li>
+    <li><strong>LPT (descending):</strong> loads \(\{13, 15, 14\}\) \(\implies\) makespan \(C = \mathbf{15\text{ s}}\). Graham bound check: \(15 / 14 = 1.071 \le 11/9 \approx 1.22\). Whole-tree speedup \(S = 48 / (2.5 + 15) = \mathbf{2.74}\).</li>
+    <li><strong>Optimal (OPT):</strong> \(\{9, 5\}, \{7, 4, 3\}, \{6, 5, 3\}\) \(\implies\) makespan \(C = \mathbf{14\text{ s}}\). Whole-tree speedup \(S = 48 / (2.5 + 14) = \mathbf{2.91}\).</li>
+  </ul>
 </div>
 <div class="important-note">
   <p><strong>Q:</strong> If processor P3 finishes its task early, can it take more work? <strong>A:</strong> Yes. Give the next task to the idle worker with the smallest current load. Identical workers need load size only. Mixed workers also need compute speed in the choice.</p>
@@ -489,7 +581,9 @@
 <h3 id="4.7.3" class="subsection-title">4.7.3 Privatized histograms: local sums, then merge</h3>
 <p>Privatization splits accumulation into local parts. Each block keeps a private histogram. Threads update the local copy. A merge step adds local copies into one global histogram. Subtrees can cross block borders, so merge must handle overlap. Local accumulation cuts contention. Merge cost pays back part of the gain.</p>
 <p>Privatization pays when collisions are costly. Each thread fights only inside its block. The merge adds block histograms once at the end. If blocks are many, merge cost grows. If bins are many, private copies cost memory. The trade is contention time versus merge time plus memory.</p>
-<p>Memory level decides speed too. Global memory has higher latency. Shared memory has lower latency than HBM in the spoken comparison. Private memory is cache, fastest of all. GPU design now worries about concurrency, memory bandwidth, and contention together. Put hot data in fast memory. Merge with care. Count collisions before they count you.</p>
+<p>Memory level decides speed too [6]. Privatized per-block histograms live in <strong>on-chip per-block shared memory</strong> (low latency), touching <strong>off-chip global memory (HBM)</strong> only once per bin during the final merge. Its total time model is:</p>
+<p>\[ T \approx \frac{n\,d}{N_{\mathrm{threads}}}\,t_{\mathrm{atomic}} + N_{\mathrm{blocks}}\,d\,b\,c\,t_{\mathrm{merge}} \]</p>
+<p>Put hot data in fast shared memory, merge once, and count collisions \(\mathbb{E}[\text{collisions}] = \frac{k(k-1)}{2b}\) before they stall your warps.</p>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Atomics alone can hide a skew problem by slowing down quietly. Count \(\sum_i p_i^2\) first. If one bin holds 70 percent of mass, fix the binning or privatize. Do not let thousands of threads queue on one hot bin.</p>
 </div>
@@ -508,8 +602,24 @@
 <p>Node-level parallelism processes independent nodes together. A level with depth \(l\) holds up to \(2^l\) nodes. The root holds \(2^0 = 1\) node. The next level holds \(2^1 = 2\) nodes. The next holds \(2^2 = 4\) nodes. Node-level work is more effective. It is also more complicated.</p>
 <p>Feature-level parallelism splits feature work. Data-level parallelism splits row or column data. Hybrid parallelism mixes levels. Multiple workers can sit inside one tree. Tree-level plus subtree-level is one mix. Vertical data splits plus horizontal splits add more mix options. No single gold standard exists. Pick a mix that fits data size, hardware, and link speed.</p>
 <div class="key-concept">
-  <p>Name the level before you name the speed. Tree level assigns whole trees. Node level shares nodes in one tree. Feature level shares feature scoring. Data level shares rows or columns. Hybrids mix two or more levels. The level name tells where sync will hurt.</p>
+  <p><strong>Four parallelism limits and hybrid scaling (Breiman [7]).</strong> \(P_{\mathrm{tree}} \le T\), \(P_{\mathrm{node}} \le 2^\ell\), \(P_{\mathrm{feat}} \le m \approx \sqrt{d}\), and \(P_{\mathrm{hybrid}} = P_{\mathrm{tree}} \times P_{\mathrm{inside}}\) (for example, <strong>8 nodes × 16 cores = 128 workers</strong>). Note that for \(d = 400\), \(m = \sqrt{400} = 20\), limiting pure feature-level parallelism.</p>
 </div>
+<table>
+  <thead>
+    <tr>
+      <th>Level</th>
+      <th>Parallelism Limit</th>
+      <th>Communication</th>
+      <th>Memory per Worker</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Tree-level</td><td>\(\le T\) trees</td><td>Minimal (final vote only)</td><td>Full dataset (or shard)</td></tr>
+    <tr><td>Node-level</td><td>\(\le 2^\ell\) nodes at level \(\ell\)</td><td>Split/histogram sync per level</td><td>Full node indices</td></tr>
+    <tr><td>Feature-level</td><td>\(\le m \approx \sqrt{d}\) features</td><td>Best-split reduction</td><td>Feature slice + labels</td></tr>
+    <tr><td>Data-level (row/col)</td><td>Up to \(P\) workers</td><td>All-reduce histograms / bitmap</td><td>\(nd / P\)</td></tr>
+  </tbody>
+</table>
 <p>Exam note: name the parallelism level first. Then give the formula or step count. Method choice carries marks before arithmetic starts.</p>
 <h3 id="4.8.3" class="subsection-title">4.8.3 Worked example: how big is a depth-40 binary tree?</h3>
 <div class="example-box">
@@ -537,7 +647,9 @@
 <p>As \(N\) grows, \(X\) approaches a Poisson form with mean 1:</p>
 <p>\[ P(X = k) \approx \frac{e^{-1}}{k!} \]</p>
 <p>Derive the limit step by step. The Binomial chance is \(\binom{N}{k}(1/N)^k(1-1/N)^{N-k}\). Write \(\binom{N}{k} = N(N-1)\cdots(N-k+1)/k!\). For large \(N\) and fixed \(k\), that numerator is near \(N^k\). So \(\binom{N}{k}(1/N)^k\) is near \(1/k!\). Also \((1-1/N)^{N-k}\) tends to \(e^{-1}\). Multiply the two parts to get \(e^{-1}/k!\). Sense check: summing over \(k\) gives \(e^{-1} \times e = 1\). Probabilities add to 1, as they must.</p>
-<p>Each worker can use a reproducible seed. It generates independent weights for local samples. No feature rows move across workers. Memory savings follow. Fixed bootstrap forces \(\sum_k X_k = N\) exactly across samples in the spoken contrast. Independent Poisson weights drop that fixed-sum rule. Total selected size varies a little. The gain is local generation with no row exchange. The loss is a small change in sample-size control.</p>
+<p>Exact Poisson(1) weights [8] are: <strong>k = 0: 36.8%</strong> (out-of-bag), <strong>k = 1: 36.8%</strong>, <strong>k = 2: 18.4%</strong>, <strong>k = 3: 6.1%</strong>, <strong>k = 4: 1.5%</strong>, and <strong>k = 5: 0.3%</strong> (with \(P(K_i &gt; 9) &lt; 10^{-6}\), so 1 byte per sample suffices):</p>
+<p>\[ M_{\mathrm{bootstrap}} : \; n\,d\,s\text{ bytes (copy)} \;\longrightarrow\; n\text{ bytes (weights)} \]</p>
+<p>For \(n = 10^6, d = 400\) FP32 features (\(s = 4\text{ B}\)), copying rows takes <strong>1.6 GB</strong>, while storing 1-byte weights takes just <strong>1 MB</strong> — a <strong>1,600× memory saving</strong>. Independent Poisson weights drop the exact fixed-sum rule \(\sum X_k = N\) in exchange for zero row exchange.</p>
 <div class="important-note">
   <p><strong>Q:</strong> Can we keep the original data and record multiplicity instead of copying rows? <strong>A:</strong> Yes. Use Poisson weights with mean 1 per sample. Each worker generates weights from its own seed. No feature rows need to move.</p>
 </div>
@@ -550,20 +662,93 @@
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Offline accuracy without a time budget misleads. A recommender at 110 seconds fails the under 2 seconds need, however accurate it looks. Score quality and latency together. Parallel gain must close the gap, or the algorithm must avoid the work.</p>
 </div>
+<h3 id="4.8.7" class="subsection-title">4.8.7 Feature subsampling savings, 500-tree planning, and parallel OOB error</h3>
+<p>Sampling \(m\) of \(d\) features per split (defaults: \(m = \sqrt{d}\) for classification, \(m = d/3\) for regression) reduces per-tree compute proportionally:</p>
+<p>\[ C_{\mathrm{tree}}(m) \approx \kappa \cdot 0.632\,n \cdot m \cdot h, \qquad \frac{C_{\mathrm{tree}}(d)}{C_{\mathrm{tree}}(m)} = \frac{d}{m} \]</p>
+<p>For a 500-tree forest (\(n = 10^6, d = 400, h = 20, \kappa = 2\text{ ns}\)), evaluating all 400 features takes <strong>5,056 s</strong>, whereas \(m = \sqrt{400} = 20\) drops cost <strong>20×</strong> to <strong>0.506 s/tree = 252.8 s total</strong>.</p>
+<div class="example-box">
+  <p><strong>Worked 500-tree forest plan on \(8 \times 16 = 128\) workers (replicated data, 10 GB/s pipelined broadcast):</strong></p>
+  <ul>
+    <li><strong>Rounds:</strong> \(\lceil 500 / 128 \rceil = \mathbf{4\text{ rounds}}\) = \(4 \times 0.506 = \mathbf{2.024\text{ s}}\) (round 4 runs 116 trees, leaving 12 cores idle — so 12 extra trees up to 512 are free).</li>
+    <li><strong>Broadcast &amp; total:</strong> \(T_{\mathrm{bcast}} \approx D/B + \alpha \log_2 N \implies 1.6\text{ GB} / 10\text{ GB/s} = 0.16\text{ s}\). Total wall time = \(\mathbf{2.18\text{ s}}\), giving speedup <strong>\(S = 116\)</strong> and efficiency \(E = (500/512) \times (2.02/2.18) = \mathbf{90.5\%}\).</li>
+    <li><strong>Memory per node:</strong> \(1.6\text{ GB} + 16 \times 5\text{ MB}\) (1 B weights + 4 B indices) = <strong>1.68 GB/node</strong>.</li>
+  </ul>
+</div>
+<p><strong>Replicate vs. shard rule:</strong> replicate if \(D \le M_{\mathrm{node}} - M_{\mathrm{work}}\), else shard. Sharding sends \(V_{\mathrm{shard}} \approx T \sum_{\ell=0}^{h-1} V_h(\ell)\) — e.g., <strong>10 GB</strong> of histogram traffic (1 MB/level × 20 × 500) versus a single <strong>1.6 GB</strong> broadcast when replicated. For <strong>parallel out-of-bag (OOB) error</strong>, each worker accumulates a local vote matrix \(V_p[i, c]\), tree-reduced across workers in \(\log_2 P\) steps (only <strong>8 MB</strong> for \(n = 10^6, c = 2, 4\text{ B}\)), yielding \(\approx 0.368\,T\) (\(\approx 184\)) OOB votes per sample (e.g., \(V[i] = (120, 64)\) vs. true class 2) without a held-out 80/20 split.</p>
 <div class="key-takeaway">
   <p><strong>Takeaway:</strong> Forests scale by tree, node, feature, and data levels. Depth-40 node counts reach \(2^{40}\) at the deepest level. Poisson weights give bootstrap diversity without copying rows. Taste matching needs both smart patterns and sub-second speed.</p>
 </div>
+
+<h2 id="4.9" class="section-title">4.9 Fast Inference with Oblivious Trees</h2>
+<p>Scoring \(Q\) queries across \(T\) trees of depth \(h\) requires \(Q \cdot T \cdot h\) node visits. On ordinary trees, queries inside a GPU warp take different branches, causing <strong>warp divergence</strong> and scattered memory lookups.</p>
+<p><strong>Oblivious (symmetric) trees</strong> (used in <strong>CatBoost</strong> [9]) enforce the same split feature and threshold \((f_k, t_k)\) across every node at level \(k\). Every query traverses a single branch-free bit index:</p>
+<p>\[ \mathrm{idx} = \sum_{k=0}^{h-1} [x_{f_k} &gt; t_k]\,2^k \]</p>
+<p>For example, outcomes <code>101</code> map directly to leaf 5 via bit shifts (<code>idx = (idx &lt;&lt; 1) | (x[f_k] &gt; t_k)</code>). At depth \(h = 12\), storage shrinks from <strong>4,095 split nodes</strong> to just <strong>12 shared splits + 4,096 leaves</strong>.</p>
+<div class="example-box">
+  <p><strong>Worked inference comparison (\(Q = 10^6, T = 300, h = 12, \bar{h} = 8\)):</strong> Comparing a 32-core CPU (5 ns/visit) against a GPU (2,000 concurrent 32-lane warps; 400 ns/step scattered vs. 100 ns/step shared):</p>
+  <ul>
+    <li><strong>CPU:</strong> <strong>375 ms</strong> (<strong>2.7 M queries/s</strong>).</li>
+    <li><strong>GPU (ordinary trees):</strong> <strong>22.5 ms</strong> (<strong>44.4 M queries/s</strong>, <strong>16.7× CPU</strong>; warp efficiency \(8/12 = 66.7\%\)).</li>
+    <li><strong>GPU (oblivious trees):</strong> <strong>5.6 ms</strong> (<strong>177.8 M queries/s</strong>, <strong>66.7× CPU</strong> and <strong>4× ordinary GPU</strong>).</li>
+  </ul>
+</div>
+
+<h2 id="4.10" class="section-title">4.10 Random Forests vs. Gradient Boosting and Strategy Selection</h2>
+<p>Unlike independent Random Forest trees, <strong>gradient boosting</strong> (Friedman [10]) builds trees sequentially on negative-gradient residuals \(r_i^{(m)}\) (for squared loss, \(y_i - F_{m-1}(x_i)\)):</p>
+<p>\[ F_m(x) = F_{m-1}(x) + \nu\,h_m(x), \qquad r_i^{(m)} = -\left.\frac{\partial L(y_i, F(x_i))}{\partial F(x_i)}\right|_{F = F_{m-1}} \]</p>
+<p>This creates a hard span gap: \(T_{\infty}^{\mathrm{RF}} \approx t_{\mathrm{tree}}\) versus \(T_{\infty}^{\mathrm{GB}} \ge M \cdot t_{\mathrm{serial}}\) (for \(M = 256, t_{\mathrm{serial}} \ge 1\text{ s} \implies \ge 256\text{ s}\) floor).</p>
+<div class="example-box">
+  <p><strong>Worked 64-worker comparison (\(T = M = 256\) trees, 40 s/tree serial, \(T_{\mathrm{tree}}(P) = 1 + 39/P + 0.2\log_2 P\)):</strong></p>
+  <ul>
+    <li><strong>Random Forest (\(P = 64\)):</strong> 4 trees/worker = <strong>160 s</strong> (\(S = 64, E = 100\%\), 10,240 worker-s).</li>
+    <li><strong>Gradient Boosting (\(P = 64\)):</strong> 2.809 s/tree \(\implies\) <strong>719.2 s</strong> (\(S = 14.2, E = 22\%\), 46,029 worker-s — Forest is <strong>4.5× faster</strong>).</li>
+    <li><strong>Optimal \(P^*\) &amp; efficiency cap:</strong> \(P^* = 39\ln 2 / 0.2 \approx \mathbf{135}\) (2.70 s/tree, only 4% faster than 64). Largest \(P\) keeping \(E \ge 50\%\) is <strong>\(P = 21\)</strong> (956 s wall time, 20,083 worker-s — less than half the worker-time of 64).</li>
+  </ul>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Target</th>
+      <th>Primary Strategy</th>
+      <th>Main Cost / Bottleneck</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr><td>Split scan</td><td>Blelloch prefix sum</td><td>\(O(n/P + \log P)\)</td></tr>
+    <tr><td>Rows (data-parallel)</td><td>Histograms + subtraction</td><td>\(V_h(\ell)\) doubles/level (halved w/ sub)</td></tr>
+    <tr><td>Columns (feature-parallel)</td><td>1-bit bitmap broadcast</td><td>\(V_v = n/8\) fixed, extra label copy</td></tr>
+    <tr><td>Subtrees</td><td>LPT scheduling</td><td>Makespan within \(4/3 - 1/(3P)\)</td></tr>
+    <tr><td>Whole trees (RF)</td><td>Poisson weights + replicate</td><td>Capped by \(T\) trees</td></tr>
+    <tr><td>Inference</td><td>Oblivious trees on GPU</td><td>Eliminates warp divergence</td></tr>
+    <tr><td>Boosting</td><td>Parallelize inside each tree</td><td>Sequential span \(M \cdot t_{\mathrm{serial}}\)</td></tr>
+  </tbody>
+</table>
+<p>In full system sizing, Brent's theorem extends to \(T_P \approx \frac{W}{P} + S + T_{\mathrm{comm}} + T_{\mathrm{imb}}\): histograms and subtraction cut \(W\), level-wise growth cuts \(S\), bitmaps and replication cut \(T_{\mathrm{comm}}\), and LPT cuts \(T_{\mathrm{imb}}\).</p>
 
 <h2 id="key-industry-applications" class="section-title">Key Industry Applications</h2>
 <p>Real-world: invoice audit at 1 million invoices by 100 criteria uses work-span planning. GST checks chain existence, readability, basic rules, and portal truth.</p>
 <p>Real-world: fraud detection by transaction amount reuses sorted cumulative counts. Thresholds at rupees 10,000, 25,000, 40,000, 50,000, and 75,000 all read from one sorted pass.</p>
 <p>Real-world: credit card and UPI fraud checks run about 40 features per transaction. UPI volume near 1 billion transactions per day forces region splits and fast human-in-loop calls within about one minute.</p>
 <p>Real-world: rack systems with 8 GPUs per rack sync through NVLink when close. Ethernet racks need local optimization and less sync traffic.</p>
-<p>Real-world: histogram trees at 10 million rows, 200 features, 256 bins, and 32 workers land near 1.08 seconds row-wise and 0.84 seconds column-wise in the worked cost model.</p>
+<p>Real-world: histogram trees at 10 million rows, 200 features, 256 bins, and 32 workers land at 1.08 s (naive rows), 0.84 s (columns), and <strong>\(\le 0.57\text{ s}\) (rows with smaller-child subtraction)</strong> in the worked cost model.</p>
 <p>Real-world: GPU histogram builders use atomic addition and privatized local histograms. Warp size 32 and skewed bins at 70% in one bin drive collision counts near 0.49 probability mass.</p>
 <p>Real-world: random forests with 500 to 1000 trees break into tree, node, feature, and data parallelism. Bootstrap Poisson weights avoid row copies across workers.</p>
 <p>Real-world: Flipkart-scale recommendation near 5 million daily transactions and 10 million users needs answers under 2 seconds. Cosine similarity over viewing or buying patterns drives taste matches for accessories, shoes, and films.</p>
 <p>Each case follows the same two checks from the opening. Where does data sit? Which step must wait? Audit chains wait on portal answers. Fraud splits wait on counts. Recommendation waits on taste vectors. Designs that shorten waits and shrink payloads win in every case above.</p>
+
+<h2 id="references" class="section-title">References and Resources</h2>
+<ol>
+  <li><strong>[1]</strong> R. P. Brent, "The parallel evaluation of general arithmetic expressions," <em>J. ACM</em>, vol. 21, no. 2, 1974, pp. 201–206.</li>
+  <li><strong>[2]</strong> G. E. Blelloch, "Prefix sums and their applications," Tech. Rep. CMU-CS-90-190, Carnegie Mellon Univ., 1990.</li>
+  <li><strong>[3]</strong> G. Ke et al., "LightGBM: A highly efficient gradient boosting decision tree," <em>NeurIPS</em>, 2017.</li>
+  <li><strong>[4]</strong> T. Chen and C. Guestrin, "XGBoost: A scalable tree boosting system," <em>KDD</em>, 2016.</li>
+  <li><strong>[5]</strong> R. L. Graham, "Bounds on multiprocessing timing anomalies," <em>SIAM J. Appl. Math.</em>, vol. 17, no. 2, 1969, pp. 416–429.</li>
+  <li><strong>[6]</strong> H. Zhang, S. Si, and C.-J. Hsieh, "GPU-acceleration for large-scale tree boosting," <em>arXiv:1706.08359</em>, 2017.</li>
+  <li><strong>[7]</strong> L. Breiman, "Random forests," <em>Machine Learning</em>, vol. 45, no. 1, 2001, pp. 5–32.</li>
+  <li><strong>[8]</strong> N. C. Oza and S. Russell, "Online bagging and boosting," <em>AISTATS</em>, 2001.</li>
+  <li><strong>[9]</strong> L. Prokhorenkova et al., "CatBoost: Unbiased boosting with categorical features," <em>NeurIPS</em>, 2018.</li>
+  <li><strong>[10]</strong> J. H. Friedman, "Greedy function approximation: A gradient boosting machine," <em>Ann. Statist.</em>, vol. 29, no. 5, 2001, pp. 1189–1232.</li>
+</ol>
     </main>
   </div>
 </body>
