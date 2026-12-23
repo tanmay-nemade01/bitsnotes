@@ -1184,9 +1184,13 @@
         var accumulated = '';
         var rafScheduled = false;
         var streamErrored = false;
+        var streamFinished = false;
 
         function paintPartial() {
           rafScheduled = false;
+          // A frame queued by the last delta must not overwrite the final,
+          // math-typeset render.
+          if (streamFinished) return;
           var textToRender = accumulated.replace(/^UserSafety\s*:\s*safe\s*(\n+|$)/i, '');
           var fenceCount = (textToRender.match(/```/g) || []).length;
           if (fenceCount % 2 === 1) textToRender += '\n```';
@@ -1234,6 +1238,7 @@
           processSseLines(sseBuffer.split(/\r?\n/));
         }
 
+        streamFinished = true;
         msgDiv.classList.remove('bn-msg-streaming');
         if (cursor && cursor.parentNode) cursor.remove();
 
@@ -1414,6 +1419,9 @@
         });
       }
     }
+
+    // Warm KaTeX so the first answer typesets instantly
+    ensureKaTeX();
 
     // Fetch BitsNotes user status on init
     fetchBitsNotesUser();

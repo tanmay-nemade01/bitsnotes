@@ -304,7 +304,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
   // are unchanged. When the bookkeeping track blocks (duplicate, quota,
   // internal error), the in-flight retrieval reads are simply abandoned —
   // they are idempotent reads with no side effects.
-  const bookkeepingPromise = (async (): Promise<{ blocked: Response | null; reserved: boolean }> => {
+  const bookkeepingPromise = (async (): Promise<{ blocked: Response | null; reserved: boolean; questionSaved?: Promise<unknown> }> => {
     // Create the request row BEFORE the model call — the audit record
     // exists even if the upstream call hangs or the worker dies. The
     // quota slot is reserved immediately afterwards.
@@ -401,7 +401,9 @@ export const POST: APIRoute = async ({ locals, request }) => {
     ).length;
     const turnIndex = normalizeTurnIndex(body.turn_index, Math.max(0, userTurns - 1));
 
-    await insertQuestion(db, {
+    // Off the critical path: the audit write overlaps the model call and is
+    // awaited before the request is marked successful.
+    const questionSaved = insertQuestion(db, {
       requestId,
       conversationId,
       userId: user.id,
@@ -414,9 +416,11 @@ export const POST: APIRoute = async ({ locals, request }) => {
       includeTextbook,
       pageUrl: safeString(body.page_url, 500) || null,
       createdAt: startedAt,
+    }).catch((err) => {
+      console.error('[chatbot/chat] insertQuestion failed:', err);
     });
 
-    return { blocked: null, reserved };
+    return { blocked: null, reserved, questionSaved };
   })();
 
   // Context retrieval track — pure reads (edge-cached lectures, R2
@@ -525,6 +529,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
   ]);
   if (bookkeeping.blocked) return bookkeeping.blocked;
   const reserved = bookkeeping.reserved;
+  const questionSaved = bookkeeping.questionSaved;
 
   const {
     lectureContext,
@@ -604,6 +609,11 @@ export const POST: APIRoute = async ({ locals, request }) => {
       // 0.5 balances technical precision with natural, engaging explanations.
       temperature: 0.5,
       max_tokens: MAX_COMPLETION_TOKENS,
+      // Time-to-first-token: don't let reasoning-capable models burn 10-20s (and
+      // part of the token budget) thinking before the first visible token, and
+      // prefer the lowest-latency provider.
+      reasoning: { effort: 'low' },
+      provider: { sort: 'latency' },
       ...(streamFlag
         ? { stream: true, stream_options: { include_usage: true } }
         : { usage: { include: true } }),
@@ -788,7 +798,8 @@ export const POST: APIRoute = async ({ locals, request }) => {
           for (
             let i = 0;
             rawContent.trim().length > 0 &&
-            (finishReason === 'length' || (upstreamError && !finishReason)) &&
+            (finishReason === 'length' ||
+              (!finishReason && (upstreamError || !/[.!?)\]`$]\s*$/.test(rawContent)))) &&
             i < MAX_CONTINUATIONS;
             i++
           ) {
@@ -842,6 +853,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
             });
             emit({ type: 'error', error: 'Chatbot is under heavy use, please try again later.' });
           } else {
+            await questionSaved;
             await markRequestSuccess(db, requestId, {
               model: usedModel,
               promptTokens: promptTokens || null,
@@ -950,6 +962,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
       return jsonResponse({ error: 'Chatbot is under heavy use, please try again later.' }, 503);
     }
 
+    await questionSaved;
     await markRequestSuccess(db, requestId, {
       model: usedModel,
       promptTokens: promptTokens || null,
