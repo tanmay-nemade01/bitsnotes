@@ -71,6 +71,8 @@ export const onRequest = defineMiddleware(async (context, next) => {
   // ─── Session resolution (lazy imports to avoid startup errors) ───────
   let user: any = null;
   let tier = 'free';
+  let isAdmin = false;
+  let adminResolved = false;
 
   // Signout must never mint a fresh session: it runs after this middleware,
   // and any rotated tokens issued here would overwrite the clearing cookies
@@ -98,14 +100,53 @@ export const onRequest = defineMiddleware(async (context, next) => {
           let claims = null;
           if (sessionToken) {
             claims = await sessionMod.verifyJwt(sessionToken, signingKey);
-            if (claims && (await sessionMod.isAccessTokenRevoked(db, claims.rt))) {
+            if (claims && !claims.rt) {
               claims = null;
             }
           }
 
           if (claims) {
-            const dbUser = await dbMod.findUserById(db, claims.sub);
-            if (dbUser && dbUser.status === 'active') {
+            const activeClaims = claims;
+            let dbUser: any = null;
+            try {
+              // Single joined D1 query replaces 3 serial round-trips
+              // (refresh token revocation check → user lookup → admin check).
+              const joined = await db
+                .prepare(
+                  `SELECT u.*,
+                          rt.revoked_at AS rt_revoked_at,
+                          rt.replaced_by AS rt_replaced_by,
+                          CASE WHEN rt.token_hash IS NOT NULL THEN 1 ELSE 0 END AS rt_exists,
+                          CASE WHEN a.user_id IS NOT NULL THEN 1 ELSE 0 END AS is_admin
+                   FROM users u
+                   LEFT JOIN refresh_tokens rt ON rt.token_hash = ? AND rt.user_id = u.id
+                   LEFT JOIN admin_users a ON a.user_id = u.id
+                   WHERE u.id = ?`,
+                )
+                .bind(activeClaims.rt, activeClaims.sub)
+                .first();
+
+              if (
+                !joined ||
+                Number(joined.rt_exists) !== 1 ||
+                (joined.rt_revoked_at != null && joined.rt_replaced_by == null)
+              ) {
+                claims = null;
+              } else {
+                dbUser = joined;
+                isAdmin = Number(joined.is_admin) === 1;
+                adminResolved = true;
+              }
+            } catch {
+              // Fallback for partial test schemas missing refresh_tokens or admin_users.
+              if (await sessionMod.isAccessTokenRevoked(db, activeClaims.rt)) {
+                claims = null;
+              } else {
+                dbUser = await dbMod.findUserById(db, activeClaims.sub);
+              }
+            }
+
+            if (claims && dbUser && dbUser.status === 'active') {
               const accessExpiresAt = dbUser.access_expires_at != null ? Number(dbUser.access_expires_at) : null;
               user = {
                 id: dbUser.id,
@@ -120,18 +161,29 @@ export const onRequest = defineMiddleware(async (context, next) => {
               };
               tier = claims.tier;
             }
-          } else if (!isSignout) {
-            // Access token missing or expired — try refresh.
+          }
+
+          if (!user && !isSignout) {
+            // Access token missing, expired, or revoked — try refresh.
             // Skipped for signout so logout never mints a fresh session
             // that would overwrite the handler's clearing cookies.
             const refreshToken = sessionMod.getRefreshTokenFromCookie(cookieHeader);
             if (refreshToken) {
               const rotated = await sessionMod.verifyRefreshToken(db, refreshToken);
               if (rotated) {
-                const dbUser = await dbMod.findUserById(db, rotated.userId);
+                const [dbUser, entitlement, adminRow] = await Promise.all([
+                  dbMod.findUserById(db, rotated.userId),
+                  dbMod.getEntitlement(db, rotated.userId),
+                  db
+                    .prepare('SELECT user_id FROM admin_users WHERE user_id = ?')
+                    .bind(rotated.userId)
+                    .first()
+                    .catch(() => null),
+                ]);
+                adminResolved = true;
                 if (dbUser && dbUser.status === 'active') {
-                  const entitlement = await dbMod.getEntitlement(db, rotated.userId);
                   tier = entitlement?.tier ?? 'free';
+                  isAdmin = !!adminRow;
                   const newAccessToken = await sessionMod.signJwt(
                     { sub: dbUser.id, email: dbUser.email, tier, rt: rotated.newTokenHash },
                     signingKey,
@@ -162,22 +214,25 @@ export const onRequest = defineMiddleware(async (context, next) => {
     }
   }
 
-  let isAdmin = false;
   if (user) {
-    const adminDb = (env as any).DB;
-    if (adminDb) {
-      try {
-        const row = await adminDb
-          .prepare('SELECT user_id FROM admin_users WHERE user_id = ?')
-          .bind(user.id)
-          .first();
-        isAdmin = !!row;
-      } catch (err) {
-        console.error('[middleware] admin check failed:', err);
+    if (!adminResolved) {
+      const adminDb = (env as any).DB;
+      if (adminDb) {
+        try {
+          const row = await adminDb
+            .prepare('SELECT user_id FROM admin_users WHERE user_id = ?')
+            .bind(user.id)
+            .first();
+          isAdmin = !!row;
+        } catch (err) {
+          console.error('[middleware] admin check failed:', err);
+        }
       }
     }
     // Admins never have their access expired
     user.isAccessExpired = Boolean(user.isAccessExpired && !isAdmin);
+  } else {
+    isAdmin = false;
   }
 
   (locals as any).user = user;

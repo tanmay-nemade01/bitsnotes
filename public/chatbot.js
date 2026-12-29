@@ -62,9 +62,47 @@
     }
   }
 
-  // Active streaming state
-  var activeStreamTimer = null;
-  var activeStreamFinish = null;
+  // Active streaming / cancellation state
+  var activeAbortController = null;
+  var STREAM_RENDER_INTERVAL_MS = 50;
+  var SEND_ICON_SVG =
+    '<svg class="w-4.5 h-4.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">' +
+      '<path stroke-linecap="round" stroke-linejoin="round" d="M6 12L3 21l18-9L3 3l3 9zm0 0h75"></path>' +
+    '</svg>';
+  var STOP_ICON_SVG =
+    '<svg class="w-4 h-4" fill="currentColor" viewBox="0 0 24 24" aria-hidden="true">' +
+      '<rect x="6" y="6" width="12" height="12" rx="2"></rect>' +
+    '</svg>';
+
+  function abortActiveRequest() {
+    if (activeAbortController) {
+      try {
+        activeAbortController.abort();
+      } catch (e) {}
+    }
+  }
+
+  function setSendButtonMode(isGenerating) {
+    var sendBtn = document.getElementById('bn-chatbot-send');
+    if (!sendBtn) return;
+    sendBtn.disabled = false;
+    if (isGenerating) {
+      sendBtn.classList.add('bn-stop-mode');
+      sendBtn.setAttribute('title', 'Stop generating');
+      sendBtn.setAttribute('aria-label', 'Stop generating');
+      sendBtn.innerHTML = STOP_ICON_SVG;
+    } else {
+      sendBtn.classList.remove('bn-stop-mode');
+      sendBtn.setAttribute('title', 'Send message');
+      sendBtn.setAttribute('aria-label', 'Send message');
+      sendBtn.innerHTML = SEND_ICON_SVG;
+    }
+  }
+
+  function isNearBottom(container) {
+    if (!container) return true;
+    return container.scrollHeight - container.scrollTop - container.clientHeight < 90;
+  }
 
   // Clean up legacy BYOK sessionStorage keys if present
   try {
@@ -646,124 +684,7 @@
     container.scrollTop = container.scrollHeight;
   }
 
-  // ─── Transformer Fast Word-by-Word Streaming Animation ───────────────
-  function stopActiveStream() {
-    if (activeStreamTimer) {
-      clearInterval(activeStreamTimer);
-      activeStreamTimer = null;
-    }
-    if (activeStreamFinish) {
-      var fn = activeStreamFinish;
-      activeStreamFinish = null;
-      fn();
-    }
-  }
-
-  function streamAssistantMessage(fullText, sources, onFinished) {
-    stopActiveStream();
-
-    var container = document.getElementById('bn-chatbot-messages');
-    if (!container) {
-      if (onFinished) onFinished();
-      return;
-    }
-
-    var msgDiv = document.createElement('div');
-    msgDiv.className = 'bn-msg assistant bn-msg-streaming';
-
-    var bubble = document.createElement('div');
-    bubble.className = 'bn-msg-bubble';
-
-    var contentDiv = document.createElement('div');
-    contentDiv.className = 'bn-msg-content';
-
-    var cursor = document.createElement('span');
-    cursor.className = 'bn-streaming-cursor';
-    cursor.setAttribute('aria-hidden', 'true');
-
-    bubble.appendChild(contentDiv);
-    bubble.appendChild(cursor);
-    msgDiv.appendChild(bubble);
-    container.appendChild(msgDiv);
-    container.scrollTop = container.scrollHeight;
-
-    // Tokenize full reply into words & whitespace sequences
-    var tokens = fullText.split(/(\s+)/);
-    var tokenIndex = 0;
-    var accumulated = '';
-
-    // Fast transformer pacing:
-    // 38ms per tick (25ms × 1.5 on user request). A typical answer now
-    // streams over ~2.7 to 4.8 seconds — the arrival reads naturally
-    // instead of flashing by.
-    var totalTokens = tokens.length;
-    var targetTicks = Math.min(80, Math.max(25, Math.round(totalTokens / 4)));
-    var tokensPerTick = Math.max(2, Math.ceil(totalTokens / targetTicks));
-
-    function finish() {
-      if (activeStreamTimer) {
-        clearInterval(activeStreamTimer);
-        activeStreamTimer = null;
-      }
-      activeStreamFinish = null;
-
-      msgDiv.classList.remove('bn-msg-streaming');
-      if (cursor && cursor.parentNode) {
-        cursor.remove();
-      }
-
-      // Final complete high-fidelity markdown render
-      contentDiv.innerHTML = renderMarkdown(fullText);
-
-      // Math typesetting
-      typesetElement(contentDiv);
-
-      // Attach copy code and copy response actions
-      attachBubbleCopyActions(msgDiv, bubble, fullText);
-
-      // Append sources footer if present
-      if (sources && sources.length > 0) {
-        appendSourcesFooter(sources, bubble);
-      }
-
-      container.scrollTop = container.scrollHeight;
-
-      if (onFinished) onFinished();
-    }
-
-    activeStreamFinish = finish;
-
-    // Click anywhere on the streaming bubble to instantly reveal
-    msgDiv.addEventListener('click', function onClick() {
-      if (activeStreamTimer) {
-        finish();
-        msgDiv.removeEventListener('click', onClick);
-      }
-    });
-
-    activeStreamTimer = setInterval(function () {
-      for (var i = 0; i < tokensPerTick && tokenIndex < tokens.length; i++) {
-        accumulated += tokens[tokenIndex];
-        tokenIndex++;
-      }
-
-      // During stream, safely close unclosed code blocks for display
-      var textToRender = accumulated;
-      var fenceCount = (textToRender.match(/```/g) || []).length;
-      if (fenceCount % 2 === 1) {
-        textToRender += '\n```';
-      }
-
-      contentDiv.innerHTML = renderMarkdown(textToRender);
-      container.scrollTop = container.scrollHeight;
-
-      if (tokenIndex >= tokens.length) {
-        finish();
-      }
-    }, 38);
-  }
-
-  // ─── Welcome Card with 4 Interactive Starter Chips ─────────────────────
+  // ─── Welcome Card with 6 Interactive Starter Chips ─────────────────────
   function appendWelcomeMessage() {
     var container = document.getElementById('bn-chatbot-messages');
     if (!container) return;
@@ -811,85 +732,13 @@
   }
 
   function clearChat() {
-    stopActiveStream();
-    stopThinkingPhases();
+    abortActiveRequest();
     var container = document.getElementById('bn-chatbot-messages');
     if (container) container.innerHTML = '';
     conversationHistory = [];
     saveConversationHistory();
     rotateConversationId();
     appendWelcomeMessage();
-  }
-
-  // ─── Thinking indicator (Claude-style wait state) ──────────────────────
-  var thinkingPhaseTimer = null;
-
-  var THINKING_PHASES = [
-    'Reading the lecture notes',
-    'Connecting the ideas',
-    'Thinking through your doubt',
-    'Almost there'
-  ];
-
-  function stopThinkingPhases() {
-    if (thinkingPhaseTimer) {
-      clearInterval(thinkingPhaseTimer);
-      thinkingPhaseTimer = null;
-    }
-  }
-
-  function showTypingIndicator() {
-    var container = document.getElementById('bn-chatbot-messages');
-    if (!container) return null;
-
-    var msgDiv = document.createElement('div');
-    msgDiv.className = 'bn-msg assistant';
-    msgDiv.id = 'bn-typing-indicator';
-
-    var bubble = document.createElement('div');
-    bubble.className = 'bn-msg-bubble bn-thinking-bubble';
-    bubble.innerHTML =
-      '<span class="bn-thinking-icon" aria-hidden="true">' +
-        '<svg fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">' +
-          '<path stroke-linecap="round" stroke-linejoin="round" d="M12 3l1.9 5.6 5.6 1.9-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9L12 3z"></path>' +
-        '</svg>' +
-      '</span>' +
-      '<span class="bn-thinking-label" id="bn-thinking-label" role="status">' +
-        THINKING_PHASES[0] + '…' +
-      '</span>';
-
-    msgDiv.appendChild(bubble);
-    container.appendChild(msgDiv);
-    container.scrollTop = container.scrollHeight;
-
-    // Rotate status phases so the wait reads like real progress (mirrors the
-    // server pipeline: retrieval → assembly → model). The tick is
-    // self-terminating in case the indicator is removed by another path.
-    var phase = 0;
-    stopThinkingPhases();
-    thinkingPhaseTimer = setInterval(function () {
-      var label = document.getElementById('bn-thinking-label');
-      if (!label) {
-        stopThinkingPhases();
-        return;
-      }
-      phase = (phase + 1) % THINKING_PHASES.length;
-      label.style.opacity = '0';
-      setTimeout(function () {
-        var el = document.getElementById('bn-thinking-label');
-        if (!el) return;
-        el.textContent = THINKING_PHASES[phase] + '…';
-        el.style.opacity = '1';
-      }, 360);
-    }, 2600);
-
-    return msgDiv;
-  }
-
-  function hideTypingIndicator() {
-    stopThinkingPhases();
-    var el = document.getElementById('bn-typing-indicator');
-    if (el) el.remove();
   }
 
   // ─── Settings / Account view management ───────────────────────────────
@@ -946,7 +795,7 @@
     setTimeout(function () {
       var inputEl = document.getElementById('bn-chatbot-input');
       if (inputEl) inputEl.focus();
-    }, 200);
+    }, 50);
   }
 
   function openModal() {
@@ -1003,7 +852,7 @@
   }
 
   function closePanel() {
-    stopActiveStream();
+    abortActiveRequest();
     var panel = document.getElementById('bn-chatbot-panel');
     if (panel) {
       panel.classList.remove('open');
@@ -1014,7 +863,10 @@
   // ─── Message submission ───────────────────────────────────────────────
   async function handleUserSubmit(e) {
     if (e) e.preventDefault();
-    if (isSending) return;
+    if (isSending) {
+      abortActiveRequest();
+      return;
+    }
 
     var inputEl = document.getElementById('bn-chatbot-input');
     if (!inputEl) return;
@@ -1047,18 +899,17 @@
     saveConversationHistory();
 
     isSending = true;
-    var sendBtn = document.getElementById('bn-chatbot-send');
-    if (sendBtn) sendBtn.disabled = true;
+    activeAbortController = new AbortController();
+    setSendButtonMode(true);
     var clearBtn = document.getElementById('bn-chat-clear-btn');
     if (clearBtn) clearBtn.disabled = true;
 
-    showTypingIndicator();
-
     try {
-      await handleBitsNotesSubmit(userQuery);
+      await handleBitsNotesSubmit(userQuery, activeAbortController.signal);
     } finally {
+      activeAbortController = null;
       isSending = false;
-      if (sendBtn) sendBtn.disabled = false;
+      setSendButtonMode(false);
       if (clearBtn) clearBtn.disabled = false;
     }
   }
@@ -1103,18 +954,171 @@
   }
 
   // ─── Server Proxy Submission & Streaming Output ───────────────────────
-  async function handleBitsNotesSubmit(userQuery) {
+  async function handleBitsNotesSubmit(userQuery, abortSignal) {
     var rollingMessages = conversationHistory.slice(-8).map(function (m) {
       return { role: m.role, content: m.content };
     });
 
     var turnIndex = nextTurnIndex();
     var reqId = generateChatId();
+    var container = document.getElementById('bn-chatbot-messages');
+    var msgDiv = null;
+    var bubble = null;
+    var groundingPill = null;
+    var skeleton = null;
+    var contentDiv = null;
+    var cursor = null;
+    var accumulated = '';
+    var streamSources = [];
+    var streamReqId = reqId;
+    var streamErrored = false;
+    var streamFinished = false;
+    var renderTimer = null;
+    var lastRenderAt = 0;
+    var shouldAutoScroll = isNearBottom(container);
+
+    function onContainerScroll() {
+      shouldAutoScroll = isNearBottom(container);
+    }
+
+    function scrollIfPinned() {
+      if (container && shouldAutoScroll) {
+        container.scrollTop = container.scrollHeight;
+      }
+    }
+
+    function removeSkeleton() {
+      if (skeleton && skeleton.parentNode) {
+        skeleton.remove();
+        skeleton = null;
+      }
+    }
+
+    function showGrounding(matchedSections, sources) {
+      if (!groundingPill) return;
+      var labelText = '';
+      if (Array.isArray(matchedSections) && matchedSections.length > 0 && matchedSections[0]) {
+        labelText = 'Reading: ' + String(matchedSections[0]).trim();
+      } else if (Array.isArray(sources) && sources.length > 0 && sources[0]) {
+        labelText = 'Using: ' + String(sources[0].title || sources[0].folderName || '').trim();
+      }
+      if (!labelText) return;
+      groundingPill.innerHTML =
+        '<span class="bn-grounding-dot" aria-hidden="true"></span>' +
+        '<span>' + escapeHtml(labelText) + '</span>';
+      groundingPill.classList.remove('hidden');
+      scrollIfPinned();
+    }
+
+    function paintPartial() {
+      renderTimer = null;
+      if (streamFinished || !contentDiv) return;
+      var textToRender = accumulated.replace(/^UserSafety\s*:\s*safe\s*(\n+|$)/i, '');
+      var fenceCount = (textToRender.match(/```/g) || []).length;
+      if (fenceCount % 2 === 1) textToRender += '\n```';
+      lastRenderAt = Date.now();
+      contentDiv.innerHTML = renderMarkdown(textToRender);
+      scrollIfPinned();
+    }
+
+    function scheduleRender(immediate) {
+      if (streamFinished) return;
+      if (immediate) {
+        if (renderTimer) {
+          clearTimeout(renderTimer);
+          renderTimer = null;
+        }
+        paintPartial();
+        return;
+      }
+      if (renderTimer) return;
+      var elapsed = Date.now() - lastRenderAt;
+      var delay = Math.max(0, STREAM_RENDER_INTERVAL_MS - elapsed);
+      renderTimer = setTimeout(paintPartial, delay);
+    }
+
+    function cleanupRenderState() {
+      streamFinished = true;
+      if (renderTimer) {
+        clearTimeout(renderTimer);
+        renderTimer = null;
+      }
+      if (container) {
+        container.removeEventListener('scroll', onContainerScroll);
+      }
+      removeSkeleton();
+      if (cursor && cursor.parentNode) {
+        cursor.remove();
+        cursor = null;
+      }
+      if (msgDiv) {
+        msgDiv.classList.remove('bn-msg-streaming');
+      }
+    }
+
+    function finalizePartialReply(rawText) {
+      var finalReply = String(rawText || '').replace(/^UserSafety\s*:\s*safe\s*(\n+|$)/i, '').trim();
+      if (!finalReply) return false;
+      contentDiv.innerHTML = renderMarkdown(finalReply);
+      typesetElement(contentDiv);
+      attachBubbleCopyActions(msgDiv, bubble, finalReply);
+      if (streamSources && streamSources.length > 0) {
+        appendSourcesFooter(streamSources, bubble);
+      }
+      attachFeedbackBar(msgDiv, streamReqId);
+      scrollIfPinned();
+      conversationHistory.push({ role: 'assistant', content: finalReply });
+      if (conversationHistory.length > 20) {
+        conversationHistory = conversationHistory.slice(-20);
+      }
+      saveConversationHistory();
+      return true;
+    }
+
+    function popUnansweredUserTurn() {
+      if (conversationHistory.length > 0 && conversationHistory[conversationHistory.length - 1].role === 'user') {
+        conversationHistory.pop();
+        saveConversationHistory();
+      }
+    }
+
+    // Create assistant bubble immediately with a quiet 2-line skeleton shimmer
+    // (no fake looping status text, no empty blinking cursor).
+    if (container) {
+      container.addEventListener('scroll', onContainerScroll, { passive: true });
+      msgDiv = document.createElement('div');
+      msgDiv.className = 'bn-msg assistant bn-msg-streaming';
+
+      bubble = document.createElement('div');
+      bubble.className = 'bn-msg-bubble';
+
+      groundingPill = document.createElement('div');
+      groundingPill.className = 'bn-grounding-pill hidden';
+
+      skeleton = document.createElement('div');
+      skeleton.className = 'bn-skeleton-loader';
+      skeleton.setAttribute('aria-label', 'Loading response');
+      skeleton.innerHTML =
+        '<div class="bn-skeleton-line bn-skeleton-line-long"></div>' +
+        '<div class="bn-skeleton-line bn-skeleton-line-short"></div>';
+
+      contentDiv = document.createElement('div');
+      contentDiv.className = 'bn-msg-content';
+
+      bubble.appendChild(groundingPill);
+      bubble.appendChild(skeleton);
+      bubble.appendChild(contentDiv);
+      msgDiv.appendChild(bubble);
+      container.appendChild(msgDiv);
+      container.scrollTop = container.scrollHeight;
+      shouldAutoScroll = true;
+    }
 
     try {
       var res = await fetch('/api/chatbot/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: abortSignal,
         body: JSON.stringify({
           request_id: reqId,
           conversation_id: getConversationId(),
@@ -1129,16 +1133,14 @@
         }),
       });
 
-      hideTypingIndicator();
-
       if (!res.ok) {
+        cleanupRenderState();
+        if (msgDiv) msgDiv.remove();
+
         var errData = {};
         try { errData = await res.json(); } catch (e) {}
 
-        if (conversationHistory.length > 0 && conversationHistory[conversationHistory.length - 1].role === 'user') {
-          conversationHistory.pop();
-        }
-        saveConversationHistory();
+        popUnansweredUserTurn();
 
         if (errData.limitReached) {
           appendMessage(
@@ -1160,44 +1162,7 @@
       }
 
       var contentType = res.headers.get('Content-Type') || '';
-      if (contentType.indexOf('text/event-stream') !== -1 && res.body && res.body.getReader) {
-        var container = document.getElementById('bn-chatbot-messages');
-        if (!container) return;
-
-        var msgDiv = document.createElement('div');
-        msgDiv.className = 'bn-msg assistant bn-msg-streaming';
-        var bubble = document.createElement('div');
-        bubble.className = 'bn-msg-bubble';
-        var contentDiv = document.createElement('div');
-        contentDiv.className = 'bn-msg-content';
-        var cursor = document.createElement('span');
-        cursor.className = 'bn-streaming-cursor';
-        cursor.setAttribute('aria-hidden', 'true');
-        bubble.appendChild(contentDiv);
-        bubble.appendChild(cursor);
-        msgDiv.appendChild(bubble);
-        container.appendChild(msgDiv);
-        container.scrollTop = container.scrollHeight;
-
-        var streamSources = [];
-        var streamReqId = reqId;
-        var accumulated = '';
-        var rafScheduled = false;
-        var streamErrored = false;
-        var streamFinished = false;
-
-        function paintPartial() {
-          rafScheduled = false;
-          // A frame queued by the last delta must not overwrite the final,
-          // math-typeset render.
-          if (streamFinished) return;
-          var textToRender = accumulated.replace(/^UserSafety\s*:\s*safe\s*(\n+|$)/i, '');
-          var fenceCount = (textToRender.match(/```/g) || []).length;
-          if (fenceCount % 2 === 1) textToRender += '\n```';
-          contentDiv.innerHTML = renderMarkdown(textToRender);
-          container.scrollTop = container.scrollHeight;
-        }
-
+      if (contentType.indexOf('text/event-stream') !== -1 && res.body && res.body.getReader && container) {
         var reader = res.body.getReader();
         var decoder = new TextDecoder();
         var sseBuffer = '';
@@ -1213,11 +1178,21 @@
             if (evt.type === 'meta') {
               if (evt.requestId) streamReqId = evt.requestId;
               if (Array.isArray(evt.sources)) streamSources = evt.sources;
-            } else if (evt.type === 'delta' && typeof evt.content === 'string') {
+              showGrounding(evt.matchedSections, streamSources);
+            } else if (evt.type === 'delta' && typeof evt.content === 'string' && evt.content.length > 0) {
+              var isFirstDelta = accumulated.length === 0;
               accumulated += evt.content;
-              if (!rafScheduled) {
-                rafScheduled = true;
-                requestAnimationFrame(paintPartial);
+              if (isFirstDelta) {
+                removeSkeleton();
+                if (!cursor) {
+                  cursor = document.createElement('span');
+                  cursor.className = 'bn-streaming-cursor';
+                  cursor.setAttribute('aria-hidden', 'true');
+                  bubble.appendChild(cursor);
+                }
+                scheduleRender(true);
+              } else {
+                scheduleRender(false);
               }
             } else if (evt.type === 'error') {
               streamErrored = true;
@@ -1238,43 +1213,28 @@
           processSseLines(sseBuffer.split(/\r?\n/));
         }
 
-        streamFinished = true;
-        msgDiv.classList.remove('bn-msg-streaming');
-        if (cursor && cursor.parentNode) cursor.remove();
+        cleanupRenderState();
 
-        var finalReply = accumulated.replace(/^UserSafety\s*:\s*safe\s*(\n+|$)/i, '').trim();
-        if (streamErrored && !finalReply) {
-          msgDiv.remove();
-          if (conversationHistory.length > 0 && conversationHistory[conversationHistory.length - 1].role === 'user') {
-            conversationHistory.pop();
-          }
-          saveConversationHistory();
+        var cleanedReply = accumulated.replace(/^UserSafety\s*:\s*safe\s*(\n+|$)/i, '').trim();
+        if (streamErrored && !cleanedReply) {
+          if (msgDiv) msgDiv.remove();
+          popUnansweredUserTurn();
           appendMessage('system', '⚠️ <strong>Chatbot is under heavy use, please try again later.</strong>', true);
           return;
         }
 
-        if (!finalReply) {
-          finalReply = 'I am ready to help! Please ask any question about these lecture notes.';
+        if (!cleanedReply) {
+          cleanedReply = 'I am ready to help! Please ask any question about these lecture notes.';
         }
 
-        contentDiv.innerHTML = renderMarkdown(finalReply);
-        typesetElement(contentDiv);
-        attachBubbleCopyActions(msgDiv, bubble, finalReply);
-        if (streamSources && streamSources.length > 0) {
-          appendSourcesFooter(streamSources, bubble);
-        }
-        attachFeedbackBar(msgDiv, streamReqId);
-        container.scrollTop = container.scrollHeight;
-
-        conversationHistory.push({ role: 'assistant', content: finalReply });
-        if (conversationHistory.length > 20) {
-          conversationHistory = conversationHistory.slice(-20);
-        }
-        saveConversationHistory();
+        finalizePartialReply(cleanedReply);
         return;
       }
 
+      // Non-SSE JSON fallback: render immediately without artificial typewriter delay.
       var data = await res.json();
+      cleanupRenderState();
+
       var reply = '';
       if (data.choices && data.choices[0] && data.choices[0].message) {
         reply = data.choices[0].message.content || '';
@@ -1282,41 +1242,44 @@
         reply = 'Received unexpected response format.';
       }
 
-      // Strip safety classifier artifacts if present
       reply = reply.replace(/^UserSafety\s*:\s*safe\s*(\n+|$)/i, '').trim();
       if (!reply) {
         reply = 'I am ready to help! Please ask any question about these lecture notes.';
       }
 
-      conversationHistory.push({ role: 'assistant', content: reply });
-      if (conversationHistory.length > 20) {
-        conversationHistory = conversationHistory.slice(-20);
+      streamSources = Array.isArray(data._sources) ? data._sources : [];
+      streamReqId = data._requestId || reqId;
+      if (msgDiv && contentDiv && bubble) {
+        finalizePartialReply(reply);
+      } else {
+        appendMessage('assistant', reply);
+        conversationHistory.push({ role: 'assistant', content: reply });
+        if (conversationHistory.length > 20) {
+          conversationHistory = conversationHistory.slice(-20);
+        }
+        saveConversationHistory();
       }
-      saveConversationHistory();
-
-      // Stream assistant response with transformer typewriter animation
-      await new Promise(function (resolve) {
-        streamAssistantMessage(reply, data._sources, function () {
-          var container = document.getElementById('bn-chatbot-messages');
-          var msgs = container ? container.querySelectorAll('.bn-msg.assistant') : [];
-          var lastMsg = msgs.length ? msgs[msgs.length - 1] : null;
-          if (lastMsg) attachFeedbackBar(lastMsg, data._requestId || reqId);
-          resolve();
-        });
-      });
-
     } catch (err) {
-      hideTypingIndicator();
-      console.error('[chatbot] BitsNotes fetch error:', err);
-      if (conversationHistory.length > 0 && conversationHistory[conversationHistory.length - 1].role === 'user') {
-        conversationHistory.pop();
+      cleanupRenderState();
+
+      if (err && err.name === 'AbortError') {
+        if (!finalizePartialReply(accumulated)) {
+          if (msgDiv) msgDiv.remove();
+          popUnansweredUserTurn();
+        }
+        return;
       }
-      saveConversationHistory();
-      appendMessage(
-        'system',
-        '⚠️ <strong>Chatbot is under heavy use, please try again later.</strong>',
-        true
-      );
+
+      console.error('[chatbot] BitsNotes fetch error:', err);
+      if (!finalizePartialReply(accumulated)) {
+        if (msgDiv) msgDiv.remove();
+        popUnansweredUserTurn();
+        appendMessage(
+          'system',
+          '⚠️ <strong>Chatbot is under heavy use, please try again later.</strong>',
+          true
+        );
+      }
     }
   }
 

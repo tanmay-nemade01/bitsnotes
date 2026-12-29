@@ -111,21 +111,17 @@ export async function reserveChatbotUsage(
   day = currentUsageDay()
 ): Promise<boolean> {
   const safeLimit = Math.max(0, Math.trunc(limit));
+  if (safeLimit <= 0) return false;
 
-  // Ensure the period row exists without consuming anything.
-  await db
-    .prepare(
-      `INSERT OR IGNORE INTO chatbot_usage (user_id, usage_date, message_count)
-       VALUES (?, ?, 0)`
-    )
-    .bind(userId, day)
-    .run();
-
+  // Single atomic upsert so quota reservation takes one D1 round-trip
+  // instead of INSERT OR IGNORE followed by UPDATE.
   const result = await db
     .prepare(
-      `UPDATE chatbot_usage
-       SET message_count = message_count + 1
-       WHERE user_id = ? AND usage_date = ? AND message_count < ?`
+      `INSERT INTO chatbot_usage (user_id, usage_date, message_count)
+       VALUES (?, ?, 1)
+       ON CONFLICT(user_id, usage_date) DO UPDATE
+         SET message_count = chatbot_usage.message_count + 1
+         WHERE chatbot_usage.message_count < ?`
     )
     .bind(userId, day, safeLimit)
     .run();
