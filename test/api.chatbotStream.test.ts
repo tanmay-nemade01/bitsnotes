@@ -10,6 +10,8 @@ vi.mock('../src/utils/notesLoader', () => ({
 }));
 
 import { POST as chatbotChatPost } from '../src/pages/api/chatbot/chat';
+import { getLectureContent } from '../src/utils/notesLoader';
+import { currentUsageDay } from '../src/lib/chatbotUsage';
 
 const BASE = 'https://bitsnotes.com';
 const originalFetch = globalThis.fetch;
@@ -216,5 +218,137 @@ describe('POST /api/chatbot/chat SSE streaming', () => {
     const bodyText = await res.text();
     expect(bodyText).toContain('Complete without trailing newline.');
     expect(bodyText).toContain('"type":"done"');
+  });
+
+  it('emits matchedSections in meta before upstream finishes and sends fast OpenRouter config', async () => {
+    vi.mocked(getLectureContent).mockResolvedValueOnce({
+      fileName: 'ML_Lecture_1_notes',
+      htmlContent: '<p>Gradient descent iteratively updates weights using the negative gradient.</p>',
+      metadata: {
+        title: 'Optimization Basics',
+        sections: [
+          {
+            title: 'Section 1: Gradient Descent',
+            description: 'Gradient descent minimizes loss by stepping opposite to the gradient.',
+          },
+        ],
+      },
+    });
+
+    const encoder = new TextEncoder();
+    let capturedBody: Record<string, any> | null = null;
+    let releaseUpstream!: () => void;
+    const upstreamGate = new Promise<void>((resolve) => {
+      releaseUpstream = resolve;
+    });
+
+    globalThis.fetch = vi.fn(async (_url: any, init?: RequestInit) => {
+      if (init?.body && typeof init.body === 'string') {
+        capturedBody = JSON.parse(init.body);
+      }
+      await upstreamGate;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'data: {"model":"qwen/qwen4-35b-a3b","choices":[{"delta":{"content":"Hi!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":2}}\n\n'
+            )
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }) as any;
+
+    const req = new Request(`${BASE}/api/chatbot/chat`, {
+      method: 'POST',
+      headers: { Origin: BASE, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        request_id: 'req-stream-fast',
+        conversation_id: 'conv-stream-fast',
+        subject: 'Machine Learning',
+        lectureFolder: 'ML_Lecture_1_notes',
+        query: 'Explain gradient descent',
+        stream: true,
+        messages: [{ role: 'user', content: 'Explain gradient descent' }],
+      }),
+    });
+
+    const res = await chatbotChatPost({
+      request: req,
+      locals: { user: { id: 'u1', email: 'u1@example.com' }, isAdmin: false },
+    } as any);
+
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+
+    // First chunk must arrive immediately with meta before upstream resolves.
+    const firstChunk = await reader.read();
+    const firstText = decoder.decode(firstChunk.value);
+    expect(firstText).toContain('"type":"meta"');
+    expect(firstText).toContain('"matchedSections":["Section 1: Gradient Descent"]');
+
+    releaseUpstream();
+    let rest = '';
+    while (true) {
+      const next = await reader.read();
+      if (next.done) break;
+      rest += decoder.decode(next.value, { stream: true });
+    }
+    expect(rest).toContain('"type":"delta","content":"Hi!"');
+    expect(rest).toContain('"type":"done"');
+
+    expect(capturedBody?.reasoning).toEqual({ effort: 'none' });
+    expect(capturedBody?.provider).toEqual({ sort: 'throughput' });
+  });
+
+  it('emits SSE error and refunds quota when upstream returns an HTTP error', async () => {
+    const day = currentUsageDay();
+    globalThis.fetch = vi.fn(async () => new Response('upstream boom', { status: 502 })) as any;
+
+    const req = new Request(`${BASE}/api/chatbot/chat`, {
+      method: 'POST',
+      headers: { Origin: BASE, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        request_id: 'req-stream-err',
+        conversation_id: 'conv-stream-err',
+        subject: 'Machine Learning',
+        lectureFolder: 'ML_Lecture_1_notes',
+        query: 'Explain gradient descent',
+        stream: true,
+        messages: [{ role: 'user', content: 'Explain gradient descent' }],
+      }),
+    });
+
+    const res = await chatbotChatPost({
+      request: req,
+      locals: { user: { id: 'u1', email: 'u1@example.com' }, isAdmin: false },
+    } as any);
+
+    expect(res.status).toBe(200);
+    const bodyText = await res.text();
+    expect(bodyText).toContain('"type":"meta"');
+    expect(bodyText).toContain('"type":"error"');
+
+    const reqRow = await db
+      .prepare('SELECT status, error_code, http_status, reserved FROM chatbot_requests WHERE request_id = ?')
+      .bind('req-stream-err')
+      .first<{ status: string; error_code: string; http_status: number; reserved: number }>();
+
+    expect(reqRow?.status).toBe('error');
+    expect(reqRow?.error_code).toBe('upstream_http');
+    expect(reqRow?.http_status).toBe(502);
+    expect(reqRow?.reserved).toBe(0);
+
+    const usageRow = await db
+      .prepare('SELECT message_count FROM chatbot_usage WHERE user_id = ? AND usage_date = ?')
+      .bind('u1', day)
+      .first<{ message_count: number }>();
+
+    expect(usageRow?.message_count ?? 0).toBe(0);
   });
 });

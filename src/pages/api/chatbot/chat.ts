@@ -234,35 +234,34 @@ export const POST: APIRoute = async ({ locals, request }) => {
     if (!excludeFolder) excludeFolder = parsed.lectureFolder;
   }
 
-  // Canonicalize subject against the manifest so arbitrary inputs cannot bypass
-  // case-sensitive checks or pollute in-memory companion caches.
-  if (subject && subject !== 'Subject') {
-    try {
-      const matchedSubject = await getSubjectByNameOrSlug(subject);
+  // ─── Phase A: parallel subject canonicalization + visibility gates + model ──
+  // Running these together eliminates serial R2/D1 round-trips before the
+  // request even enters retrieval and quota bookkeeping.
+  let hiddenLectures = new Set<string>();
+  let modelConfig: Awaited<ReturnType<typeof getChatbotModel>>;
+  try {
+    const needsCanonicalize = Boolean(subject && subject !== 'Subject');
+    const [matchedSubject, lectureKeys, hiddenSubjects, resolvedModel] = await Promise.all([
+      needsCanonicalize ? getSubjectByNameOrSlug(subject).catch(() => null) : Promise.resolve(null),
+      !isAdmin ? getHiddenLectureKeys(db) : Promise.resolve(new Set<string>()),
+      !isAdmin && needsCanonicalize ? getHiddenSubjectNames(db) : Promise.resolve(new Set<string>()),
+      getChatbotModel(db),
+    ]);
+    modelConfig = resolvedModel;
+
+    if (needsCanonicalize) {
       if (matchedSubject) {
         subject = matchedSubject.name;
       } else {
         subject = '';
         excludeFolder = '';
       }
-    } catch {
-      subject = '';
-      excludeFolder = '';
     }
-  }
 
-  // ─── Visibility gates (parallel reads; both must pass before any work) ──
-  let hiddenLectures = new Set<string>();
-  if (!isAdmin) {
-    try {
-      // Two independent reads — one D1 round-trip instead of two serial ones.
-      const [lectureKeys, hiddenSubjects] = await Promise.all([
-        getHiddenLectureKeys(db),
-        subject ? getHiddenSubjectNames(db) : Promise.resolve(new Set<string>()),
-      ]);
+    if (!isAdmin) {
       hiddenLectures = lectureKeys;
 
-      if (subject && isSubjectHidden(subject, hiddenSubjects)) {
+      if (subject && subject !== 'Subject' && isSubjectHidden(subject, hiddenSubjects)) {
         await logBlockedRequest(db, {
           requestId,
           userId: user.id,
@@ -284,38 +283,34 @@ export const POST: APIRoute = async ({ locals, request }) => {
         });
         return jsonResponse({ error: 'Lecture not found.' }, 404);
       }
-    } catch (err) {
-      if (err instanceof LectureVisibilityUnavailableError) {
-        return jsonResponse({ error: 'Lecture visibility unavailable' }, 503);
-      }
-      if (err instanceof SubjectVisibilityUnavailableError) {
-        return jsonResponse({ error: 'Subject visibility unavailable' }, 503);
-      }
-      throw err;
     }
+  } catch (err) {
+    if (err instanceof LectureVisibilityUnavailableError) {
+      return jsonResponse({ error: 'Lecture visibility unavailable' }, 503);
+    }
+    if (err instanceof SubjectVisibilityUnavailableError) {
+      return jsonResponse({ error: 'Subject visibility unavailable' }, 503);
+    }
+    throw err;
   }
 
-  // ─── Phase B: parallel tracks — D1 bookkeeping ∥ context retrieval ∥ model ──
-  // These were previously sequential, stacking ~9 D1 round-trips plus a
-  // retrieval chain before the model call even started. The tracks are
-  // independent (retrieval only reads edge-cached notes and uses the
-  // hidden sets resolved above), so they now overlap. Quota ordering,
-  // refund semantics, and every error path inside the bookkeeping track
-  // are unchanged. When the bookkeeping track blocks (duplicate, quota,
-  // internal error), the in-flight retrieval reads are simply abandoned —
-  // they are idempotent reads with no side effects.
+  // ─── Phase B: parallel tracks — D1 bookkeeping ∥ context retrieval ──
+  // Retrieval only reads edge-cached notes and uses the hidden sets resolved
+  // above, so both tracks overlap. Quota ordering, refund semantics, and
+  // every error path inside the bookkeeping track are unchanged.
   const bookkeepingPromise = (async (): Promise<{ blocked: Response | null; reserved: boolean; questionSaved?: Promise<unknown> }> => {
-    // Create the request row BEFORE the model call — the audit record
-    // exists even if the upstream call hangs or the worker dies. The
-    // quota slot is reserved immediately afterwards.
-    const insertResult = await insertRequestStart(db, {
-      requestId,
-      userId: user.id,
-      conversationId,
-      usageDay,
-      createdAt: startedAt,
-      reserved: false,
-    });
+    // Create the request row AND read the user's daily limit in parallel.
+    const [insertResult, limit] = await Promise.all([
+      insertRequestStart(db, {
+        requestId,
+        userId: user.id,
+        conversationId,
+        usageDay,
+        createdAt: startedAt,
+        reserved: false,
+      }),
+      isAdmin ? Promise.resolve(0) : getUserChatbotLimit(db, user.id),
+    ]);
 
     if (insertResult === 'duplicate') {
       return {
@@ -334,13 +329,13 @@ export const POST: APIRoute = async ({ locals, request }) => {
     let reserved = false;
     if (!isAdmin) {
       try {
-        // Independent reads overlap; the reservation itself stays atomic
-        // and strictly ordered after both.
-        const [, limit] = await Promise.all([
-          cleanupStalePendingRequests(db, user.id),
-          getUserChatbotLimit(db, user.id),
-        ]);
+        // Fast path: 1 atomic upsert. Only scan/reap stale pending slots when
+        // the user appears to have hit their limit so normal requests stay fast.
         reserved = await reserveChatbotUsage(db, user.id, limit, usageDay);
+        if (!reserved) {
+          await cleanupStalePendingRequests(db, user.id);
+          reserved = await reserveChatbotUsage(db, user.id, limit, usageDay);
+        }
       } catch (err) {
         console.error('[chatbot/chat] Quota reservation failed:', err);
         await markRequestError(db, requestId, {
@@ -522,10 +517,9 @@ export const POST: APIRoute = async ({ locals, request }) => {
     };
   })();
 
-  const [retrieval, bookkeeping, modelConfig] = await Promise.all([
+  const [retrieval, bookkeeping] = await Promise.all([
     retrievalPromise,
     bookkeepingPromise,
-    getChatbotModel(db),
   ]);
   if (bookkeeping.blocked) return bookkeeping.blocked;
   const reserved = bookkeeping.reserved;
@@ -609,55 +603,86 @@ export const POST: APIRoute = async ({ locals, request }) => {
       // 0.5 balances technical precision with natural, engaging explanations.
       temperature: 0.5,
       max_tokens: MAX_COMPLETION_TOKENS,
-      // Time-to-first-token: don't let reasoning-capable models burn 10-20s (and
-      // part of the token budget) thinking before the first visible token, and
-      // prefer the lowest-latency provider.
-      reasoning: { effort: 'low' },
-      provider: { sort: 'latency' },
+      // Disable hidden thinking tokens and prefer highest-throughput providers
+      // so both first visible word and total response finish in ~1.5–3s.
+      reasoning: { effort: 'none' },
+      provider: { sort: 'throughput' },
       ...(streamFlag
         ? { stream: true, stream_options: { include_usage: true } }
         : { usage: { include: true } }),
     });
 
-  try {
-    const orResponse = await fetch(OPENROUTER_CHAT_URL, {
-      method: 'POST',
-      headers: openrouterHeaders,
-      body: openrouterBody(upstreamMessages, wantStream),
-    });
+  // ─── Opt-in SSE Streaming Mode (returned immediately) ────────────────
+  // Returning the Response before awaiting OpenRouter lets the client render
+  // real grounding context (matched sections / sources) right away while the
+  // upstream model warms up.
+  if (wantStream) {
+    const encoder = new TextEncoder();
+    const upstreamAbort = new AbortController();
+    let streamClosed = false;
 
-    if (!orResponse.ok) {
-      const upstreamBody = await orResponse.text().catch(() => '');
-      console.error('[chatbot/chat] OpenRouter error:', orResponse.status, upstreamBody);
-      await markRequestError(db, requestId, {
-        errorCode: 'upstream_http',
-        httpStatus: orResponse.status,
-        model: modelConfig.models[0] || null,
-        latencyMs: Date.now() - startedAt,
-        refund: reserved,
-      });
-      return jsonResponse({ error: 'Chatbot is under heavy use, please try again later.' }, 503);
-    }
-
-    // ─── Opt-in SSE Streaming Mode ───────────────────────────────────────
-    if (wantStream && orResponse.body) {
-      const upstreamBody = orResponse.body;
-      const encoder = new TextEncoder();
-
-      const sseStream = new ReadableStream({
-        async start(controller) {
-          const emit = (payload: object) => {
+    const sseStream = new ReadableStream({
+      cancel() {
+        streamClosed = true;
+        try {
+          upstreamAbort.abort();
+        } catch {}
+      },
+      async start(controller) {
+        const emit = (payload: object) => {
+          if (streamClosed) return;
+          try {
             controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
-          };
+          } catch {
+            streamClosed = true;
+          }
+        };
 
-          let rawContent = '';
-          let usedModel = modelConfig.models[0] || null;
-          let promptTokens = 0;
-          let completionTokens = 0;
-          let finishReason = '';
-          let upstreamError = false;
+        const closeStream = () => {
+          if (streamClosed) return;
+          streamClosed = true;
+          try {
+            controller.close();
+          } catch {}
+        };
 
-          emit({ type: 'meta', requestId, sources: relatedSources });
+        let rawContent = '';
+        let usedModel = modelConfig.models[0] || null;
+        let promptTokens = 0;
+        let completionTokens = 0;
+        let finishReason = '';
+        let upstreamError = false;
+
+        // Emit grounding metadata immediately before the upstream call completes.
+        emit({
+          type: 'meta',
+          requestId,
+          sources: relatedSources,
+          matchedSections: lectureContext.matchedSections.slice(0, 2),
+        });
+
+        try {
+          const orResponse = await fetch(OPENROUTER_CHAT_URL, {
+            method: 'POST',
+            headers: openrouterHeaders,
+            body: openrouterBody(upstreamMessages, true),
+            signal: upstreamAbort.signal,
+          });
+
+          if (!orResponse.ok || !orResponse.body) {
+            const upstreamBody = await orResponse.text().catch(() => '');
+            console.error('[chatbot/chat] OpenRouter error:', orResponse.status, upstreamBody);
+            await markRequestError(db, requestId, {
+              errorCode: orResponse.ok ? 'empty_response' : 'upstream_http',
+              httpStatus: orResponse.ok ? 502 : orResponse.status,
+              model: modelConfig.models[0] || null,
+              latencyMs: Date.now() - startedAt,
+              refund: reserved,
+            });
+            emit({ type: 'error', error: 'Chatbot is under heavy use, please try again later.' });
+            closeStream();
+            return;
+          }
 
           async function consumeSseStream(
             streamBody: ReadableStream<Uint8Array>,
@@ -740,7 +765,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
             };
 
             try {
-              while (true) {
+              while (!streamClosed) {
                 const { value, done } = await reader.read();
                 if (done) break;
                 buffer += segDecoder.decode(value, { stream: true });
@@ -751,15 +776,17 @@ export const POST: APIRoute = async ({ locals, request }) => {
 
                 if (segUpstreamError) break;
               }
-              if (!segUpstreamError) {
+              if (!segUpstreamError && !streamClosed) {
                 buffer += segDecoder.decode();
                 if (buffer.trim()) {
                   processLines(buffer.split(/\r?\n/));
                 }
               }
             } catch (streamErr) {
-              console.error('[chatbot/chat] Stream read error:', streamErr);
-              segUpstreamError = true;
+              if (!streamClosed) {
+                console.error('[chatbot/chat] Stream read error:', streamErr);
+                segUpstreamError = true;
+              }
             } finally {
               try {
                 reader.releaseLock();
@@ -767,7 +794,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
             }
 
             // Flush any short continuation lead buffer (< 120 chars)
-            if (!leadFlushed && leadBuffer) {
+            if (!streamClosed && !leadFlushed && leadBuffer) {
               const trimmedLead = stripLeadingOverlap(opts.baseSnapshot, leadBuffer);
               if (trimmedLead) {
                 emitted += trimmedLead;
@@ -784,7 +811,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
             };
           }
 
-          const firstSeg = await consumeSseStream(upstreamBody, {
+          const firstSeg = await consumeSseStream(orResponse.body, {
             isContinuation: false,
             baseSnapshot: '',
           });
@@ -797,6 +824,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
           // Auto-continuation for SSE streams cut off by length or mid-stream drop
           for (
             let i = 0;
+            !streamClosed &&
             rawContent.trim().length > 0 &&
             (finishReason === 'length' ||
               (!finishReason && (upstreamError || !/[.!?)\]`$]\s*$/.test(rawContent)))) &&
@@ -819,6 +847,7 @@ export const POST: APIRoute = async ({ locals, request }) => {
                   ],
                   true
                 ),
+                signal: upstreamAbort.signal,
               });
               if (!contResponse.ok || !contResponse.body) break;
 
@@ -835,7 +864,9 @@ export const POST: APIRoute = async ({ locals, request }) => {
               if (!contSeg.emitted) break;
               rawContent += contSeg.emitted;
             } catch (contErr) {
-              console.error('[chatbot/chat] SSE continuation failed (serving what we have):', contErr);
+              if (!streamClosed) {
+                console.error('[chatbot/chat] SSE continuation failed (serving what we have):', contErr);
+              }
               break;
             }
           }
@@ -862,20 +893,64 @@ export const POST: APIRoute = async ({ locals, request }) => {
             });
             emit({ type: 'done', requestId });
           }
+        } catch (err) {
+          if (!streamClosed) {
+            console.error('[chatbot/chat] Streaming proxy error:', err);
+          }
+          const partial = normalizeAssistantReply(rawContent) || rawContent.trim();
+          if (partial) {
+            await questionSaved;
+            await markRequestSuccess(db, requestId, {
+              model: usedModel,
+              promptTokens: promptTokens || null,
+              completionTokens: completionTokens || null,
+              latencyMs: Date.now() - startedAt,
+            });
+          } else {
+            await markRequestError(db, requestId, {
+              errorCode: streamClosed ? 'client_aborted' : 'internal',
+              httpStatus: streamClosed ? 499 : 503,
+              model: usedModel,
+              latencyMs: Date.now() - startedAt,
+              refund: reserved,
+            });
+          }
+          emit({ type: 'error', error: 'Chatbot is under heavy use, please try again later.' });
+        }
 
-          controller.close();
-        },
-      });
+        closeStream();
+      },
+    });
 
-      return new Response(sseStream, {
-        status: 200,
-        headers: {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-store',
-          'X-Accel-Buffering': 'no',
-          'X-Content-Type-Options': 'nosniff',
-        },
+    return new Response(sseStream, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Accel-Buffering': 'no',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  try {
+    const orResponse = await fetch(OPENROUTER_CHAT_URL, {
+      method: 'POST',
+      headers: openrouterHeaders,
+      body: openrouterBody(upstreamMessages, false),
+    });
+
+    if (!orResponse.ok) {
+      const upstreamBody = await orResponse.text().catch(() => '');
+      console.error('[chatbot/chat] OpenRouter error:', orResponse.status, upstreamBody);
+      await markRequestError(db, requestId, {
+        errorCode: 'upstream_http',
+        httpStatus: orResponse.status,
+        model: modelConfig.models[0] || null,
+        latencyMs: Date.now() - startedAt,
+        refund: reserved,
       });
+      return jsonResponse({ error: 'Chatbot is under heavy use, please try again later.' }, 503);
     }
 
     const data = (await orResponse.json()) as Record<string, any>;

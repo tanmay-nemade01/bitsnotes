@@ -41,17 +41,14 @@ export const RELATED_LIMIT = 2;
 export const MAX_CHARS_PER_LECTURE = 3500;
 export const TOTAL_BUDGET_CHARS = 8000;
 export const MIN_QUERY_LENGTH = 2;
-// Current-lecture context budget. Tuned for large-context models
-// (DeepSeek-class 1M windows, gemma/nemotron 128K): a typical lecture
-// cleans down to 30–80K chars, so most lectures are included IN FULL and
-// the cap only guards against pathological giants. Even worst-case
-// (~12K tokens here + ~3K history) stays far inside any ≥32K-context
-// model, so OpenRouter never rejects on context length.
-export const MAX_CURRENT_LECTURE_CHARS = 48000;
+// Current-lecture context budget. Sized for fast prefill/TTFT (~4.5K–6K
+// tokens max) while still fitting multi-window lecture prose excerpts so
+// deep explanations later in the lecture are captured cleanly.
+export const MAX_CURRENT_LECTURE_CHARS = 24000;
 // Body-prose windows are the heart of the context: query-centered excerpts
 // taken straight from the lecture text, multi-window so deep explanations
 // later in the lecture are captured (not just the first mention).
-export const MAX_TEXT_WINDOW_BUDGET = 36000;
+export const MAX_TEXT_WINDOW_BUDGET = 18000;
 // One lecture section typically runs 4–8K chars; a 4K window captures a
 // full explanatory flow (definition → example → why it matters) instead of
 // just the opening sentences around the first term hit.
@@ -778,8 +775,10 @@ export function extractCurrentLectureChunks(opts: {
     if (WHOLE_LECTURE_BODY_CHARS < fullText.length) bodyBlock += '…';
   }
 
-  // 6. Assemble — orientation first, prose and exam formulas before the
-  //    cheap outline so truncation eats the outline, never the grounding.
+  // 6. Assemble — keep the static lecture prefix first for automatic provider
+  //    prompt caching across follow-up turns, and put query-dependent blocks
+  //    (matched sections, revision notes) after the body while keeping the
+  //    outline at the tail so truncation eats the outline, never the grounding.
   const blocks: string[] = [];
   if (overviewBlock) {
     blocks.push(overviewBlock);
@@ -790,23 +789,25 @@ export function extractCurrentLectureChunks(opts: {
     if (revisionBlock) blocks.push(revisionBlock);
     if (bodyBlock) blocks.push(`### Lecture Notes Opening:\n${bodyBlock}`);
   } else {
-    if (relevantSections.length > 0) {
-      const sectionTexts = relevantSections.map(
-        (s) => `### Section: ${s.title}\n${(s.description || '').slice(0, 500).trim()}`
-      );
-      blocks.push(sectionTexts.join('\n\n'));
-    }
-    if (revisionBlock) blocks.push(revisionBlock);
+    const relevantSectionsBlock = relevantSections.length > 0
+      ? relevantSections
+          .map((s) => `### Section: ${s.title}\n${(s.description || '').slice(0, 500).trim()}`)
+          .join('\n\n')
+      : '';
+    const includeOutline = Boolean(outlineBlock && rawSections.length > relevantSections.length);
 
-    // Dynamic body budget: use what remains of the hard cap (minus the
-    // outline that follows), with a floor so the prose always gets real
-    // space even against pathological metadata.
+    // Dynamic body budget: reserve space for static overview, query-relevant
+    // sections, formulas, and the trailing outline so the cap is respected
+    // without cutting off matched sections or formulas.
     if (bodyBlock) {
-      const usedSoFar = blocks.join('\n\n').length + (overviewBlock ? 2 : 0);
-      const reserved = usedSoFar + (outlineBlock ? outlineBlock.length + 2 : 0);
+      const staticAndTailLen =
+        (overviewBlock ? overviewBlock.length + 2 : 0) +
+        (relevantSectionsBlock ? relevantSectionsBlock.length + 2 : 0) +
+        (revisionBlock ? revisionBlock.length + 2 : 0) +
+        (includeOutline ? outlineBlock.length + 2 : 0);
       const bodyBudget = Math.max(
         2000,
-        Math.min(MAX_TEXT_WINDOW_BUDGET, MAX_CURRENT_LECTURE_CHARS - reserved - 40)
+        Math.min(MAX_TEXT_WINDOW_BUDGET, MAX_CURRENT_LECTURE_CHARS - staticAndTailLen - 40)
       );
       if (bodyBlock.length > bodyBudget) {
         bodyBlock = bodyBlock.slice(0, bodyBudget).trim() + '…';
@@ -817,7 +818,10 @@ export function extractCurrentLectureChunks(opts: {
       blocks.push(`${bodyLabel}\n${bodyBlock}`);
     }
 
-    if (outlineBlock && rawSections.length > relevantSections.length) {
+    if (relevantSectionsBlock) blocks.push(relevantSectionsBlock);
+    if (revisionBlock) blocks.push(revisionBlock);
+
+    if (includeOutline) {
       blocks.push(outlineBlock);
     }
   }
