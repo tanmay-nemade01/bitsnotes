@@ -167,4 +167,41 @@ describe('Middleware Session Authentication & Caching', () => {
 
     expect(locals.user).toBeNull();
   });
+
+  it('301-redirects www.bitsnotes.com requests to the apex host preserving path and query', async () => {
+    const url = new URL('https://www.bitsnotes.com/subject/operating-systems?x=1');
+    const request = new Request(url.href);
+    let nextCalled = false;
+
+    const res = await onRequest(
+      { request, url, locals: {} } as any,
+      async () => {
+        nextCalled = true;
+        return new Response('OK');
+      },
+    );
+
+    expect(nextCalled).toBe(false);
+    expect(res.status).toBe(301);
+    expect(res.headers.get('Location')).toBe('https://bitsnotes.com/subject/operating-systems?x=1');
+  });
+
+  it('does not redirect requests already on the apex bitsnotes.com host', async () => {
+    const url = new URL('https://bitsnotes.com/subject/operating-systems');
+    const request = new Request(url.href);
+    let nextCalled = false;
+
+    const res = await onRequest(
+      { request, url, locals: {} } as any,
+      async () => {
+        nextCalled = true;
+        return new Response('OK', {
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
+      },
+    );
+
+    expect(nextCalled).toBe(true);
+    expect(res.status).toBe(200);
+  });
 });

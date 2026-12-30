@@ -357,6 +357,57 @@
   <figcaption><strong>Figure 12.1:</strong> A cache turns repeated requests into fast lookups, while misses still pay the full model cost and then fill the cache for next time.</figcaption>
 </figure>
 <p>Invalidation is the freshness rule for the tray labels from the opening analogy. A <em>time-to-live</em> (TTL) is a lifetime after which an entry expires and must be rebuilt. A short TTL suits prices and stock levels that change often. A long TTL suits stable facts such as product dimensions. A <em>version bump</em> is a deliberate key change. When the model changes, the version in the key changes, so old entries become unreachable and new entries are built under the new version. <em>Explicit purging</em> removes entries as soon as a source document or policy changes, without waiting for a TTL to expire. Good systems usually combine these rules. A TTL is the safety net. A version bump handles model changes. A purge handles known knowledge changes at once.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Eviction policies and cache-stampede protection:</strong> Invalidation decides when an entry is stale; <em>eviction</em> decides which live entry to discard when bounded cache memory fills. Choosing the wrong eviction policy wastes memory on one-hit wonders while evicting popular items.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Eviction policy</th>
+        <th>Victim selection rule</th>
+        <th>Strength</th>
+        <th>Trade-off / Failure mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FIFO</strong></td>
+        <td>Oldest inserted entry first</td>
+        <td>Minimal metadata overhead; \(O(1)\)</td>
+        <td>Ignores popularity; evicts hot items simply because they are old</td>
+      </tr>
+      <tr>
+        <td><strong>LRU</strong></td>
+        <td>Least recently accessed entry</td>
+        <td>Adapts quickly to bursts and temporal locality</td>
+        <td>Vulnerable to sequential scans that flush hot entries out of memory</td>
+      </tr>
+      <tr>
+        <td><strong>LFU</strong></td>
+        <td>Lowest cumulative access count</td>
+        <td>Protects persistently popular prompts and queries</td>
+        <td>Old once-hot items linger ("cache pollution"); weak adaptation to drift</td>
+      </tr>
+      <tr>
+        <td><strong>ARC</strong></td>
+        <td>Dynamically balances recency and frequency lists via ghost entries</td>
+        <td>Self-tunes between bursty and skewed traffic patterns</td>
+        <td>Extra metadata to track recently evicted keys; higher memory overhead</td>
+      </tr>
+      <tr>
+        <td><strong>W-TinyLFU</strong></td>
+        <td>Small window LRU (~1%) + segmented LRU main cache (~99%) gated by a compact frequency sketch</td>
+        <td>Strong hit rates across both skewed and bursty traces with low metadata overhead</td>
+        <td>Slightly more complex admission logic than plain LRU</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>A second production hazard is the <strong>cache stampede</strong> (thundering herd): when a hot key expires under high concurrency, hundreds of simultaneous misses call the model in parallel to rebuild the same answer. Two complementary defenses mitigate it. <em>Request coalescing</em> (single-flight) deduplicates concurrent misses for the same key within one process so only one caller invokes the model while peers await its result; however, across \(M\) stateless replicas it still permits up to \(M\) calls. <em>Probabilistic early expiration</em> (XFetch) solves this without cross-node coordination: given stored recomputation cost \(\Delta\), expiration timestamp \(\tau\), tuning parameter \(\beta\) (default \(\beta = 1\)), and \(u \sim \mathrm{Uniform}(0, 1)\), each reader triggers a background or inline refresh early whenever:</p>
+  <p>\[ t - \Delta \beta \ln(u) \ge \tau \]</p>
+  <p>Because \(-\ln(u)\) follows an exponential distribution, the refresh probability climbs sharply just before \(\tau\) and scales automatically with the model's latency \(\Delta\). Pairing XFetch across replicas with single-flight inside each process collapses stampedes without adding a global lock.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — Mean latency hides bimodal tail latency:</strong> In the worked example above (\(h = 0.60\), \(L_{\text{cache}} = 20\) ms, \(L_{\text{model}} = 800\) ms), caching lowers the <em>average</em> to 332 ms, yet 40% of requests still hit the model. The latency distribution is sharply bimodal: the 50th percentile (p50) is <strong>20 ms</strong>, while both <strong>p95 and p99 remain stuck at 800 ms</strong>. Caching does not lower p95 until \(h \ge 0.95\), and does not lower p99 until \(h \ge 0.99\).</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> Four traps recur. First, a key that omits an input that can change the answer serves confident wrong answers. Second, a hit rate measured only on easy repeated traffic overstates the gain on real traffic. Third, a semantic cache with a loose threshold trades cost saving for wrong answers. Fourth, caches are often left without an owner for invalidation, so stale answers survive long after the source changed. Each trap is avoided by writing the key specification down and testing stale and mismatched cases on purpose.</p>
 </div>
@@ -390,6 +441,59 @@
   <li>Steps 8 to 10: A and E continue. After step 10, sequence A finishes.</li>
 </ul>
 <p>In static batching, the batch would run for 10 steps with slots sitting empty after steps 3, 5, and 7, and sequence E would wait for a whole new batch. In continuous batching, no slot sits empty while work is waiting. The cost of this flexibility is scheduler complexity. The scheduler must track each sequence's state, including its key-value (KV) cache entries, and decide admission fairly so that one long request does not starve the rest. Memory for the KV cache limits how many sequences can run at once. When memory is full, new requests wait even if compute is still free.</p>
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — KV-cache memory sizing and PagedAttention:</strong> Because every decode step re-reads past keys and values, KV-cache footprint directly caps the batch size a device can serve. For a transformer with \(n_L\) layers, \(n_{\text{kv}}\) key-value heads per layer, head dimension \(d_h\), sequence length \(S\), batch size \(B\), and \(b\) bytes per element (factor 2 accounts for storing both K and V), total KV-cache memory is:</p>
+  <p>\[ M_{\text{KV}} = 2 \cdot n_L \cdot n_{\text{kv}} \cdot d_h \cdot S \cdot B \cdot b \]</p>
+  <p>Early serving engines allocated a single <em>contiguous</em> buffer per request sized for the maximum allowed length, wasting 60–80% of KV memory through over-reservation and fragmentation. <strong>PagedAttention</strong> borrows virtual-memory paging from operating systems: each sequence's logical KV cache is partitioned into fixed-size blocks (commonly 16 tokens) mapped through a per-request <em>block table</em> to non-contiguous physical blocks in device memory, eliminating most reservation waste and leaving at most one partially filled tail block per sequence.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — How many 8,192-token requests fit in KV memory?</strong> Take a 32-layer, Llama-3-8B-style architecture with \(n_L = 32\), \(n_h = 32\) query heads, \(d_h = 128\), sequence length \(S = 8{,}192\), and BF16 storage (\(b = 2\) bytes). Assume an 80 GiB accelerator holding ~16 GiB of BF16 weights and ~16 GiB of activation/runtime headroom, leaving a <strong>48 GiB KV pool</strong>.</p>
+  <p>Step 1: Bytes per token under grouped-query attention (\(n_{\text{kv}} = 8\)): \(2 \times 32 \times 8 \times 128 \times 2 = 131{,}072\ \text{bytes} = 128\ \text{KiB/token}\).</p>
+  <p>Step 2: Full 8,192-token sequence: \(128\ \text{KiB} \times 8{,}192 = 1{,}048{,}576\ \text{KiB} = \mathbf{1\ \text{GiB/request}}\). That permits up to \(48 / 1 = \mathbf{48}\) concurrent full-context sequences.</p>
+  <p>Step 3: Compare attention designs on the same 48 GiB pool: standard multi-head attention (\(n_{\text{kv}} = 32\)) needs \(4\ \text{GiB/request}\) (only <strong>12</strong> concurrent sequences), whereas multi-query attention (\(n_{\text{kv}} = 1\)) needs \(128\ \text{MiB/request}\) (<strong>384</strong> concurrent sequences).</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>KV-cache reduction</th>
+      <th>Elements per token per layer</th>
+      <th>Core mechanism</th>
+      <th>Main trade-off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Multi-Head Attention (MHA)</strong></td>
+      <td>\(2 n_h d_h\)</td>
+      <td>Separate K and V head for every query head</td>
+      <td>Strong baseline quality; largest memory and bandwidth cost</td>
+    </tr>
+    <tr>
+      <td><strong>Grouped-Query Attention (GQA)</strong></td>
+      <td>\(2 n_{\text{kv}} d_h\)</td>
+      <td>Shares each KV head across a group of query heads (\(1 &lt; n_{\text{kv}} &lt; n_h\))</td>
+      <td>Near-MHA quality with \(n_h / n_{\text{kv}}\times\) smaller KV cache</td>
+    </tr>
+    <tr>
+      <td><strong>Multi-Query Attention (MQA)</strong></td>
+      <td>\(2 d_h\)</td>
+      <td>All query heads share a single K and V head (\(n_{\text{kv}} = 1\))</td>
+      <td>Smallest standard KV footprint, but can degrade quality on complex tasks</td>
+    </tr>
+    <tr>
+      <td><strong>Multi-Head Latent Attention (MLA)</strong></td>
+      <td>\(d_c + d_h^R\)</td>
+      <td>Jointly compresses K and V into a low-rank latent vector \(c_t^{KV}\) (plus a small decoupled RoPE key) and absorbs up-projections into \(W^Q, W^O\)</td>
+      <td>Dramatically smaller cache (comparable to GQA-2.25 in DeepSeek-V2) with strong quality; extra projection complexity</td>
+    </tr>
+    <tr>
+      <td><strong>KV-cache quantization</strong></td>
+      <td>Same count, fewer bytes \(b\)</td>
+      <td>Stores cached K/V tensors in FP8 or INT8 instead of BF16/FP16</td>
+      <td>Halves KV memory and decode read traffic; needs careful per-head/token scaling to limit quality loss</td>
+    </tr>
+  </tbody>
+</table>
 <div class="warning-box">
   <p><strong>Scope:</strong> Continuous batching pays off when output lengths vary widely, as they do in chat and code generation. A short fix to a typo and a long essay should not force each other to wait. When every request has the same fixed length, as in a fixed-size classification job, static batching is simpler and gains almost as much. The extra scheduler machinery is worthwhile only when lengths differ.</p>
 </div>
@@ -458,6 +562,46 @@
     </tbody>
   </table>
   <p>Read together, the pair separates two failures that a single average latency hides: users waiting long for the first token because prompts are ingested slowly, and users watching tokens arrive unevenly because decodes keep being interrupted. Chunked prefill exists to balance exactly those two readings.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Preemption recovery and disaggregated prefill–decode:</strong> Because output lengths are unknown at admission time, continuous batching can exhaust physical KV blocks mid-generation. Serving schedulers typically evict on an <em>all-or-nothing</em> per-sequence basis (for example, preempting the most recently arrived request under FCFS fairness) and recover the evicted sequence via one of two mechanisms—or avoid prefill–decode interference entirely via disaggregation.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>How it works</th>
+        <th>Strength</th>
+        <th>Trade-off / Operating regime</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Preemption via swapping</strong></td>
+        <td>Copies evicted KV blocks from device HBM to host CPU RAM and swaps them back when capacity frees</td>
+        <td>Avoids redoing forward compute for very long prompts</td>
+        <td>Stalls on PCIe transfer bandwidth; performs poorly with tiny block sizes due to fragmented transfers</td>
+      </tr>
+      <tr>
+        <td><strong>Preemption via recomputation</strong></td>
+        <td>Discards evicted KV blocks and regenerates them in one parallel prefill pass over prompt + already-generated tokens when rescheduled</td>
+        <td>Overhead is independent of KV block size; no CPU swap pool required</td>
+        <td>Spends extra compute; competitive with or faster than swapping at small-to-medium block sizes (often \(\le 20\%\) of swap latency penalty at large blocks)</td>
+      </tr>
+      <tr>
+        <td><strong>Chunked prefill (co-located)</strong></td>
+        <td>Splits long prompts into bounded chunks interleaved with decodes on the same devices</td>
+        <td>Simple deployment with one shared model replica pool; limits decode stalls</td>
+        <td>Prefill and decode still compete for the same memory capacity, compute, and bandwidth</td>
+      </tr>
+      <tr>
+        <td><strong>Disaggregated prefill–decode</strong></td>
+        <td>Assigns compute-bound prefill and memory-bound decode to separate device pools and streams the generated KV cache from prefill to decode</td>
+        <td>Eliminates cross-phase interference; tunes batching and hardware per phase to maximize <em>goodput</em> (requests/s meeting both TTFT and TPOT SLOs)</td>
+        <td>Requires high-bandwidth interconnect transfer of KV cache per request and separate pool sizing</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Together, these options frame modern LLM serving as a <strong>goodput</strong> optimization problem rather than raw token throughput: a system succeeds only when each completed request satisfies both its TTFT target and its TPOT target simultaneously.</p>
 </div>
 <h3 id="12.2.3" class="subsection-title">12.2.3 Latency-throughput trade-off in batch sizing</h3>
 <p>A larger batch generally raises throughput until the accelerator saturates, after which extra requests mainly add waiting time. Throughput for a batch of size \(B\) taking \(T_{\text{batch}}\) seconds is approximately \(\text{throughput} \approx B / T_{\text{batch}}\). Consider a classifier that takes 80 ms per single request and 320 ms for a batch of 32 requests. Batched throughput is \(32 / 0.320 = 100\) requests per second, against about 12.5 requests per second one at a time. The first request in the batch, however, waits longer than it would alone. Operators therefore tune batch size and maximum wait time against a latency target, often checking high-percentile latency rather than the average alone.</p>
@@ -586,6 +730,100 @@
   <p>Step 2: Apply it. Weight \(w = 1.0\): \(q = \operatorname{round}(1.0/0.2667) + 6 = 4 + 6 = 10\), so \(\hat{w} = 0.2667 \times (10-6) \approx 1.0667\) — a rounding error of about \(0.067\). Weight \(w = 0.8\): \(q = 3 + 6 = 9\), so \(\hat{w} = 0.8\) exactly. The extremes map exactly: \(-1.6 \to q=0\) and \(2.4 \to q=15\).</p>
   <p>Step 3: Bound the damage. Any weight rounds to the nearest step of size \(s\), so the worst-case error per weight is \(s/2 \approx 0.133\). Halving the bit width doubles \(s\) and doubles that bound — the formal reason 4-bit models lose more accuracy than 8-bit ones, and the reason per-group scales (smaller \(s\) within each group) recover quality.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Production numeric formats:</strong> Before choosing a quantization algorithm, engineers pick a numeric representation that trades dynamic range (exponent bits) against precision (mantissa bits) and matches hardware matrix units.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Format</th>
+        <th>Bits (sign / exp / mantissa)</th>
+        <th>Key property</th>
+        <th>Typical role</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FP32</strong></td>
+        <td>32 (1 / 8 / 23)</td>
+        <td>Wide dynamic range and high precision</td>
+        <td>Master weights, loss/softmax accumulation, reference baseline</td>
+      </tr>
+      <tr>
+        <td><strong>TF32</strong></td>
+        <td>19 active, 32 stored (1 / 8 / 10)</td>
+        <td>FP32 exponent range with FP16 mantissa; Tensor Core compute mode</td>
+        <td>Drop-in matmul acceleration for FP32 workloads without changing memory layout</td>
+      </tr>
+      <tr>
+        <td><strong>FP16</strong></td>
+        <td>16 (1 / 5 / 10)</td>
+        <td>Higher precision than BF16, but narrow dynamic range (risk of overflow/underflow)</td>
+        <td>Inference and mixed-precision training (with loss scaling)</td>
+      </tr>
+      <tr>
+        <td><strong>BF16</strong></td>
+        <td>16 (1 / 8 / 7)</td>
+        <td>Matches FP32 exponent range; avoids loss scaling in training</td>
+        <td>Default modern LLM training and unquantized serving format</td>
+      </tr>
+      <tr>
+        <td><strong>FP8 (E4M3 / E5M2)</strong></td>
+        <td>8 (1/4/3 or 1/5/2)</td>
+        <td>E4M3 favors precision; E5M2 favors dynamic range</td>
+        <td>High-throughput Hopper/Blackwell inference and training (E4M3 weights/activations, E5M2 gradients)</td>
+      </tr>
+      <tr>
+        <td><strong>INT8 / INT4</strong></td>
+        <td>8 or 4 integer bits</td>
+        <td>Uniform spacing governed by scale \(s\) (and zero point \(z\))</td>
+        <td>Memory- and bandwidth-saving weight/activation quantization</td>
+      </tr>
+      <tr>
+        <td><strong>NF4 (NormalFloat4)</strong></td>
+        <td>4-bit quantile code</td>
+        <td>Non-uniform levels optimized for approximately zero-mean normally distributed weights</td>
+        <td>4-bit base weights in memory-efficient fine-tuning (e.g., QLoRA) and low-bit weight storage</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Modern LLM post-training quantization algorithms:</strong> At 4 bits or W8A8, naive round-to-nearest (RTN) fails sharply because a tiny fraction of channels exhibit large activation outliers. Four specialized methods solve this without full retraining:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Algorithm</th>
+        <th>Target regime</th>
+        <th>Core mechanism</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>RTN (Round-to-Nearest)</strong></td>
+        <td>W8 / quick W4 baseline</td>
+        <td>Directly rounds each weight group to nearest integer grid level</td>
+        <td>Zero calibration cost, but degrades steeply at 3–4 bits</td>
+      </tr>
+      <tr>
+        <td><strong>GPTQ</strong></td>
+        <td>W4A16 / W3A16 (even 2-bit)</td>
+        <td>One-shot layer-wise quantization using approximate second-order (Hessian) information to update remaining unquantized weights and compensate rounding error</td>
+        <td>High accuracy at 3–4 bits; needs calibration data and hours of offline quantization for very large models</td>
+      </tr>
+      <tr>
+        <td><strong>AWQ</strong></td>
+        <td>W4A16</td>
+        <td>Activation-aware per-channel scaling protects the ~1% of salient weight channels observed via activation magnitudes, avoiding backpropagation or reconstruction</td>
+        <td>Generalizes cleanly without overfitting the calibration set; weight-only (no INT8 activation compute speedup)</td>
+      </tr>
+      <tr>
+        <td><strong>SmoothQuant</strong></td>
+        <td>W8A8 (INT8 matmuls)</td>
+        <td>Applies an equivalent diagonal scaling \(Y = (X\,\mathrm{diag}(s)^{-1})(\mathrm{diag}(s)\,W)\) with \(s_j = \max|X_j|^{\alpha} / \max|W_j|^{1-\alpha}\) to shift quantization difficulty from outlier-heavy activations to smoother weights</td>
+        <td>Unlocks hardware INT8 GEMMs for both weights and activations; less tailored for ultra-low 3–4 bit weights</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <h3 id="12.3.2" class="subsection-title">12.3.2 Distillation</h3>
 <p>Distillation trains a smaller student model to imitate a larger teacher model. The teacher produces outputs, probabilities, or rationales on a transfer set, and the student learns to match that behavior. Distillation costs extra training effort, but serving runs the smaller and cheaper student. A student focused on one narrow task can come close to teacher quality on that task. The student still has less capacity, so broad or rare cases may expose a quality gap. A common pattern is distilling a large language model into a small classifier for intent routing.</p>
 <div class="key-concept">
@@ -600,6 +838,45 @@
   <p>\[ \mathcal{L} = \alpha\, T^2\, \mathrm{KL}(p \,\|\, q) + (1-\alpha)\, \mathcal{L}_{\text{CE}} \]</p>
   <p>The \(T^2\) factor is not decoration. Dividing logits by \(T\) shrinks the gradients of the soft term by roughly \(1/T^2\), so the factor restores their scale and keeps the soft-term and hard-term gradients comparable as \(T\) changes. Omitting it silently turns the temperature into a loss-weight knob as well.</p>
   <p><strong>Worked softening:</strong> Take teacher logits \(z = [3,\ 1,\ 0]\). At \(T = 1\) the softmax is \([0.844,\ 0.114,\ 0.042]\) — mostly winner-takes-all, little dark knowledge. At \(T = 3\) the scaled logits are \([1,\ 0.333,\ 0]\) and the softmax becomes \([0.532,\ 0.273,\ 0.196]\): the runner-up class now carries over a quarter of the probability mass. That revealed structure — "this input is somewhat like class B, barely like class C" — is precisely the extra signal the student is trained to reproduce, and it is invisible in a hard label.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Distillation taxonomy beyond logit matching:</strong> The KL-over-logits formulation above is <em>response-based distillation</em>, which matches only the teacher's final output layer. Four additional distillation families extend this pattern to deeper networks and autoregressive language models:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Distillation family</th>
+        <th>What the student mimics</th>
+        <th>Representative strength</th>
+        <th>Limitation / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Feature-based</strong></td>
+        <td>Intermediate hidden representations, embeddings, or attention maps</td>
+        <td>Transfers internal structure; improves compact transformer encoders (e.g., DistilBERT retains ~97% capability at 40% smaller size and 60% faster inference)</td>
+        <td>Needs layer-mapping adapters when teacher and student dimensions differ</td>
+      </tr>
+      <tr>
+        <td><strong>Relation-based</strong></td>
+        <td>Relationships between layers or between pairs of examples (e.g., similarity matrices)</td>
+        <td>Decouples transfer from exact feature shapes or layer counts</td>
+        <td>Extra pairwise computation over each mini-batch</td>
+      </tr>
+      <tr>
+        <td><strong>Sequence-level (SeqKD)</strong></td>
+        <td>Complete sequences generated by the teacher (e.g., via beam search) trained with cross-entropy</td>
+        <td>Practical for black-box teacher APIs where token logits are unavailable; simplifies decoding (often enabling greedy decoding)</td>
+        <td>Offline dataset generation is expensive; suffers train–inference mismatch on student errors</td>
+      </tr>
+      <tr>
+        <td><strong>On-policy KD (e.g., GKD)</strong></td>
+        <td>Teacher token-level probabilities evaluated on sequences <em>sampled by the student itself</em></td>
+        <td>Eliminates exposure bias / train–inference distribution mismatch in autoregressive LLMs</td>
+        <td>Requires teacher forward passes inside the training loop on live student rollouts</td>
+      </tr>
+    </tbody>
+  </table>
 </div>
 <h3 id="12.3.3" class="subsection-title">12.3.3 Pruning</h3>
 <p>Pruning removes weights, connections, neurons, or channels judged to contribute least to the output. Unstructured pruning removes individual weights and creates a sparse model, which needs runtime or hardware support for sparse operations to gain speed. Structured pruning removes whole channels or neurons, so the smaller dense model runs faster on standard hardware. Importance is often estimated from weight magnitude or measured effect on evaluation data. Fine-tuning after pruning lets remaining parameters recover some lost accuracy. Removing too much at once causes a larger accuracy drop than removing gradually with retraining between steps.</p>
@@ -639,6 +916,46 @@
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Semi-structured (\(2:4\)) sparsity and modern pruning criteria:</strong> Between arbitrary unstructured sparsity (hard to accelerate) and coarse channel removal (riskier accuracy loss) sits <strong>semi-structured \(N:M\) sparsity</strong>. Under the <strong>\(2:4\) pattern</strong> supported natively by modern Sparse Tensor Cores (NVIDIA Ampere and later), every contiguous group of 4 weights must contain at least 2 zeros—fixed 50% sparsity. Only the 2 nonzero values and a compact 2-bit-per-value position index are stored, eliminating irregular cache-line accesses and CSR/COO indirection overhead while doubling peak matrix-multiply throughput (for example, FP16 Tensor Core peak on an A100 rises from 312 to 624 TFLOP/s).</p>
+  <p>Choosing <em>which</em> weights to remove has also moved past simple magnitude thresholding (\(|w_{ij}|\)), which fails on billion-parameter LLMs because small weights multiplying large outlier activations strongly affect outputs:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Importance criterion</th>
+        <th>Saliency score</th>
+        <th>Retraining needed?</th>
+        <th>Key trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Magnitude (\(\ell_1\))</strong></td>
+        <td>\(|w_{ij}|\)</td>
+        <td>Usually yes (for moderate/high sparsity)</td>
+        <td>Zero calibration cost, but ignores input activation outliers and task shift</td>
+      </tr>
+      <tr>
+        <td><strong>Movement pruning</strong></td>
+        <td>\(\sum_t \frac{\partial \mathcal{L}}{\partial w_{ij}} \cdot w_{ij}\) (or learned gates)</td>
+        <td>Yes (runs during fine-tuning)</td>
+        <td>Tracks weights moving <em>toward zero</em> for the target task; adapts far better than magnitude during fine-tuning</td>
+      </tr>
+      <tr>
+        <td><strong>Wanda</strong></td>
+        <td>\(|w_{ij}| \cdot \|X_j\|_2\) (weight magnitude \(\times\) input activation norm)</td>
+        <td>No (one-shot, calibration forward pass only)</td>
+        <td>Handles emergent LLM outlier features cleanly at 50% unstructured sparsity; sharper degradation under strict \(2:4\) without recovery tuning</td>
+      </tr>
+      <tr>
+        <td><strong>Second-order (OBS / Hessian)</strong></td>
+        <td>Uses inverse Hessian curvature of layer reconstruction error</td>
+        <td>Optional (weight update compensates error)</td>
+        <td>Strong accuracy retention via optimal compensation, but substantially higher offline compute cost than Wanda</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <h3 id="12.3.4" class="subsection-title">12.3.4 Choosing and combining compression methods</h3>
 <p>Selection starts from the bottleneck: memory limits point to quantization or distillation, and latency limits point to a smaller student or structured pruning. Each candidate is scored on accuracy, latency, memory, and cost per fixed number of requests. Methods can be combined, such as pruning a model and then quantizing the result. Each step needs its own evaluation because errors from separate steps can add together. The final compressed model is monitored after deployment since compression can hide weaknesses on rare inputs. The chosen method is the one that meets the quality floor at the lowest serving cost, not the one with the smallest size alone.</p>
 <div class="key-concept">
@@ -755,6 +1072,39 @@
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Additional hardware classes:</strong> Production AI systems also deploy three architectures outside the standard GPU/TPU/ASIC triad, each occupying a distinct point on the flexibility, latency, and memory-architecture spectrum:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Accelerator class</th>
+        <th>Architectural hallmark</th>
+        <th>Strength</th>
+        <th>Main limit / Best fit</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>CPU with matrix extensions (e.g., Intel AMX / AVX-512)</strong></td>
+        <td>Dedicated per-core 2D tile registers (8 \(\times\) 1 KiB in AMX) and TMUL units for BF16/INT8 beside large host DRAM</td>
+        <td>No PCIe offload; trivial ops integration and huge memory capacity for small models or RAG pipelines</td>
+        <td>Much lower peak FLOP/s and memory bandwidth than discrete HBM accelerators; best for modest latency targets, low QPS, or embeddings/classifiers</td>
+      </tr>
+      <tr>
+        <td><strong>FPGA (Field-Programmable Gate Array)</strong></td>
+        <td>Reconfigurable logic gates and custom datapaths compiled directly into RTL</td>
+        <td>Deterministic ultra-low latency, arbitrary bit widths, and inline I/O processing; reprogrammable as models evolve</td>
+        <td>Longer hardware-synthesis compile cycles and steeper tooling barrier; fits streaming vision, telecom, and sensor pipelines needing fixed-tail latency</td>
+      </tr>
+      <tr>
+        <td><strong>On-chip SRAM streaming engine (e.g., TSP / LPU)</strong></td>
+        <td>Eliminates off-chip HBM and dynamic caches in favor of large compiler-managed on-chip SRAM (~220 MiB at ~80 TB/s in the original TSP design) with deterministic lockstep scheduling</td>
+        <td>Extremely low batch-1 decode latency and predictable cycle-accurate throughput, overcoming HBM bandwidth walls</td>
+        <td>Small per-chip memory capacity forces chaining many chips together to hold large model weights and KV caches</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <p>When to pick which: pick a GPU when versatility and a mature stack matter most. Pick a TPU when a large regular model runs at cluster scale and porting effort is available. Pick an ASIC when the operation set is stable, well understood, and large enough in volume to repay custom silicon.</p>
 <h3 id="12.4.4" class="subsection-title">12.4.4 Matching the accelerator to the workload</h3>
 <p>Selection begins by profiling whether the workload is compute-bound or memory-bound. Prefill and training perform large matrix operations and benefit from raw arithmetic throughput. Token-by-token decoding moves large weights and key-value cache data for little arithmetic per byte, so memory bandwidth and capacity matter more. Batch size, model size, latency target, and cost per request per device all enter the comparison. Consider two devices with the same peak arithmetic rate: the one with higher memory bandwidth can finish memory-bound decoding sooner. Benchmarks on the real model and request mix decide the choice, since peak specifications alone do not predict served latency.</p>
@@ -799,6 +1149,28 @@
   <p>Step 2: Decode at batch size 1. One token costs about \(1.4 \times 10^{10}\) FLOPs and one 7 GB weight read, so \(\mathcal{I} \approx 2\) FLOP/byte — far below the ridge. Attainable performance is \(2 \times 3 \times 10^{12} = 6\) TFLOP/s, just 2% of peak, and the step cannot beat \(\approx 7\ \text{GB} / 3\ \text{TB/s} \approx 2.3\) ms no matter how large the arithmetic rating is.</p>
   <p>Step 3: Raise the batch. At \(B = 32\) the same 7 GB read is reused 32 times: \(\mathcal{I} \approx 64\) FLOP/byte, still memory-bound, attainable \(\approx 192\) TFLOP/s. At \(B = 64\), \(\mathcal{I} \approx 128\) clears the ridge and the phase becomes compute-bound at the 300 TFLOP/s ceiling. Prefill sits at the other extreme: a 2,048-token prompt reuses the same weights 2,048 times, giving \(\mathcal{I}\) in the thousands in this simplified count, so prefill is compute-bound from the start.</p>
   <p><strong>Result:</strong> the device comparison is decided by which side of \(\mathcal{I}^{*} = 100\) FLOP/byte the real workload lands on — and the batch size is one of the knobs that moves it. Sense-check: Steps 2–3 ignore KV-cache reads and activation traffic, which lower the effective intensity, so the true ridge crossing needs a still larger batch. The direction of every conclusion survives that correction.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Memory hierarchy, operator fusion, and IO-aware attention:</strong> Reaching the roofline requires more than matching chip specs—software must minimize data movement across the device memory hierarchy (registers and fast on-chip SRAM &rarr; L2 cache &rarr; off-chip HBM &rarr; host DRAM over PCIe). Compiling frameworks use four classic local/graph optimizations to raise effective arithmetic intensity:</p>
+  <ul>
+    <li><strong>Vectorization and parallelization:</strong> Processes contiguous elements simultaneously and partitions independent work across cores.</li>
+    <li><strong>Loop tiling:</strong> Reorders iteration blocks so active tiles stay resident in fast on-chip SRAM/cache instead of repeatedly streaming from HBM.</li>
+    <li><strong>Operator fusion (vertical and horizontal):</strong> Combines sequential elementwise operators (e.g., bias + activation + normalization) or independent parallel branches into a single kernel launch, eliminating redundant round-trips of intermediate tensors to HBM.</li>
+    <li><strong>IO-aware attention (FlashAttention):</strong> Standard attention materializes the full \(N \times N\) score matrix in HBM, costing \(\Theta(Nd + N^2)\) HBM accesses for sequence length \(N\) and head dimension \(d\). FlashAttention tiles \(Q, K, V\) into on-chip SRAM of size \(M\) and computes exact softmax incrementally, cutting HBM traffic to \(\Theta(N^2 d^2 M^{-1})\)—reducing GPT-2 medium HBM traffic from 40.3 GB to 4.4 GB and runtime from 41.7 ms to 7.3 ms even though total FLOPs rise slightly from recomputation.</li>
+  </ul>
+</div>
+<div class="key-concept">
+  <p><strong>Production efficiency metrics — MFU vs. MBU:</strong> Dashboards distinguish compute efficiency from memory-bandwidth efficiency so operators do not misdiagnose a healthy memory-bound decode server as broken:</p>
+  <p>\[ \mathrm{MFU} = \frac{\text{Achieved model FLOP/s}}{P_{\text{peak}}}, \qquad \mathrm{MBU} = \frac{\text{Bytes transferred per step} / t_{\text{step}}}{B_{\text{mem}}} \]</p>
+  <p><strong>Model FLOPs Utilization (MFU)</strong> counts only required forward/backward model FLOPs (excluding compiler overhead or rematerialization) and governs compute-bound training and long prefills—where large-scale runs typically target 30–55%+ (for example, PaLM 540B achieved 46.2% training MFU on 6,144 TPU v4 chips, while optimized LLM prefills reach up to 76% MFU). <strong>Model Bandwidth Utilization (MBU)</strong> governs memory-bound decoding, where achieved bandwidth is \((B_w + B_{\text{KV}}) / t_{\text{step}}\); a healthy decode engine often shows single-digit MFU alongside 70–85% MBU.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — Closing the KV-cache gap in the roofline example:</strong> Return to the device above (\(P_{\text{peak}} = 300\) TFLOP/s, \(B_{\text{mem}} = 3\) TB/s, ridge \(\mathcal{I}^{*} = 100\) FLOP/byte) running the 7B 1-byte model (7 GB of weights, \(2 \times 7 \times 10^9 = 1.4 \times 10^{10}\) linear-layer FLOPs/token) at batch size \(B = 64\). Previously, ignoring KV-cache reads made \(B = 64\) look compute-bound at \(\mathcal{I} = 128\) FLOP/byte.</p>
+  <p>Step 1: Add an 8,192-token BF16 GQA-8 KV cache per sequence (1 GiB \(\approx 1.074\) GB each, from Section 12.2.2). Total KV read per step is \(64 \times 1.074 \approx 68.7\) GB.</p>
+  <p>Step 2: Sum traffic and FLOPs: total memory moved is \(7 + 68.7 = 75.7\) GB/step; linear FLOPs are \(64 \times 1.4 \times 10^{10} = 8.96 \times 10^{11}\) FLOPs.</p>
+  <p>Step 3: Recompute intensity and step time:</p>
+  <p>\[ \mathcal{I}_{\text{eff}} = \frac{8.96 \times 10^{11}}{75.7 \times 10^{9}} \approx \mathbf{11.8\ \text{FLOP/byte}}, \qquad t_{\text{step}} \ge \frac{75.7\ \text{GB}}{3{,}000\ \text{GB/s}} \approx \mathbf{25.2\ \text{ms}} \]</p>
+  <p><strong>Result:</strong> Including KV-cache reads drops \(B = 64\) from 128 FLOP/byte right back down to <strong>11.8 FLOP/byte</strong>—firmly memory-bound, nearly \(9\times\) below the ridge point, and \(11\times\) slower than the 2.3 ms weight-only lower bound. At 100% MBU the GPU would still report only <strong>11.8% MFU</strong> (\(\approx 35.5\) TFLOP/s), proving why KV-cache compression (GQA/MLA/FP8) is as critical as weight quantization for high-batch long-context serving.</p>
 </div>
 
 

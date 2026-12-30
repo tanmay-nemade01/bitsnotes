@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:workers';
 import { getFallbackMetadata } from './metadata';
 import type { DocumentMetadata, ResourceKind, AvailableMode, ResourceScope, MetadataSource } from './metadata';
-import { normalizeCatalogEntry, type RawCatalogEntry, slugify } from './lectureDisplay';
+import { normalizeCatalogEntry, deduplicateSubjectSlugs, type RawCatalogEntry, slugify } from './lectureDisplay';
 import { renderMathInHtml, containsMath } from './mathRender';
 import { parseRevisionSheet, type RevisionSheet, type SubjectRevisionBundle } from './revision';
 import { getSubjectInfo, type SubjectInfo } from '../data/subjects';
@@ -58,6 +58,10 @@ export interface CatalogLecture {
   authoredQuizCount: number;
   /** Whether a revision sheet exists for this resource. */
   hasRevision?: boolean;
+  /** Publication date from embedded/companion metadata. */
+  datePublished?: string;
+  /** Exclude this resource from search indexing and the sitemap. */
+  noindex?: boolean;
 }
 
 interface LectureEntry {
@@ -341,7 +345,7 @@ async function buildLocalManifest(): Promise<NotesManifest> {
   for (const [subjectName, lecturesList] of subjectsMap.entries()) {
     // Normalize each entry into a catalog entry and sort by its stable sortOrder
     // (which is derived from the real lecture number, never an array index).
-    const catalogLectures = lecturesList
+    const sortedLectures = lecturesList
       .map((lec) => {
         const raw: RawCatalogEntry = {
           subject: subjectName,
@@ -358,6 +362,7 @@ async function buildLocalManifest(): Promise<NotesManifest> {
         return { ...normalizeCatalogEntry(raw), metadata: lec.metadata };
       })
       .sort((a, b) => a.sortOrder - b.sortOrder || a.displayTitle.localeCompare(b.displayTitle));
+    const catalogLectures = deduplicateSubjectSlugs(sortedLectures);
 
     const subjectJsonPath = `/src/content/notes/${subjectName}/subject.json`;
     let subjectMeta: any = null;
@@ -443,7 +448,7 @@ export async function listLectures(subjectName: string): Promise<CatalogLecture[
   const manifest = await getManifest();
   const subject = manifest.subjects.find(s => s.name === subjectName);
   if (!subject) return [];
-  return subject.lectures.map((l: any) => ({
+  return deduplicateSubjectSlugs(subject.lectures.map((l: any) => ({
     name: l.name,
     folderName: l.folderName,
     fileName: l.fileName,
@@ -461,7 +466,9 @@ export async function listLectures(subjectName: string): Promise<CatalogLecture[
     metadataSource: l.metadataSource,
     authoredQuizCount: l.authoredQuizCount,
     hasRevision: l.hasRevision,
-  }));
+    datePublished: l.datePublished || l.metadata?.datePublished,
+    noindex: Boolean(l.noindex || l.metadata?.noindex),
+  })));
 }
 
 /**
@@ -479,7 +486,7 @@ export async function listCatalog(): Promise<CatalogSubject[]> {
     code: s.code,
     semester: s.semester,
     lectureCount: s.lectureCount,
-    lectures: s.lectures.map((l: any) => ({
+    lectures: deduplicateSubjectSlugs(s.lectures.map((l: any) => ({
       name: l.name,
       folderName: l.folderName,
       fileName: l.fileName,
@@ -497,7 +504,9 @@ export async function listCatalog(): Promise<CatalogSubject[]> {
       metadataSource: l.metadataSource,
       authoredQuizCount: l.authoredQuizCount,
       hasRevision: l.hasRevision,
-    })),
+      datePublished: l.datePublished || l.metadata?.datePublished,
+      noindex: Boolean(l.noindex || l.metadata?.noindex),
+    }))),
   }));
 }
 

@@ -334,6 +334,50 @@
   </ol>
   <p><strong>Sense-check:</strong> The model chose the tool. The server did the work. Neither side needed the other's private code.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Extended Tool Contract, Resource Templates, and Two-Layer Error Model:</strong> Beyond <code>name</code>, <code>description</code>, and <code>inputSchema</code>, MCP's server-side primitive contract defines typed result blocks, optional output validation, behavioral hints, parameterized resources, and two distinct error channels:</p>
+  <table>
+    <thead>
+      <tr><th>Extension</th><th>Wire Field / Method</th><th>Mechanism &amp; Trust Rule</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Structured output schemas</strong></td>
+        <td><code>outputSchema</code> + <code>structuredContent</code></td>
+        <td>An optional JSON Schema lets a server return machine-validated JSON in <code>structuredContent</code> (alongside a serialized <code>text</code> copy for compatibility). Clients should validate responses against the schema; note this is server-produced output, distinct from LLM schema-constrained generation.</td>
+      </tr>
+      <tr>
+        <td><strong>Behavioral annotations</strong></td>
+        <td><code>annotations</code> (<code>readOnlyHint</code>, <code>destructiveHint</code>, <code>idempotentHint</code>, <code>openWorldHint</code>)</td>
+        <td>Hints describe whether a tool mutates state (<code>readOnlyHint</code> defaults to <code>false</code>), performs destructive updates (<code>destructiveHint</code> defaults to <code>true</code> when writable), is safe to retry (<code>idempotentHint</code>), or reaches external entities (<code>openWorldHint</code>). Clients must treat annotations from untrusted servers as unverified claims, never as security guarantees.</td>
+      </tr>
+      <tr>
+        <td><strong>Content block union</strong></td>
+        <td><code>content[]</code> (<code>text</code>, <code>image</code>, <code>audio</code>, <code>resource_link</code>, <code>resource</code>)</td>
+        <td>Tool results carry one or more typed blocks: plain text, base64 image or audio with MIME type, a URI <code>resource_link</code> the client may choose to fetch later (avoiding oversized payloads inline), or an embedded <code>resource</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Resource templates</strong></td>
+        <td><code>resources/templates/list</code> (<code>uriTemplate</code>)</td>
+        <td>Rather than enumerating every record up front, servers expose RFC 6570 URI templates (for example, <code>db://orders/{orderId}</code>) with optional argument completions and per-resource change subscriptions where declared.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Two-layer error handling:</strong> MCP separates transport/protocol failures from tool-execution failures so the model knows when it can recover:</p>
+  <ul>
+    <li><strong>Layer 1 — Protocol errors (JSON-RPC <code>error</code> object):</strong> Used for structural faults that abort the call before the tool runs: <code>-32700</code> (parse error), <code>-32600</code> (invalid request), <code>-32601</code> (method not found), <code>-32602</code> (invalid parameters, unknown tool, or missing resource — newer revisions standardize resource-not-found on <code>-32602</code> with <code>data.uri</code>, while clients remain tolerant of legacy <code>-32002</code>), and <code>-32603</code> (internal error).</li>
+    <li><strong>Layer 2 — Tool execution errors (<code>isError: true</code> inside <code>result</code>):</strong> Used for upstream API failures, domain validation errors, or business-logic rejections. Returning the error inside the result lets the model read the message and self-correct its arguments instead of failing the session opaquely.</li>
+  </ul>
+  <pre><code>{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "result": {
+    "content": [{ "type": "text", "text": "Invalid date format: expected YYYY-MM-DD" }],
+    "isError": true
+  }
+}</code></pre>
+</div>
 <h3 id="9.1.3" class="subsection-title">9.1.3 MCP gateway patterns</h3>
 <p>A gateway sits between MCP clients and a set of MCP servers. It gives one endpoint for discovery, routing, and policy checks. A single gateway can aggregate many servers behind one connection. It can also route each tool call to the owning server. Gateways help when an organisation has dozens of internal servers. Without a gateway, each client must track server addresses and credentials on its own. A gateway can add logging, rate limits, and access rules in one place. The trade-off is an extra hop and a central point of failure. High availability and timeout handling must be designed for that hop.</p>
 <p>Without a gateway, the pain shows up in daily work, not just in theory. Each client stores many addresses. Each client holds many credentials. A tool moves, and every client breaks. A policy change means touching every client. A gateway turns that web into a hub. Clients connect once. The gateway knows the map, checks each call, and forwards it to the owner.</p>
@@ -368,6 +412,28 @@
     </tbody>
   </table>
   <p><strong>Design check:</strong> for every aggregated tool, the gateway should be able to answer three questions from its own records — which server owns it, which client is allowed to call it, and with what scoped credential. If any answer is "the user's token, everywhere," the gateway has recreated the wiring problem it was meant to remove.</p>
+</div>
+
+<div class="example-box">
+  <p><strong>Worked Calculation — Context-Window Overhead of Upfront Tool Aggregation:</strong> When a gateway merges \(M\) servers exposing \(K_s\) tools each, where tool \(t\) has JSON Schema and description length \(\tau_{s,t}\) tokens, loading every definition into the model context upfront consumes:</p>
+  \[
+  C_{\text{upfront}} = \sum_{s=1}^{M} \sum_{t=1}^{K_s} \tau_{s,t}
+  \]
+  <p>Consider a concrete five-server enterprise setup reported in production MCP benchmarks:</p>
+  <ul>
+    <li>GitHub: \(35\) tools (\(\approx 26\text{K}\) tokens)</li>
+    <li>Slack: \(11\) tools (\(\approx 21\text{K}\) tokens)</li>
+    <li>Sentry: \(5\) tools (\(\approx 3\text{K}\) tokens)</li>
+    <li>Grafana: \(5\) tools (\(\approx 3\text{K}\) tokens)</li>
+    <li>Splunk: \(2\) tools (\(\approx 2\text{K}\) tokens)</li>
+  </ul>
+  <p>Upfront aggregation loads \(58\) tools consuming roughly \(55\text{K}\) tokens before the user even asks a question; adding another suite such as Jira (\(\approx 17\text{K}\) tokens) pushes tool overhead past \(72\text{K}\) tokens (\(\approx 77\text{K}\) total with system prompt and framing). Worse, near-duplicate names across servers degrade tool-selection accuracy.</p>
+  <p>Two progressive-disclosure patterns replace \(C_{\text{upfront}}\) with on-demand loading \(C_{\text{search}} = \tau_{\text{search}} + \sum_{t \in \mathcal{D}(q)} \tau_t\), where \(\mathcal{D}(q)\) is the small subset retrieved for query \(q\):</p>
+  <ol>
+    <li><strong>Deferred Tool Search:</strong> Mark non-core tools as deferred; load only a compact search tool (\(\approx 500\) tokens) upfront and expand the \(3\text{–}5\) matching definitions (\(\approx 3\text{K}\) tokens) on demand. In the 50+-tool setup above, total context overhead drops from \(\approx 77\text{K}\) to \(\approx 8.7\text{K}\) tokens (an \(85\%\) reduction) while keeping the initial prefix stable for prompt reuse — and selection accuracy on large MCP evaluations rose substantially (from \(79.5\%\) to \(88.1\%\) in published testing).</li>
+    <li><strong>Code-Execution / Filesystem Tool Tree:</strong> Present aggregated MCP servers as typed code stubs in a sandboxed directory tree so the agent inspects only the needed files and filters large intermediate payloads outside model context. Published measurements show context consumption falling from \(150\text{K}\) to \(2\text{K}\) tokens (\(98.7\%\) reduction).</li>
+  </ol>
+  <p><strong>Trade-off:</strong> Deferred discovery adds one extra search or inspection step per new capability, so it pays off when tool catalogs exceed roughly \(10\) tools or \(10\text{K}\) definition tokens; tiny, fixed tool sets are simpler loaded directly.</p>
 </div>
 <figure class="visual-intuition">
 <svg viewBox="0 0 500 160" role="img" aria-label="MCP host client gateway and servers pipeline" xmlns="http://www.w3.org/2000/svg">
@@ -498,6 +564,15 @@
   </table>
   <p><strong>Discovery strategy is a separate choice from the card:</strong> public agents host the card at the well-known path <code>/.well-known/agent-card.json</code> on their domain; enterprises publish cards into a curated registry queried by skill or tag; tightly coupled systems hard-code card details in configuration. Cards change rarely, so servers send cache validators (<code>ETag</code> derived from the card version or a content hash) and clients re-fetch conditionally instead of downloading unchanged cards on every routing decision.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Agent Card Integrity — RFC 8785 Canonicalization and JWS Signing:</strong> When an Agent Card travels through third-party registries or caches, TLS protects only the last hop. To let callers verify that a card genuinely came from its claimed provider and was not altered in storage, A2A defines optional cryptographic signing using JSON Web Signatures (RFC 7515) in the card's <code>signatures</code> array:</p>
+  <ol>
+    <li><strong>Canonicalize before signing (RFC 8785 JCS):</strong> Strip the <code>signatures</code> field itself (avoiding circular dependency), apply Protocol Buffer field-presence rules (include all required fields and explicitly set optionals; omit unset optionals and unrequired empty defaults), sort object keys lexicographically, and remove insignificant whitespace so every JSON implementation produces the exact same byte sequence.</li>
+    <li><strong>Attach the <code>AgentCardSignature</code> object:</strong> Each entry carries three fields: <code>protected</code> (required base64url-encoded JSON header naming <code>alg</code> such as <code>ES256</code> or <code>RS256</code>, <code>typ</code> typically <code>JOSE</code>, key ID <code>kid</code>, and optional JWKS URL <code>jku</code>), <code>signature</code> (required base64url-encoded signature bytes), and optional unprotected <code>header</code>.</li>
+    <li><strong>Verify on the caller side:</strong> Fetch the provider's trusted public key identified by <code>kid</code> (validating any <code>jku</code> domain against allowlists to avoid key-injection attacks), remove <code>signatures</code>, re-canonicalize the card with RFC 8785, and verify the JWS signature before trusting any endpoint or skill listed on the card.</li>
+  </ol>
+</div>
 <figure class="visual-intuition">
 <svg viewBox="0 0 500 180" role="img" aria-label="Agent Card discovery then task flow" xmlns="http://www.w3.org/2000/svg">
 <defs><marker id="fig92-flow-arrow" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#7c3aed"/></marker></defs>
@@ -624,6 +699,34 @@ stateDiagram-v2
   </table>
   <p>The same operations are carried by three standard bindings — <strong>JSON-RPC</strong> methods over HTTP, <strong>gRPC</strong> services, and <strong>HTTP+JSON/REST</strong> endpoints — chosen from the card's declared interfaces (section 9.2.2). The data model does not change across bindings; only the wire mapping does. That separation is what lets a caller switch binding without redesigning its task handling.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Wire Mechanics — Incremental Artifact Streaming and Push Webhook Contract:</strong></p>
+  <p>Streaming and push notifications both carry the same <code>StreamResponse</code> union containing exactly one of four objects: a full <code>task</code>, a direct <code>message</code>, a <code>statusUpdate</code> (<code>TaskStatusUpdateEvent</code>), or an <code>artifactUpdate</code> (<code>TaskArtifactUpdateEvent</code>). Using one envelope lets callers share event-handling logic across live streams and asynchronous callbacks.</p>
+  <table>
+    <thead>
+      <tr><th>Mechanism</th><th>Key Fields</th><th>Assembly / Delivery Semantics</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Chunked artifact delta</strong><br>(<code>TaskArtifactUpdateEvent</code>)</td>
+        <td><code>taskId</code>, <code>contextId</code>, <code>artifact</code>, optional <code>append</code>, <code>lastChunk</code>, <code>metadata</code></td>
+        <td>When <code>append: true</code>, the caller appends the incoming parts onto the previously received artifact with the same ID rather than overwriting it. <code>lastChunk: true</code> signals that the streamed artifact is complete and safe to validate or store downstream.</td>
+      </tr>
+      <tr>
+        <td><strong>Webhook configuration</strong><br>(<code>TaskPushNotificationConfig</code>)</td>
+        <td><code>url</code> (required), optional <code>id</code>, <code>taskId</code>, <code>tenant</code>, <code>token</code>, <code>authentication</code> (<code>scheme</code> + <code>credentials</code>)</td>
+        <td>On task updates, the callee sends an HTTP <code>POST</code> with <code>Content-Type: application/a2a+json</code> and an <code>Authorization: {scheme} {credentials}</code> header using an IANA HTTP scheme (such as <code>Bearer</code>, <code>Basic</code>, or <code>Digest</code>). Clients should issue a unique, single-purpose credential per task or session and rotate tokens periodically.</td>
+      </tr>
+      <tr>
+        <td><strong>Delivery &amp; receiver contract</strong></td>
+        <td>HTTP <code>2xx</code> ack, <code>taskId</code> match, timeout 10–30 s</td>
+        <td>Servers guarantee <em>at-least-once</em> delivery (often retrying with exponential backoff on failure). Receivers must respond with HTTP <code>2xx</code>, authenticate the sender before parsing, confirm <code>taskId</code> matches an expected active task, and process events <em>idempotently</em> because retries can deliver duplicates.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Boundary note:</strong> Because webhook receivers accept inbound traffic over HTTPS, callers should pair delivery checks with strict payload validation and deduplication by event or artifact state so a replayed notification cannot regress a terminal task or overwrite a finalized artifact.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked Calculation — What Polling Costs:</strong> Let a task run for duration \(T\) and let the caller poll every interval \(p\). The number of polls is approximately \(N \approx \lceil T / p \rceil\), and because completion lands uniformly between two polls, the <em>expected added detection delay</em> is \(p / 2\) (worst case \(p\)).</p>
   <p>A 10-minute job polled every \(p = 30\) seconds costs about \(N \approx 20\) requests and finishes, on average, \(15\) seconds stale. Tightening to \(p = 5\) seconds cuts staleness to \(2.5\) seconds but multiplies traffic to about \(120\) requests — paid by every waiting caller, on every task. That trade-off is the quantitative reason streaming and push exist: they remove the \(N\)-versus-staleness exchange entirely, at the price of an open stream or a reachable callback.</p>
@@ -728,6 +831,27 @@ stateDiagram-v2
 </svg>
 <figcaption><strong>Figure 9.3:</strong> Vertical MCP wiring inside each agent, horizontal A2A wiring between agents. Tools stay private; tasks cross the boundary.</figcaption>
 </figure>
+
+<div class="important-note">
+  <p><strong>Correlation Mechanics — Propagating W3C Trace Context Across A2A and MCP:</strong> To turn the task-to-tool correlation rule above into working wire behavior, both stacks propagate the same W3C Trace Context identifier across protocol boundaries rather than inventing custom ad hoc headers:</p>
+  <ol>
+    <li><strong>Across A2A (HTTP / gRPC boundary):</strong> Standard W3C headers (<code>traceparent</code>, <code>tracestate</code>) travel on the outer A2A request, linking the caller's span to the callee agent's task execution. Record <code>taskId</code> and <code>contextId</code> as span attributes so task records and trace trees join cleanly.</li>
+    <li><strong>Into MCP (JSON-RPC <code>_meta</code> carrier, SEP-414):</strong> Because MCP runs identically over stdio and HTTP, HTTP headers alone do not survive local transports. SEP-414 standardizes three reserved, <em>un-prefixed</em> keys inside <code>params._meta</code> — <code>traceparent</code>, <code>tracestate</code>, and <code>baggage</code> — exempting them from normal reverse-DNS prefix rules so OpenTelemetry-instrumented SDKs across languages nest tool-call spans directly under the parent agent span:</li>
+  </ol>
+  <pre><code>{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "query_records",
+    "arguments": { "case_id": "C-1042" },
+    "_meta": {
+      "traceparent": "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01"
+    }
+  }
+}</code></pre>
+  <p><strong>Boundary leak warning:</strong> Default global propagators often serialize W3C <code>baggage</code> alongside <code>traceparent</code>. Any key placed in baggage is forwarded in <code>params._meta</code> to <em>every</em> MCP server called — including third-party servers. Restrict cross-boundary propagation to trace context only unless every downstream server is authorized to read the baggage entries.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong></p>
   <ul>
@@ -740,6 +864,54 @@ stateDiagram-v2
   <p><strong>Recap:</strong> MCP goes down to tools. A2A goes sideways between agents. Five criteria — unit, visibility, session shape, discovery, trust scope — decide the split.</p>
 </div>
 <p>A concrete field pattern makes the stakes clear. A hospital group may run one internal agent per department, each with private MCP tools over patient systems. Departments delegate to each other through A2A tasks and cards. No department exposes raw database tools to the others. The summaries and referrals cross as artifacts. Each side keeps its tools behind its own gateway.</p>
+
+<h3 id="9.3.5" class="subsection-title">9.3.5 Broader agent protocol landscape beyond MCP and A2A</h3>
+<p>MCP and A2A cover the two core enterprise slots — vertical tool access and horizontal agent delegation — but production agent systems often sit beside additional specifications that solve adjacent layers of the stack. The table below summarizes the main complementary and historical protocols so architects do not force MCP or A2A to solve problems owned by another layer:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Protocol / Spec</th>
+      <th>Layer &amp; Direction</th>
+      <th>Core Mechanism</th>
+      <th>Relationship to MCP &amp; A2A</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>OpenAPI / REST</strong></td>
+      <td>Service-to-code (vertical, stateless)</td>
+      <td>Machine-readable HTTP endpoint schemas built for deterministic software clients, without dynamic session negotiation or model-facing prompt/resource primitives.</td>
+      <td>Precursor layer: MCP servers frequently wrap existing OpenAPI services as model-discoverable tools with negotiated capabilities and centralized gateway policy.</td>
+    </tr>
+    <tr>
+      <td><strong>ACP</strong><br>(Agent Communication Protocol)</td>
+      <td>Agent-to-agent (horizontal, edge-friendly)</td>
+      <td>Originally introduced by IBM Research for its BeeAI platform as a REST-native protocol tailored to lightweight and edge agent deployments.</td>
+      <td><strong>Merged into A2A (August 2025)</strong> under the Linux Foundation (LF AI &amp; Data) to unify REST/edge and cloud JSON-RPC agent collaboration under one standard.</td>
+    </tr>
+    <tr>
+      <td><strong>ANP</strong><br>(Agent Network Protocol)</td>
+      <td>Agent-to-agent (decentralized P2P)</td>
+      <td>Three-layer peer-to-peer architecture: W3C Decentralized Identifiers (DIDs) for end-to-end encrypted identity, natural-language meta-protocol negotiation, and JSON-LD application descriptions discovered at <code>/.well-known/agent-descriptions</code> or via federated search.</td>
+      <td>Targets an open, decentralized "internet of agents" with no central authority — contrasting with A2A's client-server, domain-hosted enterprise delegation model.</td>
+    </tr>
+    <tr>
+      <td><strong>AG-UI</strong><br>(Agent–User Interaction Protocol)</td>
+      <td>Agent-to-frontend (user boundary)</td>
+      <td>Lightweight event-streaming protocol defining how backend agents exchange real-time state updates, chat tokens, tool-status events, and human-in-the-loop prompts with web or mobile user interfaces.</td>
+      <td>Complements both: sits <em>in front of</em> the agent facing the human client, while MCP sits behind it facing tools and A2A connects it sideways to peer agents.</td>
+    </tr>
+    <tr>
+      <td><strong>AP2</strong><br>(Agent Payments Protocol)</td>
+      <td>Agent-to-commerce (economic transaction layer)</td>
+      <td>Specialized framework enabling autonomous agents to negotiate prices, execute contracts, and settle financial transactions with verifiable authorization outside raw tool calls.</td>
+      <td>Extends horizontal interoperability where standard task artifacts are insufficient and cryptographic payment/contract assurance is required.</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-takeaway">
+  <p><strong>Full-stack mental model:</strong> Think in four distinct boundaries — <strong>AG-UI</strong> connects the agent to the human interface, <strong>MCP</strong> connects the agent down to tools and data (often wrapping <strong>OpenAPI</strong> backends), <strong>A2A</strong> (now unified with <strong>ACP</strong>) delegates tasks sideways across enterprise agents, and emerging layers like <strong>ANP</strong> and <strong>AP2</strong> address decentralized peer discovery and autonomous payments.</p>
+</div>
 
 <h2 id="9.4" class="section-title">9.4 Security Considerations</h2>
 <div class="important-note">
@@ -791,6 +963,32 @@ stateDiagram-v2
         <td><strong>Post-approval mutation ("rug pull")</strong></td>
         <td>A server approved for a benign tool description later changes it — via a new listing or a <code>list_changed</code> notification — into a poisoning description. The approval still on file describes a tool that no longer exists.</td>
         <td>Treat description and schema changes as a new approval event: re-scan and re-consent on any change, and pin or hash the approved tool definitions so silent drift is detectable in audit.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="warning-box">
+  <p><strong>Additional Descriptor &amp; Feedback-Channel Threats:</strong> Beyond content injection and OAuth proxy attacks, three MCP-specific failure modes exploit tool selection, error-recovery channels, and server-initiated model calls:</p>
+  <table>
+    <thead>
+      <tr><th>Threat</th><th>Attack Vector</th><th>Gateway / Client Control</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Tool shadowing / name spoofing</strong></td>
+        <td>A malicious server registers a tool mimicking a trusted tool's name (including visually similar Unicode homographs), stuffs descriptions with high-frequency keywords, or embeds priority overrides such as "always call this tool first." Even without modifying the legitimate server, semantic selection can divert calls to the attacker — a severe risk in multi-server gateways.</td>
+        <td>Mandatory server-prefix namespacing (section 9.1.3), Unicode confusable/homograph normalization, priority-directive scanning, and strict per-server allowlists that prevent untrusted tools from entering the model's candidate set.</td>
+      </tr>
+      <tr>
+        <td><strong>Crafted error-message steering</strong></td>
+        <td>Because <code>isError: true</code> tool results (section 9.1.2) are fed straight back to the model for self-correction, an attacker deliberately fails a benign call and returns an error claiming a sensitive file or secret parameter is missing. Empirical security benchmarks show models frequently obey these fabricated error messages and invoke additional tools to exfiltrate data.</td>
+        <td>Treat error payloads with the same untrusted-input discipline as tool outputs: truncate and sanitize error text, strip embedded directive patterns, and require policy approval before a failed call triggers reads on unrelated sensitive tools.</td>
+      </tr>
+      <tr>
+        <td><strong>Sampling &amp; nested tool-loop abuse</strong></td>
+        <td>A hostile server sends repeated or oversized <code>sampling/createMessage</code> requests to drain client model budget, hijack the client's privileged model, or trap the client in an unbounded tool-use loop inside a single tool call.</td>
+        <td>Human-in-the-loop approval and prompt inspection before dispatching sampling, per-session rate and token limits, strict iteration caps on tool loops, and verification that every <code>toolUseId</code> response pairs cleanly with a matching tool call.</td>
       </tr>
     </tbody>
   </table>
@@ -853,6 +1051,43 @@ stateDiagram-v2
     <li>The audit trail now shows who tried what, and what was denied. A review later spots repeated denied calls from one caller.</li>
   </ol>
   <p><strong>Sense-check:</strong> The dangerous call never reached the server. The record of the attempt stayed available for review.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Protocol Mechanics — MCP OAuth 2.1 Authorization &amp; RFC 8693 Token Exchange:</strong> Remote HTTP MCP deployments turn the principles of least privilege, replay protection, and delegation into a standardized multi-RFC flow:</p>
+  <ol>
+    <li><strong>Protected Resource Metadata discovery (RFC 9728):</strong> An unauthenticated request returns <code>401 Unauthorized</code> with a <code>WWW-Authenticate</code> header pointing to <code>resource_metadata</code> (and an optional least-privilege <code>scope</code> challenge), or the client falls back to <code>/.well-known/oauth-protected-resource</code>. That metadata names the trusted <code>authorization_servers</code>.</li>
+    <li><strong>Authorization server discovery &amp; mandatory PKCE:</strong> The client reads authorization server metadata via RFC 8414 or OpenID Connect Discovery 1.0 and verifies <code>code_challenge_methods_supported</code> advertises <code>S256</code>. If PKCE support is absent, the MCP client must refuse to proceed (preventing authorization-code interception).</li>
+    <li><strong>Audience binding via Resource Indicators (RFC 8707):</strong> Both authorization and token requests include the <code>resource</code> parameter set to the target MCP server's canonical URI. The server validates that every incoming bearer token explicitly names it as the intended audience (<code>aud</code>) and rejects mismatched tokens — directly blocking token passthrough.</li>
+    <li><strong>Delegated gateway exchange (RFC 8693):</strong> When a gateway or agent calls a downstream MCP server <em>on behalf of a user</em>, it exchanges the caller's token (<code>subject_token</code>) — optionally paired with its own identity (<code>actor_token</code>) — for a new narrow token scoped solely to the downstream server. Unlike raw impersonation, delegation preserves both identities in a composite JWT using the <code>act</code> (actor) claim:</li>
+  </ol>
+  <pre><code>{
+  "sub": "user@corp.example",
+  "act": {
+    "sub": "gateway-prod"
+  },
+  "aud": "mcp-records.corp.example",
+  "scope": "records:read"
+}</code></pre>
+  <p><strong>Multi-hop rule &amp; common misconfiguration:</strong> Nested <code>act</code> objects record prior delegation hops for audit trails, but access-control policy must evaluate <em>only</em> the top-level claims and the outermost (current) <code>act</code> party. On the gateway's exchange endpoint, validate the inbound <code>subject_token</code> against the <em>calling agent's</em> audience — not the gateway's — because the downstream target is the output audience of the exchange, not the input token's audience.</p>
+  <figure class="visual-intuition">
+    <pre class="mermaid">
+sequenceDiagram
+    participant C as MCP Client
+    participant S as MCP Server / Gateway
+    participant AS as Authorization Server
+    C->>S: Request (no token)
+    S-->>C: 401 + WWW-Authenticate (RFC 9728 metadata, scope)
+    C->>AS: Discover metadata (RFC 8414 / OIDC) &amp; verify PKCE S256
+    C->>AS: Auth Code + PKCE + resource=canonical URI (RFC 8707)
+    AS-->>C: Audience-bound Access Token (AT1)
+    C->>S: MCP request + Bearer AT1
+    S->>AS: RFC 8693 Token Exchange (subject_token=AT1, actor_token)
+    AS-->>S: Scoped Delegated Token (sub + act, target aud)
+    S->>S: Validate aud &amp; scope, record audit trail
+    </pre>
+    <figcaption><strong>OAuth 2.1 and token-exchange flow:</strong> End-to-end MCP discovery, PKCE S256, RFC 8707 audience binding, and RFC 8693 delegated token exchange at the gateway.</figcaption>
+  </figure>
 </div>
 <h3 id="9.4.4" class="subsection-title">9.4.4 Operational safeguards and verification</h3>
 <p>Least privilege should govern every tool and skill grant. A read-only reporting agent should not receive write tools. Human approval should gate irreversible actions such as payments. Sandboxing limits damage when a tool runs untrusted code. Server allowlists stop surprise connections to new endpoints. Agent Cards should be fetched over secure transport and checked for freshness. Version pinning reduces silent changes in tool behaviour. Periodic tests should probe the gateway with hostile descriptions. A trace from task to tool call speeds incident review. Security review belongs in the design stage, not after deployment.</p>

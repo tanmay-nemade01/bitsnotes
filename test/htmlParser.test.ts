@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { parseLectureHtml } from '../src/utils/htmlParser';
+import { parseLectureHtml, extractHtmlSeoMeta } from '../src/utils/htmlParser';
 
 const LECTURE = `<!DOCTYPE html>
 <html>
@@ -64,5 +64,40 @@ describe('parseLectureHtml', () => {
     const { bodyContent } = parseLectureHtml(LECTURE);
     expect(bodyContent.trim().startsWith('<style>')).toBe(true);
     expect(bodyContent).toContain('</style>');
+  });
+});
+
+describe('extractHtmlSeoMeta', () => {
+  it('preserves apostrophes inside double-quoted attributes and decodes entities', () => {
+    const html = `<!DOCTYPE html>
+<html>
+<head>
+  <meta name="description" content="Notes on Peterson's solution &amp; McCall's quality factors.">
+  <meta name="keywords" content="OS, Peterson's solution, critical section, OS,  McCall&apos;s model ">
+  <meta name="robots" content="index, follow">
+</head>
+<body><meta name="robots" content="noindex"></body>
+</html>`;
+
+    const meta = extractHtmlSeoMeta(html);
+    expect(meta.description).toBe("Notes on Peterson's solution & McCall's quality factors.");
+    expect(meta.keywords).toEqual(['OS', "Peterson's solution", 'critical section', "McCall's model"]);
+    expect(meta.noindex).toBe(false);
+  });
+
+  it('supports single-quoted attributes, content-before-name order, and noindex detection', () => {
+    const html = `<!DOCTYPE html>
+<html>
+<head>
+  <meta content='Single-quoted &quot;description&quot; here.' name='description'>
+  <meta content="NOINDEX, nofollow" name="robots">
+</head>
+<body></body>
+</html>`;
+
+    const meta = extractHtmlSeoMeta(html);
+    expect(meta.description).toBe('Single-quoted "description" here.');
+    expect(meta.keywords).toEqual([]);
+    expect(meta.noindex).toBe(true);
   });
 });

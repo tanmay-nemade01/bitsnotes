@@ -298,6 +298,52 @@
 </div>
 <p>Two pitfalls follow from the same design. First, do not expose half-written outputs to readers. A reader that runs mid-write can mix new and old rows in one report. Second, do not assume a rerun is safe until writes are idempotent. Idempotent means running the write twice gives the same final result as running it once.</p>
 <p>In the wider field, batch is the workhorse behind payroll totals, bank statements, weather forecast grids, and model retraining over full history. Those jobs share one trait: the reader needs a complete, consistent answer later, not a partial answer now.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Atomic Commit, Idempotent Write Patterns, and Batch Refresh Modes:</strong> Section 4.1.1 states that batch jobs must read a stable snapshot, write atomically, and survive reruns safely. Production pipelines implement those three guarantees with specific commit patterns rather than overwriting live files in place:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Mechanism</th>
+        <th>Strength</th>
+        <th>Trade-Off / Failure Mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Staging + atomic pointer swap</strong></td>
+        <td>Write the full new dataset to a staging path or shadow table, verify counts, then atomically swap a view, symlink, or catalog pointer.</td>
+        <td>Readers see either the complete old version or the complete new version, never half-written output.</td>
+        <td>Temporarily requires roughly \(2\times\) storage until the previous version is garbage-collected.</td>
+      </tr>
+      <tr>
+        <td><strong>Partition overwrite</strong></td>
+        <td>Replace only the closed window's partition (for example <code>dt=2026-12-10</code>) after writing the replacement files.</td>
+        <td>Rerunning a failed day or backfilling one week touches only that partition, keeping other history untouched.</td>
+        <td>A late correction crossing partitions requires rewriting every affected partition explicitly.</td>
+      </tr>
+      <tr>
+        <td><strong>Upsert / <code>MERGE</code> on natural key</strong></td>
+        <td>Match incoming records against existing rows by primary or business key, updating matches and inserting new keys atomically.</td>
+        <td>Handles updates and late corrections inside one table without rebuilding the full history.</td>
+        <td>More expensive I/O than append-only writes; requires a stable, unambiguous natural key.</td>
+      </tr>
+      <tr>
+        <td><strong>Transaction-keyed idempotent append</strong></td>
+        <td>Tag each job write with a unique producer ID and monotonic version pair (<code>txnAppId</code>, <code>txnVersion</code>); the commit log skips any write whose version is already recorded or older.</td>
+        <td>Retry after a partial-knowledge crash never duplicates rows even for append-only outputs.</td>
+        <td>Assumes retries emit identical data; reusing the same version key for modified data silently drops the update.</td>
+      </tr>
+      <tr>
+        <td><strong>Atomic metadata-pointer swap</strong></td>
+        <td>Table formats record snapshots as immutable manifest trees and commit by atomically swapping the pointer to a new metadata file (optimistic concurrency).</td>
+        <td>Enables serializable snapshot isolation for concurrent readers and cheap retry validation for writers.</td>
+        <td>High concurrent write contention triggers commit conflicts and metadata-tree rebuild retries.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Refresh mode and trigger taxonomy:</strong> Alongside <em>full-refresh</em> runs (recomputing the entire snapshot), large systems rely on <em>incremental / delta</em> batch runs that process only rows added or changed since the last committed watermark or change-data-capture (CDC) offset. Batch runs are also triggered in four standard ways: <strong>time-driven</strong> (cron/schedule), <strong>dependency-driven</strong> (DAG completion after upstream tables commit), <strong>event/sensor-driven</strong> (arrival of a completion marker file or partition), and <strong>size-threshold</strong> (accumulate until \(N\) records or \(B\) bytes wait). Notice the common pitfall: a time-driven job that fires before an upstream partition lands quietly scores a truncated snapshot unless gated by a dependency or sensor trigger.</p>
+</div>
 
 <h2 id="4.2" class="section-title">4.2 Streaming architecture</h2>
 <p>Streaming architecture processes events one by one, or in small groups, as they arrive. It keeps results current for ongoing decisions rather than for a closed period.</p>
@@ -346,6 +392,46 @@
     </tbody>
   </table>
   <p>The mechanism is a periodic <em>checkpoint</em>: a consistent snapshot of operator state plus the source offsets that produced it. Recovery restores the snapshot and resumes reading at the recorded offset, so each event's effect is applied either fully before the checkpoint or fully after it — never half. Combined with an idempotent sink, a replayed batch of writes lands as if written once.</p>
+</div>
+<div class="important-note">
+  <p><strong>Under the Hood — Distributed Checkpointing and Backpressure:</strong> Taking a consistent snapshot across parallel, networked operators is harder than saving one machine's memory. A valid distributed snapshot (a <em>recovery line</em>) requires that if a downstream operator records receiving a message, the upstream operator also records sending it. Distributed streaming engines choose among four snapshot strategies:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>How Snapshots Coordinate</th>
+        <th>Strength</th>
+        <th>Trade-Off / Failure Mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Independent checkpointing</strong></td>
+        <td>Each operator checkpoints locally on its own schedule while logging inter-operator dependencies.</td>
+        <td>Zero coordination pause during normal operation.</td>
+        <td>Failure can trigger cascaded rollbacks (the <em>domino effect</em>), unwinding all operators back to the initial state when checkpoints do not align on a recovery line.</td>
+      </tr>
+      <tr>
+        <td><strong>Blocking coordinated checkpointing</strong></td>
+        <td>A coordinator broadcasts a checkpoint request; operators pause, persist local state, queue new outgoing messages, and resume after global acknowledgment.</td>
+        <td>Simple and always yields a globally consistent recovery line (or an incremental snapshot over causally dependent operators only).</td>
+        <td>Pause-the-world stalls throughput during state persistence, raising tail latency on live event feeds.</td>
+      </tr>
+      <tr>
+        <td><strong>Aligned stream-barrier checkpointing</strong></td>
+        <td>Sources inject lightweight snapshot barriers carrying ID \(n\) strictly in line with data records. Multi-input operators pause reading from any input whose barrier \(n\) arrived early until all inputs deliver barrier \(n\), then snapshot asynchronously.</td>
+        <td>No global stop-the-world pause; records before barrier \(n\) never mix with records from snapshot \(n+1\).</td>
+        <td>Under heavy <em>backpressure</em>, barriers sit behind full network buffers, so alignment duration explodes and checkpoints time out.</td>
+      </tr>
+      <tr>
+        <td><strong>Unaligned stream-barrier checkpointing</strong></td>
+        <td>Inspired directly by Chandy–Lamport snapshots: on seeing the first barrier \(n\), the operator immediately forwards it downstream and persists all overtaken in-flight buffered records as part of snapshot state.</td>
+        <td>Barrier propagation decouples from backpressure and throughput stalls, completing checkpoints even with slow skewed paths.</td>
+        <td>Increases checkpoint size and I/O load on state storage; ineffective when storage I/O itself is the bottleneck.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Backpressure mechanics and mitigation:</strong> When a downstream operator cannot keep pace with its input rate, its receive buffers fill and push back upstream, stalling barrier flow and raising end-to-end latency. Practical engines bound in-flight memory with <em>buffer debloating</em> (shrinking network buffer sizes dynamically toward a target transit time) and pair it with an <em>aligned checkpoint timeout</em> — beginning each checkpoint aligned, then automatically switching to unaligned only if global alignment stalls under transient backpressure. When operators also combine checkpoints with <em>message logging</em> (recording messages on a replayable log under piecewise-deterministic execution), fewer full checkpoints are needed to reach the same recovery line.</p>
 </div>
 <div class="example-box">
   <p><strong>Worked drain-time trace:</strong> Take the backlog above — 180,000 events after one hour at \(\lambda = \) 300/s against \(\mu = \) 250/s. The team raises capacity to \(\mu' = \) 350/s. The excess drain rate is \(\mu' - \lambda = \) 50/s, so</p>
@@ -430,6 +516,67 @@
   <p><strong>Two different delay knobs must not be confused.</strong> The bound \(D\) delays the watermark itself, so results are emitted later but more complete. <em>Allowed lateness</em> is separate: after a window fires, the engine keeps its state for an extra lateness interval \(A\), so a late event arriving before \(W\) passes \(\text{window end} + A\) can still amend the emitted result. After that point the state is deleted and the late event is dropped — or routed to a <strong>late-data side output</strong> for inspection instead of being silently lost.</p>
   <p><strong>Worked check:</strong> window 10:00–10:05, \(D = \) 2 minutes, \(A = \) 3 minutes. The watermark passes 10:05 at \(t_{\max} = \) 10:07, so the count emits. State is retained until \(W\) passes 10:08. An event stamped 10:03 arriving at processing time 10:09, when \(W = \) 10:07, is inside the lateness budget and amends the count; an identical event arriving after \(W = \) 10:08 goes to the side output and changes nothing already sent.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Third Clock (Ingestion Time), Triggers, and Accumulation Modes:</strong> The opening of this subsection refers to <em>three</em> clocks but defines only event time and processing time. The missing middle clock is <strong>ingestion time</strong>: the timestamp assigned once at the streaming source operator when an event enters the pipeline.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Time Domain</th>
+        <th>Where Timestamp Is Assigned</th>
+        <th>Determinism &amp; Ordering</th>
+        <th>Limitation</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Event time</strong></td>
+        <td>Producer / origin device when the event occurred</td>
+        <td>Stable across replays and operators; handles out-of-order arrivals via watermarks</td>
+        <td>Requires watermark design and skew bounds; slowest emission if a partition lags</td>
+      </tr>
+      <tr>
+        <td><strong>Ingestion time</strong></td>
+        <td>Streaming source operator upon entering the pipeline</td>
+        <td>Stable across all downstream window operators (unlike processing time), with automatic watermarks</td>
+        <td>Cannot correct network or device delays that occurred <em>before</em> the event reached the source</td>
+      </tr>
+      <tr>
+        <td><strong>Processing time</strong></td>
+        <td>Each operator's local system clock when handling the record</td>
+        <td>Lowest latency and zero watermark bookkeeping</td>
+        <td>Non-deterministic: transport delay or replay shifts the same record into different windows</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why watermarks alone are insufficient — triggers and panes:</strong> In the Dataflow Model, watermarks suffer two structural failures: they can be <em>too fast</em> (late events still arrive behind a heuristic watermark, losing completeness) and <em>too slow</em> (a single lagging partition holds back the global watermark, delaying results for every healthy key). Production engines therefore separate <strong>windowing</strong> (<em>where</em> in event time records are grouped) from <strong>triggering</strong> (<em>when</em> in processing time a pane is emitted — early speculative updates, at the watermark, and late refinements).</p>
+  <p>When a window fires multiple panes, a <strong>refinement (accumulation) mode</strong> defines how each new pane relates to prior emissions:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Accumulation Mode</th>
+        <th>What Happens to Window State After Firing</th>
+        <th>Downstream Effect (Example: initial count \(4\), late event \(+1\))</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Discarding</strong></td>
+        <td>State is cleared after each trigger; later panes hold only new arrivals since the previous firing.</td>
+        <td>Emits pane 1: <code>4</code>, then pane 2: <code>1</code>. Downstream must sum deltas; cheap memory, but cannot be used directly as a standalone updated value.</td>
+      </tr>
+      <tr>
+        <td><strong>Accumulating</strong></td>
+        <td>State is kept intact; later panes emit the complete updated aggregate over all records seen so far.</td>
+        <td>Emits pane 1: <code>4</code>, then pane 2: <code>5</code>. Suitable when consumers overwrite the previous result by window key.</td>
+      </tr>
+      <tr>
+        <td><strong>Accumulating &amp; Retracting</strong></td>
+        <td>Keeps state intact and emits a <em>retraction</em> for the previous value alongside the new total.</td>
+        <td>Emits pane 1: <code>+4</code>, then pane 2: <code>-4</code> and <code>+5</code>. Required when multiple serial windowed aggregations run downstream so prior values are not double-counted.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Streaming fits when events arrive continuously and decisions need current state. It breaks when arrival outruns processing for long, when events arrive badly out of order with no agreed late rule, or when state grows without bound. A bounded recent window keeps state finite. An ever-growing lifetime total needs a different storage plan.</p>
 </div>
@@ -457,6 +604,50 @@
   <p><strong>Why the caller feels the sum.</strong> Synchronous means the caller blocks until the reply arrives. No stage can hide its delay behind a later stage. Queue time, lookup time, inference time, and network time all stack into one felt wait.</p>
 </div>
 <p>Capacity follows the peak, not the average. If the lunch rush brings twice the average request rate, the serving layer must handle that rate without the queue exploding. Extra servers bought for the peak sit partly idle off-peak. That idle cost is the price of putting a person on the request path.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Request–Response Interaction Styles and Token Streaming:</strong> Strict blocking synchronous serving is only one point on the online communication spectrum. Distributed systems classify interactions along two orthogonal axes — <em>persistence</em> (transient, dropped if an endpoint is down, versus persistent, buffered by middleware/queues until delivered) and <em>synchronization point</em> (whether the caller blocks until submission, middleware acceptance, or full result). That yields four additional patterns used when AI inference runs longer than a crisp HTTP timeout or emits output incrementally:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Interaction Style</th>
+        <th>Caller Blocking &amp; Persistence</th>
+        <th>Mechanism</th>
+        <th>Best Fit &amp; Pitfall</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>One-way (fire-and-forget)</strong></td>
+        <td>Unblocks immediately on send; typically persistent if broker-backed</td>
+        <td>Caller submits the input without waiting for acceptance or a result payload.</td>
+        <td>Audit logging, telemetry, shadow scoring; caller cannot confirm execution unless backed by a durable broker.</td>
+      </tr>
+      <tr>
+        <td><strong>Asynchronous request–reply (polling)</strong></td>
+        <td>Blocks only for validation and enqueue; persistent queue</td>
+        <td>API validates input, enqueues work, and returns <code>HTTP 202 Accepted</code> with a <code>Location</code> status URL and <code>Retry-After</code> hint. The status endpoint returns <code>HTTP 200</code> with explicit states (<code>Pending</code>, <code>Running</code>, <code>Succeeded</code>, <code>Failed</code>).</td>
+        <td>Multi-second document extraction, video tagging, or image generation. Avoid polling the final resource URL expecting <code>HTTP 404</code> until ready — that conflates "still running" with an invalid ID.</td>
+      </tr>
+      <tr>
+        <td><strong>Deferred synchronous (webhook / callback)</strong></td>
+        <td>Blocks only for acceptance; persistent or callback-backed</td>
+        <td>Same enqueue step as polling, but the server invokes a registered client callback URL once the inference job finishes.</td>
+        <td>Eliminates polling traffic across slow jobs; requires reachable callback endpoints, firewall allowances, and idempotent callback handlers.</td>
+      </tr>
+      <tr>
+        <td><strong>Progressive server-streaming (token streaming)</strong></td>
+        <td>Connection stays open, but caller receives partial chunks immediately</td>
+        <td>Autoregressive models emit tokens (or chunks) incrementally over one response stream as each decoding step completes.</td>
+        <td>Interactive chat and code assistants where perceived responsiveness matters before full generation finishes; adds client stream-state handling and partial-error recovery.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>LLM streaming latency decomposition (why end-to-end alone misleads):</strong> For a streamed autoregressive response, total latency splits into two distinct user-felt phases — <em>Time to First Token</em> (\(\text{TTFT}\), covering queueing, prompt prefill/KV-cache build, and network hops) and the iterative decode phase characterized by <em>Inter-Token Latency</em> (\(\text{ITL}\), wall-clock gaps between consecutive streamed outputs) or <em>Time Per Output Token</em> (\(\text{TPOT}\)):</p>
+  <p>\[ \text{E2E} = \text{TTFT} + \text{Generation\_time}, \qquad \text{TPOT} = \frac{\text{E2E} - \text{TTFT}}{N_{\text{out}} - 1} \]</p>
+  <p>Suppose a request has \(\text{TTFT} = 180\ \text{ms}\) and generates \(N_{\text{out}} = 200\) tokens at \(\text{TPOT} = 15\ \text{ms/token}\). Then \(\text{E2E} = 180 + (200 - 1) \times 15 = 3{,}165\ \text{ms}\). Under blocking synchronous serving, the user stares at a blank screen for 3.17 s; under progressive streaming, reading begins after 180 ms while the remaining tokens arrive faster than human reading speed. Note one subtlety: under standard single-token decoding \(\text{ITL} \approx \text{TPOT}\), but under speculative decoding (where one streamed chunk bundles multiple accepted draft tokens), \(\text{ITL}\) measures gaps between <em>chunks</em> while \(\text{TPOT}\) amortizes decode time across every <em>token</em>, so the two metrics diverge.</p>
+</div>
 <h3 id="4.3.2" class="subsection-title">4.3.2 Latency budget and synchronous failure modes</h3>
 <p>End-to-end latency on the request path is the sum of its stage latencies, shown as:</p>
 <p>\[ L_{\text{total}} = L_{\text{queue}} + L_{\text{inference}} + L_{\text{network}} \]</p>
@@ -476,6 +667,103 @@
   <p>For the simplest single-server queue with simplifying assumptions (Poisson arrivals, exponential service times, unbounded queue), the response time is \(R = S/(1-U)\). The assumptions are idealised, but the shape is general: as \(U \to 1\), response time grows without bound, because a server that is busy almost all the time leaves almost no slack to absorb arrival bursts. At \(U = 0\) the response equals the service time; at \(U = 0.8\) it is already \(5\times\) the service time; at \(U = 0.95\) it is \(20\times\).</p>
   <p><strong>Worked sizing trace:</strong> Peak load is \(\lambda = \) 450 requests/s. One server needs \(S = \) 20 ms per request, so \(\mu = 1/0.020 = \) 50 requests/s and the offered load is \(a = 450 \times 0.020 = \) 9 server-equivalents. Stability needs \(c &gt; 9\): with \(c = 10\), \(U = 450/(10 \times 50) = 0.90\) — stable on paper, but queue wait dominates and one server loss pushes \(U\) to \(450/(9 \times 50) = 1.0\), the edge of instability. With \(c = 12\), \(U = 0.75\) and one loss still leaves \(U \approx 0.82\). If mean response at peak is \(R = \) 100 ms, Little's formula gives \(N = 450 \times 0.100 = \) 45 requests in the system on average — the queue the caller actually stands in. <strong>Final answer: size \(c\) from peak \(\lambda\) and a target \(U\) well below 1, not from average load and not from the bare stability minimum.</strong></p>
   <p><strong>Specify the budget on a percentile, not the mean.</strong> Latency is a distribution: a mean of 220 ms (as in the budget example above) can hide a long tail of requests that waited seconds in the queue. Budgets should therefore read as percentile caps — for example, \(p99\) of \(L_{\text{total}} \le \) 2,000 ms, with matching \(p99\) caps per stage — because the tail is exactly where utilisation near 1 does its damage. This addition covers queue stability for the online path only; how inference batching trades latency against throughput is a separate serving decision.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Multi-Server Pooling (M/M/c Erlang-C) vs. Separate Queues:</strong> The sizing trace above uses \(c = 10\) and \(c = 12\) servers, yet \(R = S/(1-U)\) applies only to a <em>single</em> server (M/M/1). When \(c\) identical servers share one unified queue (M/M/c, with offered load \(a = \lambda/\mu\) and utilisation \(U = a/c &lt; 1\)), the probability that an arriving request finds all \(c\) servers busy and must wait is given by the <strong>Erlang-C formula</strong>:</p>
+  <p>\[ P_0 = \left[ \frac{a^c}{c!(1 - U)} + \sum_{k=0}^{c-1} \frac{a^k}{k!} \right]^{-1}, \qquad C(c, a) = P(\text{wait}) = \frac{a^c}{c!(1 - U)}\, P_0 \]</p>
+  <p>The expected queue wait and total mean response time are therefore:</p>
+  <p>\[ W_q = \frac{C(c, a)}{c\mu - \lambda}, \qquad R = S + W_q = \frac{1}{\mu} + \frac{C(c, a)}{c\mu - \lambda} \]</p>
+  <p>Notice the architectural payoff of <em>resource pooling</em>: a shared queue keeps a request from waiting behind a busy replica while another replica sits idle. Applying the exact formula to the lecture's peak workload (\(\lambda = 450\ \text{req/s}\), \(\mu = 50\ \text{req/s}\), \(S = 20\ \text{ms}\), \(a = 9\)):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Configuration</th>
+        <th>Utilisation \(U\)</th>
+        <th>\(P(\text{wait}) = C(c, a)\)</th>
+        <th>Mean Queue Wait \(W_q\)</th>
+        <th>Mean Response \(R\)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Unpooled:</strong> 10 separate M/M/1 queues</td>
+        <td>0.900</td>
+        <td>0.900</td>
+        <td>180.00 ms</td>
+        <td>200.00 ms</td>
+      </tr>
+      <tr>
+        <td><strong>Pooled:</strong> M/M/10 shared queue</td>
+        <td>0.900</td>
+        <td>0.669</td>
+        <td>13.37 ms</td>
+        <td>33.37 ms</td>
+      </tr>
+      <tr>
+        <td><strong>Pooled (1 loss from 12):</strong> M/M/11</td>
+        <td>0.818</td>
+        <td>0.431</td>
+        <td>4.30 ms</td>
+        <td>24.30 ms</td>
+      </tr>
+      <tr>
+        <td><strong>Pooled:</strong> M/M/12 shared queue</td>
+        <td>0.750</td>
+        <td>0.266</td>
+        <td>1.77 ms</td>
+        <td>21.77 ms</td>
+      </tr>
+      <tr>
+        <td><strong>Unpooled:</strong> 12 separate M/M/1 queues</td>
+        <td>0.750</td>
+        <td>0.750</td>
+        <td>60.00 ms</td>
+        <td>80.00 ms</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>At the same 90% utilisation, pooling cuts mean queueing delay by <strong>\(13.5\times\)</strong> (from 180.00 ms down to 13.37 ms). Even after one server fails out of 12, pooled M/M/11 keeps mean wait at 4.30 ms — whereas 100% utilisation (\(c = 9\)) still diverges regardless of pooling. Under non-exponential service times (common with variable-length LLM inputs), variance further inflates \(W_q\).</p>
+</div>
+<div class="example-box">
+  <p><strong>Fan-out tail-latency amplification:</strong> Synchronous request paths rarely call one server. When a root service fans out one user request in parallel to \(k\) independent leaf servers or shards and must wait for <em>all</em> \(k\) replies before returning, a small single-server tail probability \(p = P(L_i &gt; t)\) compounds sharply at the root:</p>
+  <p>\[ P\!\left(\max_{1 \le i \le k} L_i &gt; t\right) = 1 - (1 - p)^k \]</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Single-Server Tail Probability \(p\)</th>
+        <th>Fan-Out \(k\)</th>
+        <th>User Requests Exceeding Threshold \(t\)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>\(0.01\) (99th percentile, e.g., 1 s)</td>
+        <td>1</td>
+        <td>1.00%</td>
+      </tr>
+      <tr>
+        <td>\(0.01\)</td>
+        <td>10</td>
+        <td>9.56%</td>
+      </tr>
+      <tr>
+        <td>\(0.01\)</td>
+        <td>50</td>
+        <td>39.50%</td>
+      </tr>
+      <tr>
+        <td>\(0.01\)</td>
+        <td>100</td>
+        <td>63.40%</td>
+      </tr>
+      <tr>
+        <td>\(0.0001\) (1 in 10,000)</td>
+        <td>2,000</td>
+        <td>18.13%</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Final answer:</strong> Even with 99% of single-shard calls finishing under threshold \(t\), fanning out to 100 shards forces <strong>63.4%</strong> of user requests past \(t\); at 1-in-10,000 outliers across 2,000 servers, nearly <strong>one in five</strong> user requests hits the tail. Tail-tolerant design therefore sets per-leaf budgets far tighter than the root \(p99\) SLA and keeps fan-out depth bounded whenever possible.</p>
 </div>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 200" role="img" aria-label="Latency budget split" xmlns="http://www.w3.org/2000/svg">
@@ -546,6 +834,46 @@
     </tbody>
   </table>
   <p>Read the three as answers to one question — <em>how do we recompute the past when the rules change?</em> Lambda pays for two implementations so the correction is continuous. Kappa pays in log retention and replay time so there is only one implementation. Micro-batch pays in a latency floor so the streaming lane can reuse batch machinery. A hybrid that cannot answer the reprocessing question has only designed its happy path.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Prediction-Mode Taxonomy, CQRS Serving Views, and Stream-First Unification:</strong> Lambda, Kappa, and micro-batch govern how batch and streaming <em>data lanes</em> reprocess history. Production AI architectures also mix styles at the <em>prediction and serving boundary</em> using four additional patterns:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>How Styles Combine</th>
+        <th>Strength</th>
+        <th>Trade-Off / Risk</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Online prediction with batch features</strong></td>
+        <td>Historical features (for example precomputed item embeddings) are materialized in batch, then fetched from a low-latency store during online inference.</td>
+        <td>Avoids heavy real-time feature aggregation while still serving arbitrary live queries on demand.</td>
+        <td>Terminology trap: these are <em>online</em> features (served at request time) but not <em>streaming</em> features; they remain as stale as the last batch run.</td>
+      </tr>
+      <tr>
+        <td><strong>Precomputed-head / online-tail hybrid</strong></td>
+        <td>Batch precomputes predictions for popular or frequent entities/queries; online inference computes predictions only for rare, cold-start, or unseen queries.</td>
+        <td>Serves the majority of traffic via fast key-value lookups while preserving full coverage for the long tail.</td>
+        <td>Cache-miss requests experience higher latency spikes; requires routing logic and consistent model versions across both paths.</td>
+      </tr>
+      <tr>
+        <td><strong>CQRS with materialized serving view</strong></td>
+        <td>Separates write <em>commands</em> (updating the system of record and emitting events) from read <em>queries</em> (served from a read-optimized projection or view).</td>
+        <td>Read and write paths scale and use distinct storage engines independently without lock contention.</td>
+        <td>Read views lag behind writes (eventual consistency); publishing state updates and events atomically requires a pattern such as a <em>Transactional Outbox</em> plus idempotent consumers.</td>
+      </tr>
+      <tr>
+        <td><strong>Stream-first unified engine</strong></td>
+        <td>Treats batch as a bounded special case of streaming: one declarative pipeline executes over both historical backfills and unbounded live event streams.</td>
+        <td>Eliminates maintaining separate batch and streaming codebases — removing a primary architectural source of drift.</td>
+        <td>Demands a mature streaming runtime capable of high-throughput historical replays and careful event-time watermarking.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Note the clean distinction among the three canonical prediction modes: (1) <em>batch prediction</em> using only batch features, (2) <em>online prediction</em> using only batch features, and (3) <em>online prediction using both batch and streaming features</em> (often called "streaming prediction"). Only the third reacts to fresh in-session events while serving a waiting caller.</p>
 </div>
 <p>The glue between parts matters as much as the split. Parts share data contracts, which state what fields exist and what they mean. Parts share feature definitions, so one feature name means one computation everywhere. Parts share model versions, so training and serving run the same model. That shared meaning is what keeps the lanes aligned.</p>
 <div class="key-concept">
@@ -626,6 +954,50 @@
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Additional Trade-Off Dimensions — Consistency, Replayability, and Query Anticipation:</strong> Comparing styles on freshness, cost, and recovery alone leaves out three architectural axes that often dominate real-world selection — especially in hybrid systems combining multiple lanes:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Batch</th>
+        <th>Streaming</th>
+        <th>Online</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Consistency semantics</strong></td>
+        <td>Strong snapshot isolation within one committed run; stale relative to live writes between runs.</td>
+        <td>Eventual consistency across operators and downstream views; late events can revise earlier emissions.</td>
+        <td>Can read latest committed state on each call, though concurrent hybrid projections (for example CQRS views or Lambda speed vs. batch lanes) may briefly disagree.</td>
+      </tr>
+      <tr>
+        <td><strong>Replayability</strong></td>
+        <td>High: re-executing against immutable historical snapshots reproduces outputs directly.</td>
+        <td>Bounded by event-log retention window and checkpoint availability.</td>
+        <td>Requires explicit request/response logging to replay live traffic offline.</td>
+      </tr>
+      <tr>
+        <td><strong>Query anticipation</strong></td>
+        <td>Must know the finite set of entities or queries to score in advance.</td>
+        <td>Scores every event emitted on subscribed streams regardless of whether a reader queries it.</td>
+        <td>Handles open-ended, unpredictable inputs (for example arbitrary translation text or search queries) on demand.</td>
+      </tr>
+      <tr>
+        <td><strong>Idle / wasted compute</strong></td>
+        <td>Precomputes outputs for inactive entities; zero compute spent serving idle periods between runs.</td>
+        <td>Steady baseline overhead even during quiet periods, plus scoring unused events.</td>
+        <td>Never scores inactive users, but peak-sized idle replicas incur fixed capacity cost off-peak.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="example-box">
+  <p><strong>Quantitative break-even — batch waste versus online cost:</strong> Precomputing predictions in batch lowers per-record cost (\(c_{\text{batch}} &lt; c_{\text{online}}\)), yet wastes work whenever only a fraction \(\alpha_{\text{active}}\) of the entity population actually needs a prediction before the next refresh. Ignoring storage overhead, batch precomputation is cheaper overall only when:</p>
+  <p>\[ N_{\text{total}} \cdot c_{\text{batch}} &lt; \alpha_{\text{active}} \cdot N_{\text{total}} \cdot c_{\text{online}} \iff \frac{c_{\text{batch}}}{c_{\text{online}}} &lt; \alpha_{\text{active}} \]</p>
+  <p><strong>Worked check:</strong> Consider a food-delivery platform with 31,000,000 registered users and 622,000 daily orders. Only \(\alpha_{\text{active}} = 622{,}000 / 31{,}000{,}000 \approx 2.0\%\) of users place an order on a given day. If a nightly batch job precomputes recommendations for every registered user, roughly <strong>98%</strong> of the generated predictions go unused — so batch only wins on total compute if \(c_{\text{batch}}\) is more than <strong>\(50\times\)</strong> cheaper per prediction than online inference (or if batch restricts scoring to a recently active cohort).</p>
+</div>
 <p>Read the table by decision need, not by fashion. Pick batch when a complete later answer is enough. Pick streaming when continuous events must stay current. Pick online when a waiting caller needs an answer now. Pick a hybrid when one system holds more than one of those needs at once.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> A hybrid fits when parts of one system truly differ in timing need. It breaks when the split is decorative. Extra styles add contracts, monitoring, and failure modes. Each added lane must earn its place by serving a decision batch, streaming, or online alone cannot serve well.</p>

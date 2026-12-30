@@ -5,6 +5,7 @@ import {
   getResourceKindLabel,
   formatLectureLabel,
   normalizeCatalogEntry,
+  deduplicateSubjectSlugs,
   type RawCatalogEntry,
   slugify,
 } from '../src/utils/lectureDisplay';
@@ -175,5 +176,23 @@ describe('normalizeCatalogEntry', () => {
     const entry = normalizeCatalogEntry(raw({ folderName: 'Foundations_Overview' }));
     expect(entry.lectureNumber).toBeUndefined();
     expect(entry.resourceKind).toBe('lecture');
+  });
+});
+
+describe('deduplicateSubjectSlugs', () => {
+  it('keeps the first slug and disambiguates duplicates using lectureNumber or folderName', () => {
+    const items = [
+      { slug: 'cpu-scheduling', lectureNumber: 5, folderName: 'OS_Lecture_5_notes' },
+      { slug: 'cpu-scheduling', lectureNumber: 6, folderName: 'OS_Lecture_6_notes' },
+      { slug: 'cpu-scheduling', folderName: 'OS_Extra_Review' },
+      { slug: 'cpu-scheduling', lectureNumber: 6, folderName: 'OS_Lecture_6_b_notes' },
+    ];
+
+    expect(deduplicateSubjectSlugs(items).map((i) => i.slug)).toEqual([
+      'cpu-scheduling',
+      'cpu-scheduling-lecture-6',
+      'cpu-scheduling-os-extra-review',
+      'cpu-scheduling-lecture-6-2',
+    ]);
   });
 });

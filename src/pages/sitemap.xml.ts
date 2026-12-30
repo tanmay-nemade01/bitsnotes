@@ -21,17 +21,37 @@ export const prerender = false;
 let devCachedXml: string | null = null;
 let devCachedVersion: string | null = null;
 
+function toIsoDate(value?: string | null): string | null {
+  if (!value || typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  const ymd = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (ymd) return ymd[1];
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return null;
+  return new Date(parsed).toISOString().split('T')[0];
+}
+
+function maxIsoDate(dates: Array<string | null | undefined>): string | null {
+  let latest: string | null = null;
+  for (const d of dates) {
+    const iso = toIsoDate(d);
+    if (iso && (!latest || iso > latest)) latest = iso;
+  }
+  return latest;
+}
+
 /**
  * Dynamic sitemap endpoint (hand-rolled instead of @astrojs/sitemap).
  * Cached at Cloudflare Edge via caches.default (24h TTL) to prevent repeated
  * bot crawls from executing note manifest/subject queries.
  */
 export const GET: APIRoute = async (context) => {
-  const { url } = context;
-  const baseUrl = `${url.protocol}//${url.host}`;
+  // Always emit canonical apex URLs so www/http requests cannot poison the shared cache.
+  const baseUrl = 'https://bitsnotes.com';
 
   const manifest = await getManifest().catch(() => null);
-  const version = manifest?.version || new Date().toISOString().split('T')[0];
+  const manifestDate = toIsoDate(manifest?.updatedAt);
+  const version = manifest?.version || manifestDate || 'unknown';
 
   const env = await getEnv(context).catch(() => null);
   const isAdmin = Boolean((context.locals as any).isAdmin);
@@ -103,33 +123,46 @@ export const GET: APIRoute = async (context) => {
     } catch { /* cache read is best-effort */ }
   }
 
+  const blogPosts = await getPublishedPosts();
+  const blogLastmod = maxIsoDate(
+    blogPosts.map((post) => post.frontmatter.updatedAt || post.frontmatter.publishedAt),
+  );
+
+  const bits = await getPublishedBits();
+  const bitsLastmod = maxIsoDate(bits.map((bit) => bit.frontmatter.publishedAt));
+
   // Pages to include in sitemap
-  const pages = [
-    { path: '/',        changefreq: 'weekly',  priority: '1.0' },
-    { path: '/about',   changefreq: 'monthly', priority: '0.7' },
-    { path: '/support', changefreq: 'monthly', priority: '0.5' },
-    { path: '/contact', changefreq: 'monthly', priority: '0.6' },
-    { path: '/privacy', changefreq: 'yearly',  priority: '0.4' },
-    { path: '/terms',   changefreq: 'yearly',  priority: '0.4' },
-    { path: '/blog',    changefreq: 'weekly',  priority: '0.8' },
-    { path: '/bits',    changefreq: 'daily',   priority: '0.6' },
+  const pages: Array<{
+    path: string;
+    changefreq: string;
+    priority: string;
+    lastmod: string | null;
+  }> = [
+    { path: '/',        changefreq: 'weekly',  priority: '1.0', lastmod: manifestDate },
+    { path: '/about',   changefreq: 'monthly', priority: '0.7', lastmod: null },
+    { path: '/support', changefreq: 'monthly', priority: '0.5', lastmod: null },
+    { path: '/contact', changefreq: 'monthly', priority: '0.6', lastmod: null },
+    { path: '/privacy', changefreq: 'yearly',  priority: '0.4', lastmod: null },
+    { path: '/terms',   changefreq: 'yearly',  priority: '0.4', lastmod: null },
+    { path: '/blog',    changefreq: 'weekly',  priority: '0.8', lastmod: blogLastmod },
+    { path: '/bits',    changefreq: 'daily',   priority: '0.6', lastmod: bitsLastmod },
   ];
 
-  const blogPosts = await getPublishedPosts();
   for (const post of blogPosts) {
     pages.push({
       path: `/blog/${post.slug}`,
       changefreq: 'monthly',
       priority: '0.7',
+      lastmod: toIsoDate(post.frontmatter.updatedAt || post.frontmatter.publishedAt),
     });
   }
 
-  const bits = await getPublishedBits();
   for (const bit of bits) {
     pages.push({
       path: `/bits/${bit.slug}`,
       changefreq: 'monthly',
       priority: '0.5',
+      lastmod: toIsoDate(bit.frontmatter.publishedAt),
     });
   }
 
@@ -138,46 +171,58 @@ export const GET: APIRoute = async (context) => {
 
   for (const subject of publicSubjects) {
     const subjectParam = slugify(subject.name);
+    const lectures = await listLectures(subject.name);
+    const visibleLectures = lectures.filter((lecture) =>
+      isAdmin || !hiddenLectures.has(makeLectureKey(subject.name, lecture.folderName)),
+    );
+
+    if (visibleLectures.length === 0) {
+      continue;
+    }
+
+    const indexableLectures = visibleLectures.filter((lecture) => !lecture.noindex);
+    const subjectLastmod =
+      maxIsoDate(indexableLectures.map((lecture) => lecture.datePublished)) ?? manifestDate;
+
     pages.push({
       path: `/subject/${subjectParam}`,
       changefreq: 'weekly',
       priority: '0.8',
+      lastmod: subjectLastmod,
     });
 
-    const lectures = await listLectures(subject.name);
-
-    if (lectures.some((lecture) => lecture.hasRevision)) {
+    if (visibleLectures.some((lecture) => lecture.hasRevision)) {
       pages.push({
         path: `/revise/${subjectParam}`,
         changefreq: 'weekly',
         priority: '0.7',
+        lastmod: subjectLastmod,
       });
     }
 
-    for (const lecture of lectures) {
-      if (
-        !isAdmin &&
-        hiddenLectures.has(makeLectureKey(subject.name, lecture.folderName))
-      ) {
-        continue;
-      }
+    for (const lecture of indexableLectures) {
       const viewPath = `/view/${subjectParam}/${encodeURIComponent(lecture.slug)}`;
       pages.push({
         path: viewPath,
         changefreq: 'weekly',
         priority: '0.8',
+        lastmod: toIsoDate(lecture.datePublished) ?? manifestDate,
       });
     }
   }
 
-  const lastmod = new Date().toISOString().split('T')[0]; // YYYY-MM-DD
+  const seenPaths = new Set<string>();
+  const uniquePages = pages.filter((entry) => {
+    if (seenPaths.has(entry.path)) return false;
+    seenPaths.add(entry.path);
+    return true;
+  });
 
-  const urls = pages
+  const urls = uniquePages
     .map(
-      ({ path, changefreq, priority }) => `
+      ({ path, changefreq, priority, lastmod }) => `
   <url>
-    <loc>${baseUrl}${path}</loc>
-    <lastmod>${lastmod}</lastmod>
+    <loc>${baseUrl}${path}</loc>${lastmod ? `\n    <lastmod>${lastmod}</lastmod>` : ''}
     <changefreq>${changefreq}</changefreq>
     <priority>${priority}</priority>
   </url>`,

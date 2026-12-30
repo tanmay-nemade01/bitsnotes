@@ -384,6 +384,51 @@
   </table>
   <p>Record the baseline score and the framing threshold together, in the same document. Then apply one hard rule in the modeling stage: a candidate that cannot beat its zero-rule and heuristic baselines on the framing score stops the round. Reframe or collect better data instead of tuning harder. A weak candidate dressed up by a favorable score is a framing failure, not a modeling result.</p>
 </div>
+<div class="important-note">
+  <p><strong>ML task formulation and decoupling multiple objectives:</strong> Once the baseline and success score are fixed, framing still has to choose the <em>mathematical task form</em> and how competing goals combine. Choosing the wrong form creates avoidable retraining and labeling pain across every later stage:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Task framing</th>
+        <th>Output structure</th>
+        <th>Typical loss function</th>
+        <th>Key framing trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Binary classification</strong></td>
+        <td>One of two mutually exclusive classes (\(\{0, 1\}\))</td>
+        <td>Binary cross-entropy (log loss)</td>
+        <td>Simplest to threshold and audit; loses severity gradations unless probabilities are used</td>
+      </tr>
+      <tr>
+        <td><strong>Multiclass classification</strong></td>
+        <td>Exactly one of \(K &gt; 2\) classes</td>
+        <td>Categorical cross-entropy</td>
+        <td>High cardinality (\(K \sim 10^3\text{–}10^4\)) starves rare classes of labels; hierarchical two-stage routing helps</td>
+      </tr>
+      <tr>
+        <td><strong>Multilabel classification</strong></td>
+        <td>Any subset of \(K\) classes (e.g., <code>[0, 1, 1, 0]</code>)</td>
+        <td>Sum of \(K\) binary log losses (or power-set softmax)</td>
+        <td>Raises annotator disagreement (label multiplicity) and forces variable-count thresholding at inference</td>
+      </tr>
+      <tr>
+        <td><strong>Regression / scoring</strong></td>
+        <td>Continuous value \(y \in \mathbb{R}\) or probability in \([0, 1]\)</td>
+        <td>RMSE or MAE</td>
+        <td>Can replace fixed-class prediction when the candidate catalog changes frequently</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Reframing changes maintenance cost:</strong> Predicting which app a phone user will open next as multiclass classification over \(N\) apps fixes the output layer to size \(N\); every new app forces model retraining. Reframing the task as context-plus-app regression — scoring \((\text{user}, \text{context}, \text{app}) \mapsto [0, 1]\) — lets new apps enter immediately via their features without altering the model head.</p>
+  <p><strong>Decouple competing objectives before combining them:</strong> Production systems rarely optimize one metric. A feed ranker balancing content quality against clicks faces a conflict between two losses. Packing both into a single objective:</p>
+  <p>\[
+  \mathcal{L}_{\text{combined}} = \alpha \, \mathcal{L}_{\text{quality}} + \beta \, \mathcal{L}_{\text{engagement}}
+  \]</p>
+  <p>forces a full retrain whenever product teams shift \(\alpha\) and \(\beta\), and binds objectives that drift at different speeds. Training separate models — one outputting \(s_{\text{quality}}\) and another outputting \(s_{\text{engagement}}\) — then combining their scores at serving time as \(\alpha \, s_{\text{quality}} + \beta \, s_{\text{engagement}}\) lets teams re-weight trade-offs without retraining and refresh fast-moving components (such as spam filtering) on a tighter schedule than slower-moving ones.</p>
+</div>
 <h3 id="2.1.2" class="subsection-title">2.1.2 Data stage</h3>
 <p>The data stage finds, cleans, and prepares the records the model will learn from. Sources, labels, and access rights must be checked before training starts. The team splits data into training and test sets and keeps the split fixed. Data quality checks look for missing values, wrong labels, and biased samples. The output is a versioned dataset that others can rebuild and audit. Poor data can ruin a strong model, so this stage needs care.</p>
 <p>Start with the source, not the model. Ask where each record came from. Ask who gave the label and how. Ask whether the team has the right to use the record. A record without a clear source or right can block release later.</p>
@@ -449,6 +494,47 @@
   \]</p>
   <p><strong>Worked trace:</strong> A routing candidate scores 0.81, 0.84, 0.79, 0.86, and 0.82 across five folds. The sum is 4.12, so the mean is 4.12 divided by 5, or <strong>0.824</strong>. The spread from 0.79 to 0.86 also warns that the result depends noticeably on which cases are held out. Report both the mean and the spread; a stable mean with a wide spread is a weaker claim than the same mean with a narrow spread.</p>
   <p>Three operating rules keep the discipline honest. Choose settings and the decision threshold by cross-validated scores. Split folds with the rule chosen in the data stage — stratified for rare classes, temporal for timestamped records, group-wise for repeated entities — since cross-validation with the wrong splitter repeats the leakage it was meant to expose. Reserve the test side for the final report, and if the test side has already steered many choices, rename it honestly as validation and obtain a fresh test side before claiming a final score.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond held-out scores — behavioral testing and probability calibration:</strong> A strong cross-validated aggregate score still misses brittle shortcuts, noise sensitivity, and miscalibrated probabilities. Complement held-out scoring with four targeted offline checks before promoting a candidate:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Validation method</th>
+        <th>How the test works</th>
+        <th>Expected outcome</th>
+        <th>What defect it catches</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Minimum Functionality Test (MFT)</strong></td>
+        <td>Small, curated unit-test-like labeled examples isolating one capability (e.g., negation or modifier scope)</td>
+        <td>Model predicts the exact target label on the capability slice</td>
+        <td>Shortcuts where a model achieves high average accuracy without mastering basic task logic</td>
+      </tr>
+      <tr>
+        <td><strong>Invariance Test (INV)</strong></td>
+        <td>Applies a label-preserving perturbation (e.g., typos, irrelevant entity swaps, whitespace changes)</td>
+        <td>Prediction stays unchanged across original and perturbed inputs</td>
+        <td>Brittle reliance on spurious tokens or sensitive attributes that should not alter the decision</td>
+      </tr>
+      <tr>
+        <td><strong>Directional Expectation Test (DIR)</strong></td>
+        <td>Applies a perturbation with a known monotonic effect (e.g., increasing house lot size or appending negative text)</td>
+        <td>Prediction shifts monotonically in the expected direction (never opposite)</td>
+        <td>Inverted feature relationships or counter-intuitive learned patterns hidden by averages</td>
+      </tr>
+      <tr>
+        <td><strong>Perturbation / noise robustness</strong></td>
+        <td>Injects realistic production noise (background audio, clipping, typos, lighting variance) into held-out splits</td>
+        <td>Graceful degradation matching live input conditions rather than collapse</td>
+        <td>Clean-lab overfitting when training records are cleaner than real user submissions</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Because INV and DIR compare a model's output on an original input against its perturbed twin, they behave like metamorphic tests and can run even on <em>unlabeled</em> production traffic — exposing regressions on inputs without ground-truth labels.</p>
+  <p><strong>Verify probability calibration when scores represent risks or feed downstream sums:</strong> A model is <em>calibrated</em> when events assigned predicted probability \(p\) actually occur with empirical frequency \(p\) (for example, 70% predicted probabilities come true roughly 70% of the time). Ranking metrics stay unchanged under any strictly increasing transformation of scores, yet probability thresholds, expected-value calculations, and volume forecasts (such as expected clicks) fail badly when raw scores are miscalibrated. Plot a reliability diagram (empirical positive frequency against predicted probability bins); if the curve drifts away from the diagonal \(y = x\), apply post-hoc calibration such as Platt scaling on held-out validation data rather than altering the test set.</p>
 </div>
 <h3 id="2.1.4" class="subsection-title">2.1.4 Deployment stage</h3>
 <p>Deployment puts the chosen model into a live service where users or systems call it. The model is packaged with the code and data transforms it needs. A rollout may send a small share of live traffic to the new model first. The old model stays available if the new one fails checks. Deployment also includes load testing, access control, and rollback plans. A model that scores well offline can still fail under live load.</p>
@@ -607,6 +693,78 @@
   <p><strong>Measure the value of freshness before choosing the cadence:</strong> Train one model on an older window of past data, another on a more recent window, and test both on the most recent labelled period — for example, train on January to June and on June to November, then test both in December. The score gap between the two windows prices fresher data directly. If the quarter-old training window scores much worse than the month-old one, a quarterly cadence is too slow. If the gap is tiny, frequent retraining buys overhead, not quality. Industry practice follows the same arithmetic: one large ad click-prediction system cut its loss measurably by moving from weekly to daily retraining, a gain worth its extra runs, while slower-moving systems gain nothing from the same move.</p>
   <p><strong>Pitfall — labels lag the world:</strong> True labels can trail predictions by weeks or months; in fraud screening the dispute window alone commonly runs one to three months. Two corruptions follow. Monitoring on recent traffic is blind, because the recent errors are not yet labelled. And labelling too early invents negatives: cases whose positive signal simply has not arrived yet get recorded as failures. Set the labelling window from the true feedback delay of the task, and keep pattern-based watches running ahead of the labels.</p>
   <p><strong>Pitfall — labels exist only where the system acted:</strong> Under selective labels, the true outcome is observed only for cases a prior decision let through — approved loans, interviewed candidates, routed tickets. Retraining on those cases alone teaches the model the approved slice and blinds it to the rejected segment, and the blind spot compounds each round. <strong>Pitfall — the model shapes its own future data:</strong> When predictions decide what users see, shown items collect the clicks and selections that become next round's training signal, so exposure itself manufactures confirming evidence. Before each retraining round, ask which part of the new data exists only because the previous model exposed, selected, or approved it.</p>
+</div>
+<div class="important-note">
+  <p><strong>How models are updated — stateless retraining versus stateful training:</strong> A retraining policy decides <em>when</em> to update; the training mode decides <em>how</em>. Most teams begin with <strong>stateless retraining</strong>, discarding previous weights and training from scratch on pooled historical and new data. <strong>Stateful training</strong> (incremental learning or fine-tuning) loads the previous checkpoint and updates it only on recent arrivals:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Stateless retraining (from scratch)</th>
+        <th>Stateful training (incremental / fine-tuning)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Data required per round</td>
+        <td>Full historical window plus new records</td>
+        <td>Only fresh data arriving since the last checkpoint</td>
+      </tr>
+      <tr>
+        <td>Compute and latency</td>
+        <td>High; cost grows with retained history</td>
+        <td>Much lower; converges faster (e.g., reported 45× compute reduction in high-frequency food-delivery updates)</td>
+      </tr>
+      <tr>
+        <td>Data-retention footprint</td>
+        <td>Must retain raw historical records for every round</td>
+        <td>Can drop raw records sooner under strict privacy limits once absorbed</td>
+      </tr>
+      <tr>
+        <td>Scope of change</td>
+        <td>Supports both data iterations and architecture or feature changes</td>
+        <td>Mainly suited to data iterations; feature or model changes still require full retraining</td>
+      </tr>
+      <tr>
+        <td>Operational risk</td>
+        <td>Lower compounding drift; reproducible from snapshot</td>
+        <td>Accumulated error or forgetting without periodic from-scratch calibration runs and strict checkpoint lineage</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Four stages toward continual learning:</strong> Production teams typically mature across four update stages — decoupling <em>automation</em> from <em>update mode</em> and <em>triggering</em>:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>Update mode and trigger</th>
+        <th>Core infrastructure required</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Manual, stateless</strong></td>
+        <td>Ad hoc, from scratch when quality degrades and staff are free</td>
+        <td>Interactive scripts; prone to handoff defects and version gaps</td>
+      </tr>
+      <tr>
+        <td><strong>2. Automated retraining</strong></td>
+        <td>Scheduled, stateless pipeline running on a fixed cadence</td>
+        <td>Task scheduler (e.g., Airflow/Argo), accessible data warehouse, versioned model store</td>
+      </tr>
+      <tr>
+        <td><strong>3. Automated, stateful</strong></td>
+        <td>Scheduled incremental updates starting from prior checkpoints</td>
+        <td>Parent-child checkpoint lineage tracking and low-latency streaming access to fresh records</td>
+      </tr>
+      <tr>
+        <td><strong>4. Continual learning</strong></td>
+        <td>Event-driven updates fired by performance, volume, or drift triggers</td>
+        <td>Low-false-alarm monitoring plus automated evaluation gates; periodic scratch recalibration</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>In multi-model systems, assign each component its own cadence and respect dependency order: an embedding model whose items change slowly may refresh weekly while a downstream ranker refreshes daily — and whenever the upstream embedding updates, dependent downstream models must retrain against the new representation.</p>
 </div>
 <h3 id="2.2.3" class="subsection-title">2.2.3 Versioning data, models, and configuration across iterations</h3>
 <p>Each iteration must record which data version trained which model version. Code version and settings version belong in the same record. Without this record, a team cannot rebuild a past model or explain its output. Version records also support rollback when a new model harms live quality. Audits become much simpler when every artifact links to its inputs. This habit is a core part of ADLC discipline.</p>
@@ -779,6 +937,59 @@
   <p>Work the middle row by hand: precision is 60 divided by 100, or 0.600; recall is 60 divided by 80, or 0.750; the \(F_1\) is 2 times 0.600 times 0.750, divided by their sum 1.350, which gives 0.667. Each row uses the same 80 truly positive and 920 truly negative cases, so only the threshold moves. <strong>Read the three rows as operating points:</strong> raising the threshold walks down and to the left — recall falls from 0.900 to 0.563 while FPR falls from 0.130 to 0.011. The middle and strict rows tie on \(F_1\) at 0.667 yet carry opposite faults: 20 missed cases with 40 false alarms, against 35 missed with only 10 false alarms. The tie is exactly where the framing stage earns its keep: the error-cost decision from Section 2.1.1, not \(F_1\) alone, picks the operating point.</p>
   <p>Choose that threshold on validation folds (Section 2.1.3), never on the final test side. Picking the best-looking threshold on the test side is tuning on the test side under another name.</p>
 </div>
+<div class="example-box">
+  <p><strong>Cost-sensitive decision theory — breaking the \(F_1\) tie formally:</strong> Let \(C(i, j) = c_{ij}\) be the cost of predicting class \(i\) when the true class is \(j\) (so \(c_{10}\) is false-positive cost, \(c_{01}\) is false-negative cost, and \(c_{00}, c_{11}\) are correct-decision costs). Given a calibrated probability \(p = P(j = 1 \mid x)\), predicting positive yields lower expected cost than predicting negative whenever:</p>
+  <p>\[
+  (1 - p) c_{10} + p c_{11} \le (1 - p) c_{00} + p c_{01}
+  \]</p>
+  <p>Assuming incorrect decisions cost more than correct ones (\(c_{10} &gt; c_{00}\) and \(c_{01} &gt; c_{11}\)), solving for the indifference point yields the Bayes-optimal decision threshold \(p^*\):</p>
+  <p>\[
+  p^* = \frac{c_{10} - c_{00}}{c_{10} - c_{00} + c_{01} - c_{11}}
+  \qquad \xrightarrow{\;c_{00} = c_{11} = 0\;} \qquad
+  p^* = \frac{c_{10}}{c_{10} + c_{01}}
+  \]</p>
+  <p><strong>Worked trace on the three operating points above:</strong> With \(c_{00} = c_{11} = 0\), total cost on the 1,000-case test set is \(\text{Cost} = c_{10} \cdot FP + c_{01} \cdot FN\):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Cost scenario \((c_{10}, c_{01})\)</th>
+        <th>Optimal \(p^*\)</th>
+        <th>Loose cost (\(FP{=}120, FN{=}8\))</th>
+        <th>Middle cost (\(FP{=}40, FN{=}20\))</th>
+        <th>Strict cost (\(FP{=}10, FN{=}35\))</th>
+        <th>Best operating point</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Missed fraud very costly \((50, 500)\)</td>
+        <td>\(50/550 \approx 0.091\)</td>
+        <td><strong>10,000</strong></td>
+        <td>12,000</td>
+        <td>18,000</td>
+        <td>Loose (despite lowest \(F_1 = 0.529\))</td>
+      </tr>
+      <tr>
+        <td>Moderate asymmetry \((50, 200)\)</td>
+        <td>\(50/250 = 0.200\)</td>
+        <td>7,600</td>
+        <td><strong>6,000</strong></td>
+        <td>7,500</td>
+        <td>Middle</td>
+      </tr>
+      <tr>
+        <td>False block very costly \((200, 100)\)</td>
+        <td>\(200/300 \approx 0.667\)</td>
+        <td>24,800</td>
+        <td>10,000</td>
+        <td><strong>5,500</strong></td>
+        <td>Strict (beats Middle by 4,500)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Answer:</strong> Middle and Strict tie at \(F_1 = 0.667\), yet under high false-alarm cost \((200, 100)\) Strict cuts loss from 10,000 to <strong>5,500</strong>; under high miss cost \((50, 500)\), Loose wins even though it posts the worst \(F_1\). Because \(p^*\) is computed directly from calibrated probabilities, this rule depends only on the error-cost ratio rather than an arbitrary \(0.5\) default.</p>
+  <p><strong>Threshold-independent curves under class imbalance — PR-AUC versus ROC-AUC:</strong> Sweeping the threshold traces both the ROC curve (\(\text{TPR}\) vs. \(\text{FPR}\)) and the Precision-Recall (PR) curve (\(\text{Precision}\) vs. \(\text{Recall}\)). Although a curve dominates in ROC space if and only if it dominates in PR space on a fixed dataset, the two curves interpret imbalance differently: a random classifier always has ROC baseline \(\text{ROC-AUC} = 0.50\), whereas its PR baseline shifts with class prevalence \(y = P / (P + N)\) — only <strong>0.08</strong> for the 80-positive, 920-negative dataset above. Because \(\text{FPR} = FP / (FP + TN)\) divides by a huge negative pool, ROC curves can look optimistically unchanged when negatives multiply. In the Middle row, holding \(\text{Recall} = 0.750\) and \(\text{FPR} \approx 0.043\) steady while increasing negatives \(10\times\) (to 9,200) leaves the ROC point fixed, yet raises \(FP\) from 40 to roughly 400 and drops Precision from \(0.600\) to \(60 / 460 \approx 0.130\). Note also that linear interpolation between points is invalid in PR space, and optimizing ROC-AUC does not guarantee optimal PR-AUC.</p>
+</div>
 <h3 id="2.3.3" class="subsection-title">2.3.3 Deployment is not the end state</h3>
 <p>Classic software can run unchanged for long periods after release. An AI model faces drift as users, language, and markets move. Live quality can decay with no code defect and no server fault. Teams must plan retraining, label collection, and rollback from the start. Support for a live model is a continuing duty, not a launch task. This duty is the largest day-to-day gap from classic SDLC.</p>
 <p>Drift needs no bug to bite. Users adopt new slang, so a text filter trained on old slang misreads new posts. Shoppers change habits in a holiday season, so a demand model trained on normal months misses peak weeks. In both cases, the code is fine. The world moved.</p>
@@ -788,6 +999,71 @@
 <p>Support work is scheduled work, not emergency work. Plan label collection so true labels keep arriving. Plan retraining rounds so fresh data flows in. Plan rollback so a bad round can be undone fast. Section 2.2 showed how these plans close the loop. Section 2.4 shows the operating practices that run them.</p>
 
 <p>In practice, a hospital triage aid, a bank fraud filter, and a support router all share this duty. Each faces shifting inputs after launch. Each needs watched slices and a retraining path. Classic software support fixes defects. AI support also tracks a moving world.</p>
+
+<h3 id="2.3.4" class="subsection-title">2.3.4 Hidden technical debt and production readiness</h3>
+<p>Traditional software engineering keeps components loosely coupled behind clean API boundaries. Machine learning systems systematically erode those boundaries because learned weights mix signals together, creating maintenance liabilities known as <em>hidden technical debt</em> that compound even when code compiles cleanly.</p>
+<div class="important-note">
+  <p><strong>Recurring ML-specific technical debt patterns:</strong> Three structural couplings distinguish ML maintenance costs from conventional SDLC refactoring:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Debt pattern</th>
+        <th>Mechanism</th>
+        <th>Operational consequence</th>
+        <th>Architectural mitigation</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Entanglement (CACE)</strong></td>
+        <td><em>Changing Anything Changes Everything</em>: changing one input feature \(x_i\), hyperparameter, or sampling rule alters the learned weights and importance of all remaining signals \(x_{-i}\)</td>
+        <td>Impossible to isolate single-feature improvements in production without re-evaluating the whole system</td>
+        <td>Isolate sub-problems via decoupled models; monitor high-dimensional prediction diffs and slice-level metrics</td>
+      </tr>
+      <tr>
+        <td><strong>Correction cascades</strong></td>
+        <td>Model \(m'_a\) is trained on top of an existing model \(m_a\) to patch a slightly different problem \(A'\), creating chained wrappers \(m''_a \leftarrow m'_a \leftarrow m_a\)</td>
+        <td>Improvement deadlock: raising \(m_a\)'s standalone accuracy can degrade downstream cascaded outputs</td>
+        <td>Fold task-distinguishing features into \(m_a\) directly, or build a separate independent model for \(A'\)</td>
+      </tr>
+      <tr>
+        <td><strong>Undeclared consumers</strong></td>
+        <td>Model outputs written to logs or open endpoints are silently consumed as inputs by other systems without contracts (visibility debt)</td>
+        <td>Tight hidden coupling and unintended feedback loops; even strict model improvements break unknown downstream callers</td>
+        <td>Enforce strict access controls, explicit consumer registration, and versioned output SLAs</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="key-concept">
+  <p><strong>Quantifying readiness — the ML Test Score rubric:</strong> Because unit tests alone cannot detect entangled data or pipeline decay, production readiness is commonly audited across four test categories (28 concrete checks, seven per category, each scored 0–2 depending on manual vs. automated execution):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Category (7 checks each)</th>
+        <th>Representative checks across the ADLC</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Features &amp; data</strong></td>
+        <td>Schema expectations codified; every feature justified by predictive gain vs. cost; feature-generation code unit tested; compliance with meta-level rules</td>
+      </tr>
+      <tr>
+        <td><strong>2. Model development</strong></td>
+        <td>Simple baseline comparison; hyperparameter specs reviewed; offline slice metrics; correlation of offline scores with production metrics</td>
+      </tr>
+      <tr>
+        <td><strong>3. ML infrastructure</strong></td>
+        <td>End-to-end pipeline integration tests; reproducible training; automated model-quality gate (bless/veto) before serving; safe rollback path</td>
+      </tr>
+      <tr>
+        <td><strong>4. Monitoring</strong></td>
+        <td>Upstream dependency change alerts; input/output invariant watches; model-staleness age tracking; slice-level quality regression detection</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 
 <h2 id="2.4" class="section-title">2.4 Overview of MLOps and LLMOps</h2>
 <div class="important-note">
@@ -841,6 +1117,57 @@
   </table>
   <p>Maturity grows in that order. A team begins with manual, script-driven rounds. It then automates the retraining pipeline itself, with data and model validation as automatic gates — that automation is CT. Finally it wraps changes <em>to the pipeline</em> in CI and CD, so a new feature, architecture, or setting is tested and released like any other behaviour change. For LLMOps the same three apply with the prompt and retrieval corpus inside the delivered unit: CI runs the held-out question set and safety checks on every prompt edit, CD releases the versioned prompt-plus-corpus bundle through staged rollout, and CT becomes a scheduled or change-triggered re-run of those same gates — so a silent upstream model or corpus change surfaces as a failed gate instead of a live surprise.</p>
 </div>
+<div class="important-note">
+  <p><strong>MLOps maturity levels — Levels 0, 1, and 2:</strong> Industry architecture guidance organizes the CI/CD/CT progression into three concrete maturity levels. The decisive shift between Level 0 and Level 1 is <em>what gets deployed</em>: a single trained model artifact versus an entire automated training pipeline.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Level</th>
+        <th>What is automated</th>
+        <th>Unit deployed</th>
+        <th>Core added components</th>
+        <th>Typical bottleneck / risk</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Level 0 — Manual process</strong></td>
+        <td>Nothing; interactive notebook steps run manually</td>
+        <td>Trained model artifact (e.g., REST service)</td>
+        <td>Source control for notebooks/scripts only</td>
+        <td>Infrequent releases; siloed ML/ops handoffs; no CI, CD, or CT; silent live decay</td>
+      </tr>
+      <tr>
+        <td><strong>Level 1 — ML pipeline automation</strong></td>
+        <td>Orchestrated training pipeline with automatic CT on fresh data</td>
+        <td>Whole training pipeline (recurrently produces validated models)</td>
+        <td>Modular containerized components, automated data &amp; model validation, pipeline triggers, metadata store, feature store slot</td>
+        <td>Updating the pipeline implementation itself (new features or model code) stays manual</td>
+      </tr>
+      <tr>
+        <td><strong>Level 2 — CI/CD pipeline automation</strong></td>
+        <td>Both CT <em>and</em> automated CI/CD for pipeline code changes</td>
+        <td>Tested pipeline component packages plus automated serving promotion</td>
+        <td>Source control, CI test/build service, CD deployment service, model registry slot, feature store slot, metadata store, pipeline orchestrator</td>
+        <td>Higher platform complexity; justified when multiple rapidly changing pipelines run in production</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Two distinct automated data-validation gates at Level 1+:</strong> Automated continuous training must distinguish <em>data schema skews</em> (unexpected, missing, or out-of-range features — halt the pipeline and page engineers to fix the pipeline contract) from <em>data value skews</em> (valid schema whose statistical distribution shifted — trigger retraining so the model adapts to current patterns). Both Level 1 and Level 2 enforce <em>experimental-operational symmetry</em>: the same modular, containerized pipeline code executes identically in development, preproduction, and production.</p>
+</div>
+<figure class="visual-intuition">
+  <pre class="mermaid">
+flowchart LR
+    Dev["1. Experiment &amp; Push Code"] --> CI["2. Pipeline CI (Build &amp; Test)"]
+    CI --> CD["3. Pipeline CD (Deploy Pipeline)"]
+    CD --> Trig["4. Automated Trigger (CT)"]
+    Trig --> ModelCD["5. Model CD (Validate &amp; Serve)"]
+    ModelCD --> Mon["6. Live Monitoring"]
+    Mon -->|"data value skew / schedule"| Trig
+    Mon -->|"schema skew / new idea"| Dev
+  </pre>
+  <figcaption><strong>Figure 2.3:</strong> Six-stage MLOps Level 2 loop separating fast code-change CI/CD (stages 1–3) from automated data-driven CT and serving promotion (stages 4–6).</figcaption>
+</figure>
 <h3 id="2.4.2" class="subsection-title">2.4.2 LLMOps</h3>
 <p>LLMOps covers the operation of systems built on large language models. The team manages prompts, context sources, retrieval stores, and tool calls, along with the model itself. It tracks answer quality, safety checks, delay, and token cost per request. It also tests prompt changes and retrieval changes before live release. A prompt edit can change behavior as much as a model swap can. LLMOps versions prompts and context data with the same care as models.</p>
 <p>A <em>prompt</em> is the instruction text sent to a language model with each request. A <em>token</em> is a small unit of text the model reads and writes. Cost is often billed per token. So prompt length is a cost decision, not just a wording choice. A long prompt sent on every request multiplies cost at scale.</p>
@@ -878,6 +1205,88 @@
 </div>
 <p>Change control is stricter here than many teams expect. Treat a prompt edit like a model swap for testing purposes. Test prompt edits on a held-out question set first. Test retrieval changes the same way. Version each prompt and release it through a staged rollout. Keep the prior prompt ready for rollback.</p>
 <p>Safety checks run beside quality checks. Watch for blocked content, leaked private text, and unsafe tool calls. Log delay and token cost per request. A cost spike can signal prompt growth, retry loops, or misuse. Each cause needs a different fix.</p>
+<div class="important-note">
+  <p><strong>LLMOps adaptation ladder — escalating from prompts to tuning:</strong> Before training weights, LLMOps teams escalate along three increasingly heavy customization tiers based on knowledge freshness, labeled data availability, and behavioral needs:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Adaptation tier</th>
+        <th>What changes</th>
+        <th>Data requirement</th>
+        <th>When to choose it</th>
+        <th>Primary trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Prompt engineering</strong></td>
+        <td>Instructions, schema rules, zero/few-shot examples</td>
+        <td>0 to a handful of curated examples</td>
+        <td>Rapid prototyping, baseline establishment, general reasoning tasks</td>
+        <td>Long few-shot prompts increase per-call token cost and context limits</td>
+      </tr>
+      <tr>
+        <td><strong>2. Grounding / RAG</strong></td>
+        <td>External knowledge store attached at request time</td>
+        <td>Versioned document corpus (no weight updates)</td>
+        <td>Proprietary, fast-changing, or citable factual knowledge</td>
+        <td>Adds retrieval store versioning and corpus-freshness operational duties</td>
+      </tr>
+      <tr>
+        <td><strong>3. Fine-tuning (SFT / preference / PEFT)</strong></td>
+        <td>Base model weights or parameter-efficient adapter weights</td>
+        <td>Typically \(10^2\text{–}10^3+\) labeled examples or preference pairs</td>
+        <td>Strict output formats, specialized tone/domain rules, or shrinking long prompt instructions to cut inference cost</td>
+        <td>Higher upfront data/training cost; still requires re-tuning when tasks shift</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>LLMOps evaluation taxonomy:</strong> Because open-ended text lacks a single exact label, production LLM release gates combine four complementary evaluation tiers:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Evaluation tier</th>
+        <th>Mechanism</th>
+        <th>Strength</th>
+        <th>Key limitation / bias mitigation</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Deterministic / programmatic</strong></td>
+        <td>JSON schema validators, regexes, unit tests, exact-match/code execution</td>
+        <td>Fast, cheap, repeatable CI gate for structured outputs</td>
+        <td>Cannot score open-ended clarity, tone, or factual nuance</td>
+      </tr>
+      <tr>
+        <td><strong>Reference-based metrics</strong></td>
+        <td>Token/semantic overlap against curated gold answers</td>
+        <td>Automated regression signal on fixed benchmark sets</td>
+        <td>Penalizes valid paraphrases and diverges from human preference</td>
+      </tr>
+      <tr>
+        <td><strong>LLM-as-a-Judge</strong></td>
+        <td>Strong judge model scores single outputs (rubric) or pairwise comparisons</td>
+        <td>Scalable, near-human agreement on open-ended tasks</td>
+        <td>Exhibits <em>position bias</em> (favoring the first answer; consistency in MT-Bench drops to 23.8% for Claude-v1, 46.2% for GPT-3.5, and 65.0% for GPT-4 when order swaps) and <em>verbosity bias</em> (91.3% failure on repetitive-list attacks for Claude-v1/GPT-3.5 vs. 8.7% for GPT-4). Mitigate by swapping answer order and calling a win only when both orders agree, plus adding reference answers or chain-of-thought</td>
+      </tr>
+      <tr>
+        <td><strong>Human evaluation</strong></td>
+        <td>Domain experts grading rubrics or blind pairwise preferences</td>
+        <td>Gold standard for high-stakes domains and judge calibration</td>
+        <td>Slow, expensive, and non-scalable for every commit; sample periodically</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="key-concept">
+  <p><strong>LLM serving latency decomposition (prefill vs. autoregressive decode):</strong> Total wall-clock response time hides two distinct user-perceived phases. During <em>prefill</em>, the prompt is processed in parallel to populate the KV cache, driving <strong>Time to First Token (TTFT)</strong>. During <em>decode</em>, tokens generate one by one, driving <strong>Time Per Output Token (TPOT)</strong> and <strong>Inter-Token Latency (ITL)</strong>:</p>
+  <p>\[
+  \text{E2E Latency} = \text{TTFT} + \text{Generation Time}, \qquad
+  \text{TPOT} = \frac{\text{E2E Latency} - \text{TTFT}}{N_{\text{out}} - 1}
+  \]</p>
+  <p>where \(N_{\text{out}}\) is the count of generated output tokens. TTFT governs perceived responsiveness in interactive chat and grows with prompt length and queueing delay; TPOT governs perceived reading speed (for example, \(\text{TPOT} = 100\text{ ms}\) yields \(10\text{ tokens/s}\), or roughly 450 words/min). Under standard one-token-per-event streaming, ITL (the wall-clock gap between consecutive streamed outputs) closely tracks TPOT, but the two diverge whenever a single streamed event bundles multiple tokens (such as speculative decoding).</p>
+</div>
 <h3 id="2.4.3" class="subsection-title">2.4.3 MLOps and LLMOps compared</h3>
 <p>MLOps centers on training pipelines and model artifacts for classic ML. LLMOps centers on prompts, retrieval, and calls to a hosted or shared model. Many systems need both, such as a classic model beside a language-model service. Both share version control, staged rollout, monitoring, and rollback practices. Both also need cost and quality tracked per live request. The shared goal is change that is tested, watched, and reversible.</p>
 <table>

@@ -360,7 +360,34 @@ function normalizeCatalogEntry({ folderName, fileName, name, metadata, htmlConte
     metadataSource,
     authoredQuizCount,
     hasRevision: Boolean(hasRevision) || Boolean(metadata && metadata.revision),
+    datePublished: metadata && metadata.datePublished,
+    noindex: Boolean(metadata && metadata.noindex),
   };
+}
+
+function deduplicateSubjectSlugs(entries) {
+  const seen = new Set();
+  return entries.map((entry) => {
+    if (!seen.has(entry.slug)) {
+      seen.add(entry.slug);
+      return entry;
+    }
+
+    const baseCandidate =
+      entry.lectureNumber != null
+        ? `${entry.slug}-lecture-${entry.lectureNumber}`
+        : `${entry.slug}-${slugify(entry.folderName)}`;
+
+    let candidate = baseCandidate;
+    let suffix = 2;
+    while (seen.has(candidate)) {
+      candidate = `${baseCandidate}-${suffix}`;
+      suffix++;
+    }
+
+    seen.add(candidate);
+    return { ...entry, slug: candidate };
+  });
 }
 
 function autoFixCanonicalAndOgUrls(htmlContent, expectedUrl) {
@@ -470,7 +497,7 @@ for (const subjectName of subjectFolders) {
     .filter(dirent => dirent.isDirectory())
     .map(dirent => dirent.name);
 
-  const lecturesList = [];
+  const rawLectures = [];
   const revisionSheets = {};
 
   for (const lectureFolder of lectureFolders) {
@@ -485,7 +512,7 @@ for (const subjectName of subjectFolders) {
     }
 
     const htmlPath = path.join(lecturePath, htmlFile);
-    let currentHtmlContent = fs.readFileSync(htmlPath, 'utf-8');
+    const currentHtmlContent = fs.readFileSync(htmlPath, 'utf-8');
     const fileName = htmlFile.replace(/\.html?$/i, '');
     const defaultDisplayName = fileName.replace(/_/g, ' ');
 
@@ -524,6 +551,48 @@ for (const subjectName of subjectFolders) {
       metadata: metadata,
       hasRevision: files.some(f => f.endsWith('_revision.json')),
     });
+
+    rawLectures.push({
+      ...catalogEntry,
+      metadata,
+      _scan: {
+        lectureFolder,
+        lecturePath,
+        files,
+        htmlFile,
+        htmlPath,
+        currentHtmlContent,
+        fileName,
+        defaultDisplayName,
+        jsonFile,
+      },
+    });
+  }
+
+  // Sort by stable sortOrder first, then deduplicate slugs so canonical URLs
+  // and manifest entries never collide within the same subject.
+  rawLectures.sort((a, b) => {
+    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+    return a.displayTitle.localeCompare(b.displayTitle);
+  });
+
+  const deduplicatedLectures = deduplicateSubjectSlugs(rawLectures);
+  const lecturesList = [];
+
+  for (const item of deduplicatedLectures) {
+    const { _scan, ...catalogEntryWithMeta } = item;
+    const { metadata, ...catalogEntry } = catalogEntryWithMeta;
+    const {
+      lectureFolder,
+      lecturePath,
+      files,
+      htmlFile,
+      htmlPath,
+      fileName,
+      defaultDisplayName,
+      jsonFile,
+    } = _scan;
+    let currentHtmlContent = _scan.currentHtmlContent;
 
     // Auto-fix canonical URL & og:url in HTML content if missing or mismatched
     const subjectSlug = slugify(subjectName);

@@ -58,6 +58,18 @@ export const onRequest = defineMiddleware(async (context, next) => {
   const { request, url, locals } = context;
   const pathname = url.pathname;
 
+  // Canonical host redirect: consolidate www.bitsnotes.com onto the apex domain.
+  if (url.hostname.toLowerCase() === 'www.bitsnotes.com') {
+    const target = `https://bitsnotes.com${url.pathname}${url.search}`;
+    return new Response(null, {
+      status: 301,
+      headers: {
+        Location: target,
+        'Cache-Control': 'public, max-age=3600',
+      },
+    });
+  }
+
 
   // ─── Cheap early exit: static assets never need auth ────────────────
   // Skip cookie parsing and all session/DB imports for assets, fonts, and

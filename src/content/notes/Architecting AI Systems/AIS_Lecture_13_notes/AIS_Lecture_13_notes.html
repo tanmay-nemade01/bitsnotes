@@ -365,6 +365,15 @@
 <div class="warning-box">
   <p><strong>Pitfall:</strong> A standby that has never served live traffic often hides stale data, a wrong model version, cold caches, or missing quota. Rehearse the switch before a real failure rehearses it for you.</p>
 </div>
+
+<div class="warning-box">
+  <p><strong>Pitfall — Split-Brain, False-Positive Health Checks, and Fencing Tokens:</strong> In real asynchronous networks, a node cannot reliably tell a crashed primary from a merely slow or partitioned one: a garbage-collection pause, CPU starvation, or delayed packets can cause health checks to time out while the primary is still alive. If the orchestrator promotes a standby on that false positive, both nodes accept writes or update shared indices — a <strong>split-brain</strong> failure that corrupts state. Three mechanisms prevent this when failover involves stateful components (vector indices, session stores, or registries):</p>
+  <ul>
+    <li><strong>Majority quorum:</strong> Require a strict majority of coordination nodes to agree on leader promotion so at most one side of a network partition can elect a primary.</li>
+    <li><strong>Time-bounded leases:</strong> A primary holds leadership only while renewing a lease before expiry, and yields writes if it loses contact with the coordinator. Because process pauses and clock skew can delay a node past its lease expiry, leases alone cannot guarantee mutual exclusion.</li>
+    <li><strong>Monotonic fencing tokens:</strong> Each lease grant issues a strictly increasing integer token (e.g., 33, then 34). Every write carries the caller's token, and the storage server rejects any write carrying a token older than the highest token it has already observed — ensuring a paused "zombie" primary waking up with token 33 cannot overwrite state written under token 34.</li>
+  </ul>
+</div>
 <div class="important-note">
   <p><strong>Beyond the Lecture — How Ready Is the Standby, and Which Health Signal?</strong> The three detection signals above decide <em>when</em> to move. Two further choices decide <em>how fast recovery can be</em>: how warmed the standby is, and which kind of probe is watching it. A <strong>cold standby</strong> is only a deployment recipe: on failover, machines, model weights, and caches must be built before the first request is served, so recovery takes minutes to tens of minutes. A <strong>warm standby</strong> keeps running replicas with replicated data and loaded weights but sends them no live traffic, so recovery takes seconds to a minute — at the price of idle capacity and the stale-version risk named in the pitfall box above. A <strong>hot, active–active</strong> deployment serves live traffic from every copy at once (for example, geographically distributed nodes that can each serve any client), so there is no switch to perform; the price is replication lag, conflict handling when two copies accept concurrent writes, and capacity sized so survivors absorb redirected peak load. The correct point on this gradient is set by the recovery-time and data-loss targets the service can tolerate, not by habit.</p>
   <p>Health checks also split into three different jobs, and confusing them causes wrong actions. A <strong>liveness</strong> failure action is <em>restart</em>: the process is wedged and cannot recover in place, so it is killed and recreated. A <strong>readiness</strong> failure action is <em>drain</em>: the process still runs but must receive no new traffic until its dependency or warm-up completes, while in-flight work finishes. A <strong>startup</strong> check covers slow first initialization — loading a large model into memory can take minutes — and runs before liveness, so a healthy-but-slow starter is not restarted in a loop by an impatient liveness probe. Applying the liveness action to a readiness problem (restarting a pod whose downstream store is merely down) destroys warm caches and lengthens the outage; applying the readiness action to a liveness problem (draining a deadlocked process forever) waits indefinitely for a recovery that can never happen.</p>
@@ -404,6 +413,51 @@
       </tr>
     </tbody>
   </table>
+</div>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Failure Models, Dependability Metrics, RPO/RTO, and Composite Availability:</strong> Designing failover quantitatively starts by distinguishing <em>fault</em> (root cause), <em>error</em> (corrupted state), and <em>failure</em> (violated service contract), and separating two metrics that are often conflated: <strong>availability</strong> \(A\) is the fraction of instants a system is ready to serve, whereas <strong>reliability</strong> \(R(t)\) is the probability it runs continuously without interruption over \([0, t)\). For a component with constant failure rate \(z\), \(R(t) = e^{-zt}\). Long-term availability ties together Mean Time To Failure (MTTF), Mean Time To Repair (MTTR), and Mean Time Between Failures (\(\text{MTBF} = \text{MTTF} + \text{MTTR}\)):</p>
+  <p>\[ A = \frac{\text{MTTF}}{\text{MTBF}} = \frac{\text{MTTF}}{\text{MTTF} + \text{MTTR}} \]</p>
+  <p>For disaster recovery of a single event, teams pair mean availability with two hard bounds: <strong>Recovery Time Objective (RTO)</strong>, the maximum acceptable outage duration until service resumes (a single-event target rather than an average like MTTR), and <strong>Recovery Point Objective (RPO)</strong>, the maximum acceptable data loss measured as time elapsed since the last durable recovery point (bounded by synchronous vs. asynchronous replication).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Failure model</th>
+        <th>Server behavior</th>
+        <th>Concrete AI-serving example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Crash</strong></td>
+        <td>Halts prematurely; worked correctly until halt</td>
+        <td>Model container killed by out-of-memory (OOM) error</td>
+      </tr>
+      <tr>
+        <td><strong>Omission</strong> (receive / send)</td>
+        <td>Drops incoming request or completed reply</td>
+        <td>Full socket listen queue or dropped response stream</td>
+      </tr>
+      <tr>
+        <td><strong>Timing</strong> (performance)</td>
+        <td>Correct output arrives outside deadline</td>
+        <td>GPU tail stall pushes generation past client SLA</td>
+      </tr>
+      <tr>
+        <td><strong>Response</strong> (value / state-transition)</td>
+        <td>Returns wrong output or follows bad transition</td>
+        <td>Stale index returns irrelevant chunks; wrong prompt schema</td>
+      </tr>
+      <tr>
+        <td><strong>Arbitrary (Byzantine)</strong></td>
+        <td>Unbounded wrong/inconsistent outputs at any time</td>
+        <td>Corrupted weights or compromised node returning plausible errors</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Composite availability (hard vs. redundant dependencies):</strong> Components required in <em>series</em> multiply, while independent redundant copies in <em>parallel</em> multiply their unavailabilities:</p>
+  <p>\[ A_{\text{series}} = \prod_{i=1}^{n} A_i, \qquad A_{\text{parallel}} = 1 - \prod_{i=1}^{n} (1 - A_i) \]</p>
+  <p><strong>Worked check:</strong> An AI pipeline requires Auth (\(0.999\)), Retriever (\(0.999\)), and Primary LLM (\(0.995\)) in series: \(A_{\text{series}} = 0.999 \times 0.999 \times 0.995 \approx 0.9930\) (99.30%, about 5.0 hours of downtime per 30-day month). Adding an independent Fallback LLM (\(0.990\)) in parallel raises the model tier to \(1 - (0.005)(0.010) = 0.99995\) (99.995%), lifting total pipeline availability to \(0.999 \times 0.999 \times 0.99995 \approx 0.9980\) (99.80%). Notice two lessons: Auth and Retriever now dominate downtime, and the parallel formula assumes <em>independent</em> failures — a shared bad deploy, shared region outage, or single cloud control-plane fault collapses the gain.</p>
 </div>
 <h3 id="13.1.2" class="subsection-title">13.1.2 Retries with Backoff</h3>
 <p>A retry repeats a failed request, but only when the failure looks temporary, such as a timeout or a 503 response. Backoff increases the wait between attempts, so a recovering service gets room to cope. The delay before retry \(n\) can be written as follows.</p>
@@ -453,6 +507,59 @@
   <p>Sense-check: each plain wait doubles the one before it, and the total wait stays near 1.6 seconds, well inside a typical user-facing time budget.</p>
 </div>
 <p>Retry only failures that may pass on their own. A timeout, a 503 response, or a brief connection reset often clears within seconds. A validation error, a bad request shape, or a permissions error will fail the same way on every retry, so repeating it only adds delay. Some services also send a "retry after" hint in the error response. When that hint exists, the wait should respect it instead of guessing.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Delivery Semantics, HTTP/LLM Retryability Matrix, and Idempotency-Key Mechanics:</strong> Retrying a remote call changes its delivery semantics. <strong>At-least-once</strong> retries until a reply arrives (safe only for idempotent reads or keyed writes, because lost replies cause duplicates). <strong>At-most-once</strong> gives up on ambiguous failure so side effects execute zero or one time, trading reliability for safety. Pairing client retries with server-side deduplication yields effectively-once execution for state-changing AI tool calls.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Status / signal</th>
+        <th>Typical AI / HTTP meaning</th>
+        <th>Retry?</th>
+        <th>Action rule</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>429</strong> (rate limit / <code>slow_down</code>)</td>
+        <td>Request/token bucket or ramp-rate limit exceeded</td>
+        <td>Conditional</td>
+        <td>Honor <code>Retry-After-Ms</code> / <code>Retry-After</code>; <em>do not</em> retry exhausted spend caps or prepaid quota</td>
+      </tr>
+      <tr>
+        <td><strong>408 / 409</strong></td>
+        <td>Request timeout or lock/key conflict</td>
+        <td>Yes (if safe)</td>
+        <td>Backoff with jitter; keep the same <code>Idempotency-Key</code> on concurrent 409</td>
+      </tr>
+      <tr>
+        <td><strong>500 / 502 / 504</strong></td>
+        <td>Transient server or gateway error</td>
+        <td>Yes (bounded)</td>
+        <td>Exponential backoff + jitter; respect attempt cap and shared deadline</td>
+      </tr>
+      <tr>
+        <td><strong>503 / 529</strong></td>
+        <td>Service unavailable or provider overload</td>
+        <td>Yes (bounded)</td>
+        <td>Wait at least <code>Retry-After</code> (RFC 9110 seconds or HTTP-date); else backoff + jitter</td>
+      </tr>
+      <tr>
+        <td><strong>400 / 401 / 403 / 404 / 422</strong></td>
+        <td>Invalid payload, auth failure, missing resource</td>
+        <td>No</td>
+        <td>Fail fast; repeating identical input wastes tokens and rate-limit quota</td>
+      </tr>
+      <tr>
+        <td><strong><code>x-should-retry</code> header</strong></td>
+        <td>Explicit server retryability directive (<code>true</code>/<code>false</code>)</td>
+        <td>Follow header</td>
+        <td>Overrides status-code heuristics when provided by the API</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Server-side <code>Idempotency-Key</code> state machine:</strong> When a client attaches a unique opaque key (such as a UUID) to a non-idempotent request, the server stores a tuple <code>(key, fingerprint, state, response)</code> with a retention TTL (commonly 24 hours). The <em>fingerprint</em> is a digest of the request payload so accidental key reuse with different parameters is caught rather than silently returning the wrong response. Under the IETF <code>Idempotency-Key</code> draft, an unseen key executes and stores the outcome; a retry matching both key and fingerprint after completion replays the stored response; a retry arriving while the original is still <code>IN_PROGRESS</code> returns <code>409 Conflict</code>; and the same key with a mismatched payload fingerprint fails (e.g., <code>422 Unprocessable Content</code>). Always disable duplicate retry loops when an SDK already retries eligible statuses automatically, or effective attempts multiply silently.</p>
+</div>
 <div class="key-concept">
   <p><strong>Beyond the Lecture — Three Jitter Algorithms, Not One.</strong> The gateway trace above adds jitter of 0–20% on top of the plain delay. Production retry libraries offer three named variants, differing in <em>where</em> the randomness sits. Let \(T_n = \min(d_{\max},\, s\cdot 2^n)\) be the capped exponential term for retry \(n\).</p>
   <p>\[ \begin{aligned} \text{Full jitter:} \quad &amp; d_n = U(0,\, T_n) \\ \text{Equal jitter:} \quad &amp; d_n = \tfrac{T_n}{2} + U(0,\, \tfrac{T_n}{2}) \\ \text{Decorrelated jitter:} \quad &amp; d_n = \min(d_{\max},\, U(s,\, 3\,d_{n-1})) \end{aligned} \]</p>
@@ -560,6 +667,13 @@
     </tbody>
   </table>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Adaptive Client-Side Throttling and Breaker State Topology:</strong> A binary open/closed circuit breaker has a cliff: traffic flips from 100% sent to 0% sent and back, which can trigger thundering herds across fleets when cool-downs align. When a backend spends significant CPU merely rejecting excess requests, Google SRE replaces the hard cliff with probabilistic <strong>client-side adaptive throttling</strong>. Over a rolling window (typically two minutes), each client tracks <code>requests</code> (all application attempts, <em>including</em> those rejected locally) and <code>accepts</code> (attempts accepted by the backend), and rejects each new outgoing request locally with probability:</p>
+  <p>\[ P_{\text{reject}} = \max\!\left(0,\; \frac{\text{requests} - K \cdot \text{accepts}}{\text{requests} + 1}\right) \]</p>
+  <p>Here \(K\) (commonly \(K = 2\)) sets how much spare traffic still probes the backend: a smaller \(K\) (e.g., \(1.1\)) protects the backend harder at the cost of slower recovery detection, while \(K = 2\) lets up to twice the accepted rate pass through so recovery is noticed quickly. <strong>Worked check:</strong> if 1,000 requests were attempted and 400 accepted with \(K = 2\), \(P_{\text{reject}} = (1000 - 800)/1001 \approx 20\%\) fail locally without touching the network. If 600 were accepted, the numerator is negative so \(P_{\text{reject}} = 0\) and throttling vanishes smoothly on its own. Counting locally rejected attempts inside <code>requests</code> keeps shedding proportional to incoming demand.</p>
+  <p><strong>Local vs. shared circuit breaker state:</strong> In autoscaled fleets, keeping breaker counters <em>locally</em> inside each client instance adds zero network dependency and zero latency, but during low per-pod traffic a single pod may not gather enough samples to trip — or pods trip asynchronously. Synchronizing breaker state via a <em>shared store</em> (e.g., Redis) coordinates fast global tripping, but introduces a new dependency that can itself fail or become a single point of contention. Production AI gateways therefore prefer local per-instance breakers (or sidecar proxy outlier detection) paired with adaptive throttling and generous minimum-call guards, falling back to shared state only for expensive, low-QPS downstream endpoints.</p>
+</div>
 <h3 id="13.2.2" class="subsection-title">13.2.2 Bulkheads</h3>
 <p>A bulkhead gives each dependency its own pool of threads, connections, or workers. If one model endpoint slows down, only its pool fills up and waits. Other paths, such as a cheaper model or a cache read, keep their own pools and keep working. Pool size is a trade-off between waiting time and idle resources. A pool that is too small queues valid requests during a normal traffic spike. A pool that is too large can still flood a weak dependency with concurrent calls. Consider a serving process with separate pools for a large model and a small fallback model. A slow large-model pool can fill while the small-model pool still answers, which keeps the service up.</p>
 <p>Imagine one shared waiting room with a single clerk. Every visitor, urgent or routine, joins the same queue. One slow case at the desk blocks the whole room. Separate desks for separate visitor types fix this: the slow case holds up only its own desk. A bulkhead is that desk separation for software workers. Each dependency gets a fixed pool, and a full pool queues or rejects only the work aimed at that dependency.</p>
@@ -629,6 +743,59 @@
   <p><strong>Scope:</strong> Timeout budgets assume every hop shares one deadline and checks the remaining time. A hop that ignores the deadline breaks the budget for the whole chain. Load shedding assumes priorities are honest; if everything is marked urgent, nothing is protected.</p>
 </div>
 <p>Metrics on shed requests carry a warning signal. A small, brief burst of shedding during a spike usually means the limit is doing its recovery job. Sustained shedding at high volume means capacity is too low for the offered load, and the fix is more capacity, a cheaper path, or a stronger degradation step. Teams alert on the shed rate for the same reason they alert on error rate: both show users being turned away.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Admission Control: Rate-Limiting Algorithms, Adaptive LIFO, CoDel, and Gradient Concurrency:</strong> Static queue caps answer only <em>how many</em> requests wait, not <em>which</em> requests enter, in what order they leave, or when queue delay itself signals overload. Production AI gateways combine four distinct mechanisms:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>How it works</th>
+        <th>Strength</th>
+        <th>Trade-off / pitfall</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Token Bucket</strong></td>
+        <td>Refills tokens at rate \(r\) up to burst capacity \(B\); requests consume tokens (e.g., 1 per request or \(N\) per token count)</td>
+        <td>Allows controlled short bursts while enforcing average rate</td>
+        <td>Large \(B\) can still hit downstream latency spikes</td>
+      </tr>
+      <tr>
+        <td><strong>Leaky Bucket</strong></td>
+        <td>Drains queued work at a strictly constant output rate</td>
+        <td>Smooths bursty arrivals into uniform backend load</td>
+        <td>Adds fixed queueing delay even when downstream is idle</td>
+      </tr>
+      <tr>
+        <td><strong>Sliding Window</strong></td>
+        <td>Tracks request counts across rolling sub-windows instead of rigid calendar boundaries</td>
+        <td>Prevents double-burst boundary spikes of fixed-window counters</td>
+        <td>Higher memory/state cost per tenant key</td>
+      </tr>
+      <tr>
+        <td><strong>Adaptive LIFO</strong></td>
+        <td>Dequeues FIFO normally, switches to LIFO above a <code>high_watermark</code>, and returns to FIFO at a <code>low_watermark</code></td>
+        <td>Serves fresh requests within deadline during overload instead of wasting work on expired oldest requests</td>
+        <td>Oldest queued requests may starve and time out under sustained overload</td>
+      </tr>
+      <tr>
+        <td><strong>CoDel (Controlled Delay)</strong></td>
+        <td>Tracks <em>minimum</em> sojourn delay in a queue over an observation <code>INTERVAL</code> (100 ms default in RFC 8289); enters drop mode if delay stays above <code>TARGET</code> (5 ms default)</td>
+        <td>Detects standing queues automatically without hand-tuning fixed queue depths</td>
+        <td>Requires tuning <code>INTERVAL</code>/<code>TARGET</code> to service-level RTTs when applied beyond TCP links</td>
+      </tr>
+      <tr>
+        <td><strong>Gradient Adaptive Concurrency</strong></td>
+        <td>Periodically measures baseline <code>minRTT</code> under low concurrency, then adjusts the in-flight limit from the ratio of <code>minRTT</code> to current <code>sampleRTT</code></td>
+        <td>Self-tunes concurrency when GPU batch sizes, prompt lengths, or replica counts shift</td>
+        <td>Requires observing full traffic concurrency for the target cluster; needs jittered probing</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Under overload, a standard FIFO queue often collapses <em>goodput</em>: every request sits waiting past its client timeout before being served, so the backend burns 100% of its GPU compute generating answers that callers have already abandoned. Pairing <strong>adaptive LIFO</strong> (with separate high/low watermarks to prevent flapping) or <strong>CoDel</strong> sojourn-time dropping with priority tiers keeps surviving requests fresh and inside the end-to-end deadline.</p>
+</div>
 <div class="important-note">
   <p><strong>Beyond the Lecture — Three Timeout Layers and Hedged Requests.</strong> Section 13.3.2 splits one end-to-end budget across hops; each hop's own wait further divides into a <strong>connect timeout</strong> (opening the connection, including any TLS handshake), a <strong>per-call (request) timeout</strong> (sending and awaiting one response), and the propagated <strong>end-to-end deadline</strong>. Setting only the total lets a single hop burn the whole budget on connection setup. Set each layer from the dependency's measured latency distribution — a common starting point is the p99.9 latency plus padding for network variance — and propagate the deadline between services by converting it to a <em>remaining</em> timeout (deducting elapsed time) rather than copying an absolute clock timestamp, so unsynchronised clocks between hops cannot silently extend or shrink the budget.</p>
   <p><strong>Hedged requests</strong> attack the tail that no timeout can remove. The client sends the request to one backend; if no response arrives within a <strong>hedge delay</strong>, it sends a second copy to a <em>different</em> backend and uses whichever answers first, cancelling the loser. Setting the hedge delay near the healthy p95 means only about 5% of requests ever spawn a second copy: on 10,000 requests, roughly 500 extra attempts — about 5% added load — in exchange for capping most of the slow tail at approximately the hedge delay plus a normal service time. A token throttle bounds the damage when the backend itself is the problem: successful calls refill a token bucket and failures drain it, and hedged copies are issued only while tokens remain above half the bucket, so a sick backend stops receiving speculative duplicates instead of being finished off by them. Hedging therefore needs the same guards as retries: a cap on concurrent attempts, the shared deadline across all copies, and cancellation that is actually honoured by the loser.</p>
@@ -807,6 +974,47 @@
     </tbody>
   </table>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — SLO Error Budgets, Multi-Window Burn-Rate Alerting, and Valid Histogram Aggregation:</strong> Fixed threshold alerts ("error rate above 5% for 5 minutes") ignore how much unreliability the service promise actually tolerates. Define a <strong>Service Level Indicator (SLI)</strong> (e.g., fraction of requests finishing cleanly within latency target), a <strong>Service Level Objective (SLO)</strong> (e.g., \(99.9\%\) over 30 days), and the resulting <strong>error budget</strong> (\(1 - 0.999 = 0.001\), or 43.2 minutes per 30 days). The <strong>burn rate</strong> measures how fast errors consume that budget relative to a steady linear pace:</p>
+  <p>\[ \text{Burn rate} = \frac{\text{Observed error ratio}}{1 - \text{SLO}}, \qquad \text{Budget consumed} = \frac{\text{Burn rate} \times \text{Window}}{\text{SLO period}} \]</p>
+  <p>A burn rate of \(1\) spends exactly 100% of the 30-day (720-hour) budget in 30 days. Requiring <em>both</em> a long window and a short window (one-twelfth of the long window) to exceed the threshold catches outages fast while resetting quickly after recovery so alerts stop paging once the fault clears:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Alert severity</th>
+        <th>SLO budget consumed</th>
+        <th>Long / short windows</th>
+        <th>Burn rate (30-day window)</th>
+        <th>Error ratio at 99.9% SLO</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Page (fast burn)</strong></td>
+        <td>2%</td>
+        <td>1 h / 5 min</td>
+        <td>\(14.4\times\)</td>
+        <td>1.44%</td>
+      </tr>
+      <tr>
+        <td><strong>Page (slow burn)</strong></td>
+        <td>5%</td>
+        <td>6 h / 30 min</td>
+        <td>\(6\times\)</td>
+        <td>0.60%</td>
+      </tr>
+      <tr>
+        <td><strong>Ticket (chronic)</strong></td>
+        <td>10%</td>
+        <td>3 d / 6 h</td>
+        <td>\(1\times\)</td>
+        <td>0.10%</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why averaging percentiles across instances is invalid:</strong> Summary metrics that compute p95 or p99 inside each model pod discard the underlying distribution; taking the arithmetic mean of per-pod quantiles across a fleet produces a mathematically meaningless number — if twelve pods are fast and one saturated pod runs at 2.4 s, averaging per-pod p99s reports a calm ~200 ms and hides an SLO breach. Always export <strong>mergeable histograms</strong> instead: either <em>classic fixed-bucket histograms</em> (sum cumulative bucket counts across all instances before interpolating the quantile, keeping bucket boundaries aligned with SLO thresholds) or <em>native / OpenTelemetry exponential histograms</em> (compact, dynamically scaled logarithmic buckets that require no pre-chosen boundaries and convert cleanly across OTel and Prometheus).</p>
+</div>
 <h3 id="13.5.2" class="subsection-title">13.5.2 Logs</h3>
 <p>Logs are timestamped records of single events, such as a request start, a tool call, or an error code. A useful request log records the model version, prompt template version, and routing decision. Logs should not store secrets, personal data, or raw prompts beyond a stated retention rule. Structured logs with fields beat free text, since fields can be filtered and counted. Error logs need a cause code that separates timeouts, quota errors, and bad inputs. Sampling can cut log volume for healthy traffic while keeping all error records.</p>
 <p>A log answers "what happened at this moment?" Each record carries a timestamp and named fields. The most useful fields for an AI request are the model version, the prompt template version, and the routing decision, because those three explain most answer changes. If users report a sudden quality drop, the log shows whether the model version changed, the template changed, or traffic moved to the fallback. Free-text lines hide those fields inside sentences. Structured logs with fields can be filtered and counted, so "show all requests on model version 12 that hit the fallback" becomes a simple query.</p>
@@ -823,6 +1031,41 @@
   <p>Sense-check: the span times add up to the total request time, so no mystery gap remains unexplained.</p>
 </div>
 <p>Trace sampling keeps storage cost down, because full traces for every healthy request are expensive. A common policy keeps a small random share of healthy traces and every error or slow trace in full. Tail-based sampling at the end of the request works well: keep the trace if it was slow, errored, or routed to the fallback. The break point of the hospital analogy: a trace identifier links records automatically in software, so one click can move from dashboard spike to log line to span timing.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — W3C Trace Context Propagation, Sampling Taxonomy, Span Links, and GenAI Attributes:</strong> A shared trace ID survives across HTTP services, gRPC calls, and tool gateways only because callers forward a standardized header. Under <strong>W3C Trace Context</strong>, the <code>traceparent</code> header carries four dash-delimited lowercase hex fields: <code>version-trace-id-parent-id-trace-flags</code> — for example, <code>00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01</code> (2-char version <code>00</code>; 16-byte/32-hex globally unique <code>trace-id</code>; 8-byte/16-hex caller <code>parent-id</code>; 8-bit <code>trace-flags</code> bitmask where bit <code>0x01</code> signals sampled and Level 2 bit <code>0x02</code> signals a randomly generated trace ID). All-zero IDs are invalid and must be ignored. Interpret <code>trace-flags</code> with bitwise masking rather than equality checks so future flag bits do not break sampling detection.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Sampling strategy</th>
+        <th>Decision point</th>
+        <th>Primary strength</th>
+        <th>Operational trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Head-based</strong> (consistent probability)</td>
+        <td>At root span creation from trace ID hash</td>
+        <td>Stateless, cheap, guarantees whole-trace consistency</td>
+        <td>Cannot keep 100% of error or slow traces because outcomes are not yet known</td>
+      </tr>
+      <tr>
+        <td><strong>Tail-based</strong></td>
+        <td>After spans complete in collector</td>
+        <td>Captures errors, high-latency tails, fallback routes, or specific attributes</td>
+        <td>Stateful collector buffering requires high memory and trace-ID-aware routing; must degrade safely under overload</td>
+      </tr>
+      <tr>
+        <td><strong>Links-based (composite)</strong></td>
+        <td>At span creation using linked parent context</td>
+        <td>Improves completeness across async queues and producer–consumer hops</td>
+        <td>Can still produce partial traces and inflate volume when one sampled link pulls in a whole batch</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Span Links for batched AI inference:</strong> Continuous batching and async queues merge many independent user requests into one GPU forward pass, breaking the simple 1-to-1 parent–child tree. Recording OpenTelemetry <strong>Span Links</strong> (added at span creation whenever contexts are available) connects the batch-execution span back to every contributing request span without falsely making one user request the parent of the others. For standardized model observability across providers, OpenTelemetry GenAI semantic conventions (currently in Development stability) attach common span attributes such as <code>gen_ai.request.model</code>, <code>gen_ai.usage.input_tokens</code>, <code>gen_ai.usage.output_tokens</code>, and <code>gen_ai.response.cached</code> (set to <code>true</code> when a cache serves the entire response without calling the model) — letting dashboards compare primary and fallback models with a single schema.</p>
+</div>
 <table>
   <thead>
     <tr>
@@ -854,6 +1097,55 @@
   </tbody>
 </table>
 <p>A flight data recorder, cockpit gauges, and the crew logbook cover a plane the same way: gauges trend, the recorder reconstructs one flight, and the logbook explains single decisions. An on-call engineer who can move among metrics, logs, and traces finds the failing hop in minutes.</p>
+
+<h3 id="13.5.4" class="subsection-title">13.5.4 Verifying Resiliency: Fault Injection and Chaos Engineering</h3>
+<p>Every resiliency pattern in this lecture — failover, backoff retries, circuit breakers, bulkheads, graceful degradation, and fallback models — stays an untested assumption until a real failure exercises it. <strong>Chaos engineering</strong> verifies those mechanisms empirically through controlled experiments that uncover hidden weaknesses before users hit them during an unplanned outage.</p>
+<div class="key-concept">
+  <p><strong>Four-Step Chaos Experiment Loop:</strong></p>
+  <ol>
+    <li><strong>Define steady state</strong> using measurable user-facing output metrics (e.g., successful request rate, p95 time-to-first-token, error ratio, or fallback share) rather than internal CPU counts alone.</li>
+    <li><strong>Hypothesize</strong> that steady state holds within acceptable bounds in both the control group and the experiment group.</li>
+    <li><strong>Inject real-world fault variables</strong> reflecting plausible disruptions (instance termination, dependency latency, packet loss, quota errors, or zone isolation).</li>
+    <li><strong>Try to disprove the hypothesis</strong> by comparing control and experiment metrics. Any divergence pinpoints a real resiliency gap — such as a missing timeout deadline, uncalibrated breaker window, or stale standby — that can be fixed immediately.</li>
+  </ol>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Fault injection class</th>
+      <th>Mechanism validated in this lecture</th>
+      <th>Expected steady-state proof</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Latency / packet delay</strong></td>
+      <td>Timeout budgets, slow-call breakers, bulkheads, adaptive LIFO (13.2–13.3)</td>
+      <td>Slow dependency stays isolated; unaffected pools keep meeting p95 SLO</td>
+    </tr>
+    <tr>
+      <td><strong>HTTP 429 / 503 / 529 error bursts</strong></td>
+      <td><code>Retry-After</code> handling, jittered backoff, retry budgets, fallback routing (13.1, 13.4)</td>
+      <td>Bounded retry amplification; smooth failover to fallback without retry storm</td>
+    </tr>
+    <tr>
+      <td><strong>Process kill / OOM / AZ drain</strong></td>
+      <td>Standby failover, liveness/readiness probes, fencing tokens (13.1.1)</td>
+      <td>Traffic drains within RTO; zero split-brain writes or stale-version regressions</td>
+    </tr>
+    <tr>
+      <td><strong>Resource saturation</strong></td>
+      <td>Load shedding, graceful degradation tiers, safety invariants (13.3)</td>
+      <td>Low-priority work sheds first; login, permission, and safety filters stay intact</td>
+    </tr>
+    <tr>
+      <td><strong>Registry / vector-store outage</strong></td>
+      <td>Model fallback, cached response fallback, observability correlation (13.4–13.5)</td>
+      <td>Alerts fire via SLO burn rate; shared trace ID pinpoints the injected fault</td>
+    </tr>
+  </tbody>
+</table>
+<p><strong>Containing blast radius and abort rules:</strong> Progress from staging game days to tightly scoped production traffic only when three guardrails are active: (a) narrow target scope (e.g., a small sampled cohort, single canary pod, or non-critical request class), (b) automated <strong>stop/abort conditions</strong> wired directly to live SLO and error-rate metrics so the experiment halts and rolls back automatically if user impact exceeds threshold, and (c) continuous automation after fixes land so config drift cannot silently break a previously verified failover or breaker.</p>
 
     </main>
   </div>

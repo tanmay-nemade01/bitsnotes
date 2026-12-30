@@ -269,6 +269,15 @@
   <p><strong>Worked trace:</strong> Take \(f = 0.05\), so 5 percent of the job is serial. On \(p = 8\) devices, \(S(8) = 1 / (0.05 + 0.95/8) = 1 / 0.16875 \approx 5.93\), and efficiency is \(E(8) \approx 5.93 / 8 \approx 0.74\). No device count can push speedup past \(1/f = 20\), however many nodes are added. Adding devices beyond that point buys almost nothing for this fixed-size job.</p>
   <p><strong>Gustafson's law (scaled problem):</strong> In training, the problem often grows with the cluster: more workers take a bigger global batch or a larger dataset, keeping per-device work roughly constant. If the serial share measured on the <em>parallel</em> run is \(s\), scaled speedup is \(S^{*}(p) = p - s(p-1)\). With \(s = 0.05\) and \(p = 8\), \(S^{*}(8) = 8 - 7 \times 0.05 = 7.65\). This does not contradict Amdahl's law: it answers a different question. Amdahl fixes the problem size (strong scaling); Gustafson grows the problem with \(p\) (weak scaling). Name which question you are asking before quoting a speedup ceiling.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond Amdahl — the Universal Scalability Law (USL) and retrograde scaling:</strong> Amdahl's law assumes speedup bends smoothly toward a flat ceiling \(1/f\) and never <em>drops</em> as more devices are added. Real distributed AI systems often violate that assumption: beyond some cluster size, adding more nodes makes the job <em>slower</em> (<em>retrograde scaling</em>). Gunther's Universal Scalability Law adds a quadratic <em>coherency</em> penalty alongside linear <em>contention</em> to model the "Three Cs" (concurrency, contention, and coherency):</p>
+  <p>\[ C(p) = \frac{p}{1 + \alpha(p - 1) + \beta p(p - 1)} \]</p>
+  <p>Here \(C(p) = X(p)/X(1)\) is relative capacity (normalized throughput), \(\alpha \ge 0\) measures <strong>contention</strong> (serialization or queueing for a shared lock, parameter server, or coordinator, scaling linearly with \(p-1\)), and \(\beta \ge 0\) measures <strong>coherency delay</strong> (pairwise exchange required to keep replicated state, caches, or weights consistent, scaling as \(p(p-1)\)). Setting \(\beta = 0\) recovers Amdahl's law exactly, with \(\alpha\) playing the role of \(f\). Whenever \(\beta &gt; 0\), capacity reaches a peak at</p>
+  <p>\[ p^{*} = \sqrt{\frac{1 - \alpha}{\beta}} \]</p>
+  <p>and declines for every \(p &gt; p^{*}\). The three-parameter regression form \(X(p) = \gamma p / [1 + \alpha(p-1) + \beta p(p-1)]\) adds a concurrency proportionality \(\gamma\) so models can be fit to measured throughput without knowing \(X(1)\) directly.</p>
+  <p><strong>Worked trace:</strong> Suppose a stateful training or serving cluster exhibits \(\alpha = 0.05\) and \(\beta = 0.005\). Its peak sits at \(p^{*} = \sqrt{0.95 / 0.005} = \sqrt{190} \approx 13.8\), so 14 devices maximize capacity at \(C(14) = 14 / [1 + 0.05(13) + 0.005(14)(13)] = 14 / 2.56 \approx 5.47\). At \(p = 8\), \(C(8) = 8 / 1.63 \approx 4.91\). Scaling out to \(p = 32\) drives capacity <em>down</em> to \(C(32) = 32 / [1 + 0.05(31) + 0.005(32)(31)] = 32 / 7.51 \approx 4.26\) — slower than 8 devices despite four times the hardware bill. Measure for retrograde turnover before provisioning large synchronous clusters.</p>
+</div>
 <table>
   <thead>
     <tr>
@@ -351,6 +360,46 @@
   <p><strong>Beyond the lecture — consistent hashing:</strong> The modulo rule above has a growth flaw: when the shard count changes from \(N\) to \(N+1\), the remainder of most keys changes, so almost every key remaps and most stored data must move. <em>Consistent hashing</em> fixes this by placing both nodes and keys on a ring (the hash space treated as a circle): each node owns several points on the ring, and a key belongs to the first node point found clockwise from the key's hash. <em>Virtual nodes</em> are those extra points — one physical node appears many times around the ring, which smooths the arcs so no node inherits one giant arc by luck. Ring schemes show high peak-to-average load unless many virtual nodes are used, and lookup then costs a binary search over the ring tokens.</p>
   <p><strong>Churn trace:</strong> With uniform hashing, adding a node to an \(N\)-node ring moves only the keys in the arcs the new node takes over — expected fraction \(1/(N+1)\) of the keyspace. Growing from 5 to 6 shards moves about \(1/6\) of keys, not nearly all of them. Removing a node moves only its arcs to their successors. That small, predictable movement is what makes elastic shard counts practical; modulo hashing gives no such guarantee.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the lecture — additional partitioning and hot-key variants:</strong> Range, modulo-hash, tenant, and consistent-hash rings do not exhaust production sharding designs. The table below summarizes four additional mechanisms that solve uniform placement without a ring, extreme single-key skew, and non-shard-key queries:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>Mechanism</th>
+        <th>Strength</th>
+        <th>Trade-off / cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Rendezvous hashing (HRW)</strong></td>
+        <td>Scores every live node \(S_j\) with a key-node hash \(h(k, S_j)\) and routes key \(k\) to the active node with the highest score (Thaler &amp; Ravishankar)</td>
+        <td>Stateless minimal disruption (no sorted ring or virtual nodes), uniform spread on failure (each key falls back to its own second choice), and direct \(k\)-replica selection via top-\(k\) scores</td>
+        <td>\(O(N)\) hash evaluations per lookup versus \(O(\log(NV))\) for a virtual-node ring; best for small-to-medium cluster rosters</td>
+      </tr>
+      <tr>
+        <td><strong>Fixed virtual partitions</strong></td>
+        <td>Hashes keys into \(Q \gg N\) fixed logical partitions (<code>hash(k) mod Q</code>) and maintains a small partition-to-node lookup map</td>
+        <td>\(O(1)\) routing plus fast map lookup; elastic rebalancing moves whole partitions between nodes without recomputing key hashes, and weights map via partition counts</td>
+        <td>\(Q\) caps maximum cluster width; outgrowing \(Q\) forces a costly full reshard</td>
+      </tr>
+      <tr>
+        <td><strong>Write sharding (salting)</strong></td>
+        <td>Appends or prepends a suffix/prefix in \([0, k-1]\) to a hot partition key — either <em>random</em> (for pure write ingestion) or <em>calculated</em> from a secondary field such as an item/order ID</td>
+        <td>Splits a single hot write key across \(k\) physical shards so throughput scales with \(k\); calculated suffixes preserve direct point lookups</td>
+        <td>Reading all records for the logical key requires fanning out across all \(k\) suffixes and merging results in the application (scatter-gather)</td>
+      </tr>
+      <tr>
+        <td><strong>Secondary index partitioning (local vs. global)</strong></td>
+        <td><em>Local secondary indexes</em> share the base table's partition key and stay co-located per shard; <em>global secondary indexes</em> partition independently by the indexed attribute</td>
+        <td>Global indexes enable single-shard lookups on non-primary fields and can be independently salted (for example, <code>Shard#Key</code>) to eliminate low-cardinality hotspots</td>
+        <td>Local indexes require scatter-gather reads for non-key queries and can block automatic partition splitting within an item collection; global indexes add async replication lag and write amplification</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <p>The routing layer needs a stable map from shard keys to live nodes. That map must update when nodes join, leave, or fail. Lookup, placement, and rebalancing rules belong in the architecture, not as afterthoughts. A stable map matters because clients and caches may keep old routes. When the map changes, old routes must expire or forward requests instead of failing loudly.</p>
 <div class="example-box">
   <p><strong>Worked example:</strong> A store holds 10 million user records on 5 nodes. Count partitioning by user ID range gives each node about 2 million records, if IDs are even. Now suppose a marketing launch makes users 900 to 1000 generate 30 percent of all reads. Range shards for those IDs become hot even though record counts look balanced. Hash partitioning by user ID would spread those active users across nodes and smooth read load. <strong>Sense-check:</strong> balance by count is not balance by traffic. Always check both.</p>
@@ -410,6 +459,59 @@
   <p>\[ V_{\text{ring}} = 2 \times \frac{p-1}{p} \times M \]</p>
   <p>As \(p\) grows this approaches \(2M\) per worker and stops growing with cluster size, which is why large training clusters use it. The price is synchrony: all-reduce is a barrier, so every step waits for the slowest worker and the slowest link. One straggling or preempted worker stalls all \(p\) workers — the training analogue of the hot shard queue in §11.2.3.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Collective communication taxonomy and the \(\alpha\text{–}\beta\) cost model:</strong> Ring all-reduce is only one member of the standard collective family used by distributed runtimes (for example, NCCL). Modeling each collective with per-step link latency \(\alpha\), link bandwidth \(\beta\), rank count \(P\), and total message size \(n\) bytes exposes whether a workload is <em>latency-bound</em> (small tensors, large \(P\)) or <em>bandwidth-bound</em> (large tensors):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Collective</th>
+        <th>Semantic effect across \(P\) ranks</th>
+        <th>Typical algorithm</th>
+        <th>Idealized \(\alpha\text{–}\beta\) time</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Broadcast / Reduce</strong></td>
+        <td>One root sends identical data to all ranks / aggregates all ranks' values onto one root</td>
+        <td>Tree</td>
+        <td>\(\log_2 P \cdot \alpha + \log_2 P \cdot \dfrac{n}{\beta}\)</td>
+      </tr>
+      <tr>
+        <td><strong>Scatter / Gather</strong></td>
+        <td>Root splits an array into \(n/P\) chunks across ranks / collects \(n/P\) chunks back onto one root</td>
+        <td>Binomial tree</td>
+        <td>\(\log_2 P \cdot \alpha + \dfrac{P-1}{P} \cdot \dfrac{n}{\beta}\)</td>
+      </tr>
+      <tr>
+        <td><strong>ReduceScatter</strong></td>
+        <td>Reduces across ranks and leaves each rank with one unique \(n/P\) reduced shard (used in ZeRO/FSDP)</td>
+        <td>Ring</td>
+        <td>\((P-1)\cdot\alpha + \dfrac{P-1}{P}\cdot\dfrac{n}{\beta}\)</td>
+      </tr>
+      <tr>
+        <td><strong>AllGather</strong></td>
+        <td>Each rank contributes an \(n/P\) shard and all ranks receive the concatenated size-\(n\) result</td>
+        <td>Ring</td>
+        <td>\((P-1)\cdot\alpha + \dfrac{P-1}{P}\cdot\dfrac{n}{\beta}\)</td>
+      </tr>
+      <tr>
+        <td><strong>All-to-All</strong></td>
+        <td>Each rank sends a distinct chunk to every other rank (token dispatch in MoE expert parallelism)</td>
+        <td>Pairwise</td>
+        <td>\((P-1)\cdot\alpha + \dfrac{P-1}{P}\cdot\dfrac{n}{\beta}\)</td>
+      </tr>
+      <tr>
+        <td><strong>AllReduce (Ring / Tree / RHD)</strong></td>
+        <td>Equivalent to ReduceScatter + AllGather; every rank gets the full reduced vector of size \(n\)</td>
+        <td>Ring / Tree / Recursive halving–doubling</td>
+        <td>Ring: \(2(P-1)\alpha + 2\frac{P-1}{P}\frac{n}{\beta}\); Tree: \(2\log_2 P\,\alpha + 2\log_2 P\,\frac{n}{\beta}\); RHD: \(2\log_2 P\,\alpha + 2\frac{P-1}{P}\frac{n}{\beta}\)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Worked comparison (Ring vs. Tree vs. RHD):</strong> Take \(P = 16\) ranks, \(\alpha = 10\,\mu\text{s}\), and \(\beta = 100\,\text{GB/s}\) (\(\log_2 16 = 4\)). For a <strong>large gradient bucket</strong> (\(n = 100\,\text{MB}\)), Ring takes \(2(15)(10^{-5}) + 2\frac{15}{16}\frac{10^{8}}{10^{11}} = 0.30 + 1.875 = 2.175\,\text{ms}\), whereas Tree takes \(0.08 + 8.00 = 8.08\,\text{ms}\) and RHD takes \(0.08 + 1.875 = 1.955\,\text{ms}\). For a <strong>tiny tensor</strong> (\(n = 10\,\text{KB}\)), Ring is latency-bound at \(0.300\,\text{ms}\) while Tree finishes in \(0.081\,\text{ms}\) (about \(3.7\times\) faster). Real multi-node clusters also run <strong>hierarchical all-reduce</strong> (intra-node ReduceScatter over fast NVLink \(\rightarrow\) inter-node AllReduce on only \(n/G\) bytes per GPU across \(G\)-GPU nodes \(\rightarrow\) intra-node AllGather), slashing slow inter-node traffic by factor \(G\). When benchmarking collectives, hardware utilization is measured with <em>bus bandwidth</em> rather than raw algorithm bandwidth (\(S/t\)): for AllReduce, \(\text{busbw} = \frac{S}{t} \cdot \frac{2(P-1)}{P}\).</p>
+</div>
 <div class="example-box">
   <p><strong>Worked example:</strong> A team has 8 workers. Each worker uses a per-device batch of 16. Global batch is \(8 \times 16 = 128\). If the team wants to keep that same global batch while using only 4 workers, each worker must take \(128 / 4 = 32\) examples. <strong>Sense-check:</strong> fewer workers with bigger slices keep the total examples per step fixed. That keeps the learning step comparable while changing only the hardware layout.</p>
 </div>
@@ -423,6 +525,45 @@
 <div class="important-note">
   <p><strong>Two pipeline schedules — GPipe vs 1F1B:</strong> The bubble calculation above hides a scheduling choice. In the <em>GPipe</em> schedule, each stage first runs the forward pass for <em>all</em> \(m\) micro-batches, and only then runs all backward passes. In the <em>1F1B</em> schedule (one forward, one backward), each stage warms up with a few forwards, then alternates one forward with one backward in steady state, so early micro-batches finish their backward pass while later ones are still moving forward.</p>
   <p>Under idealised timings the two schedules waste the same bubble share — fill and drain exist either way — so 1F1B does <em>not</em> remove the bubble. What changes is activation memory. Under GPipe, the first stage must store activations for all \(m\) in-flight micro-batches before any backward pass frees them. Under 1F1B, stage \(i\) (counting stages from 0) performs only \(s-1-i\) warm-up forwards before its first backward, so its peak in-flight activation sets are bounded by the stage count, not by \(m\). Trace for \(s = 4\) stages and \(m = 12\) micro-batches: GPipe's first stage holds 12 activation sets at peak; 1F1B's first stage holds at most 3. Memory saved that way can be spent on more micro-batches, which then shrinks the bubble share indirectly — the honest way to state the gain.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Shrinking the bubble synchronously — Interleaved 1F1B and Zero-Bubble schedules:</strong> Using the standard ratio of bubble time to ideal compute time, \(t_{pb}/t_{id} = (s-1)/m\) (where \(s\) is pipeline stages and \(m\) is micro-batches), two newer synchronous schedules cut idle time further without introducing stale weights:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Schedule</th>
+        <th>Core mechanism</th>
+        <th>Bubble size / fraction</th>
+        <th>Peak activation memory</th>
+        <th>Key trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Interleaved 1F1B (virtual stages)</strong></td>
+        <td>Assigns \(v\) non-contiguous model chunks per device instead of one contiguous chunk (requires \(m\) to be a multiple of \(s\))</td>
+        <td>\(\dfrac{t_{pb}}{t_{id}} = \dfrac{1}{v}\cdot\dfrac{s-1}{m}\) (cuts bubble \(v\times\))</td>
+        <td>Comparable to 1F1B (slightly higher if unscheduled tightly)</td>
+        <td>Point-to-point activation communication grows by \(v\times\), requiring enough inter-node bandwidth to overlap</td>
+      </tr>
+      <tr>
+        <td><strong>ZB-H1 (Zero-Bubble, memory-preserving)</strong></td>
+        <td>Splits backward into input-gradient \(B\) (cross-stage critical path) and weight-gradient \(W\) (schedulable anywhere after \(B\)), packing \(W\) into tail bubbles</td>
+        <td>\((s-1)(T_F + T_B - T_W)\) (about \(\frac{1}{3}\) of 1F1B's \((s-1)(T_F + T_B + T_W)\) when \(T_F \approx T_B \approx T_W\))</td>
+        <td>\(s M_B\) (matches 1F1B peak, since \(M_W &lt; M_B\))</td>
+        <td>Requires splitting autograd backward kernels into separate \(B\) and \(W\) passes</td>
+      </tr>
+      <tr>
+        <td><strong>ZB-H2 (Zero-Bubble, full)</strong></td>
+        <td>Adds extra warm-up \(F\) passes to fill the initial bubble before the first \(B\), turning the timeline from a trapezoid into a parallelogram</td>
+        <td>\((s-1)(T_F + T_B - 2T_W)\) (zero when \(T_F = T_B = T_W\))</td>
+        <td>\((2s-1)M_B\) (nearly \(2\times\) 1F1B)</td>
+        <td>Must bypass per-step global optimizer-sync all-reduces (for example, NaN/clip checks) via post-update validation with rollback on rare triggers</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Note on real timings:</strong> In Transformer layers where matmul FLOPs give \(T_W &lt; T_F &lt; T_B\) and \(T_B + T_W \approx 2T_F\), handcrafted schedules leave small residual gaps unless tuned with an automated schedule solver using profiled \(T_F, T_B, T_W,\) and \(T_{\text{comm}}\).</p>
 </div>
 <p>Pipeline parallelism is often combined with data parallelism across separate pipeline groups. One group runs a pipeline for a slice of the batch. Several groups run in parallel on different data slices. That hybrid is the standard shape for very large model training: pipeline inside a group, data parallelism across groups, and model parallelism inside a stage when one stage still does not fit.</p>
 <figure class="visual-intuition">
@@ -525,6 +666,18 @@
 <div class="example-box">
   <p><strong>Worked memory trace (sharded state):</strong> State the byte accounting before trusting any memory figure. Assume persistent mixed-precision training state of 16 bytes per parameter (2 bytes half-precision weight, 4 bytes full-precision master weight, 8 bytes of Adam moments, 2 bytes gradient slot) for a model with \(\Psi = 10\) billion parameters. Plain data parallelism stores the full \(16 \times 10^{10} = 160\) GB on <em>every</em> device. Fully sharded data parallelism over \(p = 8\) devices stores persistent shards of about \(160 / 8 = 20\) GB per device, plus a transient buffer holding the all-gathered parameters of the layer currently in use and the activations, which this count excludes. <strong>Sense-check:</strong> the 16-byte assumption changes with optimizer choice, but the \(1/p\) sharding factor does not.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>How tensor parallelism minimizes synchronization — Megatron-LM column–row pairing:</strong> Naively splitting every matrix multiply across devices would trigger an all-reduce after every layer. In a Transformer block, Megatron-LM pairs a <em>column-parallel</em> first projection with a <em>row-parallel</em> second projection so the intermediate activation stays sharded with zero communication between them:</p>
+  <ul>
+    <li><strong>MLP block:</strong> Split the first weight matrix by columns, \(A = [A_1, A_2]\). Each device computes its local slice of the nonlinearity without synchronizing, \([Y_1, Y_2] = [\text{GeLU}(XA_1), \text{GeLU}(XA_2)]\), because GeLU is elementwise. Split the second weight matrix by rows, \(B = [B_1; B_2]\), so each device multiplies \(Y_i B_i\) locally, and sum the partial outputs with a single all-reduce before residual/dropout.</li>
+    <li><strong>Self-attention block:</strong> Split \(Q, K, V\) projections by columns so entire attention heads live on each device and execute locally without communication. Split the output projection by rows to consume the local head outputs directly, followed by one all-reduce.</li>
+    <li><strong>Conjugate autograd operators:</strong> Each parallel region inserts paired operators \(f\) (identity in forward, all-reduce in backward) on entry and \(g\) (all-reduce in forward, identity in backward) on exit. One full Transformer layer therefore executes only <strong>2 all-reduces in forward and 2 in backward</strong> (4 total).</li>
+  </ul>
+  <p><strong>Placement rule (TP vs. PP communication volume):</strong> For micro-batch size \(b\), sequence length \(s_{\text{seq}}\), hidden dimension \(h\), and tensor-parallel degree \(t\), pipeline parallelism transfers only \(b s_{\text{seq}} h\) elements per micro-batch between adjacent stages via cheap point-to-point links. Tensor parallelism all-reduces tensors of size \(b s_{\text{seq}} h\) four times per layer across \(t\) devices, giving total volume</p>
+  <p>\[ V_{\text{TP, layer}} = 4 \times 2\left(\frac{t - 1}{t}\right) b s_{\text{seq}} h = 8\, b s_{\text{seq}} h \left(\frac{t - 1}{t}\right) \]</p>
+  <p>per layer per device per micro-batch. Because TP pays high-frequency, bandwidth-heavy all-reduces on every layer, the canonical cluster rule is to restrict tensor parallelism within a single multi-GPU node (degree \(t \le g\) GPUs linked by NVLink) and use pipeline parallelism across slower inter-node networks.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope and pitfalls:</strong> Data parallelism needs the model to fit per device. Model parallelism needs fast links between chatty layers. Pipeline parallelism wastes capacity when micro-batch count is small. A common mistake is calling every multi-device run data parallelism. Name what is split. That name decides the communication pattern.</p>
 </div>
@@ -616,6 +769,28 @@
 </div>
 <p>Real serving stacks at large cloud providers combine all of these: replicated pools for throughput, tensor-parallel groups for models that do not fit, continuous batching for generation workloads, and queue-aware routing to keep latency targets. The key distinction is simpler. Name whether the goal is throughput or fitting the model, then pick the matching split.</p>
 
+<h3 id="11.4.4" class="subsection-title">11.4.4 Prefill–decode disaggregation and goodput metrics</h3>
+<p>Autoregressive LLM inference splits every request into two structurally opposite phases that traditional replication and layer-splitting treat identically. During the <strong>prefill</strong> phase, the model processes all input prompt tokens in parallel to produce the first output token and populate the KV cache — a <em>compute-bound</em> step. During the <strong>decode</strong> phase, the model emits one new token per step conditioned on all prior tokens — a <em>memory-bandwidth-bound</em> step.</p>
+<div class="key-concept">
+  <p><strong>Dual latency SLOs and goodput:</strong> Unlike single-shot classifiers, LLM serving tracks two distinct latency metrics plus a SLO-filtered throughput metric:</p>
+  <ul>
+    <li><strong>TTFT (Time To First Token):</strong> duration of the prefill phase (including queueing) until the user sees token 1. Interactive chat demands low TTFT for responsiveness.</li>
+    <li><strong>TPOT (Time Per Output Token):</strong> average interval between consecutive generated tokens during decoding (excluding the first token). Long summarization and streaming UX depend on low TPOT.</li>
+    <li><strong>Goodput:</strong> the maximum request rate per GPU for which at least a target fraction (for example, 90%) of requests simultaneously meet <em>both</em> TTFT and TPOT SLO bounds. Raw tokens/sec throughput hides SLO violations; higher goodput directly lowers cost per compliant query.</li>
+  </ul>
+</div>
+<p>When prefill and decode are <strong>colocated</strong> on the same GPU replicas, heavy prompt prefills preempt or stall in-flight decode steps (spiking TPOT), while long decode batches delay arriving prefills (spiking TTFT). Colocation also forces both phases to share one parallelism configuration and replica ratio. <strong>Prefill–decode disaggregation</strong> (as in DistServe) places the two phases on separate GPU pools connected by fast KV-cache transfer: each pool chooses its own tensor/pipeline parallelism degree and replica count tuned independently to TTFT or TPOT, eliminating cross-phase interference. The new architectural trade-off is KV-cache transfer bandwidth between prefill and decode pools, which requires bandwidth-aware placement (for example, preferring intra-node NVLink links or high-speed RDMA fabrics).</p>
+<figure class="visual-intuition">
+  <pre class="mermaid">
+flowchart LR
+    R[Incoming LLM Request] --> Router[Request Router]
+    Router --> P[Prefill Pool<br/>Compute-bound / TTFT SLO<br/>Own TP &amp; Replica Count]
+    P -- "KV-cache transfer<br/>(NVLink / RDMA)" --> D[Decode Pool<br/>Memory-BW-bound / TPOT SLO<br/>Own TP &amp; Replica Count]
+    D --> Out[Streamed Output Tokens]
+  </pre>
+  <figcaption><strong>Figure 11.5:</strong> Prefill–decode disaggregation decouples prompt processing from autoregressive token generation so each pool scales and parallelizes for its own bottleneck and latency SLO.</figcaption>
+</figure>
+
 
 <h2 id="11.5" class="section-title">11.5 Autoscaling AI workloads</h2>
 <div class="important-note">
@@ -634,6 +809,40 @@
   <p>\[ \text{desiredReplicas} = \left\lceil \text{currentReplicas} \times \frac{\text{currentMetricValue}}{\text{desiredMetricValue}} \right\rceil \]</p>
   <p><strong>Worked trace:</strong> Six replicas run with a per-replica queue metric of 70 against a target of 40. Desired replicas \(= \lceil 6 \times 70 / 40 \rceil = \lceil 10.5 \rceil = 11\). The ceiling rounds up, so the controller errs toward headroom. With several metrics, the calculation runs per metric and the <em>largest</em> result wins, so one saturated signal is enough to scale out. Scale-in is deliberately slower: recommendations inside a stabilization window (5 minutes by default in Kubernetes) are remembered, and the highest recommendation in the window is used — the formal version of the cooldown rule in §11.5.2. Two warnings: a <em>total</em> (not per-replica) metric breaks the ratio, and desired replicas are not ready replicas until model loading and warm-up finish.</p>
   <p><strong>Scheduled scaling</strong> complements this reactive rule: replica counts are set by the clock for known demand patterns (for example, business hours), leaving the metric rule to handle only deviations from the schedule. Predictive scaling (§11.5.2) learns the pattern from history; scheduled scaling simply declares it.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond basic target tracking — tolerance bands, event-driven scale-to-zero, and two-tier scaling:</strong> Production autoscalers rely on three additional control mechanisms that keep the loop stable and cost-efficient under spiky AI traffic:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>How it works</th>
+        <th>Problem it prevents</th>
+        <th>Key pitfall / trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Tolerance dead-band &amp; pod dampening</strong></td>
+        <td>Skips scaling if \(\text{currentMetricValue} / \text{desiredMetricValue}\) lies within a tolerance band around \(1.0\) (Kubernetes HPA default: \(0.1\), i.e., \([0.9, 1.1]\)). Pods with missing metrics or still initializing are excluded, then conservatively assumed at \(0\%\) usage during scale-up and \(100\%\) during scale-down to dampen swings (bounded by readiness delay and init-period flags, defaults 30 s and 5 min)</td>
+        <td>Micro-oscillation around the target and runaway over-provisioning while freshly launched pods load weights</td>
+        <td>Too wide a band delays reaction to gradual creep; per-direction tolerances let teams tighten scale-up while damping scale-down</td>
+      </tr>
+      <tr>
+        <td><strong>Event-driven scale-to-zero (KEDA / shared-pool FaaS)</strong></td>
+        <td>Drives replica count from external event/queue depth (for example, message-broker lag) down to <code>minReplicaCount: 0</code> during idle windows, borrowing capacity from a shared multi-tenant cluster pool when events arrive</td>
+        <td>Paying for idle GPUs on bursty, asynchronous, or infrequent workloads where traffic drops to zero between events</td>
+        <td>Cold-start latency from zero can violate synchronous SLOs; shared pools require <em>rate limiting</em> queues so a runaway client or DoS burst cannot starve sibling services</td>
+      </tr>
+      <tr>
+        <td><strong>Two-tier scaling (replica vs. node layer)</strong></td>
+        <td>Separates the fast <em>pod/replica autoscaler</em> (adjusts pending replicas in seconds) from the slower <em>cluster node autoscaler</em> (provisions new GPU VMs/nodes in minutes when pods cannot schedule)</td>
+        <td>Replica controllers stalling silently because no schedulable GPU capacity exists in the cluster</td>
+        <td>Total cold-start budget is the sum: node provisioning + container image pull + CUDA/runtime init + weight load + warm-up; buffer pools or warm standby nodes absorb short spikes</td>
+      </tr>
+    </tbody>
+  </table>
 </div>
 <h3 id="11.5.2" class="subsection-title">11.5.2 Scale-out, scale-in, and safeguards</h3>
 <p>Scale-out adds nodes when load rises, and scale-in removes nodes when load falls. Fast growth matters for user-facing inference, while slow removal avoids thrashing during brief dips. <em>Thrashing</em> means flipping between adding and removing replicas in quick succession. Each flip costs warm-up time and can make latency worse.</p>
@@ -677,6 +886,16 @@
     </tr>
   </tbody>
 </table>
+
+<div class="important-note">
+  <p><strong>How elastic training coordinates membership changes (dynamic rendezvous):</strong> Long-running training jobs routinely face node preemption, hardware faults, and unstable networks. Static launches bind a fixed master address, port, and rank per node, so losing or adding one node aborts the entire job. Elastic launchers (for example, PyTorch <code>torchrun</code> / TorchElastic using a <code>c10d</code> rendezvous backend with <code>--nnodes=MIN:MAX</code>) treat failures and scaling events uniformly as <em>membership changes</em> coordinated through a rendezvous control plane:</p>
+  <ul>
+    <li><strong>Dynamic barrier:</strong> Nodes block at rendezvous until at least <code>min</code> healthy nodes join (plus a brief wait window so simultaneous peers can join), completing immediately once <code>max</code> nodes arrive. An overall timeout fails cleanly if <code>min</code> is never reached so partial GPU allocations are released.</li>
+    <li><strong>Exclusivity (no split-brain):</strong> Once a group completes rendezvous and starts training, late-arriving nodes cannot form a second parallel training group; they wait until the active rendezvous closes and re-triggers.</li>
+    <li><strong>Rank consistency (not stability):</strong> Every member agrees on the new world size and rank mapping \([0, p-1]\) plus a shared key-value store, but a surviving node may receive a <em>different rank</em> after re-rendezvous — training code must therefore shard data and save checkpoints by logical step/state rather than hard-coded host rank.</li>
+    <li><strong>Restart budget:</strong> Each preemption triggers a scale-down re-rendezvous from the latest checkpoint; each replacement triggers a scale-up re-rendezvous. A shared <code>--max-restarts</code> cap bounds total churn across both fault recovery and elastic scaling.</li>
+  </ul>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> (1) Scaling on accelerator use alone, which reacts late. (2) Scale-in as fast as scale-out, causing thrash. (3) No maximum cap, so a traffic storm produces a huge bill. (4) Counting a new replica as ready before weights finish loading. (5) Using inference thresholds for training jobs.</p>
 </div>

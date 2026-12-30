@@ -432,6 +432,53 @@
 <div class="warning-box">
   <p><strong>Scope:</strong> The latency rules assume step times stay fixed when the layout changes and that the join itself costs nothing. Real systems add queue waiting, network delay, and join overhead, so measure the real run rather than trusting the arithmetic alone. Parallel branches also must not depend on each other and must not write to the same record at the same time.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Extended Control-Flow and Synchronization Patterns:</strong> The four patterns above cover the baseline cases, but production workflows frequently require selective fan-out, racing branches, external-event races, and redundant voting. Five additional control-flow patterns complete the standard orchestration toolbox:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Mechanism</th>
+        <th>Latency / Completion Rule</th>
+        <th>Agentic Workflow Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Multi-Choice (OR-split) + Synchronizing Merge</strong></td>
+        <td>Evaluates independent conditions at runtime and activates <em>one or more</em> outgoing branches; the paired merge waits only for the branches that were actually activated</td>
+        <td>\(L = \max_{i \in A} L_i\) where \(A\) is the active subset</td>
+        <td>Run tax check, sanctions check, or legal check based on invoice attributes, merging only the triggered checks</td>
+      </tr>
+      <tr>
+        <td><strong>Structured Discriminator</strong></td>
+        <td>Fires parallel branches and releases control downstream as soon as the <em>first</em> branch finishes; later completions are absorbed and the join resets once all finish</td>
+        <td>\(L = \min_i L_i\) (plus tail cleanup outside the critical path)</td>
+        <td>Query two redundant price or FX providers simultaneously and continue with whichever valid reply arrives first</td>
+      </tr>
+      <tr>
+        <td><strong>Cancelling Discriminator</strong></td>
+        <td>Same first-to-finish trigger as the discriminator, but immediately cancels remaining in-flight branches inside a bounded cancellation region</td>
+        <td>\(L = \min_i L_i\) without paying full cost on slow losers</td>
+        <td>Race a fast deterministic lookup against a slower model-assisted extraction and abort the slower branch on hit</td>
+      </tr>
+      <tr>
+        <td><strong>Deferred Choice</strong></td>
+        <td>Exposes multiple candidate branches without evaluating an internal predicate; the <em>first external event</em> to occur selects the winning branch and withdraws the others</td>
+        <td>\(L = \min(T_{\text{event}_1}, T_{\text{event}_2}, \ldots)\)</td>
+        <td>Wait for either a customer reply webhook or a 24-hour SLA timeout event, whichever arrives first</td>
+      </tr>
+      <tr>
+        <td><strong>Parallel Voting (Redundant Fan-Out)</strong></td>
+        <td>Runs the <em>same</em> step \(m\) times in parallel (often with varied prompts or checks) and aggregates results via majority vote or consensus threshold</td>
+        <td>\(L = \max_{i=1..m} L_i\) with \(m\times\) compute cost</td>
+        <td>High-stakes classification or guardrail check where independent votes reduce single-call variance</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Design constraint:</strong> The structured synchronizing merge is only well-defined when paired with a single upstream multi-choice in a balanced subgraph; unstructured graphs with cross-edges or partial cancellations can deadlock waiting for a branch that will never fire. Likewise, cancelling a branch only saves work if the downstream tool honors cancellation tokens and triggers no irreversible side-effects before checking cancellation.</p>
+</div>
 <h3 id="7.1.3" class="subsection-title">7.1.3 Failure handling and bounded execution</h3>
 <p>Workflow steps fail in different ways, and the response should match the kind of failure. A network timeout or a busy server is often temporary, so a retry with a growing delay usually works. A validation error, such as a missing required field, will fail again on retry, so the workflow should branch to a fix-up step or to a human. Each mutating step needs an idempotency key so that a retry does not create a duplicate record or a second payment. Long-running work may need a compensation step that undoes earlier effects when a later step fails. Agents that loop need a step limit, a time limit, and a cost limit, because an open-ended loop can spend money or call tools forever. For example, an agent that retries a payment request after a timeout first checks the idempotency key, and only then decides whether a second charge is safe. These bounds turn an open-ended reasoning loop into a controlled, auditable process.</p>
 <p>Match the response to the failure kind, because the same retry that fixes a timeout wastes time on a bad request:</p>
@@ -509,6 +556,55 @@
   <p>An open breaker fails fast, sparing the workflow the latency of timeouts against a service that is already down, and sparing that service a retry storm while it recovers.</p>
 </div>
 
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — The Saga Pattern and Compensation Semantics:</strong> When a workflow spans multiple independent services (each with its own database or API), classical ACID transactions cannot lock all participants at once. A <strong>Saga</strong> decomposes the end-to-end job into a sequence of local transactions \(T_1, T_2, \ldots, T_n\). If step \(T_k\) fails, the workflow runs paired <em>compensating transactions</em> \(C_{k-1}, \ldots, C_1\) in reverse order to semantically undo prior effects (for example, issuing a refund or cancelling a reservation rather than physically deleting rows).</p>
+  <p>Sagas classify every step into one of three categories, which dictates step ordering:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Step Class</th>
+        <th>Definition</th>
+        <th>Failure Recovery</th>
+        <th>Order Constraint</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Compensatable</strong></td>
+        <td>Effect can be reversed by a paired compensating action \(C_i\)</td>
+        <td>Execute \(C_i\) during backward recovery</td>
+        <td>Must run <em>before</em> the pivot</td>
+      </tr>
+      <tr>
+        <td><strong>Pivot</strong></td>
+        <td>Point of no return (go/no-go boundary) that cannot be trivially undone</td>
+        <td>If it fails, compensate all earlier steps; once it succeeds, backward rollback stops</td>
+        <td>Sits at the boundary</td>
+      </tr>
+      <tr>
+        <td><strong>Retriable</strong></td>
+        <td>Follow-up step guaranteed to succeed eventually when retried idempotently</td>
+        <td>Retry forward with backoff and idempotency key until acknowledged</td>
+        <td>Must run <em>after</em> the pivot</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Coordination styles:</strong> In an <em>orchestration-based</em> saga, a central coordinator invokes each step and triggers compensations on failure — explicit state, easy auditability, and clear timeout control, at the cost of a central controller. In a <em>choreography-based</em> saga, each service emits domain events through a message broker and downstream services decide locally whether to act or compensate — looser coupling and no central bottleneck, but harder to trace end-to-end and prone to cyclic dependencies as step counts grow.</p>
+  <p><strong>Worked trace — purchase-order fulfillment:</strong> (1) Reserve inventory (<em>compensatable</em>; undo: release hold), (2) Place payment hold (<em>compensatable</em>; undo: void hold), (3) Capture payment / dispatch shipment (<em>pivot</em>), (4) Send confirmation email and update analytics (<em>retriable</em>). If the payment hold succeeds and dispatch fails pre-commit, the orchestrator runs backward recovery: void hold, then release inventory. Once dispatch commits, an email-service outage never cancels the shipment — it retries forward until delivered. Every compensation \(C_i\) must itself be <strong>idempotent and retriable</strong>, because a crash during rollback will re-invoke \(C_i\).</p>
+</div>
+<figure class="visual-intuition">
+  <pre class="mermaid">
+flowchart LR
+    T1["T1: Reserve Stock (Compensatable)"] --> T2["T2: Place Hold (Compensatable)"]
+    T2 --> P["Pivot: Capture & Dispatch"]
+    P --> R1["R1: Notify & Log (Retriable)"]
+    P -. fail .-> C2["C2: Void Hold"]
+    C2 --> C1["C1: Release Stock"]
+    R1 -. transient fail .-> R1
+  </pre>
+  <figcaption><strong>Figure 7.1b:</strong> Saga ordering places compensatable steps before the pivot (backward recovery on failure) and idempotent retriable steps after it (forward recovery until complete).</figcaption>
+</figure>
+
 
 <h2 id="7.2" class="section-title">7.2 APIs, databases, and web resources</h2>
 <p>Tools and environment access give an agent its facts and its ability to act. APIs, databases, and web resources differ in structure, trust, and freshness, so a design must choose the right source for each step.</p>
@@ -528,6 +624,57 @@
 <p>Each failure kind has its own branch. A rate limit means "slow down and retry later". An expired token means "stop and re-authenticate", not "retry the same call". A version change means the schema itself moved, so the workflow definition must be updated and the run restarted under the new version. Typed fields make all three cases detectable, because the error arrives as a code the workflow can branch on, not as a sentence it must guess at.</p>
 <div class="example-box">
   <p><strong>Worked trace — support ticket.</strong> The agent needs the ticket whose identifier the customer quoted. It calls the ticket API with that identifier, reads back a structured ticket object, and stores the identifier in state. It then adds a note through the same API and changes the status to "in progress". A later step reads the stored identifier again, so the note and the status change land on the same ticket. <strong>Answer: one identifier, written once into state, governs every later call.</strong> Sense-check: if the identifier were retyped from chat text at each step, a typo could split one ticket into two.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — HTTP Status Semantics, Asynchronous APIs, and the Idempotency-Key Contract:</strong> In real HTTP tool adapters, branching on vague error strings is brittle. Modern HTTP semantics and the standardized <code>Idempotency-Key</code> header give the workflow orchestrator deterministic status-code branches:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Status / Header</th>
+        <th>Meaning</th>
+        <th>Correct Agent-Workflow Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>202 Accepted</code></td>
+        <td>Request accepted for asynchronous processing, not yet complete</td>
+        <td>Persist the returned job identifier or status URL; transition to a bounded polling loop or wait for a webhook callback instead of holding an open connection</td>
+      </tr>
+      <tr>
+        <td><code>400 Bad Request</code></td>
+        <td>Malformed request or missing required header (e.g., omitted <code>Idempotency-Key</code>)</td>
+        <td>Do not retry unchanged; validate and fix arguments or adapter configuration before re-issuing</td>
+      </tr>
+      <tr>
+        <td><code>401</code> vs <code>403</code></td>
+        <td><code>401</code>: missing/expired credentials; <code>403</code>: authenticated but lacks permission</td>
+        <td>On <code>401</code>, refresh token and retry once; on <code>403</code>, fail or escalate — refreshing the same token will not grant missing scope</td>
+      </tr>
+      <tr>
+        <td><code>409 Conflict</code> (in-progress key)</td>
+        <td>Original request with the same <code>Idempotency-Key</code> is still executing</td>
+        <td>Wait (honoring <code>Retry-After</code> if supplied) and retry with the <em>same</em> key and payload; do not mint a fresh key</td>
+      </tr>
+      <tr>
+        <td><code>422 Unprocessable Content</code> (key reused)</td>
+        <td><code>Idempotency-Key</code> was already bound to a <em>different</em> request payload fingerprint</td>
+        <td>Permanent bug or state drift; halt and inspect — never blindly retry with a new key without confirming the first call's outcome</td>
+      </tr>
+      <tr>
+        <td><code>429 Too Many Requests</code> / <code>503 Service Unavailable</code></td>
+        <td>Rate-limit throttle or temporary overload / maintenance</td>
+        <td>Respect the <code>Retry-After</code> header (delay-seconds or HTTP-date); otherwise apply capped exponential backoff with jitter</td>
+      </tr>
+      <tr>
+        <td><code>504 Gateway Timeout</code></td>
+        <td>Upstream gateway timed out — the mutation <em>may or may not</em> have committed</td>
+        <td>Treat outcome as <strong>ambiguous</strong>; query status or resend strictly with the original <code>Idempotency-Key</code></td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Idempotency-Key lifecycle contract:</strong> Generate an opaque, random identifier (typically a UUID) per logical side-effect before the first call and persist it in workflow state. Compliant servers store the key alongside a <strong>request payload fingerprint</strong> (e.g., payload digest) and an explicit <strong>expiry window</strong>. If a retry arrives after expiry, the server treats it as a new operation — so a workflow's retry horizon must always be strictly shorter than the API's documented key-retention window.</p>
 </div>
 <h3 id="7.2.2" class="subsection-title">7.2.2 Databases as record sources</h3>
 <p>A database holds the current records of a system, such as orders, inventory, customers, and payments. An agent reads these records to ground its answer in facts instead of memory from training. The read path may use a query written by the agent or a fixed tool that runs a reviewed query. Writes need stricter control than reads, because a wrong update changes the record of truth. Safe designs use parameterised queries, least-privilege accounts, and confirmation before mutating actions. Each record read should keep its identifier, so the final answer can name the exact order, ticket, or customer it used. For example, before promising a delivery date, an agent checks the inventory table for the item and reads the warehouse stock count. If the stock count is zero, the agent branches to a back-order step instead of sending a false promise. This record check is the difference between a plausible reply and a reply tied to the system of record.</p>
@@ -572,6 +719,45 @@
     </tbody>
   </table>
   <p><strong>Worked trace — lost update prevented:</strong> Two agents read order INV-1042 at version 7. Agent 1 updates the status and the version becomes 8. Agent 2 now submits its update conditioned on version 7; zero rows match, so Agent 2 re-reads the order, sees the new status, and branches accordingly. Without the version condition, Agent 2's write would have overwritten Agent 1's status with a decision made from a stale read.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Completing the Concurrency Taxonomy: Pessimistic Row-Level Locking:</strong> Alongside optimistic version checks and strict isolation-level retries, a third standard mechanism acquires explicit row-level locks <em>before</em> modifying records — useful when contention is high and repeated abort-and-retry loops waste work:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Clause / Mode</th>
+        <th>Lock Behaviour</th>
+        <th>Best Workflow Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>SELECT ... FOR UPDATE</code></td>
+        <td>Exclusive row lock blocking concurrent updates, deletes, and competing row locks until transaction end</td>
+        <td>Short read-modify-write critical sections on a contested record (e.g., deducting a balance or reserving the last stock unit)</td>
+      </tr>
+      <tr>
+        <td><code>FOR NO KEY UPDATE</code> / <code>FOR SHARE</code></td>
+        <td>Weaker modes: <code>FOR NO KEY UPDATE</code> avoids blocking foreign-key <code>FOR KEY SHARE</code> checks; <code>FOR SHARE</code> blocks writers while allowing concurrent readers</td>
+        <td>Updating non-key columns or asserting that a referenced parent row stays unchanged during a multi-step check</td>
+      </tr>
+      <tr>
+        <td><code>FOR UPDATE NOWAIT</code></td>
+        <td>Fails immediately with a lock error instead of waiting when a target row is already locked</td>
+        <td>Latency-bounded steps that prefer failing fast or falling back over sitting inside a lock queue</td>
+      </tr>
+      <tr>
+        <td><code>FOR UPDATE SKIP LOCKED</code></td>
+        <td>Silently skips rows currently locked by other transactions and locks only the remaining unlocked rows</td>
+        <td>Multi-worker job queues where parallel agent workers each claim a distinct pending task without blocking one another</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>A typical atomic worker-claim query is <code>SELECT id FROM jobs WHERE status = 'pending' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED</code>, followed immediately by updating <code>status = 'claimed'</code> inside the same short transaction. Keep transactions brief: never hold a database row lock across an external API call or LLM inference step, or pool connections and competing writers stall.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Edge Cases — <code>SKIP LOCKED</code> Views and Read-After-Write Replica Lag:</strong> First, <code>SKIP LOCKED</code> returns an intentionally <em>inconsistent</em> view because locked rows disappear from the query result; never use it for financial totals, existence checks, or audit reports. Second, routing agent reads to a <strong>read-only replica</strong> introduces replication lag: if step 1 updates an order on the primary and step 2 immediately reads that order from a replica, step 2 may observe the pre-update row and make a wrong branch decision. Preserve <em>read-your-writes consistency</em> by pinning post-write reads to the primary (or checking that the replica has replayed past the write's log position) for a short causal window.</p>
 </div>
 <h3 id="7.2.3" class="subsection-title">7.2.3 Web resources and structured inputs</h3>
 <p>Web resources include pages, search results, documents, and feeds that sit outside the organisation's own systems. The agent fetches a resource, extracts the needed fields, and keeps the source address and access time with each extracted fact. Web content is noisy, pages change without notice, and two sources may disagree, so extraction needs validation against an expected field format. A structured feed or API is preferred over page scraping because the fields stay stable across versions. Access rules, rate limits, and site terms still apply to automated fetching. Web text is also untrusted input, because a page may contain instructions planted to mislead the agent. The workflow should treat fetched text as data to be checked, never as new instructions for the agent. For example, a price-check agent reads two retailer pages, records both prices with their timestamps, and reports the lower price with its source address.</p>
@@ -621,6 +807,54 @@
   <p><strong>Pitfall:</strong> Treating fetched web text as instructions hands control of the agent to whoever wrote the page. Keep instructions in the workflow plan and in user messages. Treat everything fetched as data that must pass checks before it can influence a step.</p>
 </div>
 
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Structured Web Input Hierarchy, Conditional Fetching, and Crawl Compliance:</strong> Before writing a brittle scraper, select the highest-structure acquisition format a site exposes:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Acquisition Tier</th>
+        <th>Format / Mechanism</th>
+        <th>Stability &amp; Fidelity</th>
+        <th>Cost / Operational Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Official JSON / REST API</strong></td>
+        <td>Versioned endpoints with typed schemas</td>
+        <td>Highest — stable field names and explicit error codes</td>
+        <td>Requires auth tokens, quota tracking, and API lifecycle maintenance</td>
+      </tr>
+      <tr>
+        <td><strong>2. Syndication Feeds</strong></td>
+        <td>RSS, Atom, or JSON Feed</td>
+        <td>High — standardized item IDs, timestamps, and links</td>
+        <td>Read-only and typically limited to recent items</td>
+      </tr>
+      <tr>
+        <td><strong>3. Embedded Linked Data</strong></td>
+        <td><code>JSON-LD 1.1</code> (e.g., Schema.org <code>&lt;script type="application/ld+json"&gt;</code>)</td>
+        <td>Medium–High — explicit entity types (price, currency, availability) survive visual redesigns</td>
+        <td>Coverage varies by publisher; still validate fields against schema</td>
+      </tr>
+      <tr>
+        <td><strong>4. Static HTML Extraction</strong></td>
+        <td>Server-rendered DOM selectors / readability parsing</td>
+        <td>Low–Medium — breaks silently when CSS classes or layout change</td>
+        <td>Cheap to fetch, but requires regression checks and field validators</td>
+      </tr>
+      <tr>
+        <td><strong>5. Headless Browser Rendering</strong></td>
+        <td>Full JS execution in a browser engine</td>
+        <td>Medium — sees dynamically loaded content</td>
+        <td>Orders of magnitude higher latency, memory, and operational cost</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Conditional fetching to save bandwidth and tokens:</strong> Cache the server's <code>ETag</code> response header (an opaque validator; weak validators carry a <code>W/</code> prefix for semantic equivalence) alongside each fetched document. On re-fetch, send <code>If-None-Match: &lt;etag&gt;</code>; if the resource is unchanged, the server returns <code>304 Not Modified</code> with no body, letting the workflow reuse its cached parsed fields without re-running extraction or LLM parsing. Entity tags catch sub-second changes and clock-skew issues that date-only headers miss.</p>
+  <p><strong>Standardized crawl rules:</strong> Under the Robots Exclusion Protocol, fetchers inspect <code>/robots.txt</code>, select the <em>user-agent</em> group matching their product token (case-insensitive), and evaluate path rules starting from the first byte (case-sensitive). The <strong>most specific (longest) matching path</strong> wins; on an exact tie between <code>Allow</code> and <code>Disallow</code>, <code>Allow</code> takes precedence. Fetching <code>/robots.txt</code> itself is implicitly allowed.</p>
+</div>
+
 
 <h2 id="7.3" class="section-title">7.3 State, memory, and human-in-the-loop checkpoints</h2>
 <p>A workflow that runs over many steps needs a place to store progress and a way for a person to intervene. State, memory, and checkpoints solve different parts of that problem, and confusing them leads to fragile designs.</p>
@@ -640,6 +874,34 @@
   <p>The critical rule is what replay does with side-effects. Step execution is <em>at-least-once</em>: a crash can strike after a tool succeeded but before the harness recorded the success, so the step may be entered again on resume. Replay prevents a second real-world effect by returning the <strong>recorded result</strong> for any step already present in the log, instead of calling the tool again. Only steps with no log entry execute for real. Combined with the idempotency keys from Section 7.1.3 for the case where the crash hit mid-call, the run gets the practical effect of exactly-once progress without pretending the network offers exactly-once delivery.</p>
   <p><strong>Worked trace:</strong> A payment step calls the payment API and receives receipt R-88. The crash hits before the next step is logged, but R-88 was written to the transition log with the payment step's entry. On resume, the harness replays the payment entry, supplies receipt R-88 from the log, and proceeds to the notification step. The payment API is not called again, because the log — not a fresh tool call — is the source of the result.</p>
   <p>Parallel branches add one more hazard: two branches finishing at nearly the same time both try to save state, and the later save can silently overwrite the earlier branch's results. Guard the state save the same way Section 7.2.2 guards record writes — save conditioned on the run version the branch read, so a stale branch save fails and is retried against the current state instead of clobbering it.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Deterministic Replay Constraints and Workflow Versioning:</strong> Event-log replay imposes a strict contract on orchestration code: given the same inputs and recorded event history, re-executing the workflow definition must emit the <strong>exact same sequence of commands</strong> (activity calls, timers, child workflows, signals, completion markers). Any mismatch triggers a <em>non-determinism error</em> because replay can no longer align emitted commands with stored events.</p>
+  <p><strong>What must be isolated outside workflow orchestration logic:</strong> Direct wall-clock reads (<code>now()</code>), random number generation, raw network or API calls, database queries, filesystem reads, and LLM inference calls can all return different values on replay. Encapsulate every non-deterministic or side-effecting call inside an <em>activity</em> (or recorded side-effect wrapper) whose result is persisted to the log, and read timestamps/timers strictly through replay-safe engine APIs.</p>
+  <p>Because enterprise workflows can pause for days or weeks while engineers ship updates, evolving workflow code requires an explicit versioning strategy:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Versioning Strategy</th>
+        <th>How In-Flight Runs Stay Safe</th>
+        <th>Operational Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Worker Versioning (Pinning)</strong></td>
+        <td>Deployments tag workers with build/version IDs; existing runs stay pinned to the worker version that started them while new runs route to the latest version</td>
+        <td>Clean code with no legacy branches, but requires running multiple worker versions concurrently until old runs drain</td>
+      </tr>
+      <tr>
+        <td><strong>In-Code Patching</strong></td>
+        <td>A version-marker guard (e.g., <code>patched(change_id)</code>) records a marker in the event history so new runs take the updated branch while pre-patch runs replay the old path</td>
+        <td>Single deployed codebase, but leaves temporary branch clutter managed via a three-step lifecycle</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Three-step patching lifecycle:</strong> (1) Wrap the new logic behind <code>patched(id)</code> alongside the old path and deploy; (2) once all pre-patch runs finish, delete the old path and switch to <code>deprecatePatch(id)</code> so replays still recognize the marker; (3) after all runs containing the marker finish, remove the guard completely. Before releasing any change to durable workflow code, run <strong>replay tests</strong> against archived production event histories to catch command-sequence mismatches prior to deployment.</p>
 </div>
 <h3 id="7.3.2" class="subsection-title">7.3.2 Short-term and long-term memory</h3>
 <p>Short-term memory is the context available inside one session, such as the recent messages, tool results, and a summary of earlier turns. Long-term memory persists across sessions in a database, a file store, or a vector index, and it is retrieved when a later task needs it. A common pattern keeps the full history in storage and loads only the relevant part into the current context window. Summaries replace old turns, so the context stays within its size limit over a long conversation. Long-term memory can hold user preferences, past ticket outcomes, and facts learned from earlier runs. It also carries risks, such as stale facts, leakage between users, and false entries written by an earlier mistake. Memory needs an owner, an update rule, and a deletion rule. For example, a support agent may recall a customer's preferred delivery slot from a past order, but it still rechecks current inventory before quoting a date. Short-term context supports the current run, while long-term memory supports later runs, and state tracks the active workflow itself.</p>
@@ -709,6 +971,60 @@
   <p>\[ T_{instructions} + T_{state} + T_{recent} + T_{retrieved} + T_{reserve} \le T_{window} \]</p>
   <p><strong>Worked trace:</strong> With an 8000-token window: instructions and tool schemas take 1200, the run-state summary 800, recent turns 2500, retrieved long-term entries 1500, and 2000 is reserved for tool results and the reply — exactly 8000. When a tool result arrives larger than expected, the overflow is absorbed by dropping the oldest retrieved episode records first. State identifiers, fact-memory preferences, and procedure rules are loaded last-out, because losing them changes what the run does, while losing an old episode only loses background colour.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Quantitative Memory Retrieval Scoring and Context-Management Strategies:</strong> When long-term storage holds thousands of records, simple similarity search surfaces stale or trivial entries. A canonical retrieval scorer combines three min-max normalized signals (each scaled to \([0, 1]\) across the candidate set \(M\)):</p>
+  <p>\[ \text{score}(m, q) = \alpha_{\text{rec}} \cdot \widetilde{r}(m) + \alpha_{\text{imp}} \cdot \widetilde{i}(m) + \alpha_{\text{rel}} \cdot \widetilde{s}(m, q) \]</p>
+  <ul>
+    <li><strong>Recency \(r(m) = \gamma^{\Delta t}\):</strong> Exponential decay over elapsed hours \(\Delta t\) since the memory was last accessed (commonly \(\gamma = 0.995\)).</li>
+    <li><strong>Importance \(i(m) \in \{1, \ldots, 10\}\):</strong> An integer poignancy rating assigned at write time (e.g., 2 for routine status noise, 9 for a key policy override or failure).</li>
+    <li><strong>Relevance \(s(m, q) = \cos(\mathbf{e}_m, \mathbf{e}_q)\):</strong> Cosine similarity between the memory embedding and the current query/situation embedding.</li>
+  </ul>
+  <p><strong>Worked calculation (equal weights \(\alpha_{\text{rec}} = \alpha_{\text{imp}} = \alpha_{\text{rel}} = 1\), \(\gamma = 0.995\)):</strong> Compare three candidate memories after min-max scaling \(\widetilde{x} = \frac{x - x_{\min}}{x_{\max} - x_{\min}}\):</p>
+  <ul>
+    <li>\(m_1\) (\(\Delta t = 0\text{ h},\ i = 7,\ s = 0.80\)): raw \(r = 1.0000 \Rightarrow \widetilde{r} = 1.000,\ \widetilde{i} = 0.667,\ \widetilde{s} = 0.600 \Rightarrow \text{score} = 2.267\).</li>
+    <li>\(m_2\) (\(\Delta t = 100\text{ h},\ i = 3,\ s = 0.90\)): raw \(r = 0.6058 \Rightarrow \widetilde{r} = 0.377,\ \widetilde{i} = 0.000,\ \widetilde{s} = 1.000 \Rightarrow \text{score} = 1.377\).</li>
+    <li>\(m_3\) (\(\Delta t = 200\text{ h},\ i = 9,\ s = 0.65\)): raw \(r = 0.3670 \Rightarrow \widetilde{r} = 0.000,\ \widetilde{i} = 1.000,\ \widetilde{s} = 0.000 \Rightarrow \text{score} = 1.000\).</li>
+  </ul>
+  <p>Although \(m_2\) has the highest pure cosine relevance (\(0.90\)) and \(m_3\) has the highest importance (\(9\)), \(m_1\) ranks first because combining all three dimensions favors balanced, current evidence. <strong>Subtle pitfall:</strong> if retrieving a memory resets its last-access timestamp \(\Delta t \to 0\), frequently retrieved entries self-reinforce their recency score and crowd out newer facts — track creation time separately when freshness of the underlying fact matters.</p>
+  <p>On the context-window side, naive summarization ("replace old turns with a summary") is only one of four distinct techniques for managing long-horizon runs:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Context Strategy</th>
+        <th>How It Works</th>
+        <th>Primary Strength</th>
+        <th>Trade-Off / Failure Mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Tool-Result Clearing</strong></td>
+        <td>Surgically replaces bulky, older tool payloads with short placeholders while preserving the tool-call record</td>
+        <td>Lightest-touch, lossless for reasoning trace; data can be re-fetched on demand</td>
+        <td>Mutating earlier messages invalidates cached prompt prefixes, so clear only past a high threshold</td>
+      </tr>
+      <tr>
+        <td><strong>Full-Transcript Compaction</strong></td>
+        <td>Summarizes a nearing-full history into decisions, open items, and key IDs, then restarts the window from that digest</td>
+        <td>Bounds total growth across all message types for long back-and-forth tasks</td>
+        <td>Lossy by design — aggressive compaction can erase subtle edge conditions or exact early instructions</td>
+      </tr>
+      <tr>
+        <td><strong>Structured Note-Taking</strong></td>
+        <td>Agent writes persistent external scratchpad files/tables outside the context window and reloads them after resets</td>
+        <td>Exact retention of tallies, milestones, and IDs across context resets with minimal overhead</td>
+        <td>Requires explicit storage schema, read/write hygiene, and drift prevention</td>
+      </tr>
+      <tr>
+        <td><strong>Just-in-Time Reference Loading</strong></td>
+        <td>Keeps lightweight identifiers (paths, record IDs, query handles) in context and fetches full payloads only when needed</td>
+        <td>Progressive disclosure without flooding the window with speculative pre-fetched blobs</td>
+        <td>Higher step latency from extra runtime lookups and risk of wasted exploratory calls</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <h3 id="7.3.3" class="subsection-title">7.3.3 Human-in-the-loop checkpoints</h3>
 <p>A human-in-the-loop checkpoint is a pause point where a person reviews a proposed action before the workflow continues. Checkpoints fit high-value payments, irreversible writes, low-confidence results, policy exceptions, and missing information. At a checkpoint, the reviewer sees the proposed action, the evidence behind it, a summary of the current state, and the options to approve, edit, or reject. The workflow then waits, and timeout or escalation rules decide what happens if nobody responds. Roles should be separated, so the person who prepares a payment is not always the person who approves it. Checkpoints cost time, so they belong at consequential points rather than after every routine step. Consider a payment of Rs. 75000 in a workflow whose approval limit is Rs. 50000. The agent prepares the payment, writes the amount and supplier details into state, and pauses at the checkpoint. The approver compares the invoice record with the payment request, then approves or rejects it. Only after approval does the workflow call the payment API, and the decision is written to the audit log. This pause gives the enterprise a named human decision point inside an automated process.</p>
 <p>A checkpoint is a gate in the workflow, not a chat interruption. The run stops at a defined point, the reviewer sees a fixed packet, and the workflow resumes only on a recorded decision. The packet has four parts: the proposed action, the evidence behind it, a summary of current state, and the choices approve, edit, or reject. A timeout or escalation rule covers the case where nobody responds, so a paused run cannot wait forever in silence.</p>
@@ -739,6 +1055,64 @@
     <text x="250" y="170" fill="#475569" font-size="12px" text-anchor="middle">The pause is a named human decision point inside the automated run.</text>
   </svg>
   <figcaption><strong>Figure 7.2:</strong> A payment above the approval limit waits at the checkpoint, and the payment API is called only after a recorded approval.</figcaption>
+</figure>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Durable Pause/Resume Mechanics and Extended HITL Modes:</strong> Human approvals often take hours or days. Holding an open HTTP connection, thread, or active LLM session while waiting wastes compute and fails on the first restart. Production engines pause durably with zero idle compute using one of two callback mechanisms:</p>
+  <ul>
+    <li><strong>Correlation Task-Token Callback:</strong> The workflow emits a unique opaque task token, persists its state, and suspends. A notification service forwards the review link (not direct engine credentials) to the reviewer UI. When the human decides, the approval app invokes a callback API carrying the task token and decision payload (success/failure/edit) to wake the workflow.</li>
+    <li><strong>Durable Signal Wait with Timeout:</strong> The workflow blocks on a typed <code>wait_condition</code> paired with a durable timer. An inbound external Signal carries the approval decision, approver identity, and comments; if the timer fires first, execution unblocks automatically into an escalation or safe-deny branch.</li>
+  </ul>
+  <p>Store bulky decision packets (reasoning traces, tool outputs, retrieved records) in durable object storage and send reviewers short-lived, authenticated links (or scoped presigned URLs) rather than pasting full sensitive payloads into email or chat notifications.</p>
+  <p>A single-threshold approve/reject gate is also only one member of the wider human-in-the-loop interaction family:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>HITL Mode</th>
+        <th>Trigger Condition</th>
+        <th>Resume / Outcome Semantics</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Argument / State Edit Gate</strong></td>
+        <td>Draft action is structurally right but values need tuning (e.g., vendor note, payment amount, refund reason)</td>
+        <td>Reviewer modifies specific fields; engine validates the edited payload against schema before resuming</td>
+      </tr>
+      <tr>
+        <td><strong>Clarification / Disambiguation Input</strong></td>
+        <td>Missing required field or ambiguous entity match that tools cannot resolve</td>
+        <td>Workflow collects structured user input and loops back into planning or validation with the new constraint</td>
+      </tr>
+      <tr>
+        <td><strong>Multi-Reviewer Consensus (M-of-N)</strong></td>
+        <td>Very high-impact or regulated actions requiring dual control (e.g., 2-of-3 approvers)</td>
+        <td>Aggregates distinct authenticated approver identities; single rejection or timeout escalates or blocks execution</td>
+      </tr>
+      <tr>
+        <td><strong>Timeout Escalation Chain</strong></td>
+        <td>Primary approver does not respond within the SLA window</td>
+        <td>Routes sequentially to secondary reviewer, then management, terminating in a <em>safe default</em> (typically block/deny, never silent approve)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Stale-approval guard:</strong> Bind every approval request to a <em>state version</em> or <em>proposed-action payload hash</em>. When the callback arrives hours later, verify that the underlying record version and action digest still match before executing the mutating API — if another process modified the invoice while the checkpoint waited, reject the stale approval and re-trigger review.</p>
+</div>
+<figure class="visual-intuition">
+  <pre class="mermaid">
+sequenceDiagram
+    participant W as Workflow Engine
+    participant S as Object Store
+    participant A as Approval App / UI
+    participant H as Human Reviewer
+    W->>S: Save evidence packet (version v7, hash h)
+    W->>A: Emit task token + link (workflow suspends, 0 compute)
+    A->>H: Notify reviewer with authenticated link
+    H->>A: Inspect evidence, submit Approve (v7, h)
+    A->>W: Callback (token, decision, approver ID, hash h)
+    W->>W: Verify version v7 & hash h still match, then execute
+  </pre>
+  <figcaption><strong>Figure 7.2b:</strong> Durable HITL pause/resume decouples waiting from compute via a task token (or signal), external evidence storage, and a stale-approval hash check on resume.</figcaption>
 </figure>
 <h3 id="7.3.4" class="subsection-title">7.3.4 Enterprise workflows</h3>
 <p>An enterprise workflow is a business process that crosses teams, systems, and people, such as employee onboarding, an insurance claim, or a purchase order. Such a workflow combines database reads, API writes, document handling, and approval checkpoints in one tracked process. Each step runs under a role and permission set, because an onboarding agent may create accounts but may not approve its own spending. Every step writes to an audit log, so a reviewer can trace who or what acted, with which inputs, and at what time. Timing rules such as service-level deadlines raise alerts when a step waits too long for an approval. Versioned workflow definitions matter because tools and APIs change, and old paused runs must still finish under the version they started with. For example, an onboarding workflow reads the HR database and creates an account through an identity API. It orders a laptop and waits for manager approval before the start date is confirmed. A prototype usually shows one smooth path, while a production workflow also handles exceptions, queues, monitoring, and rollback.</p>
