@@ -259,6 +259,58 @@
 <div class="key-concept">
   <p><strong>Data layer contract:</strong> Inputs are raw batches and streams with timestamps and source tags. Outputs are clean records that pass schema and range checks. Stored state is the raw data, the clean data, and the failure notes. A fair split for training, testing, and audit is part of the output.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Split Strategies and Leakage Modes:</strong> A single generic "train/test split" hides assumptions about independence and time. Choosing the wrong split strategy causes <em>data leakage</em> — information unavailable at prediction time enters training or evaluation, inflating offline scores while failing live users.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Split strategy</th>
+        <th>How records are partitioned</th>
+        <th>When to use</th>
+        <th>Failure if misused</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Random split</strong></td>
+        <td>Uniform independent draw into train, validation, and test sets</td>
+        <td>Strictly i.i.d. stationary snapshots with no repeated entities or time correlation</td>
+        <td>Leaks future trends and near-duplicate entity records across splits</td>
+      </tr>
+      <tr>
+        <td><strong>Stratified split</strong></td>
+        <td>Partitions each class stratum separately so label proportions match across splits</td>
+        <td>Imbalanced classification (e.g., rare fraud or defect classes) where random draws can drop a minority class</td>
+        <td>Cannot be applied cleanly to arbitrary multilabel overlaps or time-ordered series without combining rules</td>
+      </tr>
+      <tr>
+        <td><strong>Group (entity) split</strong></td>
+        <td>Assigns all records sharing an entity key (e.g., patient, user, device) to exactly one split</td>
+        <td>Repeated observations per entity where live inference must generalize to unseen entities</td>
+        <td>Without grouping, correlated records from the same entity sit in both train and test (<em>group leakage</em>)</td>
+      </tr>
+      <tr>
+        <td><strong>Temporal (time-based) split</strong></td>
+        <td>Trains on earlier window \([t_0, t_1]\), validates on \((t_1, t_2]\), tests on \((t_2, t_3]\)</td>
+        <td>Any time-correlated domain (finance, recommendations, fraud, demand) predicting future outcomes</td>
+        <td>Randomly shuffling time-correlated rows lets future market or trend signals leak backward</td>
+      </tr>
+      <tr>
+        <td><strong>Rolling / walk-forward split</strong></td>
+        <td>Evaluates across multiple advancing chronological windows \((t_0..t_k \rightarrow t_{k+1})\)</td>
+        <td>Non-stationary streams where stability over seasonal shifts must be measured across regimes</td>
+        <td>Requires higher compute and careful gap/purge windows when labels take time to mature</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Operational rule — split before fitting any transform:</strong> Even with a sound split strategy, three preprocessing mistakes still leak test information:</p>
+  <ul>
+    <li><strong>Pre-split scaling or imputation:</strong> Computing global mean, variance, or median over the combined dataset before splitting leaks test distribution statistics into training. Always fit scalers, imputers, and encoders on the training split only (e.g., via a pipeline calling <code>fit_transform</code> on train and <code>transform</code> on validation/test).</li>
+    <li><strong>Deduplication or oversampling before splitting:</strong> Exact or near-duplicate rows merged from multiple sources can land in both train and test; oversampling before splitting copies training rows into the test set. Deduplicate before splitting, verify zero overlap after splitting, and oversample only inside the training split.</li>
+    <li><strong>Proxy / collection-artifact leakage:</strong> Features correlated with the labeling process itself (such as scanner model, hospital font, or post-outcome status flags) disappear or shift across environments, collapsing live generalization.</li>
+  </ul>
+</div>
 <h3 id="3.1.2" class="subsection-title">3.1.2 Feature store</h3>
 <p>A feature store holds prepared features that models use for training and prediction. A feature is a measured input, such as order count in the last 30 days. The store builds these features once, then serves the same values to both jobs. This shared path cuts the risk of training-serving skew. Each feature needs an owner, a clear definition, and a freshness rule. Point-in-time reads return the feature value that was correct at a past time.</p>
 <p>A <em>feature</em> is one measured input that a model reads. Examples are order count in 30 days and time since last login. Features are built by code, not copied by hand for each job. The same build code should serve training and live calls. That shared code is the main guard against skew.</p>
@@ -342,6 +394,51 @@
   </table>
   <p>Whichever mode is chosen, staleness must be checked explicitly at read time, not assumed. A value's age is \(\text{age} = t_{now} - t_{event}\). If that age exceeds the feature's TTL, the store should mark the value stale (outside its maximum age) rather than return it as if it were current. Silent stale serving is a failure mode in its own right: the call succeeds, the shape checks pass, and the model scores a value the freshness rule already forbade.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Feature store internal object model, backends, and join cost:</strong> Beyond the offline/online split, a production feature store separates three concerns — <em>feature management</em> (catalog and reuse across teams), <em>feature computation</em> (running transformation logic once instead of per model), and <em>feature consistency</em> (unifying offline and online definitions). Internally, it models features using four abstractions:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Abstraction</th>
+        <th>Role in the store</th>
+        <th>Key contents / semantics</th>
+        <th>Backing layer / access pattern</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Entity</strong></td>
+        <td>Domain object that links features across sources (single or composite join key)</td>
+        <td>Logical name plus physical primary key(s) such as <code>user_id</code> or <code>(user_id, merchant_id)</code>; global features may use zero entities</td>
+        <td>Metadata registry; reused across multiple feature views to avoid duplicate keys</td>
+      </tr>
+      <tr>
+        <td><strong>Feature View</strong></td>
+        <td>Logical group of time-series features sharing one source and entity key</td>
+        <td>Data source, entity keys, typed schema, owner/tags, optional transformation, and TTL bound</td>
+        <td>Stateless query over columnar offline store (warehouse/lakehouse, e.g., Parquet/Iceberg); stateful latest-value key-value entry in online store (e.g., Redis, DynamoDB, Cassandra)</td>
+      </tr>
+      <tr>
+        <td><strong>Feature Service</strong></td>
+        <td>Model-version contract bundling subsets of features from one or more feature views</td>
+        <td>Exact ordered feature list consumed by one registered model version for lineage and rollback</td>
+        <td>Maps to batch historical retrieval (with <code>event_timestamp</code>) for training and single-key online lookup (no timestamp needed) for serving</td>
+      </tr>
+      <tr>
+        <td><strong>Feature Registry</strong></td>
+        <td>Central catalog storing definitions, schemas, ownership, and access rules</td>
+        <td>Declarative definitions compiled identically for offline and online paths; separates discovery from raw data</td>
+        <td>Versioned metadata backend (object store or relational DB) consulted before materialization and serving</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Point-in-time join semantics and complexity:</strong> In historical retrieval, the entity dataframe supplies <code>(entity_key, event_timestamp)</code> rows, and each feature view is joined by the latest timestamp satisfying \(t_{feature} \le T_{event}\) within TTL. A naive nested-loop join across \(N\) entity rows and \(M\) feature rows costs \(O(N \cdot M)\) comparisons. Production offline engines sort both tables by <code>(entity_key, timestamp)</code> and perform a single linear sweep (an ASOF / temporal merge join), reducing complexity to:</p>
+  \[
+  T_{\text{ASOF}} = O\bigl((N + M)\log(N + M)\bigr)
+  \]
+  <p>Meanwhile, online lookup drops historical history entirely: materialization overwrites each entity key with only its latest value and timestamp, turning read cost into \(O(1)\) hash lookup or \(O(\log K)\) indexed lookup across \(K\) keys. When an online value's age exceeds its TTL, returning an explicit status flag (such as <code>OUTSIDE_MAX_AGE</code> rather than <code>PRESENT</code>) lets serving trigger fallback logic instead of silently scoring expired data.</p>
+</div>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 220" role="img" aria-label="Offline and online feature stores" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -389,6 +486,80 @@
 <div class="key-concept">
   <p><strong>Registry contract:</strong> Inputs are trained candidates with code, data snapshot, and test scores. Outputs are tagged versions: staging, approved, or live. Stored state is every version with its approval record. Rollback is a tag change back to an old approved version.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — What a Complete Registered Model Entry Stores:</strong> Storing only serialized weights in blob storage leaves teams unable to reproduce, validate, or debug a production model. A complete registry record binds the immutable model version (and its digest) to eight artifact classes plus a typed <em>model signature</em> (input/output schema contract):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Artifact class</th>
+        <th>What is captured</th>
+        <th>Why it is required at audit or serving time</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Model definition</strong></td>
+        <td>Architecture graph, layer topology, loss function, and parameter shapes</td>
+        <td>Reconstructs the model structure before loading parameter weights</td>
+      </tr>
+      <tr>
+        <td><strong>Model parameters</strong></td>
+        <td>Trained weight tensors and persistent buffers (with content digest)</td>
+        <td>Defines exact learned behavior; immutable per registered version</td>
+      </tr>
+      <tr>
+        <td><strong>Featurize &amp; predict functions</strong></td>
+        <td>Entry-point logic mapping raw request inputs into model tensors and scored outputs</td>
+        <td>Prevents training-serving mismatch when requests are scored behind an endpoint</td>
+      </tr>
+      <tr>
+        <td><strong>Model signature</strong></td>
+        <td>Explicit typed schema for expected input fields, shapes, output schema, and parameters (plus sample input example)</td>
+        <td>Acts as a registration and serving-time contract rejecting incompatible payloads early</td>
+      </tr>
+      <tr>
+        <td><strong>Dependencies &amp; runtime lock</strong></td>
+        <td>Language version, pinned library versions, and framework flavor metadata</td>
+        <td>Eliminates silent numerical drift or import breaks across environments</td>
+      </tr>
+      <tr>
+        <td><strong>Data reference</strong></td>
+        <td>Immutable pointer or snapshot ID/version (and feature-service reference)</td>
+        <td>Links the model version to the exact rows and split boundary it trained on</td>
+      </tr>
+      <tr>
+        <td><strong>Model generation code</strong></td>
+        <td>Git commit hash, training config, split definition, hyperparameter search space, and chosen settings</td>
+        <td>Enables deterministic rebuild and prevents "orphaned notebook" loss</td>
+      </tr>
+      <tr>
+        <td><strong>Experiment &amp; governance metadata</strong></td>
+        <td>Evaluation metrics, loss curves, owner tags, task labels, validation status, and approval records</td>
+        <td>Supports model discovery, promotion gating, and compliance review</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Because registered versions are immutable, adding a missing signature or fixing metadata requires logging a <em>new</em> version rather than patching an existing version in place. Mutable <em>aliases</em> (such as <code>@champion</code> or <code>@challenger</code>) decouple production workloads from hardcoded version numbers, while key-value <em>tags</em> record workflow state (for example, <code>validation_status:approved</code>).</p>
+</div>
+<figure class="visual-intuition">
+  <pre class="mermaid">
+stateDiagram-v2
+    [*] --> Registered: log model + signature + digest
+    Registered --> Validation: automated checks (schema, offline eval)
+    Validation --> Staging: checks passed (tag @challenger)
+    Validation --> Quarantined: failed gate or digest mismatch
+    Staging --> Approved: owner review + sign-off
+    Staging --> Quarantined: regression detected
+    Approved --> Live: alias move (@champion -> vN)
+    Live --> Archived: superseded by v(N+1)
+    Archived --> Live: rollback (alias move -> vN)
+    Live --> Quarantined: incident / severe fault
+    Quarantined --> [*]
+    Archived --> [*]
+  </pre>
+  <figcaption><strong>Figure 3.2:</strong> Model registry lifecycle state machine. Artifact bytes remain immutable inside each state; promotions and rollbacks move mutable aliases after explicit gates.</figcaption>
+</figure>
 <h3 id="3.2.2" class="subsection-title">3.2.2 Training infrastructure</h3>
 <p>Training infrastructure runs jobs that fit model weights to training data. It provides compute, storage, schedulers, and data loaders for those jobs. Jobs may run on one machine or split work across many workers. Logs capture loss, settings, runtime, and hardware used for each run. Saved checkpoints let a long run resume after a failure. Resource limits keep one large job from starving other teams.</p>
 <p>A <em>training job</em> is one run that reads data and updates model weights. A <em>scheduler</em> decides which job gets compute and when. A <em>checkpoint</em> is a saved copy of weights and training state. A run can resume from a checkpoint after a crash.</p>
@@ -403,6 +574,47 @@
   <p>Step 3: Contrast the weights-only case. If only the epoch-7 parameters were saved, resume would restart the optimizer from empty state. Accumulated optimizer information (for example, momentum or adaptive-rate estimates built up over 7 epochs) would be lost, and the resumed run would follow a different trajectory from the uninterrupted run — even though the starting weights are identical. The model file looks recovered; the training run is not.</p>
   <p><strong>Answer:</strong> resume from the epoch-7 checkpoint with optimizer state intact, and accept replaying epoch 8. Sense-check: parameters and optimizer state are restored as a matched pair at the same step, so replay redoes work but never corrupts the run's position.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Training Cluster Scheduling Policies:</strong> Saying "a scheduler assigns compute" hides four distinct policies used on shared GPU/CPU clusters to prevent starvation, deadlocks, and wasted idle allocations:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Scheduling policy</th>
+        <th>Allocation mechanism</th>
+        <th>Problem solved</th>
+        <th>Trade-off / operational caveat</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Fair-share scheduling</strong></td>
+        <td>Divides compute equally across users or hierarchically across groups first, then users within each group (e.g., 3 teams get \(33.3\%\) each; inside a 3-user team each gets \(11.1\%\), inside a 2-user team each gets \(16.7\%\))</td>
+        <td>Prevents one large team or user from monopolizing cluster capacity</td>
+        <td>Pure first-come, first-served within a quota can deadlock if a critical maintenance job waits behind a stuck dependent job</td>
+      </tr>
+      <tr>
+        <td><strong>Priority scheduling (with preemption)</strong></td>
+        <td>Orders queues by job priority and may evict lower-priority running jobs to free resources immediately</td>
+        <td>Unblocks urgent retraining, incident fixes, or cluster maintenance jobs</td>
+        <td>Requires quotas/RBAC caps so untrusted users cannot starve others by tagging every job highest priority; evicted jobs lose work since their last checkpoint</td>
+      </tr>
+      <tr>
+        <td><strong>Gang scheduling</strong></td>
+        <td>All-or-nothing co-scheduling: holds resources back until <em>all</em> cooperating workers of a job are ready simultaneously</td>
+        <td>Eliminates partial-allocation deadlock and idle waiting during synchronous collective operations (e.g., <code>allreduce</code>)</td>
+        <td>Lowers utilization under heavy fragmentation if large jobs block waiting for the final slot</td>
+      </tr>
+      <tr>
+        <td><strong>Elastic scheduling</strong></td>
+        <td>Allows a job to start with any worker count in \([\text{min}, \text{max}]\) and re-forms the worker group on scale-up, scale-down, or node failure via a rendezvous barrier</td>
+        <td>Maintains progress on spot/preemptible instances instead of aborting the whole job on a single node loss</td>
+        <td>On membership change, surviving workers restart from checkpoint with unstable <code>RANK</code> and <code>WORLD_SIZE</code>; effective global batch size changes, so learning-rate scaling or dynamic batching must compensate</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>In practice, production clusters combine policies: hierarchical fair-share partitions team budgets, priority classes reserve preemption rights for production pipelines, and gang or elastic launch rules match the synchronization model of each training job. Whenever preemption or elastic membership churn is enabled, checkpoint frequency directly bounds wasted compute per interruption.</p>
+</div>
 <h3 id="3.2.3" class="subsection-title">3.2.3 Run records and lineage</h3>
 <p>Lineage links a model version back to its data, code, and settings. Run records store the exact inputs that produced a given result. With lineage, a team can rebuild a model and check the same score. Lineage also helps when a data fault is found after release. Teams can then find served models that used the faulty data.</p>
 <p>A <em>run record</em> is the saved plan for one training job. It lists the code version, the data snapshot, the settings, and the hardware. The data snapshot is a fixed copy or a fixed query with a time stamp. Both fix what the job read.</p>
@@ -411,6 +623,39 @@
 <p>Rebuilding checks the record. A rebuild uses the same code, data, and settings. It should reach a close score. A large gap means a record is missing a hidden input. Common hidden inputs are a manual file edit or a changed library version.</p>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> A model file with no run record cannot be audited or rebuilt with trust. Save the record at training time. Records added later from memory often miss the exact settings.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Typed lineage graph model (Artifacts, Executions, Contexts):</strong> Run records become machine-queryable when stored as a typed directed acyclic graph (DAG), following the ML Metadata pattern:</p>
+  <ul>
+    <li><strong>Artifact:</strong> A typed immutable input or output (e.g., raw snapshot, feature table, trained model, evaluation report).</li>
+    <li><strong>Execution:</strong> One concrete run of a pipeline step (e.g., preprocessing, training, evaluation) recording its runtime parameters, code commit, and resource telemetry.</li>
+    <li><strong>Event (directed edge):</strong> Connects an Artifact to an Execution as <code>INPUT</code> or <code>OUTPUT</code>. Walking <code>OUTPUT &rarr; Execution &rarr; INPUT</code> repeatedly answers <em>backward lineage</em> ("which dataset and code produced live model v17?"); walking forward answers <em>blast-radius impact</em> ("which deployed models consumed corrupted snapshot S42?").</li>
+    <li><strong>Context:</strong> Groups related Artifacts (via <em>Attributions</em>) and Executions (via <em>Associations</em>) under an experiment, pipeline run, project, or owner tag.</li>
+  </ul>
+</div>
+<figure class="visual-intuition">
+  <pre class="mermaid">
+flowchart LR
+  subgraph CTX["Context: pipeline_run_2026_12_10 (owner: fraud-team)"]
+    A1["Artifact: Snapshot S42"] -->|INPUT| E1["Execution: FeatureBuild"]
+    E1 -->|OUTPUT| A2["Artifact: FeatureView v9"]
+    A2 -->|INPUT| E2["Execution: Train (commit a1b2c3)"]
+    E2 -->|OUTPUT| A3["Artifact: Model v17"]
+    A3 -->|INPUT| E3["Execution: OfflineEval"]
+    E3 -->|OUTPUT| A4["Artifact: EvalReport v17"]
+  end
+  </pre>
+  <figcaption><strong>Figure 3.2b:</strong> Typed provenance DAG linking artifacts and executions through <code>INPUT</code>/<code>OUTPUT</code> events inside a shared run context, enabling both backward audit and forward impact queries.</figcaption>
+</figure>
+<div class="warning-box">
+  <p><strong>Why identical records can still fail exact bit-for-bit rebuilds (nondeterminism):</strong> Even with the same Git commit, data snapshot, and hyperparameters, ML training is not automatically deterministic. Four common hidden sources alter results between runs:</p>
+  <ul>
+    <li><strong>Unseeded or partial RNG state:</strong> Failing to seed <em>all</em> generators (language runtime, array library, framework CPU and multi-GPU generators, and data-loader worker processes) alters initialization, dropout masks, and mini-batch shuffling order.</li>
+    <li><strong>Floating-point non-associativity in parallel reductions:</strong> GPU kernels using atomic additions (e.g., scatter/atomic updates across threads) sum partial results in non-deterministic arrival order; because floating-point addition is not strictly associative, \((a + b) + c \ne a + (b + c)\), tiny rounding differences compound over epochs.</li>
+    <li><strong>Algorithm autotuning &amp; non-deterministic kernels:</strong> Convolution benchmarking (e.g., selecting the fastest cuDNN algorithm via live timing noise) can choose different kernels across runs; enforcing determinism (e.g., disabling benchmarking and enabling deterministic algorithms) trades execution speed for repeatability and raises errors on ops without deterministic implementations.</li>
+    <li><strong>Hardware, driver, and framework version drift:</strong> Exact reproducibility is not guaranteed across CPU vs. GPU devices, different accelerator architectures, CUDA/cuDNN revisions, or framework releases — making pinned container digests and runtime metadata essential for <em>statistical</em> equivalence checks when bit-exact parity is infeasible.</li>
+  </ul>
 </div>
 
 
@@ -474,6 +719,25 @@
 <p>Scoping the formula: the sum assumes the three steps run one after another. If steps run in parallel, total time is not a simple sum. Live systems often run steps in sequence per request, which matches the formula here.</p>
 
 <div class="key-concept">
+  <p><strong>Parallel fan-out and tail latency amplification:</strong> When a serving request splits work across \(k\) parallel dependencies — such as feature shards, retrieval partitions, or parallel ensemble/guardrail checks — and must wait for all \(k\) replies before merging, the stage latency is governed by the <em>slowest</em> dependency rather than the sum:</p>
+  \[
+  L_{\text{parallel}} = \max(L_1, L_2, \dots, L_k)
+  \]
+  <p>Assuming independent leaf latencies where each single call exceeds a slow threshold \(t\) with probability \(q = P(L_i > t)\), the probability that the entire request exceeds \(t\) is the complement of all \(k\) finishing on time:</p>
+  \[
+  P\bigl(L_{\text{parallel}} > t\bigr) = 1 - (1 - q)^k
+  \]
+  <p>Modest component-level tails therefore compound sharply with fan-out \(k\), dominating end-to-end latency budgets even when individual replicas appear healthy.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked calculation — how a 1% tail becomes 63% slow requests:</strong> Suppose each leaf server normally answers in 10 ms, but hits 1 s at p99 (\(q = 0.01\)).</p>
+  <p>Step 1 (single call, \(k = 1\)): \(P(L > 1\text{ s}) = 1 - (1 - 0.01)^1 = 0.01\), so 1 in 100 requests is slow.</p>
+  <p>Step 2 (fan-out to \(k = 100\) shards): \(P(L_{\text{parallel}} > 1\text{ s}) = 1 - 0.99^{100} \approx 1 - 0.366 = 0.634\), so roughly <strong>63% of user requests</strong> exceed 1 s.</p>
+  <p>Step 3 (even rarer tail, \(q = 10^{-4}\) across \(k = 2{,}000\) servers): \(1 - 0.9999^{2000} \approx 1 - 0.819 = 0.181\), so nearly <strong>18% of requests</strong> (almost 1 in 5) still hit the 1 s tail.</p>
+  <p><strong>Mitigation — hedged requests:</strong> Rather than retrying only after a hard timeout, the caller waits until a primary replica exceeds the expected p95 latency (a brief delay), then sends a duplicate request to a secondary replica and cancels whichever finishes second. In a distributed read benchmark across 100 servers (1,000 keys), adding a 10 ms hedging delay cut p99.9 latency from 1,800 ms to 74 ms while adding only 2% extra request load. Note that hedging is safe only for idempotent reads (such as feature or index lookups), not side-effecting writes.</p>
+</div>
+
+<div class="key-concept">
   <p><strong>A latency budget must name a percentile, not an average:</strong> \(L_{total}\) is not a single number — each request produces its own value, so over a time window \(L_{total}\) is a distribution. The mean of that distribution is a misleading budget measure: one very slow request inflates it, while a budget stated without a percentile cannot say <em>which</em> requests are covered. A usable budget therefore names a percentile, such as "\(L_{total}\) p95 ≤ 200 ms": at most 5% of requests may exceed 200 ms. The \(p\)-th percentile is the value at or below which \(p\)% of requests complete. Using the nearest-rank rule, rank it from the sorted samples as:</p>
   <p>\[ r = \lceil (p/100) \cdot n \rceil \]</p>
   <p>where \(n\) is the number of requests in the window and the percentile value is the \(r\)-th smallest sample. The team must fix the ranking rule and the window length in advance, because different rules give slightly different tail values on the same data.</p>
@@ -528,6 +792,50 @@
 </div>
 <div class="key-concept">
   <p><strong>Stack contract:</strong> Metrics raise the alarm, logs record key events, and traces follow one request across steps. Alert rules tie each signal to an owner and a next action. The stack is these parts working together, not four separate tools.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — The Four Golden Signals and Metric Types:</strong> Production monitoring stacks standardize what to watch through the <em>Four Golden Signals</em>: <strong>Latency</strong> (duration of requests — tracked <em>separately</em> for successes and errors, because fast 500s hide real latency and slow errors are worse), <strong>Traffic</strong> (demand rate, e.g., requests/sec or tokens/sec), <strong>Errors</strong> (explicit HTTP/RPC failures, implicit wrong outputs, or policy breaches such as exceeding a latency budget), and <strong>Saturation</strong> (fraction of the most constrained resource — memory, accelerator VRAM, queue depth, or disk — noting that tail latency spikes well before 100% utilization).</p>
+  <p>Each signal must be instrumented using the right metric type, because aggregation semantics differ across types:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Metric type</th>
+        <th>Behavior</th>
+        <th>Typical AI-serving example</th>
+        <th>Aggregation across replicas</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Counter</strong></td>
+        <td>Monotonically increasing value (resets only on process restart); analyze via <code>rate()</code></td>
+        <td>Total predictions, timeout errors, fallback invocations</td>
+        <td>Summable directly across instances and time windows</td>
+      </tr>
+      <tr>
+        <td><strong>Gauge</strong></td>
+        <td>Instantaneous snapshot value that may rise or fall freely</td>
+        <td>Active in-flight requests, GPU memory used, feature-cache occupancy</td>
+        <td>Snapshot statistics (sum, min, max, mean); never take <code>rate()</code></td>
+      </tr>
+      <tr>
+        <td><strong>Histogram</strong></td>
+        <td>Counts observations into buckets (plus <code>_sum</code> and <code>_count</code>); classic histograms use fixed cumulative buckets while native histograms use dynamic composite buckets</td>
+        <td>Feature-load duration, model inference latency, payload size</td>
+        <td><strong>Aggregatable:</strong> bucket counts sum cleanly across replicas, allowing valid cluster-wide quantiles (e.g., <code>histogram_quantile</code>) over any window</td>
+      </tr>
+      <tr>
+        <td><strong>Summary</strong></td>
+        <td>Computes pre-configured streaming \(\phi\)-quantiles client-side inside each process over a fixed window</td>
+        <td>Single-node debug percentiles when fleet aggregation is unnecessary</td>
+        <td><strong>Not aggregatable:</strong> pre-computed percentiles cannot be combined across pods or re-windowed later</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — Averaging percentiles and high-cardinality labels:</strong> Never average per-replica p95 or p99 values to estimate fleet latency. If 9 replicas report p95 = 20 ms while 1 overloaded replica serving heavy traffic reports p95 = 400 ms, the unweighted mean (58 ms) hides both traffic skew and true tail shape; always aggregate raw histogram buckets first, then compute the quantile. Separately, never attach unbounded values (such as <code>request_id</code>, <code>user_id</code>, or raw query strings) as metric labels — each unique label combination creates a new time series in memory, quickly exhausting monitoring storage. Put high-cardinality identifiers in logs and trace spans instead.</p>
 </div>
 <h3 id="3.4.2" class="subsection-title">3.4.2 Drift, quality, and feedback</h3>
 <p>Drift means live data or predictions have moved away from training patterns. Input drift can come from a new device, season, or user group. Outcome checks compare predictions with later true results when labels arrive. Falling quality may call for fresh data, a new model, or a fix upstream. Feedback data from live use then flows back to the data layer.</p>
@@ -601,6 +909,59 @@
 <p>Failure tests check these rules before release. A test can drop the feature feed. Another test can delay the model run past its budget. A third test can feed malformed requests. Each test checks that timeouts fire and fallbacks act as written.</p>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Weak contracts hide faults until users feel the effects. A vague boundary lets each team assume the other side checks the data. Name the checker in the contract, then test the failure path.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — End-to-End Component Contract Matrix:</strong> Translating the reference blueprint into testable interfaces requires stating inputs, outputs, measurable service-level indicators (SLIs), primary failure modes, and fail-safe behaviors at every component boundary:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Component</th>
+        <th>Input contract</th>
+        <th>Output contract</th>
+        <th>Key SLI / timing bound</th>
+        <th>Primary failure &amp; fail-safe action</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Data layer</strong></td>
+        <td>Raw batch files / streams with event timestamp, source tag, and schema version</td>
+        <td>Validated clean records, deterministic split assignments, and reason-coded quarantine records</td>
+        <td>Validation pass rate; ingestion lag within batch/stream SLA</td>
+        <td>Schema break or null spike &rarr; quarantine failing rows, alert feed owner, block downstream training snapshot</td>
+      </tr>
+      <tr>
+        <td><strong>Feature store</strong></td>
+        <td>Offline: <code>(entity_key, event_timestamp)</code>; Online: <code>entity_key</code> + feature-service name</td>
+        <td>Typed feature vector plus freshness status (<code>PRESENT</code> vs. <code>OUTSIDE_MAX_AGE</code>)</td>
+        <td>Online read p95/p99 latency (ms); freshness age \(\le\) TTL</td>
+        <td>Timeout or stale feature &rarr; fail closed on training join; serving applies product fallback (cached value, default, or safe action)</td>
+      </tr>
+      <tr>
+        <td><strong>Model registry</strong></td>
+        <td>Trained artifact bundle, model signature, code commit, data snapshot, evaluation report</td>
+        <td>Immutable version ID + digest; mutable alias resolution (e.g., <code>@champion &rarr; vN</code>)</td>
+        <td>Digest verification = \(100\%\); rollback pointer-move time (seconds)</td>
+        <td>Digest mismatch or failed gate &rarr; quarantine version, refuse promotion, retain previous live alias</td>
+      </tr>
+      <tr>
+        <td><strong>Serving layer</strong></td>
+        <td>Validated request payload matching model signature + resolved live feature vector</td>
+        <td>Prediction score/label, threshold action, and audit log (score, features, version ID, digest)</td>
+        <td>End-to-end \(L_{\text{total}}\) p95/p99 \(\le\) budget; explicit + policy error rate</td>
+        <td>Malformed input &rarr; reject early (4xx); slow dependency or bad release &rarr; timeout fallback or alias rollback</td>
+      </tr>
+      <tr>
+        <td><strong>Monitoring stack</strong></td>
+        <td>Golden-signal metrics (histograms/counters/gauges), version-tagged logs, propagated traces</td>
+        <td>Aggregated dashboards, owner-routed alerts with runbook action, feedback export for retraining</td>
+        <td>Alerting lag; tail-trace retention of error/high-latency requests</td>
+        <td>Dropped trace context or missing version tag &rarr; flag telemetry gap immediately; never silence unowned alerts</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Treating each row as an enforceable contract lets teams swap an underlying storage engine, trainer, or serving runtime independently while verifying boundary behavior through automated contract tests before production traffic arrives.</p>
 </div>
 
 

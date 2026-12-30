@@ -453,6 +453,37 @@
   <p><strong>Pitfall:</strong> Role prompts do not create real expertise. A "senior analyst" backstory changes style and wording; it does not add verified facts. Ground each role with retrieved sources and checks, or the crew will produce confident role-play instead of evidence.</p>
 </div>
 <p>Content teams use this shape for research-to-draft work, and hospitals can use a similar shape for a discharge summary: one agent gathers records, one drafts, and one checks completeness before a clinician reads it. The human still owns the final decision in both cases.</p>
+
+<div class="important-note">
+  <p><strong>Beyond role prompts — CrewAI Flows, structured contracts, and unified memory:</strong> In production, a role-based <code>Crew</code> is rarely exposed bare as the top-level orchestrator. CrewAI separates the deterministic outer control plane (<code>Flow</code>) from the collaborative inner team (<code>Crew</code>), and adds typed outputs plus unified memory so downstream code does not parse fragile free text.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>How it works</th>
+        <th>Production implication</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Flows (<code>Flow[MyModel]</code>)</strong></td>
+        <td>Event-driven orchestration using <code>@start()</code> and <code>@listen(...)</code> methods over a validated Pydantic state object (<code>self.state</code>), calling deterministic Python steps alongside Crews.</td>
+        <td>Keeps branching, retries, and state validation outside the LLM loop so only genuinely open-ended steps invoke a role team.</td>
+      </tr>
+      <tr>
+        <td><strong>Structured contracts (<code>output_pydantic</code> / <code>output_json</code>)</strong></td>
+        <td>Constrains a <code>Task</code> to produce a validated schema; results surface through <code>TaskOutput</code> and the final task populates <code>CrewOutput</code> (<code>.pydantic</code>, <code>.json_dict</code>, <code>.raw</code>, plus <code>token_usage</code>).</td>
+        <td>If conversion fails, structured fields are <code>None</code> and only <code>.raw</code> is populated — always guard downstream code for failed schema conversion before writing to enterprise systems.</td>
+      </tr>
+      <tr>
+        <td><strong>Unified Memory (<code>Memory</code>)</strong></td>
+        <td>Replaces separate short-term, long-term, and entity stores with a single API (<code>remember()</code>, <code>recall()</code>, <code>extract_memories()</code>) using composite scoring over semantic similarity, recency decay (half-life), and importance weights.</td>
+        <td>After each task, extracted facts are written and recalled into later task prompts; pass an explicit <code>scope</code> path and custom embedder/weights to avoid cross-task pollution and unexpected default embedding calls.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Note that a crew's final task becomes the entire <code>CrewOutput</code>. When auditing or debugging a multi-role chain, inspect <code>tasks_output</code> for every intermediate handoff rather than reviewing only the final document.</p>
+</div>
 <h3 id="15.1.4" class="subsection-title">15.1.4 Google ADK for Modular Agent Assembly</h3>
 <p>Google ADK provides building blocks for composing agents. Developers combine model calls, tools, memory, and sub-agents. Agents can be nested, so a parent agent delegates to child agents. Session and state services keep run context across steps. The same agent can be exposed through an API or a chat interface. This modular assembly supports reuse across several applications.</p>
 <div class="key-concept">
@@ -463,6 +494,42 @@
 </div>
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Nesting adds failure paths. A parent may wait on a child that never returns, or two children may give conflicting results. Set per-child time limits, define how conflicts are resolved, and log which child produced each fact before the parent uses it.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond nesting — Google ADK workflow primitives, scoped state, artifacts, and callbacks:</strong> ADK separates deterministic orchestration from LLM delegation and binds every mutation to an event stream so production runs remain traceable and restartable.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Primitive</th>
+        <th>Mechanism</th>
+        <th>Key production rule or caveat</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Template workflow agents</strong> (<code>SequentialAgent</code>, <code>ParallelAgent</code>, <code>LoopAgent</code>)</td>
+        <td>Deterministic parents that run sub-agents in order, concurrently on independent branches, or repeatedly until <code>max_iterations</code> or an event with <code>escalate=True</code> (such as the built-in <code>exit_loop</code> tool).</td>
+        <td>In <code>ParallelAgent</code>, branches do not share conversation history and events interleave non-deterministically — write each branch to a distinct <code>output_key</code> and read those keys in a later step. In <code>LoopAgent</code>, Python defaults <code>max_iterations=None</code>, so always cap iterations explicitly. Newer ADK releases deprecate template workflow classes in favor of graph-based workflows.</td>
+      </tr>
+      <tr>
+        <td><strong>State scope prefixes</strong> (<code>session.state</code>)</td>
+        <td>Key prefixes route storage automatically: unprefixed = single session; <code>user:</code> = shared across sessions for one user; <code>app:</code> = shared globally across all users; <code>temp:</code> = ephemeral to the current invocation (shared by parent and sub-agents in that invocation, then discarded).</td>
+        <td>Mutate state through the callback/tool <code>Context</code> (<code>context.state[k] = v</code>), never directly on a fetched <code>Session</code> object, so updates are recorded in <code>EventActions.state_delta</code> and committed via <code>SessionService.append_event()</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Artifacts</strong> (<code>ArtifactService</code>)</td>
+        <td>Stores versioned binary payloads (PDFs, images, generated reports) outside <code>session.state</code>, scoped per session or per user (with a <code>user:</code> filename prefix) and tracked via <code>EventActions.artifact_delta</code>.</td>
+        <td>Keep large blobs out of conversation events and state dictionaries; pass artifact filenames through state and load binary bytes lazily inside tools or callbacks.</td>
+      </tr>
+      <tr>
+        <td><strong>Lifecycle callbacks</strong> (<code>before_model_callback</code>, <code>after_tool_callback</code>, etc.)</td>
+        <td>Hooks receiving <code>Context</code> (unifying earlier <code>CallbackContext</code>/<code>ToolContext</code> aliases) to inspect or rewrite LLM requests, responses, tool arguments, and tool outputs deterministically.</td>
+        <td>Enforce policy checks, request augmentation, and artifact persistence inside callbacks rather than trusting prompt instructions alone.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Watch backend differences when moving from local testing to production: <code>InMemorySessionService</code> drops all prefixes on restart, and managed services such as <code>VertexAiSessionService</code> do not expose standalone <code>get_user_state()</code> outside an active session.</p>
 </div>
 <h3 id="15.1.5" class="subsection-title">15.1.5 Choosing a Framework for the Task</h3>
 <p>Framework choice follows workflow shape, not brand preference. A cyclic workflow with retries fits a graph model well. A single agent with many tools fits an agent loop. A named team of roles fits a crew model. A nested set of reusable agents fits modular assembly. Teams should prototype the riskiest step before committing to a framework.</p>
@@ -508,6 +575,47 @@
   </tbody>
 </table>
 <p>Pick by workflow shape: cyclic work needs a graph, live tool choice needs a loop, named roles need a crew, and reusable nested parts need modular assembly.</p>
+
+<div class="important-note">
+  <p><strong>Additional framework paradigms beyond the core four:</strong> The comparison table above covers four widely used options, but production systems also rely on four distinct architectural paradigms that solve problems outside those four defaults — typed data-flow orchestration, event-driven step pipelines, strict dependency injection, and replay-based durable execution.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Framework / Paradigm</th>
+        <th>Execution model</th>
+        <th>State &amp; durability</th>
+        <th>Pick it when</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>AutoGen → Microsoft Agent Framework</strong></td>
+        <td>AutoGen paired an event-driven core with high-level <code>Team</code> chats (and experimental broadcast <code>GraphFlow</code>); Microsoft Agent Framework shifts to typed, data-flow <code>Workflow</code> graphs where edges route messages directly to concurrent executors.</td>
+        <td>Single-process composition by default (with external durable wrappers such as Temporal available for long-running event histories).</td>
+        <td>Enterprise .NET/Python teams needing multi-agent data-flow pipelines with automatic schema inference and hosted tools.</td>
+      </tr>
+      <tr>
+        <td><strong>LlamaIndex Workflows</strong></td>
+        <td>Async event-driven steps where each step accepts and returns typed Pydantic <code>Event</code> models; fan-out emits <code>list[Event]</code> and branches are plain Python <code>if</code> statements.</td>
+        <td>Ephemeral by default; manual snapshots via <code>Context.to_dict()</code>/<code>from_dict()</code> on step completion, or automatic step-journal replay via a DBOS runtime plugin (<code>DBOSRuntime</code>).</td>
+        <td>Document-heavy RAG pipelines that want ordinary Python control flow, explicit JSON-serializable events, and non-serializable clients kept in <code>Resource</code> factories.</td>
+      </tr>
+      <tr>
+        <td><strong>PydanticAI</strong></td>
+        <td>Type-safe agent wrapper using Python dependency injection (<code>deps_type</code> accessed via <code>RunContext[MyDeps]</code>) and validated structured outputs (<code>output_type</code> via tool output, native JSON schema, or prompted output).</td>
+        <td>Pluggable durability wrappers (e.g., <code>TemporalDurability</code>, <code>DBOSDurability</code>) plus step-snapshot persistence; state functions must remain deterministic during replay.</td>
+        <td>Teams prioritizing static type checking, isolated unit testing with mock dependencies, and strict schema guarantees across tool and model boundaries.</td>
+      </tr>
+      <tr>
+        <td><strong>Durable execution engines</strong> (e.g., Temporal, DBOS)</td>
+        <td>Orthogonal runtime layer below any agent SDK: wraps each non-deterministic LLM call or tool call as a retryable <em>Activity</em> while keeping orchestration logic deterministic via an append-only event history.</td>
+        <td>Survives crashes, process restarts, and multi-day human waits; replays completed activities from the journal and retries only the in-flight call (at-least-once semantics).</td>
+        <td>Long-running, high-stakes workflows spanning hours or days where losing progress or re-running non-idempotent API calls is unacceptable.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Treat durable execution as complementary rather than mutually exclusive: you can run a Microsoft Agent Framework workflow or a PydanticAI agent <em>inside</em> Temporal so each model round trip becomes a durable, timeout-bounded Activity.</p>
+</div>
 <div class="example-box">
   <p><strong>Worked choice:</strong> A claims agent must retrieve documents, loop back when a page is missing, and pause for an adjuster above a set amount. That is a cyclic workflow with an approval pause, so a graph model fits. A shopping assistant that searches, compares, and books based on live prices fits an agent loop instead. <strong>Sense-check:</strong> name the riskiest step — the loop, the live tool choice, the role handoff, or the nesting — and prototype that step first.</p>
 </div>
@@ -610,6 +718,47 @@
   </table>
   <p>For example, a policy might open after 20 failures within 60 seconds, stay open for 30 seconds, then admit 3 probes in Half-Open state. Those numbers are example settings to tune per service, not constants. The interaction with retries matters most: retry logic must treat an Open-state rejection as "do not retry now," not as another transient failure to retry immediately — otherwise the breaker and the retry policy fight each other and the failing service never rests.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Enterprise identity &amp; delegation — beyond "use a scoped token":</strong> When an agent calls downstream APIs on behalf of a user, static API keys erase attribution and wide user tokens violate least privilege. Two orthogonal choices determine how enterprise authorization works: <em>how credentials travel across hops</em> and <em>which policy model decides access</em>.</p>
+  <ul>
+    <li><strong>Delegated user access — OAuth 2.0 Token Exchange (RFC 8693):</strong> The agent exchanges the incoming token via <code>grant_type=urn:ietf:params:oauth:grant-type:token-exchange</code> at a Security Token Service, narrowing scope and binding the new token explicitly to the target <code>audience</code> or <code>resource</code> URI (RFC 8707). The authorization server verifies client authentication so a leaked bearer token cannot be pivoted arbitrarily into other services.</li>
+    <li><strong>Workload identity (non-human callers) — SPIFFE / mTLS:</strong> For background jobs or agent-to-service hops without a live user, workloads authenticate with short-lived cryptographic identities (for example X.509-SVID certificates over mutual TLS per RFC 8705, carrying a URI SAN identity) instead of long-lived secrets in config files.</li>
+  </ul>
+  <table>
+    <thead>
+      <tr>
+        <th>Authorization model</th>
+        <th>How access is decided</th>
+        <th>Fit for enterprise agents</th>
+        <th>Key scaling or design limitation</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>RBAC</strong> (ANSI INCITS 359)</td>
+        <td>Maps users to global roles, and roles to permission sets (e.g., <code>billing_agent</code>, <code>viewer</code>).</td>
+        <td>Simple baseline for coarse service boundaries and tool-level permissions.</td>
+        <td>Causes <em>role explosion</em> when access depends on specific documents, folders, or projects.</td>
+      </tr>
+      <tr>
+        <td><strong>ABAC</strong> (NIST SP 800-162)</td>
+        <td>Evaluates policies at request time over subject, object, action, and environment attributes (e.g., region, data classification, time).</td>
+        <td>Enforces dynamic rules such as residency checks, risk tiers, and time-bounded approvals.</td>
+        <td>No precomputed grant list; auditing "who can read record X?" requires policy simulation across attributes.</td>
+      </tr>
+      <tr>
+        <td><strong>ReBAC</strong> (e.g., Zanzibar)</td>
+        <td>Stores a graph of relation tuples (<code>object#relation@user</code>) and resolves inherited permissions via rewrite rules (e.g., folder viewer → document viewer).</td>
+        <td>Natural match for multi-tenant workspaces, RAG document ACLs, and hierarchical enterprise resources.</td>
+        <td>Requires consistent causal replication and graph evaluation infrastructure to avoid stale revocations.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfall — token passthrough and the confused deputy:</strong> A tool server or MCP proxy must <strong>never</strong> accept an access token that was not issued specifically for it (verify the <code>aud</code> claim), and must <strong>never</strong> forward the client's token blindly to an upstream API — doing so breaks OAuth service boundaries and lets a compromised tool reuse the caller's token elsewhere. Obtain a separate, target-scoped token for every upstream hop. Likewise, when a proxy uses one static client ID to call a third-party identity provider on behalf of multiple clients, an existing consent cookie can silently skip consent for a malicious client (the <em>confused-deputy</em> attack): enforce per-client consent storage bound to each <code>client_id</code>, exact string matching on <code>redirect_uri</code>, single-use CSRF <code>state</code> parameters set only after consent, and <code>__Host-</code> / <code>Secure</code> / <code>HttpOnly</code> / <code>SameSite=Lax</code> cookies if cookie-backed.</p>
+</div>
 <h3 id="15.2.3" class="subsection-title">15.2.3 Deployment, Release, and Change Control</h3>
 <p>Production agents run as versioned services with fixed releases. A release pins the model, prompt, tools, and graph version. Staged rollout sends a small share of traffic to the new version. Rollback returns traffic to the prior version on errors. Change records link each release to its tests and approvals. This control makes faults traceable to a specific release.</p>
 <div class="key-concept">
@@ -617,6 +766,47 @@
 </div>
 <div class="example-box">
   <p><strong>Worked trace — a rollout that goes wrong:</strong> Release 12 of a support agent is sent 5 percent of traffic. Error alerts rise within the hour, and traces show the new prompt misroutes billing tickets. The team rolls back to Release 11 for all traffic. The change record for Release 12 still holds its pinned prompt, test results, and approvals, so the team can reproduce the fault and fix it offline. <strong>Sense-check:</strong> only 5 percent of users saw the fault, and the pinned versions make the cause traceable.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond canary releases — additional rollout modes and in-flight checkpoint compatibility:</strong> Canary shifting is only one safe-deployment strategy. Choosing the right mode depends on whether the change is risky for live users, needs paired comparison, or must coexist with paused multi-day agent runs.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>Traffic &amp; side-effect handling</th>
+        <th>Best use for agent releases</th>
+        <th>Watch-out / cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Shadow (traffic mirroring)</strong></td>
+        <td>Duplicates a percentage of live requests to the new version while returning <em>only</em> the existing production version's output to callers; shadow responses are logged for comparison.</td>
+        <td>Validating latency, schema validity, error rate, and reasoning quality of a new prompt or model with zero user impact.</td>
+        <td>Must disable or sandbox write tools on the shadow copy (otherwise writes execute twice), and mirror traffic consumes extra token/bandwidth budget.</td>
+      </tr>
+      <tr>
+        <td><strong>Blue-green deployment</strong></td>
+        <td>Two full, logically separated production pools run simultaneously (<em>blue</em> = current, <em>green</em> = new); after internal validation, routing flips atomically (or in waves) to green while blue remains hot for instant rollback.</td>
+        <td>Major runtime, framework, or infrastructure upgrades requiring fast cutover and zero-downtime fallback.</td>
+        <td>Temporarily doubles peak compute cost and requires state stores to remain compatible across both pools during switchover.</td>
+      </tr>
+      <tr>
+        <td><strong>A/B experimentation</strong></td>
+        <td>Splits comparable cohorts deterministically (e.g., by user or session hash) across pinned versions for a statistically meaningful window to compare task completion, cost, and latency.</td>
+        <td>Deciding between competing prompts, toolsets, or model tiers where offline benchmarks do not capture real user behavior.</td>
+        <td>Use sticky routing so one conversation never flips mid-thread between two versions.</td>
+      </tr>
+      <tr>
+        <td><strong>Rainbow deployment (version pinning)</strong></td>
+        <td>Keeps multiple active worker deployment versions alive simultaneously (keyed by Build ID); new runs start on the current/ramping version while older versions drain existing runs to completion.</td>
+        <td>Long-running stateful or durable-execution agents whose workflows survive restarts and human pauses across multiple deployments.</td>
+        <td>Higher operational complexity to retire old Build IDs and enforce minimum retention/drain windows.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Handling in-flight checkpoints during release:</strong> A paused graph or durable workflow may resume hours later under a different code build. Use one of two versioning behaviors: <em>Pinned</em> (recommended for short-lived runs finishing before retirement) keeps each execution on the exact build where it started so breaking graph changes never corrupt replay; <em>Auto-Upgrade</em> (for multi-week runs outliving builds) routes in-progress executions onto newer workers and therefore requires replay-safe branching — such as <code>patched()</code> guards that execute legacy branches during replay and new branches only for fresh executions — plus backward-compatible state schemas (additive optional fields rather than renamed or deleted keys).</p>
 </div>
 
 <h2 id="15.3" class="section-title">15.3 Observability and Scaling</h2>
@@ -702,6 +892,37 @@
   <p><strong>Scope:</strong> Adding workers helps only until a shared limit is hit: the model provider's rate limit, a tool's rate limit, or the shared state store. Past that point, more workers add waiting and errors, not speed. Concurrency limits exist to stop workers from pushing past those shared limits.</p>
 </div>
 <p>Caching helps when many runs retrieve the same policy page or call the same stable tool. Caching hurts when data changes quickly, because a stale cached result looks fresh. Cache only results whose freshness rules are clear, and stamp cached entries with an expiry.</p>
+
+<div class="important-note">
+  <p><strong>Caching tiers and queue-driven autoscaling for agent workloads:</strong> Production agents rarely rely on a single cache or on CPU-based autoscaling. Match the cache layer to what repeats, and scale workers from queue backlog rather than processor load.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Cache tier</th>
+        <th>What is cached</th>
+        <th>Key pitfall / invalidation rule</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Exact tool / retrieval cache</strong></td>
+        <td>Deterministic read-only API or retrieval responses keyed by canonical tool name, normalized arguments, and data version.</td>
+        <td>Always include tenant ID and caller permission scope (ACL hash) in the cache key so one user's authorized record is never served to another user.</td>
+      </tr>
+      <tr>
+        <td><strong>Provider prompt (prefix) cache</strong></td>
+        <td>Repeated leading KV-state prefix in the order <code>tools</code> → <code>system</code> → <code>messages</code>, marked via cache breakpoints (or automatic moving breakpoints) with short TTLs (typically 5 min, refreshed on hit, or 1 hr at higher write cost).</td>
+        <td>The TTL starts when the request begins, not when streaming finishes — long tool waits or 4-minute generations eat into the window. Putting dynamic timestamps or request IDs early in <code>system</code> invalidates the entire downstream prefix.</td>
+      </tr>
+      <tr>
+        <td><strong>Semantic response cache</strong></td>
+        <td>Final answers indexed by embedding similarity for paraphrased user queries.</td>
+        <td>Highest false-hit risk: subtle differences (dates, account IDs, negations) can return a confident wrong answer; restrict to low-risk static FAQ traffic with strict similarity thresholds.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why CPU autoscaling fails async agent workers:</strong> An agent worker spends most of its wall-clock time waiting on remote LLM streams, tool HTTP calls, or databases, so CPU utilization stays low even while the job queue backs up. Autoscale instead on <em>external queue metrics</em> (for example <code>queue_messages_ready</code> or <code>queue_consumer_lag</code> divided by target jobs per worker via Kubernetes HPA <code>autoscaling/v2</code> <code>External</code> metrics or KEDA). External/object metrics also enable <em>scale-to-zero</em> (<code>minReplicas: 0</code>), whereas CPU/memory metrics cannot wake a workload once zero Pods remain — note the trade-off is cold-start latency, so keep durable queues in front of bursty workers. Combine autoscaling with explicit <em>backpressure</em>: cap in-flight concurrency, prioritize interactive turns over batch runs, and shed excess arrivals fast (returning HTTP <code>429</code> with retry hints) before upstream rate limits cascade.</p>
+</div>
 <h3 id="15.3.3" class="subsection-title">15.3.3 Capacity Sizing for Concurrent Runs</h3>
 <p>Capacity sizing starts from arrival rate and run duration. Let \( \lambda \) be requests per second and \( S \) be seconds per run. Required concurrent runs \( N \) satisfy the relation below.</p>
 <p>\[ N \ge \lceil \lambda S \rceil \]</p>
@@ -736,6 +957,57 @@
 </div>
 <div class="example-box">
   <p><strong>Worked trace — same floor, different safety:</strong> An agent receives \(48\) requests per minute (\( \lambda = 0.8\) requests per second) and each run occupies a worker for \(S = 10\) seconds on average. The offered load is \(a = \lambda S = 0.8 \times 10 = 8\) worker-equivalents. Sizing at the floor gives \(N = 8\) workers and \(\rho = 8/8 = 1.00\) — the formula is met, but there is no slack. Sizing for \(\rho_{\text{target}} = 0.70\) gives \(N \ge \lceil 8 / 0.70 \rceil = \lceil 11.43 \rceil = 12\) workers, for an actual utilisation of \(\rho = 8/12 \approx 0.67\). Now suppose the long tail pushes the <em>mean</em> duration from \(10\) to \(13\) seconds at the same arrival rate: the offered load becomes \(0.8 \times 13 = 10.4\), and the same target requires \(N \ge \lceil 10.4 / 0.70 \rceil = \lceil 14.86 \rceil = 15\) workers. <strong>Sense-check:</strong> Little's law uses the mean \(S\), so a percentile such as \(p95\) is a diagnostic that the mean may be drifting — recompute with the new measured mean rather than substituting the percentile into the formula. A percentile-based stress check is a separate, deliberately conservative planning exercise.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Queueing beyond Little's law — Erlang-C, variance penalty, and retry amplification:</strong> Little's law tells you how many workers are <em>busy</em>, not how long arrivals <em>wait in the queue</em>. For \(c\) identical workers with offered load \(a = \lambda S\) (where \(\mu = 1/S\)) and utilisation \(\rho = a/c &lt; 1\), let \(c_a^2 = \mathrm{Var}(A)/\mathbb{E}[A]^2\) and \(c_s^2 = \mathrm{Var}(S)/\mathbb{E}[S]^2\) be the squared coefficients of variation of interarrival times and run durations (\(c_s^2 = 0\) deterministic, \(1\) exponential, \(&gt;1\) heavy-tailed). The Allen–Cunneen / Kingman–Whitt approximation for mean queue wait \(W_q\) is:</p>
+  \[
+  W_q \approx \frac{c_a^2 + c_s^2}{2} \cdot \frac{C(c, a)}{c(1 - \rho)} \cdot S
+  \]
+  <p>Here \(C(c, a)\) is the <em>Erlang-C</em> probability that all \(c\) workers are busy when a job arrives, computed stably without factorials via the Erlang-B recursion \(B_0 = 1\), \(B_k = a B_{k-1}/(k + a B_{k-1})\), then \(C(c, a) = B_c / \bigl(1 - \rho(1 - B_c)\bigr)\). Notice the three compounding factors: <em>variability</em> \((c_a^2 + c_s^2)/2\), <em>contention probability</em> \(C(c,a)\), and the <em>congestion pole</em> \(1/(1-\rho)\). The approximation is exact for \(M/M/c\) (\(c_a^2 = c_s^2 = 1\)) and reduces to Kingman's \(G/G/1\) form when \(c=1\). Wait time grows superlinearly both as \(\rho \to 1\) <em>and</em> as run-duration variance grows — explaining mathematically why heavy-tailed agent runs destroy responsiveness long before workers reach 100% utilisation.</p>
+  <p><strong>Retry amplification of offered load:</strong> If each attempt fails and independently re-enters the queue with probability \(p_r &lt; 1\), the expected attempts per logical request follow a geometric series \(M = \sum_{i \ge 0} p_r^i = 1/(1 - p_r)\). Substitute the <em>effective</em> arrival rate \(\lambda_{\text{eff}} = \lambda / (1 - p_r)\) into \(a_{\text{eff}} = \lambda_{\text{eff}} S\) when checking stability (\(\rho_{\text{eff}} &lt; 1\)). For our \(a = 8\) workload, a \(p_r = 0.15\) retry rate raises offered load to \(8 / 0.85 \approx 9.41\), and \(p_r = 0.25\) raises it to \(8 / 0.75 \approx 10.67\) — pushing a 10-worker fleet past saturation into unbounded queue growth.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked comparison — why 3 fewer workers or a heavy tail multiply queue wait (\(a = 8, S = 10\,\text{s}, c_a^2 = 1\)):</strong></p>
+  <table>
+    <thead>
+      <tr>
+        <th>Workers \(c\)</th>
+        <th>Utilisation \(\rho\)</th>
+        <th>Wait prob. \(C(c, 8)\)</th>
+        <th>\(W_q\) (\(c_s^2 = 1\), exp.)</th>
+        <th>\(W_q\) (\(c_s^2 = 4\), moderate tail)</th>
+        <th>\(W_q\) (\(c_s^2 = 9\), heavy tail)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>12</strong></td>
+        <td>0.67</td>
+        <td>0.140</td>
+        <td>0.35 s</td>
+        <td>0.87 s</td>
+        <td>1.75 s</td>
+      </tr>
+      <tr>
+        <td><strong>10</strong></td>
+        <td>0.80</td>
+        <td>0.409</td>
+        <td>2.05 s</td>
+        <td>5.11 s</td>
+        <td>10.23 s</td>
+      </tr>
+      <tr>
+        <td><strong>9</strong></td>
+        <td>0.89</td>
+        <td>0.653</td>
+        <td>6.53 s</td>
+        <td>16.33 s</td>
+        <td>32.67 s</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Sense-check:</strong> Removing just 3 workers (from \(c = 12\) to \(c = 9\)) raises utilisation from 0.67 to 0.89, yet multiplies expected queue wait by nearly \(19\times\) — and under heavy-tailed durations (\(c_s^2 = 9\)), a job waits \(32.67\,\text{s}\) before a \(10\,\text{s}\) run even starts (mean total sojourn \(W = W_q + S \approx 42.67\,\text{s}\)). Because the formula assumes FCFS stationarity and independent arrivals/services, treat bursty traffic (\(c_a^2 &gt; 1\)) even more conservatively and validate with load tests.</p>
 </div>
 
 <h2 id="15.4" class="section-title">15.4 Multimodal Agents</h2>
@@ -795,6 +1067,22 @@
     </tbody>
   </table>
   <p>For a production agent, the choice is usually driven by two questions rather than leaderboard accuracy: must a missing modality (no audio, a blank photo) degrade the system gracefully, which favours late fusion — and must every cross-modal claim be auditable channel by channel, which also favours keeping per-modality extractions separate before they are combined?</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Multimodal context budgets — patch tokenization and video frame sampling:</strong> Images and video consume context far faster than text, and providers bill them in discrete visual patches rather than raw pixels. For a patch-based vision encoder using \(28 \times 28\) pixel patches (for example the Claude vision pipeline), an image of width \(W\) and height \(H\) costs:</p>
+  \[
+  T_{\text{img}} = \left\lceil \frac{W}{28} \right\rceil \times \left\lceil \frac{H}{28} \right\rceil
+  \]
+  <p>Providers enforce both a <em>long-edge limit</em> and a <em>visual-token budget</em>, resizing oversized inputs while preserving aspect ratio (for example standard tier: 1,568 px edge / 1,568 visual tokens; high-resolution tier: 2,576 px edge / 4,784 visual tokens). Thus a \(1000 \times 1000\) px image uses \(36 \times 36 = 1{,}296\) tokens unresized, whereas a \(1920 \times 1080\) px screenshot (\(69 \times 39 = 2{,}691\) raw patches) is downscaled on the standard tier to \(1456 \times 819\) px (\(52 \times 30 = 1{,}560\) tokens). For <em>live video</em>, sampling rate dominates spend: common voice/vision orchestrators sample roughly 1 frame/s while the user speaks and 1 frame every 3 s while idle, encoding each frame (e.g., resized to \(1024 \times 1024\)) as an inline image message or native stream frame.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Pitfalls — coordinate skew, silent video drops, and stalled voice turns:</strong></p>
+  <ul>
+    <li><strong>Resize-driven coordinate skew:</strong> The visual-token cap can force downscaling even when both edges sit below the edge limit (e.g., an A4 scan at \(1075 \times 1520\) px needs \(39 \times 55 = 2{,}145\) tokens, triggering a resize on a 1,568-token tier). Always compute bounding-box and click coordinates against the <em>resized</em> dimensions returned to the model — mapping against the original edge limit shifts every target off mark. Note also that computer-use tool results often reject oversized images outright rather than auto-resizing them.</li>
+    <li><strong>Silent video frame drops:</strong> Enabling live video input against an audio-only realtime model can silently ignore every video frame without raising an error, leaving the agent answering blind. Validate modality capability at startup and log frame counts per session.</li>
+    <li><strong>VAD-without-transcript stalls:</strong> In cascaded voice pipelines (VAD → STT → LLM → TTS), voice activity detection may hear speech or noise that STT never transcribes (provider error, echo-cancellation warmup, unintelligible audio), leaving the agent waiting silently forever. Configure a bounded <code>transcription_timeout</code> and distinguish brief non-speech sounds from genuine dropped turns before reprompting.</li>
+  </ul>
 </div>
 <h3 id="15.4.2" class="subsection-title">15.4.2 Multimodal Action and Output</h3>
 <p>Agents can answer with text, speech, images, or charts. A spoken reply suits hands-free and low-vision use. A chart suits trend data better than a paragraph. Output choice should match the user device and task. The same facts should stay consistent across output forms. Generated media needs the same checks as generated text.</p>

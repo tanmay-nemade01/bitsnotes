@@ -7,6 +7,76 @@ export interface ParsedLectureHtml {
   quizSectionContent: string;
 }
 
+export interface HtmlSeoMeta {
+  description: string;
+  keywords: string[];
+  noindex: boolean;
+}
+
+function decodeHtmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#x27;/gi, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&nbsp;/gi, ' ');
+}
+
+function parseTagAttributes(tag: string): Record<string, string> {
+  const attrs: Record<string, string> = {};
+  const attrRe = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let match: RegExpExecArray | null;
+  while ((match = attrRe.exec(tag)) !== null) {
+    const key = match[1].toLowerCase();
+    const rawValue = match[2] !== undefined ? match[2] : (match[3] ?? '');
+    attrs[key] = decodeHtmlEntities(rawValue).replace(/\s+/g, ' ').trim();
+  }
+  return attrs;
+}
+
+/**
+ * Extract SEO metadata (<meta name="description">, <meta name="keywords">,
+ * and noindex directive from <meta name="robots">) from a raw lecture HTML file.
+ */
+export function extractHtmlSeoMeta(htmlContent: string): HtmlSeoMeta {
+  const headMatch = htmlContent.match(/<head[^>]*>([\s\S]*?)<\/head>/i);
+  const scope = headMatch ? headMatch[1] : htmlContent;
+
+  let description = '';
+  const keywords: string[] = [];
+  const seenKeywords = new Set<string>();
+  let noindex = false;
+
+  const metaTags = scope.match(/<meta\b[^>]*>/gi) || [];
+  for (const tag of metaTags) {
+    const attrs = parseTagAttributes(tag);
+    const name = (attrs.name || '').toLowerCase();
+    const content = attrs.content || '';
+    if (!name || !content) continue;
+
+    if (name === 'description' && !description) {
+      description = content;
+    } else if (name === 'keywords') {
+      for (const part of content.split(',')) {
+        const cleaned = part.trim();
+        if (!cleaned) continue;
+        const lower = cleaned.toLowerCase();
+        if (!seenKeywords.has(lower)) {
+          seenKeywords.add(lower);
+          keywords.push(cleaned);
+        }
+      }
+    } else if (name === 'robots' && /\bnoindex\b/i.test(content)) {
+      noindex = true;
+    }
+  }
+
+  return { description, keywords, noindex };
+}
+
 /**
  * Wrap every top-level selector in a content <style> block with
  * `.lecture-notes-wrapper` so the lecture's own CSS cannot leak into the

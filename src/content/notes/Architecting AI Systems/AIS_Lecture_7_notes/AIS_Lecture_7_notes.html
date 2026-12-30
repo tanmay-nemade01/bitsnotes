@@ -294,6 +294,15 @@
   <figcaption><strong>Figure 7.1:</strong> The model proposes and the surrounding code checks, then runs or refuses the action.</figcaption>
 </figure>
 <p>Two habits keep this step sound. First, give the model only the facts and tools it needs for this step. Extra text wastes space and can pull the choice off track. Second, treat every model output as untrusted until code checks its form and limits. A well formed call with the wrong target is still a wrong call.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Why LLMs Are Stateless, and How Structured Tool Calls Are Actually Emitted.</strong> Every inference call to an LLM runs against a stateless, ephemeral context window. Providers avoid storing conversational state inside model replicas because holding active sessions in memory forces session affinity, wastes capacity during idle pauses, and complicates horizontal scaling and recovery. The surrounding agent controller therefore owns all state and sends the full curated message sequence—typically role-separated into <code>system</code> instructions, <code>user</code> goal, <code>assistant</code> proposals with <code>tool_calls</code>, and <code>tool</code> observations linked by call identifier—on every turn. At the API boundary, tool schemas are serialized into tokens that the model reads, and the model's generated structured call is parsed back into typed JSON objects for the controller.</p>
+</div>
+<div class="key-concept">
+  <p><strong>Constrained Decoding (Strict Mode Mechanics):</strong> When a model generates a JSON tool call purely through unconstrained sampling, a single stray comma, unclosed brace, or invented key breaks parsing. Constrained decoding prevents syntax errors <em>during</em> token generation rather than rejecting them afterward. At decoding step \(t\), the model produces raw vocabulary logits \(\boldsymbol{\alpha} = \operatorname{LM}(\tilde{S}_t, \boldsymbol{\theta})\) over vocabulary \(\mathcal{V}\). A grammar tracker—compiled from the tool's JSON Schema into a finite-state machine (for regular constraints) or a pushdown automaton (for recursive context-free grammars)—determines which next tokens remain valid prefixes of the schema and applies a mask:</p>
+  <p>\[ \tilde{\alpha}_v = \begin{cases} \alpha_v & \text{if token } v \text{ preserves a valid schema derivation from } \tilde{S}_t, \\ -\infty & \text{otherwise,} \end{cases} \qquad \tilde{s}_{t+1} \sim \operatorname{Categorical}\!\left(\operatorname{softmax}(\tilde{\boldsymbol{\alpha}})\right) \]</p>
+  <p>Masking invalid logits to \(-\infty\) assigns them zero probability after softmax while preserving the relative probabilities among all grammar-valid tokens. Modern engines (such as pushdown-automaton decoders with adaptive token mask caches) precompute validity for the vast majority of tokens that depend only on the current rule state—leaving less than 1% context-dependent tokens to evaluate at runtime on typical JSON grammars—keeping per-token masking overhead to tens of microseconds. Crucially, constrained decoding guarantees <strong>syntactic compliance</strong>, never <strong>semantic correctness</strong>: a perfectly valid call to <code>refund_order(order_id="4521")</code> still causes harm if the model misread the target ID from an observation, which is why controller-side validation remains mandatory.</p>
+</div>
 <h3 id="7.1.3" class="subsection-title">7.1.3 Limits of the LLM alone</h3>
 <p>An LLM alone has no access to live data unless a tool brings that data into its context. It can state facts with confidence even when those facts are wrong, so its output needs checking. Its knowledge is fixed at training time and goes stale for changing topics. It also works within a fixed context window, so long histories must be trimmed or summarised. Its output can vary between runs, which makes behaviour harder to test and repeat. These limits explain why an agent needs tools for facts, memory for state, and rules for bounds.</p>
 <p>Each limit points to a fix outside the model. No live data calls for a tool that fetches fresh facts. Confident errors call for checks, sources, and a way to show doubt. Stale knowledge calls for retrieval at run time, not more guessing. A fixed context window calls for memory selection and trimming. Run-to-run variation calls for bounds, logs, and tests on set tasks.</p>
@@ -304,6 +313,51 @@
   <p><strong>Pitfalls:</strong> Three traps recur. First, asking the model to remember facts it was never given in this run. Second, copying model text straight into a tool call with no check. Third, giving a long history and hoping the model will find the key line. Each trap ends the same way: a sure answer built on missing or wrong facts.</p>
 </div>
 <p>Real systems show the same split. A support agent uses the LLM to choose the next lookup, but a database tool supplies the order facts. A research agent uses the LLM to plan searches, but a search tool supplies current prices and pages. In both cases the model contributes by choosing and reading, while tools and stores supply the facts. Remove the tools and stores, and the same model can only guess.</p>
+
+<div class="key-concept">
+  <p><strong>Compounding Error Decay Across Multi-Step Horizons:</strong> Even a high single-step accuracy degrades steeply when an agent executes a chain of \(T\) dependent steps with no intermediate check or recovery. Assuming (as an illustrative lower-order baseline) independent per-step success probability \(p\), end-to-end chain success falls geometrically:</p>
+  <p>\[ P(\text{all } T \text{ steps succeed}) = p^T \]</p>
+  <p>Adding a reliable verifier and allowing up to \(r\) independent attempts per step raises effective per-step reliability to \(p_{\text{eff}} = 1 - (1 - p)^r\). For example, at \(p = 0.90\) and \(r = 2\), \(p_{\text{eff}} = 1 - 0.10^2 = 0.99\), lifting a 10-step chain from \(0.90^{10} \approx 34.9\%\) to \(0.99^{10} \approx 90.4\%\). In practice, real errors are often correlated (a flawed assumption taints later steps), so actual unverified chains can fail even faster than \(p^T\) predicts.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Per-Step Success \(p\)</th>
+      <th>\(T = 5\) Steps</th>
+      <th>\(T = 10\) Steps</th>
+      <th>\(T = 20\) Steps</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>0.95</strong> (unverified)</td>
+      <td>77.4%</td>
+      <td>59.9%</td>
+      <td>35.8%</td>
+    </tr>
+    <tr>
+      <td><strong>0.90</strong> (unverified)</td>
+      <td>59.0%</td>
+      <td>34.9%</td>
+      <td>12.2%</td>
+    </tr>
+    <tr>
+      <td><strong>0.85</strong> (unverified)</td>
+      <td>44.4%</td>
+      <td>19.7%</td>
+      <td>3.9%</td>
+    </tr>
+    <tr>
+      <td><strong>0.90</strong> with 1 verified retry (\(p_{\text{eff}} = 0.99\))</td>
+      <td>95.1%</td>
+      <td>90.4%</td>
+      <td>81.8%</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfall — Context-Position Degradation ("Lost in the Middle"):</strong> Fitting inside the nominal token window does not guarantee that the model attends uniformly to every fact. Empirical evaluations of multi-document reasoning and key-value retrieval show a distinctive <strong>U-shaped performance curve</strong>: accuracy is highest when relevant evidence appears at the very beginning (primacy bias) or the very end (recency bias) of the context, and degrades markedly when the same fact sits in the middle—dropping by over 20% in multi-document benchmarks and even falling below closed-book accuracy in crowded 20- to 30-document settings. Extended-context variants exhibit nearly the same U-shaped pattern over overlapping lengths. Architecturally, place standing system rules at the start, keep the active goal and latest tool observation near the end, and prune stale middle turns rather than treating a long window as flat RAM.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> The LLM is the decision core. It reads a built context and proposes the next action. Tools, memory, bounds, and checks around it supply facts, hold state, and keep the run safe. The next section names those parts one by one.</p>
 </div>
@@ -358,6 +412,48 @@
     </tr>
   </tbody>
 </table>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Tool Side-Effect and Idempotency Taxonomy:</strong> Splitting tools into "read" versus "write" hides a crucial distributed-systems distinction: what happens when a network timeout leaves the controller unsure whether a call ran? Repeating an operation safely requires knowing whether it is <em>idempotent</em>—producing the same intended server state whether executed once or multiple times (as defined in HTTP semantics, RFC 9110, where <code>GET</code>, <code>HEAD</code>, <code>OPTIONS</code>, <code>PUT</code>, and <code>DELETE</code> are idempotent while <code>POST</code> and <code>PATCH</code> are not). Classify every tool in the registry into one of four classes before exposing it to an agent loop:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Tool Class</th>
+      <th>Side Effect &amp; Idempotency</th>
+      <th>Examples</th>
+      <th>Controller Retry &amp; Safety Rule</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Pure Read</strong></td>
+      <td>No state change; safe and idempotent</td>
+      <td>Web search, <code>GET</code> API lookup, read-only SQL query</td>
+      <td>Safe to retry automatically on transient timeout</td>
+    </tr>
+    <tr>
+      <td><strong>Idempotent Write</strong></td>
+      <td>Mutates state; repeating yields the same final state</td>
+      <td><code>PUT</code> config overwrite, database upsert by natural key, <code>DELETE</code> by ID</td>
+      <td>Safe to retry with identical arguments if caller checks revision conflicts</td>
+    </tr>
+    <tr>
+      <td><strong>Non-Idempotent Side Effect</strong></td>
+      <td>Repeating executes the action twice (duplicate charge, email, ticket)</td>
+      <td><code>POST</code> payment charge, send email, place order, create invoice</td>
+      <td>Never auto-retry naked; attach a persistent <strong>idempotency key</strong> (UUID or client sequence number) or reconcile state before repeating; require approval/preview when irreversible</td>
+    </tr>
+    <tr>
+      <td><strong>Sandboxed Compute</strong></td>
+      <td>Ephemeral execution in isolated state</td>
+      <td>Code interpreter, container test runner, stateless calculator</td>
+      <td>Reset or discard sandbox per call; cap CPU, memory, wall time, and outbound network</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Agent-Computer Interface (ACI) and Idempotency Keys:</strong> Treat tool design with the same care as user-interface design. Apply <em>poka-yoke</em> (mistake-proofing) to arguments: if a model repeatedly makes errors with relative paths, require absolute paths; avoid formats that force the model to pre-count line numbers or double-escape multiline code inside JSON strings. For non-idempotent <code>POST</code> tools, generate a unique idempotency key per logical action (persisted across restarts and paired with the original parameters; payment APIs typically cache the first outcome for 24 hours to 30 days and reject key reuse with mismatched arguments), so a lost reply returns the stored result instead of charging twice. Finally, when a system offers dozens or hundreds of tools, avoid injecting every schema into \(C_{\text{tools}}\): group tools into namespaces and retrieve only the top-\(k\) relevant tool schemas for the current goal.</p>
+</div>
 <h3 id="7.2.2" class="subsection-title">7.2.2 Memory: working context and stored knowledge</h3>
 <p>Working memory is the short-term context for the current task, such as the goal and past steps. Stored memory keeps facts across tasks, such as user preferences or past results, in a database or vector store. The system selects only the relevant stored items and places them in the prompt. This selection matters because the context window is limited in size. The context budget can be written as a sum of its parts:</p>
 <p>\[ C_{\text{total}} = C_{\text{system}} + C_{\text{task}} + C_{\text{memory}} + C_{\text{tools}} + C_{\text{obs}} \]</p>
@@ -396,6 +492,50 @@
 <div class="warning-box">
   <p><strong>Scope:</strong> The budget formula holds when each part is counted in the same unit, here tokens. It assumes the system can count or estimate each part before the call. If counts are rough, leave headroom for the reply and the next observation. A budget that fills the window to the last token will fail on the next step.</p>
 </div>
+<div class="example-box">
+  <p><strong>Worked calculation: quadratic input-token growth in an uncompacted loop.</strong> Using the budget above, let step 1 send \(C_0 = 3000\) input tokens and let each subsequent step append a \(\Delta = 700\)-token observation without removing old ones. On step \(i\) (zero-indexed), the prompt contains \(C_0 + i\Delta\) tokens, so cumulative input tokens across \(N\) steps grow quadratically, \(O(N^2)\):</p>
+  <p>\[ C_{\text{cum}}(N) = \sum_{i=0}^{N-1} (C_0 + i\Delta) = N C_0 + \Delta \frac{N(N-1)}{2} \]</p>
+  <p>For \(N = 10\) steps with \(C_0 = 3000\) and \(\Delta = 700\): \(C_{\text{cum}}(10) = 10(3000) + 700 \times \frac{10 \times 9}{2} = 30{,}000 + 31{,}500 = 61{,}500\) input tokens, and step 10 alone sends \(3000 + 9(700) = 9{,}300\) tokens. By contrast, if the controller keeps the \(2100\) non-observation tokens plus only the latest two observations (\(2 \times 700 = 1400\) tokens, capping steps 3–10 at \(3500\) tokens each), total input tokens drop to \(3000 + 3700 + 8(3500) = 34{,}700\)—saving \(26{,}800\) tokens (\(43.6\%\)) over just 10 steps and shifting growth from \(O(N^2)\) to linear \(O(N)\).</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Four Context Compaction Strategies:</strong> Rather than waiting for a hard window overflow, production single-agent controllers maintain high signal-to-token ratio continuously using one or more of the strategies below. Triggers are commonly set via a threshold ratio (for example, compacting when total tokens cross \(80\%\) of the model window).</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Strategy</th>
+      <th>How It Works</th>
+      <th>Strength</th>
+      <th>Risk / Trade-Off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Sliding Window (FIFO Eviction)</strong></td>
+      <td>Retains system prompt, goal, and the most recent \(k\) turns; drops oldest messages once capacity is reached</td>
+      <td>Zero extra LLM calls; deterministic latency and strict \(O(N)\) input scaling</td>
+      <td>Silently discards early constraints, tool discoveries, or decisions that still matter later</td>
+    </tr>
+    <tr>
+      <td><strong>Tool-Result Clearing</strong></td>
+      <td>Replaces verbose raw observations from completed older turns with compact placeholders (for example, <code>[cleared: order 4521 status = out for delivery]</code>) while leaving recent turns intact</td>
+      <td>Lightest-touch compaction; removes bulk JSON/HTML noise with minimal reasoning loss</td>
+      <td>Requires knowing whether a future step will need the exact raw payload again</td>
+    </tr>
+    <tr>
+      <td><strong>Threshold-Triggered Summarisation (Compaction)</strong></td>
+      <td>When token count hits a configured ratio of the window limit, a summariser LLM condenses prior history into key decisions, unresolved errors, and active facts, then restarts the window with that summary plus recent active items</td>
+      <td>Preserves long-horizon narrative coherence across extended back-and-forth tasks</td>
+      <td>Adds an LLM call and latency spike at trigger time; overly aggressive summaries can drop subtle details whose importance emerges later</td>
+    </tr>
+    <tr>
+      <td><strong>Structured Note-Taking (External Scratchpad)</strong></td>
+      <td>The agent writes durable progress notes, plans, or tallies to an external file or key-value store outside the message log and reads them back after resets or compactions</td>
+      <td>Exact recall of IDs, checklists, and milestones independent of conversation length</td>
+      <td>Requires explicit discipline to update and prune notes so stale scratchpad entries do not mislead future steps</td>
+    </tr>
+  </tbody>
+</table>
 <div class="important-note">
   <p><strong>Beyond the Lecture — Stored Memory Has More Than One Kind.</strong> The working/stored split above says where memory lives and when. Cognitive-architecture treatments of language agents (the CoALA framework) and standard agent textbooks split the stored side further, because different kinds of stored content are written, retrieved, and aged differently. Working memory stays as the current-run context; the three stored kinds below are selected into it, never dumped into it wholesale.</p>
 </div>
@@ -567,6 +707,52 @@
   </tbody>
 </table>
 <p>Read the three rows as one lesson: ReWOO buys token efficiency by trusting an advance plan, Reflexion buys improvement across attempts by trusting a scorer, and Tree of Thoughts buys robustness by refusing to trust a single path. Each pattern moves trust to a different component, so the architecture question is never "which pattern is best" but "which component in this system deserves the trust, and what checks it when it is wrong?"</p>
+<div class="important-note">
+  <p><strong>Two Further Paradigms — DAG Parallelism and Feedback-Grounded Tree Search:</strong> Beyond sequential ReAct, static ReWOO, single-attempt Reflexion, and open-loop Tree of Thoughts above, two major architectures extend single-agent execution along <em>parallel dependency scheduling</em> and <em>environment-grounded search</em>.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Pattern</th>
+      <th>Mechanism</th>
+      <th>When It Beats Existing Patterns</th>
+      <th>Cost / Limitation</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>LLMCompiler (DAG Parallel Execution)</strong></td>
+      <td>Draws on classical compilers with three parts: a <em>Function Calling Planner</em> emits a directed acyclic graph (DAG) of tasks referencing upstream outputs with dependency placeholders (for example, <code>t1</code>, <code>t2</code>); a non-LLM <em>Task Fetching Unit</em> substitutes resolved values and greedily dispatches every ready task; and an asynchronous <em>Executor</em> runs independent calls concurrently. If intermediate results require branching, a feedback edge triggers dynamic replanning.</td>
+      <td>Multi-tool queries with independent branches (fan-out/fan-in); published evaluations report up to 3.74× latency speedup, 6.73× cost savings, and ~9% higher accuracy versus sequential ReAct</td>
+      <td>Needs accurate dependency identification up front; tasks whose structure cannot be predicted before the first tool call still incur replanning rounds</td>
+    </tr>
+    <tr>
+      <td><strong>LATS (Language Agent Tree Search)</strong></td>
+      <td>Unifies Tree of Thoughts, ReAct environment observations, and Reflexion inside Monte Carlo Tree Search (MCTS). Each node stores state \(s = [x, a_{1\dots i}, o_{1\dots i}]\). Iterations cycle through six operations: <em>Selection</em> (via UCT), <em>Expansion</em> (sampling \(n\) tool actions against the real environment), <em>Evaluation</em> (scoring after observing feedback), <em>Simulation</em> (rollout to terminal state), <em>Backpropagation</em>, and <em>Reflection</em> (storing failure critiques in memory for later iterations).</td>
+      <td>High-stakes, reversible, or verifiable multi-step tasks (code generation, web navigation) where neither a single greedy trajectory nor blind static planning is reliable enough</td>
+      <td>Highest compute cost: multiplies LLM calls and environment interactions by branching factor and search episodes; assumes the environment can be reset or branched via history replay</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Formal Mechanics of LATS Selection, Scoring, and Backpropagation:</strong> At each tree level during selection, LATS chooses the child node \(s\) of parent \(p\) maximizing the Upper Confidence bounds applied to Trees (UCT) objective:</p>
+  <p>\[ \operatorname{UCT}(s) = V(s) + w \sqrt{\frac{\ln N(p)}{N(s)}} \]</p>
+  <p>where \(V(s)\) is the expected return estimate of node \(s\), \(N(s)\) and \(N(p)\) are visit counts for child and parent, and \(w\) balances exploitation (high \(V\)) against exploration (low \(N\)). Unlike pure Tree of Thoughts, LATS evaluates a node <em>after</em> receiving environment feedback by blending a self-generated LM score with a self-consistency score: \(V(s) = \lambda \cdot \operatorname{LM}(s) + (1 - \lambda)\cdot \operatorname{SC}(s)\). When a rollout finishes with reward \(r\), backpropagation updates every node along the path by incrementing \(N(s_i) \leftarrow N(s_i) + 1\) and averaging \(V(s_i) \leftarrow \frac{V_{\text{old}}(s_i)(N(s_i) - 1) + r}{N(s_i)}\).</p>
+</div>
+<figure class="visual-intuition">
+  <pre class="mermaid">
+flowchart LR
+    Q[User Query] --> P[Planner: Task DAG]
+    P --> T1[Task t1: Search Laptop A]
+    P --> T2[Task t2: Search Laptop B]
+    T1 -->|resolved t1| T3[Task t3: Compare vs Budget]
+    T2 -->|resolved t2| T3
+    T3 --> J{Goal Met?}
+    J -->|Yes| A[Final Answer]
+    J -->|Needs Replan| P
+  </pre>
+  <figcaption><strong>Figure 7.3b:</strong> DAG execution topology in LLMCompiler: independent tool calls (<code>t1</code>, <code>t2</code>) run concurrently via the Task Fetching Unit before feeding dependent node <code>t3</code>, with a feedback edge for dynamic replanning.</figcaption>
+</figure>
 <p>Pick by the path, not by fashion. If nobody can write the steps in advance, choose ReAct. If the steps are known and costly, choose Plan-and-Execute. If both are true, mix them: write a short plan first, then let each hard step run as a small ReAct loop. A support agent might plan lookup, check, and reply, then reason step by step inside the lookup.</p>
 <div class="warning-box">
   <p><strong>Scope:</strong> Both patterns assume tools return results the model can read and that code checks each call. Without those supports, ReAct wanders and a fixed plan runs wrong steps with confidence. The pattern choice never replaces bounds, checks, or logs.</p>
@@ -589,6 +775,51 @@
   <p><strong>Controller holds the run.</strong> Entry point, planner, tools, and memory each do one job. The controller holds goal, state, and step count, and decides when the run ends. The model never marks its own task done.</p>
 </div>
 <p>The controller is easy to overlook. Without it, the model both proposes steps and declares success, with no outside check. With it, state lives in one place, steps are counted in code, and the end of a run is a system decision. That single move makes bounds and logs possible.</p>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Workflows vs. Autonomous Agents (Start Simple First):</strong> Not every task needs an open-ended autonomous loop. Production architectures distinguish <em>workflows</em>—where LLMs and tools are orchestrated through predefined code paths (including hybrid modes that intercept tool results with deterministic hooks)—from <em>autonomous agents</em>, where the LLM dynamically directs its own steps and tool usage. Because autonomy adds latency, token cost, and compounding error risk, move down the spectrum below only when simpler patterns measurably fall short.</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Control Pattern</th>
+      <th>Who Controls Next Step?</th>
+      <th>Mechanism</th>
+      <th>Best Fit</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Prompt Chaining</strong></td>
+      <td>Fixed code path</td>
+      <td>Sequential LLM calls where each step consumes the prior output, with optional programmatic gates between stages</td>
+      <td>Cleanly decomposable tasks (outline \(\rightarrow\) gate check \(\rightarrow\) draft \(\rightarrow\) translate)</td>
+    </tr>
+    <tr>
+      <td><strong>Routing</strong></td>
+      <td>Classifier / router call</td>
+      <td>Classifies each request and dispatches it to a specialised prompt, tool set, or model tier</td>
+      <td>Distinct input categories (refunds vs. technical support; simple vs. complex queries)</td>
+    </tr>
+    <tr>
+      <td><strong>Parallelization</strong></td>
+      <td>Fixed code path (fan-out / join)</td>
+      <td>Runs independent subtasks concurrently (<em>sectioning</em>) or runs multiple attempts to aggregate agreement (<em>voting</em>)</td>
+      <td>Independent checks (guardrail screen + main answer) or higher-confidence review</td>
+    </tr>
+    <tr>
+      <td><strong>Evaluator-Optimizer</strong></td>
+      <td>Bounded generate–critique loop</td>
+      <td>One call produces a draft; a second evaluates it against explicit criteria and feeds critiques back until pass or cap</td>
+      <td>Tasks with clear quality criteria where iterative critique yields measurable gains</td>
+    </tr>
+    <tr>
+      <td><strong>Autonomous Agent</strong></td>
+      <td>LLM inside controller bounds</td>
+      <td>Open-ended thought–action–observation loop choosing tools from live environment feedback until goal or stop predicate</td>
+      <td>Unpredictable step count and open-ended problem spaces with verifiable ground truth</td>
+    </tr>
+  </tbody>
+</table>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 180" role="img" aria-label="Single agent reference architecture flow" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -641,6 +872,12 @@
   <p><strong>Answer: the run stops at Step 7 with reason "no progress", five steps before the step bound would have fired</strong>, and the log shows exactly which repeated call stalled it. The controller can then fail cleanly, ask the user, or hand the logged state to a planner for replanning — all cheaper than spending the remaining five steps rediscovering the same price.</p>
 </div>
 <p>The same fingerprint idea catches a subtler failure: a cycle of two or three different calls (search A, open result, back to search A) whose combined state never changes. Fingerprinting single calls misses the cycle, so production controllers also track a short window of recent state summaries and stop when the window repeats without progress. The principle is unchanged — the loop must be able to prove it is moving, or the predicate ends it.</p>
+<div class="key-concept">
+  <p><strong>Checkpointing and Durable Execution:</strong> Long-running single-agent loops must survive process crashes, network drops, and multi-hour human-approval pauses without restarting from step zero. Controllers achieve durability by persisting a serialized <em>checkpoint</em> (for example, to disk or a database at every step boundary or configured <code>checkpoint_interval</code>). Each snapshot records the session ID, ordered message history with <code>tool_call_id</code> linkage, pending tool proposal or approval state, active bound counters (<code>steps</code>, elapsed time, spend, stall count), and cumulative token usage. On restart—or when a human approves a paused step—the controller reloads the latest checkpoint and resumes cleanly from the next iteration.</p>
+</div>
+<div class="warning-box">
+  <p><strong>Edge Case — Backward vs. Forward Recovery for Side Effects:</strong> Classical fault tolerance distinguishes <em>backward recovery</em> (restoring a previously recorded error-free checkpoint) from <em>forward recovery</em> (moving from an erroneous state to a new valid state when the error is anticipated). Restoring a controller checkpoint performs backward recovery on <em>internal agent state only</em>—it cannot undo external side effects already executed in the world, such as a sent email or a completed payment. Consequently, production loops must checkpoint <strong>both before and after</strong> committing external tool calls: persisting the call's unique ID and idempotency key before dispatch ensures a crash during execution either reconciles the real-world outcome or replays safely instead of repeating a non-idempotent action.</p>
+</div>
 <h3 id="7.4.3" class="subsection-title">7.4.3 Guardrails, logging, and checks before action</h3>
 <p>Guardrails limit which tools the agent may call and which arguments each tool accepts. Sensitive actions, such as sending mail or making a payment, can require explicit user approval first. Each thought, tool call, observation, and final answer should be logged for later review. Logs make failures traceable to a specific step, tool, or bad observation. Evaluation checks can test the agent on set tasks before it is used with real users. These checks keep the agent inside its allowed scope even when the model proposes a risky step.</p>
 <p>Guardrails work before a call runs, not after harm is done. A read-only agent may search and query, but the send-mail tool is simply absent from its list. A payment tool may accept only an order ID and an amount under a set cap. A sensitive call can pause for explicit user approval, with the exact arguments shown. Each layer shrinks what a bad proposal can do.</p>

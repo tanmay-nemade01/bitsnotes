@@ -7,7 +7,7 @@ import { getFallbackMetadata } from '../../utils/metadata';
 import type { QuizQuestion } from '../../utils/metadata';
 import { listSubjects, listLectures, getLectureContent, getSubjectByNameOrSlug, getLectureRevision } from '../../utils/notesLoader';
 import { estimateRevisionMinutes, revisionWordCount, renderRevisionText, renderRevisionFormula } from '../../utils/revision';
-import { parseLectureHtml } from '../../utils/htmlParser';
+import { parseLectureHtml, extractHtmlSeoMeta } from '../../utils/htmlParser';
 import { splitLectureTopics } from '../../utils/topicSplitter';
 import { getResourceKindLabel, slugify } from '../../utils/lectureDisplay';
 import { renderMathInline } from '../../utils/mathRender';
@@ -29,17 +29,24 @@ export const prerender = false;
 const isAdmin = Boolean((Astro.locals as any).isAdmin);
 
 const { path } = Astro.params;
-if (!path) return Astro.redirect('/');
+if (!path) {
+  Astro.response.status = 404;
+  return Astro.rewrite('/404');
+}
 
 const segments = path.split('/').map(decodeURIComponent);
-if (segments.length < 2) return Astro.redirect('/');
+if (segments.length < 2) {
+  Astro.response.status = 404;
+  return Astro.rewrite('/404');
+}
 
 const subjectSlugOrFolderName = segments[0];
 const lectureSlugOrFolderName = segments[1];
 
 const matchedSubject = await getSubjectByNameOrSlug(subjectSlugOrFolderName);
 if (!matchedSubject) {
-  return Astro.redirect('/');
+  Astro.response.status = 404;
+  return Astro.rewrite('/404');
 }
 
 // Check visibility: hidden subjects and all their lectures are completely invisible to non-admins
@@ -61,7 +68,8 @@ try {
 const isHidden = hiddenSubjects.has(matchedSubject.name);
 
 if (isHidden && !isAdmin) {
-  return Astro.redirect('/');
+  Astro.response.status = 404;
+  return Astro.rewrite('/404');
 }
 
 // Individual lectures may be hidden inside an otherwise public subject.
@@ -94,15 +102,17 @@ const matchedLecture = allLectures.find(
 );
 
 if (!matchedLecture) {
-  return Astro.redirect('/');
+  Astro.response.status = 404;
+  return Astro.rewrite('/404');
 }
 
-// Hidden lectures are completely invisible to non-admins — bounce them back
-// to the subject page instead of serving the notes.
+// Hidden lectures are completely invisible to non-admins — return a real 404
+// instead of a soft-404 redirect.
 const isLectureHidden = hiddenLectures.has(makeLectureKey(subjectName, matchedLecture.folderName));
 
 if (isLectureHidden && !isAdmin) {
-  return Astro.redirect(`/subject/${encodeURIComponent(slugify(subjectName))}`);
+  Astro.response.status = 404;
+  return Astro.rewrite('/404');
 }
 
 // Redirect to canonical slug if raw/unslugified names or folderNames were used in URL
@@ -113,7 +123,7 @@ const subjectRevisionUrl = `/revise/${encodeURIComponent(canonicalSubjectSlug)}`
 if (subjectSlugOrFolderName !== canonicalSubjectSlug || lectureSlugOrFolderName !== canonicalLectureSlug) {
   const targetUrl = new URL(`/view/${encodeURIComponent(canonicalSubjectSlug)}/${encodeURIComponent(canonicalLectureSlug)}`, Astro.url);
   targetUrl.search = Astro.url.search;
-  return Astro.redirect(targetUrl.pathname + targetUrl.search);
+  return Astro.redirect(targetUrl.pathname + targetUrl.search, 301);
 }
 
 const lectureFolderName = matchedLecture.folderName;
@@ -158,7 +168,19 @@ if (hasHtmlContent) {
 
 const hasMermaid = bodyContent.includes('class="mermaid"') || bodyContent.includes('data-type="concept-map"');
 
+const htmlSeoMeta = hasHtmlContent
+  ? extractHtmlSeoMeta(htmlContent)
+  : { description: '', keywords: [], noindex: false };
+
 const metadata = customMetadata || getFallbackMetadata(lectureFolderName, subjectName);
+
+const stripPlainText = (value: unknown): string =>
+  typeof value === 'string' ? value.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim() : '';
+
+const rawPlainSummary = stripPlainText(metadata?.summary);
+const rawPlainKeyConcepts: string[] = Array.isArray(metadata?.keyConcepts)
+  ? metadata.keyConcepts.map((k: unknown) => stripPlainText(k)).filter(Boolean)
+  : [];
 
 if (metadata) {
   const fmt = (s: string | undefined | null): string => (s ? renderMathInline(s) : '');
@@ -261,26 +283,74 @@ if (currentLectureIndex !== -1 && currentSubjectIndex !== -1) {
   }
 }
 
-const seoDescription = metadata.summary
-  ? (metadata.summary.length > 155 ? metadata.summary.slice(0, 152) + "..." : metadata.summary)
-  : (conceptTitle
+const truncateMeta = (text: string, maxLen = 160): string => {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  const sliced = clean.slice(0, maxLen - 1);
+  const lastSpace = sliced.lastIndexOf(' ');
+  return (lastSpace > 80 ? sliced.slice(0, lastSpace) : sliced).replace(/[,;:\s-]+$/, '') + '…';
+};
+
+const rawSeoDescription = htmlSeoMeta.description
+  || rawPlainSummary
+  || (conceptTitle
       ? `Study notes and learning guide on ${conceptTitle} (${cleanLectureName}) for ${subjectName} on BitsNotes.`
       : `Access study notes and resources for ${cleanLectureName} in ${subjectName} on BitsNotes.`);
+const seoDescription = truncateMeta(rawSeoDescription, 160);
 
-const seoKeywords = [
-  conceptTitle, metadata.title, subjectName, cleanLectureName,
-  "lecture notes", "study guide", "practice quiz",
-  ...(metadata.keyConcepts || []).map((k: string) => k.split(' ').slice(0, 3).join(' ').replace(/[^\w\s]/g, '')),
-].filter(Boolean).join(", ");
+const sectionTitles: string[] = Array.isArray(metadata?.sections)
+  ? metadata.sections.map((s: any) => stripPlainText(s?.title)).filter(Boolean)
+  : [];
+
+const uniqueStrings = (values: string[]): string[] => {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const val of values) {
+    const clean = val.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+    }
+  }
+  return out;
+};
+
+const seoKeywordsList = uniqueStrings([
+  ...htmlSeoMeta.keywords,
+  conceptTitle,
+  subjectName,
+  cleanLectureName,
+  ...rawPlainKeyConcepts.map((k) => k.split(' ').slice(0, 3).join(' ').replace(/[^\w\s]/g, '')),
+  ...sectionTitles.slice(0, 6),
+]);
+const seoKeywords = seoKeywordsList.join(", ");
+
+const articleTagsList = uniqueStrings([
+  ...htmlSeoMeta.keywords,
+  ...rawPlainKeyConcepts,
+  ...sectionTitles,
+]).slice(0, 5);
+
+const canonicalPageUrl = new URL(Astro.url.pathname, 'https://bitsnotes.com').href;
+const teachesText = rawPlainKeyConcepts.length > 0
+  ? rawPlainKeyConcepts.join(", ")
+  : (htmlSeoMeta.keywords.length > 0
+      ? htmlSeoMeta.keywords.slice(0, 8).join(", ")
+      : (sectionTitles.length > 0
+          ? sectionTitles.slice(0, 6).join(", ")
+          : (conceptTitle || "")));
 
 const learningResourceSchema = {
   "@context": "https://schema.org",
   "@type": "LearningResource",
   "name": conceptTitle ? `${conceptTitle} (${cleanLectureName})` : cleanLectureName,
-  "description": metadata.summary || seoDescription,
+  "description": htmlSeoMeta.description || rawPlainSummary || seoDescription,
+  "url": canonicalPageUrl,
   "learningResourceType": isResource ? resourceKindLabel : "Lecture Notes",
   "educationalLevel": metadata.gradeLevel || "higher education",
-  "teaches": metadata.keyConcepts?.join(", ") || conceptTitle || "",
+  "teaches": teachesText,
   "audience": { "@type": "Audience", "audienceType": metadata.targetAudience || "Students" },
   "datePublished": metadata.datePublished,
   "inLanguage": "en",
@@ -288,6 +358,33 @@ const learningResourceSchema = {
   "author": { "@type": "Organization", "name": "BitsNotes" },
   "publisher": { "@type": "Organization", "name": "BitsNotes" },
 };
+
+const breadcrumbSchema = {
+  "@context": "https://schema.org",
+  "@type": "BreadcrumbList",
+  "itemListElement": [
+    {
+      "@type": "ListItem",
+      "position": 1,
+      "name": "Home",
+      "item": "https://bitsnotes.com/"
+    },
+    {
+      "@type": "ListItem",
+      "position": 2,
+      "name": subjectName,
+      "item": `https://bitsnotes.com/subject/${encodeURIComponent(canonicalSubjectSlug)}`
+    },
+    {
+      "@type": "ListItem",
+      "position": 3,
+      "name": conceptTitle || cleanLectureName,
+      "item": canonicalPageUrl
+    }
+  ]
+};
+
+const isNoindex = isHidden || isLectureHidden || Boolean(metadata.noindex) || htmlSeoMeta.noindex;
 
 const authoredQuiz: QuizQuestion[] =
   metadata && metadata.metadataSource !== 'fallback' && Array.isArray(metadata.quiz)
@@ -319,6 +416,7 @@ const quizSchema = hasQuiz ? {
 } : null;
 
 const learningResourceJson = JSON.stringify(learningResourceSchema);
+const breadcrumbJson = JSON.stringify(breadcrumbSchema);
 const quizJson = quizSchema ? JSON.stringify(quizSchema) : null;
 ---
 
@@ -328,12 +426,13 @@ const quizJson = quizSchema ? JSON.stringify(quizSchema) : null;
   keywords={seoKeywords}
   ogType="article"
   articleSection={subjectName}
-  articleTags={(metadata.keyConcepts || []).map((k: string) => String(k).replace(/<[^>]*>/g, '').trim()).filter(Boolean).slice(0, 5)}
-  robots={(isHidden || isLectureHidden) ? 'noindex, nofollow' : 'index, follow'}
+  articleTags={articleTagsList}
+  robots={isNoindex ? 'noindex, nofollow' : 'index, follow'}
 >
   <Fragment slot="head">
 
     <script type="application/ld+json" set:html={learningResourceJson} />
+    <script type="application/ld+json" set:html={breadcrumbJson} />
     {quizJson && <script type="application/ld+json" set:html={quizJson} />}
     <script defer src="/auth-features.js"></script>
   </Fragment>
@@ -453,7 +552,9 @@ const quizJson = quizSchema ? JSON.stringify(quizSchema) : null;
             <div class="flex items-center justify-between pb-4 mb-4 border-b border-[var(--border)]">
               <div class="sidebar-header-text min-w-0">
                 <span class="text-[10px] text-[var(--text-faint)] uppercase tracking-wider font-medium">Subject</span>
-                <h2 class="font-display text-base font-bold text-[var(--text)] mt-0.5 leading-snug">{subjectName}</h2>
+                <h2 class="font-display text-base font-bold text-[var(--text)] mt-0.5 leading-snug">
+                  <a href={`/subject/${encodeURIComponent(canonicalSubjectSlug)}`} class="text-inherit hover:text-[var(--accent)] transition-colors no-underline">{subjectName}</a>
+                </h2>
               </div>
               <button id="lecture-sidebar-collapse-btn" class="hidden lg:flex items-center justify-center w-8 h-8 rounded hover:bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text)]" aria-label="Collapse sidebar" aria-expanded="true">
                 <svg class="w-4 h-4 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
@@ -513,6 +614,13 @@ const quizJson = quizSchema ? JSON.stringify(quizSchema) : null;
           <!-- ========== CENTER CONTENT ========== -->
           <div id="main-lecture-container" class="flex-1 min-w-0 flex flex-col max-w-[900px] w-full mx-auto transition-all duration-300">
 
+            <nav aria-label="Breadcrumb" class="flex items-center gap-1.5 text-xs text-[var(--text-muted)] mb-2 min-w-0">
+              <a href="/" class="hover:text-[var(--accent)] transition-colors no-underline shrink-0">Home</a>
+              <span aria-hidden="true" class="text-[var(--text-faint)] shrink-0">/</span>
+              <a href={`/subject/${encodeURIComponent(canonicalSubjectSlug)}`} class="hover:text-[var(--accent)] transition-colors no-underline truncate max-w-[40%]">{subjectName}</a>
+              <span aria-hidden="true" class="text-[var(--text-faint)] shrink-0">/</span>
+              <span class="text-[var(--text)] font-medium truncate">{displayResourceTitle}</span>
+            </nav>
 
             <!-- Toolbar: bookmark, private notes, reader comfort, TTS, focus, share, shortcuts -->
             <div id="bn-toolbar-row" class="flex flex-wrap items-center justify-between gap-2 mb-3 min-h-8 relative">
@@ -680,13 +788,13 @@ const quizJson = quizSchema ? JSON.stringify(quizSchema) : null;
               <div class="lecture-notes-wrapper" id="lecture-content" data-subject={subjectName} data-lecture={lectureFolderName}>
 
                 <div class="container">
-                  <main id="topic-content">
+                  <article id="topic-content">
                     {topics.map((t) => (
                       <section id={t.slug} class="lecture-section mb-12">
                         <Fragment set:html={t.html} />
                       </section>
                     ))}
-                  </main>
+                  </article>
                 </div>
 
               </div>

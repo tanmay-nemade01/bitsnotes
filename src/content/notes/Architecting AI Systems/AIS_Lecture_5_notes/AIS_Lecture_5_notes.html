@@ -375,6 +375,59 @@
   </table>
   <p>The layering does not replace the ETL/ELT choice; it relocates it. A medallion pipeline is usually ELT into Bronze and Silver for speed, then ETL-style governed transforms into Gold, where only checked feature tables are published. Because Bronze is immutable and complete, any Silver or Gold defect is repaired by rebuilding that layer from Bronze — the same replay logic as the backfill response in section 5.3.3, without touching source systems.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Storage layout and ML data serialization formats:</strong> Pipeline throughput and storage cost depend heavily on how records are serialized on disk. Two axes govern the choice: <em>text versus binary</em> (human readability versus compact typed encoding — for example, a plain integer <code>1000000</code> occupies 7 bytes in ASCII text but 4 bytes as binary <code>int32</code>) and <em>row-major versus column-major</em> (storing all fields of one record together favors fast single-record appends, while storing all values of one feature together lets training jobs read only the needed columns). Binary columnar formats also apply <em>predicate pushdown</em>: skipping whole chunks of a file using embedded min/max statistics, dictionaries, or Bloom filters before decompressing rows.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Format</th>
+        <th>Layout &amp; encoding</th>
+        <th>Schema handling</th>
+        <th>Primary pipeline role</th>
+        <th>Key trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>JSON / CSV</strong></td>
+        <td>Text, row-major (newline/delimited)</td>
+        <td>Unenforced or inferred on read; CSV loses numeric/type fidelity (e.g., float rounding, ambiguous nulls)</td>
+        <td>APIs, ad hoc exports, quick inspection</td>
+        <td>Human-readable and universal, but bloated on disk and slow to scan selected feature columns</td>
+      </tr>
+      <tr>
+        <td><strong>Apache Avro</strong></td>
+        <td>Binary, row-major (no field names stored per record)</td>
+        <td>JSON writer schema embedded in file header or registry; supports aliases, defaults, and type promotion (e.g., <code>int</code> → <code>long</code>)</td>
+        <td>Streaming ingestion, Kafka topics, write-heavy landing areas</td>
+        <td>Fast row appends and compact event payloads, but poor selectivity for feature-column reads</td>
+      </tr>
+      <tr>
+        <td><strong>Protobuf / TFRecord</strong></td>
+        <td>Binary, row-major length-delimited record stream (<code>tf.train.Example</code> maps keys to typed lists)</td>
+        <td>Compiled <code>.proto</code> schema with numbered fields; adding optional fields stays backward- and forward-compatible</td>
+        <td>Model-serving payloads, sequential deep-learning training reads (images, audio, tokens)</td>
+        <td>Zero-copy-friendly sequential streaming for accelerators, but weak for ad hoc SQL filtering or column projection</td>
+      </tr>
+      <tr>
+        <td><strong>Apache Parquet</strong></td>
+        <td>Binary, column-major (file → row groups → column chunks → pages)</td>
+        <td>Self-describing footer metadata; rich per-page encodings (dictionary, RLE, delta, byte-stream-split, ALP)</td>
+        <td>Silver/Gold lakehouse tables, tabular ML training sets, analytics</td>
+        <td>Sharp compression and fast column projection; high-cardinality Bloom filters and min/max stats prune row groups, though single-row updates are expensive</td>
+      </tr>
+      <tr>
+        <td><strong>Apache ORC</strong></td>
+        <td>Binary, column-major (independent ~64 MB stripes)</td>
+        <td>Type-aware self-describing footer supporting structs, lists, maps, and unions</td>
+        <td>Large Hive/Spark batch warehouses and wide streaming scans</td>
+        <td>Three-level indexes (file, stripe, 10,000-row groups) with Bloom filters evaluate Search ARGuments (SARGs) early; narrower ecosystem outside JVM engines than Parquet</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>A common ML pipeline pairs formats across stages: land incoming events in Avro or JSON for append speed, compact conformed Silver and feature-ready Gold tables into Parquet (or ORC) for compressed column-pruned scans, and materialize shuffled sequential shards such as TFRecord only when streaming unstructured tensors into training workers.</p>
+</div>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 160" role="img" aria-label="Data pipeline from source to model features" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -403,9 +456,121 @@
 <h3 id="5.1.3" class="subsection-title">5.1.3 Feature engineering</h3>
 <p>Feature engineering converts raw fields into model-ready inputs such as ratios, counts, categories, and lagged values. A ratio might be spend divided by visits. A count might be purchases in a window. A lagged value might be last month's balance. Each feature compresses raw history into one number the model can use.</p>
 <p>Typical steps include joins across tables, window aggregates, encoding, scaling, and handling of missing values. A join attaches fields from a second table by a shared key. A window aggregate summarises events in a time span. Encoding turns a category such as region into numbers. Scaling puts fields on comparable ranges. Missing-value handling fills or flags absent values by a stated rule.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Missing-value mechanisms, scaling, and categorical encoding taxonomy:</strong> Each operation named above offers multiple canonical strategies whose correctness depends on the data distribution, cardinality, and missingness mechanism. Always fit learned statistics (medians, means, quantiles, category tables) on the training split only.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Missingness mechanism</th>
+        <th>Definition</th>
+        <th>Why naive row deletion fails</th>
+        <th>Recommended handling</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>MCAR</strong> (missing completely at random)</td>
+        <td>Missingness is independent of both observed and unobserved values (e.g., random packet drop)</td>
+        <td>Safe only when the missing share is tiny (e.g., &lt; 0.1%); otherwise sacrifices sample size</td>
+        <td>Row deletion if rare, or simple training-fit imputation (mean/median/mode)</td>
+      </tr>
+      <tr>
+        <td><strong>MAR</strong> (missing at random)</td>
+        <td>Missingness depends on <em>other observed</em> features (e.g., age omitted more often for one demographic group)</td>
+        <td>Drops whole subgroups systematically, introducing selection bias</td>
+        <td>Group-conditional or model-based imputation using observed covariates, plus a binary missingness indicator</td>
+      </tr>
+      <tr>
+        <td><strong>MNAR</strong> (missing not at random)</td>
+        <td>Missingness depends on the <em>unobserved value itself</em> (e.g., very high earners omitting income)</td>
+        <td>Erases the exact signal correlated with the target</td>
+        <td>Retain rows, add an explicit missingness indicator flag (avoid sentinel numbers that collide with valid values such as <code>0</code> children), or model the missingness as its own category</td>
+      </tr>
+    </tbody>
+  </table>
+  <table>
+    <thead>
+      <tr>
+        <th>Transform / encoder</th>
+        <th>Formula or mechanism</th>
+        <th>When to use</th>
+        <th>Pitfall / trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Min-Max scaling</strong></td>
+        <td>\(x' = \dfrac{x - x_{\min}}{x_{\max} - x_{\min}}\) (or rescaled to \([a, b]\))</td>
+        <td>Bounded features without extreme outliers</td>
+        <td>A single extreme outlier compresses all remaining values near 0 or 1; live values outside \([x_{\min}, x_{\max}]\) extrapolate past \([0,1]\)</td>
+      </tr>
+      <tr>
+        <td><strong>Standardization (z-score)</strong></td>
+        <td>\(x' = \dfrac{x - \bar{x}}{\sigma}\)</td>
+        <td>Roughly symmetric distributions fed to linear, kernel, or neural models</td>
+        <td>Sample mean \(\bar{x}\) and standard deviation \(\sigma\) are both distorted by heavy tails and outliers</td>
+      </tr>
+      <tr>
+        <td><strong>Robust scaling (IQR)</strong></td>
+        <td>\(x' = \dfrac{x - Q_{50}}{Q_{75} - Q_{25}}\)</td>
+        <td>Features containing extreme marginal outliers</td>
+        <td>Outliers themselves remain in the output (no clipping); centering breaks matrix sparsity</td>
+      </tr>
+      <tr>
+        <td><strong>Log transform</strong></td>
+        <td>\(x' = \log(1 + x)\) for \(x \ge 0\)</td>
+        <td>Right-skewed positive counts or monetary amounts spanning orders of magnitude</td>
+        <td>Invalid for negative values; downstream interpretation shifts to multiplicative changes</td>
+      </tr>
+      <tr>
+        <td><strong>One-hot / ordinal encoding</strong></td>
+        <td>Binary indicator vector per category, or integer rank for genuinely ordered levels</td>
+        <td>Low-cardinality static vocabularies (e.g., day of week, tier)</td>
+        <td>Explodes dimensionality at high cardinality; unseen production values require an explicit unknown bucket or crash lookup tables</td>
+      </tr>
+      <tr>
+        <td><strong>Smoothed target encoding</strong></td>
+        <td>\(S_i = \lambda_i \dfrac{n_{iY}}{n_i} + (1 - \lambda_i)\dfrac{n_Y}{n}\), with \(\lambda_i = \dfrac{n_i}{m + n_i}\)</td>
+        <td>High-cardinality nominal features (ZIP codes, merchants)</td>
+        <td>Must use <em>internal cross-fitting</em> (out-of-fold estimates) on training rows to avoid target leakage; smoothing parameter \(m\) pulls rare categories toward global mean \(n_Y / n\) (e.g., for \(n_i = 2, n_{iY} = 2, n_Y/n = 0.10, m = 10\), \(\lambda_i = 1/6\) and \(S_i = 0.25\) instead of \(1.00\))</td>
+      </tr>
+      <tr>
+        <td><strong>Hashing trick (feature hashing)</strong></td>
+        <td>Hash category string into fixed index space \(\{0, \dots, B-1\}\) (e.g., \(B = 2^{18}\) or \(2^{20}\)) with alternating sign via MurmurHash3</td>
+        <td>Dynamic, unbounded vocabularies (new brands, accounts, domains) and online learning</td>
+        <td>Stateless and immune to unseen categories, but random hash collisions trade tiny accuracy loss for bounded memory and are non-invertible for debugging</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <p>A feature must use only information available at prediction time, not future records. Point-in-time joins align each training example with feature values known at its event time. The rule sounds strict, yet it is the core of honest training. A training row built with later data looks smarter than any live row can be.</p>
 <div class="key-concept">
   <p><strong>Point-in-time correctness:</strong> for each training example, the feature value uses only records known at that example's event time. The same window rule then runs at serving time on live data.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Formal mechanism — the point-in-time (<code>AS-OF</code>) join:</strong> Given an entity table \(E\) of prediction rows \((k, t_e, y)\) and a time-series feature table \(F\) of records \((k, t_f, t_c, \mathbf{v})\), where \(t_e\) is the prediction event timestamp, \(t_f\) is the feature event timestamp, and \(t_c\) is the record creation/ingestion timestamp, a point-in-time join selects for each row in \(E\) the single feature record satisfying:</p>
+  <p>\[ t_f^* = \max \left\{ t_f : (k, t_f, t_c, \mathbf{v}) \in F,\;\; t_e - \Delta_{\text{TTL}} \le t_f \le t_e,\;\; t_c \le t_e \right\} \]</p>
+  <p>Three guards prevent subtle bugs that plain range joins miss:</p>
+  <ul>
+    <li><strong>Entity-relative TTL (\(\Delta_{\text{TTL}}\)):</strong> bounds how far backward the lookup may scan relative to <em>that row's</em> \(t_e\) (not the current wall-clock time when the training job runs), preventing stale year-old values from filling a missing recent reading.</li>
+    <li><strong>Creation-time guard (\(t_c \le t_e\)):</strong> filtering on \(t_f \le t_e\) alone still leaks late-arriving backfills or retroactive corrections written after \(t_e\). Requiring \(t_c \le t_e\) reproduces only what the serving path could actually have observed at prediction time.</li>
+    <li><strong>Tie-breaking:</strong> when multiple records share the same \(t_f^*\), select the one with the largest \(t_c \le t_e\) (latest correction available before \(t_e\)) so repeated builds stay deterministic.</li>
+  </ul>
+  <pre><code>SELECT e.entity_id, e.event_ts, f.feature_val
+FROM entity_df AS e
+ASOF LEFT JOIN (
+  SELECT entity_id, feature_ts, created_ts, feature_val
+  FROM feature_table
+) AS f
+  ON  e.entity_id = f.entity_id
+  AND e.event_ts &gt;= f.feature_ts
+  AND e.event_ts &gt;= f.created_ts
+  AND f.feature_ts &gt;= e.event_ts - INTERVAL '2 hours';</code></pre>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — <code>AS-OF</code> join with TTL and backfill.</strong> Entity row: driver <code>D7</code> predicted at \(t_e = \text{12:00}\), \(\Delta_{\text{TTL}} = \text{2 h}\). Candidate feature rows for <code>D7</code>: (a) \(t_f = \text{09:30}, t_c = \text{09:31}, v = 4\); (b) \(t_f = \text{11:00}, t_c = \text{11:02}, v = 7\); (c) \(t_f = \text{11:30}, t_c = \text{13:15}, v = 9\) (backfilled correction); (d) \(t_f = \text{12:05}, t_c = \text{12:05}, v = 10\). Step 1: drop (d) because \(t_f &gt; t_e\) (future event). Step 2: drop (c) because \(t_c = \text{13:15} &gt; \text{12:00}\) (unavailable at prediction time). Step 3: drop (a) because \(t_f = \text{09:30} &lt; \text{10:00}\) (outside the 2-hour TTL). Step 4: keep (b), the latest surviving record. <strong>Answer: join attaches \(v = 7\) from 11:00.</strong> Sense-check: omitting the \(t_c\) check would have leaked the 13:15 backfill \(v = 9\) into a 12:00 prediction.</p>
 </div>
 <p>Shared feature definitions help training and serving use the same logic and naming. Compute location matters, because batch features can be precomputed while online features need fast lookup. A batch feature can scan a month of history. An online feature may need an answer in milliseconds. Both should call the same definition where possible.</p>
 <p>Leakage is a central risk when a feature uses the target or later events. Leakage means the input secretly contains part of the answer. A refund feature built after a purchase outcome leaks the outcome. The model then fails live, where that future field is absent.</p>
@@ -481,6 +646,16 @@
   <p><strong>Worked trace — KS statistic on a capped serving feature.</strong> Similar users, purchase-count feature \(j\). Training sample: \(\{2, 4, 4, 6, 8\}\). Serving sample (capped path): \(\{0, 1, 2, 2, 3\}\). Step 1: evaluate both empirical CDFs at each observed value. At \(x=0\): \(0\) vs \(0.2\), gap \(0.2\). At \(x=1\): \(0\) vs \(0.4\), gap \(0.4\). At \(x=2\): \(0.2\) vs \(0.8\), gap \(0.6\). At \(x=3\): \(0.2\) vs \(1.0\), gap \(0.8\). At \(x=4\): \(0.6\) vs \(1.0\), gap \(0.4\). At \(x=6\) and \(x=8\): gaps \(0.2\) and \(0\). Step 2: take the maximum gap. <strong>Answer: \(D_j = 0.8\), attained at \(x=3\).</strong> Sense-check: training mean is \(4.8\) against serving \(1.6\), so \(\Delta_j = 3.2\) already alarms — but \(D_j = 0.8\) additionally localizes the fault: distributions fully separate above 3, exactly where a serving-side cap would bite. Trace the cap before retraining.</p>
 </div>
 
+<div class="key-concept">
+  <p><strong>Categorical and histogram-binned skew metrics:</strong> \(\Delta_j\), \(d_j\), and KS \(D_j\) require ordered numeric values; they cannot score nominal categories such as <code>payment_type</code> or <code>country</code>. Production schema validators (such as TensorFlow Data Validation) compare normalized category proportions (or standard histogram bin shares) \(P = (p_1, \dots, p_K)\) from training against \(Q = (q_1, \dots, q_K)\) from serving using two complementary comparators:</p>
+  <p>\[ L_\infty(P, Q) = \max_{k \in \{1,\dots,K\}} \left| p_k - q_k \right| \]</p>
+  <p>\[ \operatorname{JSD}_2(P \parallel Q) = \frac{1}{2}\, D_{\mathrm{KL}}(P \parallel M) + \frac{1}{2}\, D_{\mathrm{KL}}(Q \parallel M), \qquad M = \frac{P + Q}{2}, \qquad D_{\mathrm{KL}}(P \parallel M) = \sum_{k=1}^{K} p_k \log_2 \frac{p_k}{m_k} \]</p>
+  <p>\(L_\infty\) applies to <em>categorical</em> features only and pinpoints the exact category with the largest single-token share jump (e.g., a renamed enum or dropped payment option). \(\operatorname{JSD}_2\) is symmetric, smooth, always finite even when a category has zero count in one path (because \(m_k = (p_k + q_k)/2 &gt; 0\)), and bounded in \([0, 1]\) under base-2 logs (its square root, \(\sqrt{\operatorname{JSD}_2}\), is a proper metric called the Jensen–Shannon distance). \(\operatorname{JSD}_2\) works on <em>both</em> categorical rank histograms and binned numeric histograms, capturing multi-bin shifts that cancel out in a mean difference.</p>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — \(L_\infty\) and Jensen–Shannon skew on <code>payment_type</code>.</strong> Normalized shares for <code>(Card, Cash, Wallet)</code>: training \(P = (0.60, 0.20, 0.20)\) and serving \(Q = (0.50, 0.35, 0.15)\). Step 1: compute category gaps: \(|0.60 - 0.50| = 0.10\), \(|0.20 - 0.35| = 0.15\), \(|0.20 - 0.15| = 0.05\). Thus <strong>\(L_\infty = 0.15\)</strong>, flagging <code>Cash</code> (well above a typical 0.01 skew gate). Step 2: compute midpoint \(M = (0.55, 0.275, 0.175)\). Step 3: compute KL terms (base 2): \(D_{\mathrm{KL}}(P \parallel M) = 0.60\log_2(0.60/0.55) + 0.20\log_2(0.20/0.275) + 0.20\log_2(0.20/0.175) \approx 0.02196\), and \(D_{\mathrm{KL}}(Q \parallel M) = 0.50\log_2(0.50/0.55) + 0.35\log_2(0.35/0.275) + 0.15\log_2(0.15/0.175) \approx 0.01966\). Step 4: average: <strong>\(\operatorname{JSD}_2 \approx 0.0208\)</strong> (Jensen–Shannon distance \(\approx 0.1443\)). Sense-check: \(L_\infty\) names the offending token (<code>Cash</code>), while \(\operatorname{JSD}_2\) summarizes total mismatch across all categories without dividing by zero.</p>
+</div>
+
 <p>Data that arrives cleanly still needs a fixed identity. The next section shows how a version record freezes a dataset so a result can be rebuilt and explained.</p>
 
 <h2 id="5.2" class="section-title">5.2 Data versioning</h2>
@@ -499,6 +674,47 @@
 <p>Consider a training snapshot named orders_v12 with 2.4 million rows and a fixed hash value. The record also names the feature code commit used to build its columns. Any later rebuild can compare against that hash and row count.</p>
 <div class="example-box">
   <p><strong>Worked example — rebuilding orders_v12.</strong> Step 1: read the record for orders_v12, with 2.4 million rows and its stored hash. Step 2: rebuild the dataset from the named sources and extraction range. Step 3: count rows and compute the hash again. Step 4: compare both values with the record. <strong>Answer: a match on count and hash proves the rebuild equals the original snapshot.</strong> Sense-check: a name alone proves nothing, but a matching hash and row count pin the content.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Taxonomy of physical data versioning architectures:</strong> A logical version record says <em>what</em> must be pinned; production tools differ in <em>how</em> they physically represent and deduplicate snapshots across files, object stores, and tables:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Architecture</th>
+        <th>Representative systems</th>
+        <th>How versions are stored</th>
+        <th>Strength &amp; trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Full-copy snapshots</strong></td>
+        <td>Ad hoc dated folders (<code>orders_2026_12_01/</code>)</td>
+        <td>Every version duplicates the entire dataset directory</td>
+        <td>Zero tooling dependency, but storage and copy time grow linearly with version count</td>
+      </tr>
+      <tr>
+        <td><strong>Content-addressed file cache (CAS)</strong></td>
+        <td>DVC</td>
+        <td>Git tracks tiny pointer metadata; large files live in a flat hash-keyed cache (e.g., <code>.dvc/cache/files/md5/&lt;2-char&gt;/&lt;rest&gt;</code>), and directories become JSON <code>.dir</code> manifests mapping relative paths to MD5 hashes</td>
+        <td>Deduplicates identical files automatically and works on arbitrary unstructured artifacts (images, audio, weights); weaker for row-level updates inside multi-GB files</td>
+      </tr>
+      <tr>
+        <td><strong>Zero-copy Merkle-tree branching</strong></td>
+        <td>lakeFS</td>
+        <td>Object-store keys are indexed in a two-layer content-addressed Merkle tree (sorted leaf <em>ranges</em> referenced by a root <em>meta-range</em>); a branch is just a pointer to an immutable commit</td>
+        <td>Instant Git-like branch/merge/diff across an entire multi-table lakehouse (commits reuse unchanged ranges, typically ~99% block reuse at low daily churn); adds a metadata proxy layer</td>
+      </tr>
+      <tr>
+        <td><strong>Open table-format metadata tree</strong></td>
+        <td>Apache Iceberg, Delta Lake</td>
+        <td>Immutable data files tracked by layered manifests (in Iceberg: snapshot → manifest list, or root manifest in v4 → leaf manifests with file-level stats); commits perform an atomic metadata-file swap</td>
+        <td>Gives SQL engines ACID isolation, time travel, and partition/stat pruning without copying files; scoped to tabular schemas rather than raw image/model blobs</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>Teams frequently combine two tiers: an open table format versions structured Silver/Gold feature tables (commit mechanics detailed in section 5.2.4), while CAS or object-store branching versions unstructured raw corpora and frozen model-training artifacts.</p>
 </div>
 <p>A daily snapshot of 50 GB with only 1 percent of rows changed stores far less under a delta design. The full cost comparison appears in section 5.2.4. Here the point is identity. A delta layout still yields one logical snapshot per version.</p>
 <figure class="visual-intuition">
@@ -667,6 +883,57 @@
   </table>
   <p>The ingestion gate therefore has three outcomes for a drifted batch, not two: reject as breaking, accept under the configured compatibility mode, or accept-with-warning while the schema registry records the new version. Recording that version matters beyond the gate — the schema version is already a field of the version record in section 5.2.1, so a training snapshot can state exactly which schema its rows were read under. Automated schema evolution is safe only with that recording plus alerts and archives as safeguards; without them, a silently accepted breaking change surfaces later as skewed features or failed joins.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Write-Audit-Publish (WAP) and validation assertion scopes:</strong> Running checks <em>after</em> writing directly to a live table leaves a window in which training or serving jobs read corrupt rows before the check fails. The canonical isolation pattern is <strong>Write-Audit-Publish (WAP)</strong> (supported natively in table formats such as Apache Iceberg via staged <code>wap.id</code> snapshots or dedicated audit branches, with <code>write.wap.enabled=true</code>):</p>
+  <figure class="visual-intuition">
+    <pre class="mermaid">
+flowchart LR
+    W["Write to isolated&lt;br/&gt;audit branch / wap.id"] --&gt; A{"Audit suite:&lt;br/&gt;checks pass?"}
+    A --&gt;|"Yes"| P["Atomic publish:&lt;br/&gt;fast_forward / publish_changes"]
+    A --&gt;|"No"| Q["Block &amp; retain&lt;br/&gt;for inspection / backfill"]
+    P --&gt; M["Live main branch&lt;br/&gt;(readers see new snapshot)"]
+    </pre>
+    <figcaption><strong>Figure 5.4:</strong> Write-Audit-Publish keeps unvalidated batches invisible to production readers until the audit gate passes, then promotes the verified snapshot atomically.</figcaption>
+  </figure>
+  <p>In branch-based WAP, a pipeline writes to an isolated branch (e.g., <code>spark.wap.branch = audit-branch</code>), runs the validation suite against that exact staged snapshot, and only upon passing promotes <code>main</code> with an atomic pointer update (<code>fast_forward</code> or <code>publish_changes</code>). Beyond the six single-table dimensions in section 5.3.1, two further dimensions — <em>accuracy</em> (agreement with an external ground truth or reference source) and <em>referential integrity</em> (every foreign key matches a live parent key) — matter when building an audit suite across four distinct assertion scopes:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Assertion scope</th>
+        <th>What it evaluates</th>
+        <th>Concrete example</th>
+        <th>Typical severity</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Row-level predicate</strong></td>
+        <td>Boolean rule checked independently on each record</td>
+        <td><code>quantity &gt; 0</code>, <code>currency IN ('USD','EUR','INR')</code>, regex format</td>
+        <td>Quarantine bad rows (or block if valid fraction falls below gate)</td>
+      </tr>
+      <tr>
+        <td><strong>Table / aggregate invariant</strong></td>
+        <td>Summary statistic computed across the whole batch</td>
+        <td><code>null_rate(customer_id) &le; 0.005</code>, distinct key count equals total row count</td>
+        <td>Hard block before publish</td>
+      </tr>
+      <tr>
+        <td><strong>Cross-table / referential</strong></td>
+        <td>Relationship between child and parent tables (distinct from single-table uniqueness)</td>
+        <td>100% of <code>orders.customer_id</code> exist in <code>customers.id</code>; sum of line items equals invoice total</td>
+        <td>Hard block or alert depending on late-arriving parent dimension tolerance</td>
+      </tr>
+      <tr>
+        <td><strong>Cross-version comparative</strong></td>
+        <td>Current staged snapshot compared against the previous published snapshot</td>
+        <td>Row count within \(\pm 20\%\) of 7-day baseline; no column disappeared; label positive share shift &le; 5 pp</td>
+        <td>Warn on mild delta; hard block on sudden volume collapse or unexpected domain drop</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 190" role="img" aria-label="Validation gates across pipeline stages" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -709,6 +976,20 @@
 <p>Consider a customer_id null rate rising from 0.2 percent to 1.5 percent over two weeks. The trend suggests a gradual source change rather than a one-day incident. Alerting on the trend prompts a source review before the rate reaches a blocking level. Quality monitoring supports drift detection for features and labels over time.</p>
 <div class="example-box">
   <p><strong>Worked example — reading a slow trend.</strong> Step 1: record the null rate per batch for two weeks. Step 2: note the move from 0.2 percent to 1.5 percent. Step 3: check whether other metrics moved with it. Step 4: alert the source owner at the trend level, before any block. <strong>Answer: a steady climb signals a gradual source change, not a one-day incident.</strong> Sense-check: one odd batch could be noise; fourteen rising batches form a pattern.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Statistical process control — \(p\)-chart limits and run rules for defect rates:</strong> Static thresholds miss slow slides until a batch breaks, while eyeballing charts invites false alarms. For any batch proportion metric such as null rate, duplicate-key rate, or rejected-row rate \(\hat{p}_i = D_i / n_i\) (where \(D_i\) failing rows occur in a batch of size \(n_i\)), the binomial <strong>\(p\)-chart</strong> replaces guesswork with variance-aware control limits estimated from \(m\) stable baseline batches (\(\bar{p} = \sum_{i=1}^{m} D_i \big/ \sum_{i=1}^{m} n_i\)):</p>
+  <p>\[ \mathrm{CL} = \bar{p}, \qquad \mathrm{UCL}_i = \bar{p} + 3\sqrt{\frac{\bar{p}(1 - \bar{p})}{n_i}}, \qquad \mathrm{LCL}_i = \max\!\left(0,\; \bar{p} - 3\sqrt{\frac{\bar{p}(1 - \bar{p})}{n_i}}\right) \]</p>
+  <p>Because batch size \(n_i\) sits inside the square root, smaller batches automatically receive wider limits (preventing noisy overnight alerts), while large batches tighten limits to catch tiny systematic shifts. To detect gradual climbs <em>before</em> crossing a hard blocking gate, teams layer standard Western Electric (WECO) run rules on top of the \(\pm 1\sigma, \pm 2\sigma, \pm 3\sigma\) zones:</p>
+  <ul>
+    <li><strong>Shock rule:</strong> 1 batch beyond \(\pm 3\sigma\) (false-alarm rate \(\approx 0.27\%\), or roughly 1 in 371 batches under a normal approximation).</li>
+    <li><strong>Sustained-shift rules:</strong> 2 of 3 consecutive batches beyond \(+2\sigma\), 4 of 5 beyond \(+1\sigma\), or 8 consecutive batches on one side of \(\bar{p}\).</li>
+    <li><strong>Trend rule:</strong> 6 consecutive batches monotonically increasing (or decreasing). Combining all WECO rules catches slow degradation early, at the trade-off of raising the false-alarm rate (to roughly 1 in 92 batches when all rules run together).</li>
+  </ul>
+</div>
+<div class="example-box">
+  <p><strong>Worked trace — \(p\)-chart on the rising <code>customer_id</code> null rate.</strong> Suppose baseline null rate is \(\bar{p} = 0.002\) (0.2%) across batches of size \(n = 10{,}000\), while the hard blocking gate is 2.0%. Step 1: compute standard error \(\sigma_{\hat{p}} = \sqrt{0.002 \times 0.998 / 10{,}000} \approx 0.000447\). Step 2: compute upper zones: \(+1\sigma = 0.245\%\), \(+2\sigma = 0.289\%\), and \(\mathrm{UCL} = +3\sigma = 0.334\%\). Step 3: evaluate a batch reaching 0.35% nulls (well below the 2.0% hard gate): \(z = (0.0035 - 0.002) / 0.000447 \approx 3.36 &gt; 3\). <strong>Answer: the \(p\)-chart flags an out-of-control source change at 0.35%, long before the climb reaches 1.5% or blocks at 2.0%.</strong> Sense-check: even before 0.334%, six consecutive rising batches between 0.20% and 0.30% already trigger the trend rule.</p>
 </div>
 <p>Thresholds should follow model sensitivity. A fraud feature that depends on customer_id tolerates almost no nulls. A coarse reporting field tolerates more. One generic threshold for every field wastes effort and misses risk.</p>
 <p>Periodic reviews keep the check set honest. Retired fields lose their checks. New sources gain contract checks on day one. Dashboards tie each metric to a dataset version and an owner. Drift detection for features and labels then rests on recorded evidence.</p>

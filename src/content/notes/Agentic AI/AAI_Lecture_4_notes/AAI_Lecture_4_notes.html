@@ -388,6 +388,23 @@
   <p><strong>Comparison in one line:</strong> The contrast between simple and model-based reflex agents is memory of history, not planning for a future goal. Both still react. Only the model-based type remembers.</p>
 </div>
 <p>Model-based reflex control suits tracking tasks, such as counting items passed on a belt. A belt counter must remember the running total. A simple reflex agent would forget the count at each step. The tracking task so needs the internal state. It still needs no route search, because no route choice exists.</p>
+
+<div class="important-note">
+  <p><strong>Internal Architecture of a Model-Based Reflex Agent:</strong> To maintain its internal state under partial observability, a model-based reflex agent encodes two distinct forms of world knowledge inside an explicit update function:</p>
+  <ul>
+    <li><strong>Transition model:</strong> captures how the world changes over time — both the effects of the agent's own previous action (e.g., issuing a move command advances the trolley) and how the world evolves independently of the agent (e.g., another worker can enter an aisle or a battery drains while idle).</li>
+    <li><strong>Sensor model:</strong> captures how the true world state is reflected in the agent's percepts (e.g., a broken cable can produce the same silent reading as an empty corridor, or moisture can distort an optical reading).</li>
+  </ul>
+  <p>At each step, the agent executes a fixed four-part cycle — update state, match rule, store chosen action, emit action — without lookahead search:</p>
+  <pre><code>function MODEL-BASED-REFLEX-AGENT(percept) returns an action
+  persistent: state, transition_model, sensor_model, rules, action
+
+  state  ← UPDATE-STATE(state, action, percept, transition_model, sensor_model)
+  rule   ← RULE-MATCH(state, rules)
+  action ← rule.ACTION
+  return action</code></pre>
+  <p>By contrast, a <em>simple reflex agent</em> drops both <code>state</code> and <code>action</code> from persistent memory and passes only the raw <code>percept</code> (or its derived flags) directly to <code>RULE-MATCH</code>. Notice why storing the agent's <em>last action</em> matters: <code>UPDATE-STATE</code> needs it so the transition model can predict what the world is like now before fusing the new percept. In a partially observable environment, the resulting <code>state</code> is still a best estimate (or a set of consistent candidate states) rather than guaranteed ground truth.</p>
+</div>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Reflex rules give a fast, fixed response. Triggers decide when a rule fires. Finite-state logic adds a small memory of the current mode. Model-based reflex agents extend that memory to estimated hidden facts. All four still lack lookahead. Section 4.2 adds the missing piece: an explicit goal and a search for a path to it.</p>
 </div>
@@ -424,6 +441,68 @@
 <div class="important-note">
   <p><strong>Worked reading:</strong> A trolley is driving to the bay when a worker steps into its path. The Level 0 proximity module fires and inhibits Level 1 for that cycle, so the trolley stops within one step, with no search. A minimum-dwell timer then blocks restart attempts until the worker has cleared for a fixed interval. When the timer expires and Level 0 is silent, Level 1 resumes from the stopped cell. The planner-level choice of a new bay, if needed, happens above this fast veto chain and never delays the stop.</p>
   <p><strong>Limit:</strong> Subsumption controllers are driven by raw sensor input and integrate history only through module state and timers. They suit wall-following, light-seeking, and obstacle avoidance, but they struggle when the right action needs long, nontrivial integration of past perceptions, and they have no built-in way to change the goal itself. That limit is why Section 4.2 adds explicit goal search above the reactive layers rather than replacing them.</p>
+</div>
+
+<h3 id="4.1.9" class="subsection-title">4.1.9 Reactive control extensions: statecharts, behavior trees, and teleo-reactive programs</h3>
+<p>Plain finite-state machines (Section 4.1.4) and augmented finite-state machines (Section 4.1.8) remain vulnerable to the state-explosion and transition-maintenance faults identified in Section 4.1.6. Modern robotics and autonomous agent engineering extend reactive control with three canonical formalisms that add hierarchy, modularity, or goal-directed continuity without requiring full path search on every cycle.</p>
+<div class="important-note">
+  <p><strong>Harel Statecharts (Hierarchical Finite-State Machines):</strong> Statecharts extend flat state-transition diagrams with three structural mechanisms — <em>OR-decomposition</em> (clustering states into superstates so a single outgoing transition, such as an emergency-stop arrow, applies to every substate at once), <em>AND-decomposition</em> (splitting a composite state into concurrent <em>orthogonal regions</em>, e.g., tracking load status and battery status side by side instead of enumerating their Cartesian product), and <em>history states</em>. Upon re-entering a composite state after an interruption, a shallow history marker (<code>H</code>) restores the last active substate at that level only, while a deep history marker (<code>H*</code>) restores the active substate across all nested levels.</p>
+</div>
+<p><strong>Behavior Trees (BTs):</strong> Rather than wiring explicit state-to-state transition edges (which can scale quadratically as \(O(|Q|^2)\) and tangle modules together), a behavior tree organizes behaviors as a directed rooted tree ticked from the root at a fixed frequency. Every ticked node returns one of three statuses — <code>Success</code>, <code>Failure</code>, or <code>Running</code>. Because subtrees communicate solely through those three return values rather than shared exit edges, a subtree can be tested, reused, or re-ordered without editing sibling transitions.</p>
+<table>
+  <thead>
+    <tr>
+      <th>Node category</th>
+      <th>Symbol</th>
+      <th>Tick rule &amp; return status</th>
+      <th>Typical role</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Fallback (Selector)</strong></td>
+      <td><code>?</code></td>
+      <td>Ticks children left-to-right; returns <code>Success</code> or <code>Running</code> on first child that does so; returns <code>Failure</code> only if all fail</td>
+      <td>Priority ordering and recovery fallbacks (e.g., avoid obstacle, else resume task)</td>
+    </tr>
+    <tr>
+      <td><strong>Sequence</strong></td>
+      <td><code>→</code></td>
+      <td>Ticks children left-to-right; returns <code>Failure</code> or <code>Running</code> on first child that does so; returns <code>Success</code> only if all succeed</td>
+      <td>Multi-step preconditions and task pipelines (e.g., path clear, then drive)</td>
+    </tr>
+    <tr>
+      <td><strong>Parallel</strong></td>
+      <td><code>⇉</code></td>
+      <td>Ticks all \(N\) children; returns <code>Success</code> if \(\ge M\) succeed, <code>Failure</code> if \(&gt; N - M\) fail, else <code>Running</code></td>
+      <td>Concurrent monitoring alongside motion</td>
+    </tr>
+    <tr>
+      <td><strong>Decorator</strong></td>
+      <td><code>◇</code></td>
+      <td>Single-child wrapper that selectively ticks its child and transforms its return status</td>
+      <td>Inversion, retry caps (max-\(N\)-tries), and timeouts (max-\(T\)-sec)</td>
+    </tr>
+    <tr>
+      <td><strong>Action (leaf)</strong></td>
+      <td>box</td>
+      <td>Executes a command; returns <code>Running</code> while active, then <code>Success</code> or <code>Failure</code></td>
+      <td>Primitive actuator or skill invocation</td>
+    </tr>
+    <tr>
+      <td><strong>Condition (leaf)</strong></td>
+      <td>oval</td>
+      <td>Evaluates a proposition; returns <code>Success</code> or <code>Failure</code>, never <code>Running</code></td>
+      <td>Percept check or safety guard</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Teleo-Reactive (T-R) Programs:</strong> Introduced by Nilsson to bridge reactive rules and goal achievement, a T-R sequence is an ordered list of condition–action rules scanned continuously from top to bottom:</p>
+  \[
+  K_1 \to a_1, \quad K_2 \to a_2, \quad \dots, \quad K_m \to a_m
+  \]
+  <p>Unlike discrete production rules that fire once and terminate, T-R actions are <em>durative</em>: the action \(a_i\) attached to the highest-priority currently true condition \(K_i\) runs continuously for as long as \(K_i\) remains the first true condition, and halts or switches instantaneously if a higher condition becomes true (opportunistic jump) or \(K_i\) turns false (perturbation recovery). Designers construct T-R sequences backward from the goal \(K_1\) (paired with the null action \(a_1\)): the sequence satisfies the <em>regression property</em> when each \(K_i\) (\(i &gt; 1\)) is the regression of some higher condition \(K_j\) (\(j &lt; i\)) through \(a_i\), and is <em>complete</em> when \(K_1 \vee K_2 \vee \dots \vee K_m\) is a tautology. A sequence that is both regressive and complete is called <em>universal</em> — under error-free sensing and execution, it is guaranteed to drive the agent to \(K_1\) without running an explicit search.</p>
 </div>
 
 <h2 id="4.2" class="section-title">4.2 Goal-Based Agents, Planning Objectives, Search, and Goal Satisfaction</h2>
@@ -551,6 +630,42 @@
   <p><strong>Key bounds:</strong> Breadth-first search generates \(1 + b + b^{2} + \dots + b^{d} = O(b^{d})\) nodes and keeps them all, so both time and space are \(O(b^{d})\): exponential in solution depth, which is why memory, not time, usually kills it first. Uniform-cost search is \(O(b^{1 + \lfloor C^{*} / \epsilon \rfloor})\) in time and space; when all costs are equal this collapses back to the breadth-first bound, but cheap actions can make it far larger. Iterative deepening regenerates upper levels on each pass yet costs only \(O(b^{d})\) total time against \(O(bd)\) space, because regeneration is cheap when most nodes sit in the deepest level. Depth-first search uses space linear in depth on a single path, but tree-like depth-first search is complete only on finite spaces; checking repeated states (graph search) restores completeness on finite spaces and bounds both costs by \(|V| + |E|\) instead of by \(b^{m}\).</p>
   <p><strong>Reading the bounds together:</strong> No strategy dominates. Breadth-first and uniform-cost buy guarantees with exponential memory. Depth-first and iterative deepening buy memory safety by risking a long first dive or repeated work. A-star keeps the optimality guarantee only while its heuristic stays admissible, and Section 4.2.5 below makes that condition checkable edge by edge. State the criterion, the parameter values, and the caveat together whenever a strategy is chosen.</p>
 </div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Memory-Bounded Heuristic Search:</strong> Because standard A-star retains both the priority queue (<em>frontier</em>) and the <em>reached</em> lookup table in memory, exponential state growth typically exhausts RAM before CPU time. Three canonical variants adapt A-star to operate in linear or fixed memory budgets:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Algorithm</th>
+      <th>How it bounds memory</th>
+      <th>Space / Time trade-off</th>
+      <th>Optimality &amp; failure mode</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Iterative-Deepening A* (IDA*)</strong></td>
+      <td>Depth-first search using an \(f\)-cost cutoff instead of a depth limit; each iteration raises the cutoff to the smallest \(f\)-value that exceeded the previous limit</td>
+      <td>\(O(bd)\) memory (retains only one cutoff number between iterations); re-expands earlier contours</td>
+      <td>Optimal for admissible \(h\). Works well with integer step costs (at most \(C^{*}\) contours); if every node has a distinct real-valued \(f\)-cost, each iteration may add only one node, causing \(O(|V|^2)\) re-expansions</td>
+    </tr>
+    <tr>
+      <td><strong>Recursive Best-First Search (RBFS)</strong></td>
+      <td>Mimics best-first order recursively using an <code>f_limit</code> parameter tracking the best alternative sibling path; when unwinding, backs up the best child \(f\)-value to the parent</td>
+      <td>Linear space \(O(bd)\) in the depth of the deepest optimal solution; fewer regenerations than IDA*, yet cannot exploit extra available RAM</td>
+      <td>Optimal if \(h\) is admissible. Suffers from repeated "mind changes" when expanding the current best path raises its \(f\)-value above the best alternative</td>
+    </tr>
+    <tr>
+      <td><strong>Simplified Memory-Bounded A* (SMA*)</strong></td>
+      <td>Runs like A-star until memory is full, then evicts the worst leaf (highest \(f\)-value) and backs up its \(f\)-value to its parent so the forgotten subtree can be regenerated if all alternatives prove worse</td>
+      <td>Uses all available memory budget \(M\); far fewer regenerations than IDA*/RBFS when \(M\) holds most of the active frontier</td>
+      <td>Complete if the shallowest goal depth \(d &lt; M\); optimal if an optimal goal fits in memory. On ties, expands the <em>newest best</em> leaf and deletes the <em>oldest worst</em> leaf</td>
+    </tr>
+  </tbody>
+</table>
+<div class="warning-box">
+  <p><strong>Pitfalls — Thrashing and Redundant-State Tables:</strong> On hard graphs where too many competitive paths compete for a fixed memory budget \(M\), SMA* can switch back and forth continuously among forgotten subtrees (analogous to virtual-memory <em>thrashing</em>), turning a problem solvable by unbounded A-star into a time-intractable run. Separately, in standard graph search, maintaining a <em>reached</em> table avoids redundant path expansion, but remember the consistency rule: if \(h\) is admissible yet <em>inconsistent</em>, a state may later be reached with a strictly lower \(g\)-value and must be re-added to the frontier (or tracked with updated parent pointers) instead of being discarded on first sight.</p>
+</div>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 220" role="img" aria-label="Search expansion orders on a grid" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -618,6 +733,61 @@
 <div class="warning-box">
   <p><strong>Pitfall:</strong> Reporting the first valid path as the cheapest path is a common error. First found depends on expansion order. Cheapest depends on summed path cost. Always compare totals before claiming the lowest-cost path. Show each addition, as in \(1 + 2 + 1 + 2 = 6\).</p>
 </div>
+<div class="key-concept">
+  <p><strong>Heuristic Quality — Dominance and Effective Branching Factor:</strong> Admissibility and consistency tell us whether A-star is sound, but not how fast it runs. Two quantitative tools compare competing heuristics:</p>
+  <ul>
+    <li><strong>Effective branching factor (\(b^*\)):</strong> If A-star generates \(N\) nodes to find a solution at depth \(d\), then \(b^*\) is the branching factor of a uniform tree of depth \(d\) containing \(N + 1\) nodes:
+    \[
+    N + 1 = 1 + b^* + (b^*)^2 + \dots + (b^*)^d
+    \]
+    For example, reaching depth \(d = 5\) with \(N = 52\) nodes yields \(b^* \approx 1.92\); well-designed heuristics push \(b^*\) close to \(1\). Equivalently, Korf and Reid characterize heuristic pruning as reducing the effective search depth by a constant \(k_h\), cutting cost from \(O(b^d)\) to \(O(b^{d - k_h})\).</li>
+    <li><strong>Dominance:</strong> Heuristic \(h_2\) <em>dominates</em> \(h_1\) if \(h_2(n) \ge h_1(n)\) for every node \(n\) (with both admissible). When both are consistent, every node with \(f(n) = g(n) + h_2(n) &lt; C^*\) necessarily satisfies \(g(n) + h_1(n) &lt; C^*\), so A-star with \(h_2\) will never expand more nodes than A-star with \(h_1\) (barring unlucky tie-breaking). Prefer the dominating heuristic whenever its per-node evaluation cost remains small.</li>
+  </ul>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Heuristic construction method</th>
+      <th>Mechanism</th>
+      <th>Admissibility / consistency</th>
+      <th>Trade-off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Relaxed problem</strong></td>
+      <td>Remove action preconditions or obstacle constraints so the state-space graph becomes a supergraph solvable without search (e.g., grid Manhattan distance ignores blocked cells)</td>
+      <td>Guaranteed admissible <em>and</em> consistent (exact optimal cost in the relaxed graph obeys the triangle inequality)</td>
+      <td>Must be fast to evaluate; relaxing too aggressively weakens accuracy</td>
+    </tr>
+    <tr>
+      <td><strong>Composite (max) heuristic</strong></td>
+      <td>Combine admissible heuristics \(h_1, \dots, h_m\) via \(h(n) = \max\{h_1(n), \dots, h_m(n)\}\)</td>
+      <td>Admissible (and consistent if every \(h_i\) is consistent); dominates every component \(h_i\)</td>
+      <td>Evaluates all \(m\) functions per node (higher CPU cost per expansion)</td>
+    </tr>
+    <tr>
+      <td><strong>Pattern databases (PDBs)</strong></td>
+      <td>Precompute exact backward-search distances for a simplified subproblem abstraction and store them in a lookup table</td>
+      <td>Admissible. Summing two PDBs is <em>not</em> admissible if moves overlap — <em>disjoint additive PDBs</em> count only moves of each partition's elements so their sum stays admissible</td>
+      <td>Upfront precomputation and RAM, amortized over many queries</td>
+    </tr>
+    <tr>
+      <td><strong>Landmark heuristic</strong></td>
+      <td>Precompute exact costs \(C^*(v, L)\) and \(C^*(L, v)\) to a small set of pivot vertices \(L\), estimating \(h_L(n) = \min_{L} \bigl(C^*(n, L) + C^*(L, \text{goal})\bigr)\)</td>
+      <td><strong>Inadmissible</strong> (exact if an optimal path visits some landmark, otherwise overestimates)</td>
+      <td>Very fast for huge road networks; sacrifices strict optimality guarantee</td>
+    </tr>
+  </tbody>
+</table>
+<div class="example-box">
+  <p><strong>Worked Check — Non-Uniform Grid Costs Break Naïve Manhattan Distance:</strong> Return to the delivery robot costs above: moving right costs \(1\), while moving up or down costs \(2\). Suppose the robot is at \((0, 0)\) and the goal is at \((2, 2)\) (horizontal gap \(\Delta x = 2\), vertical gap \(\Delta y = 2\)).</p>
+  <ul>
+    <li>The relaxed problem without obstacles gives the <em>anisotropic</em> lower bound \(h_{\text{aniso}}(n) = 1 \cdot |\Delta x| + 2 \cdot |\Delta y| = 1(2) + 2(2) = 6\), which is admissible and dominates standard unweighted Manhattan distance \(h_1(n) = |\Delta x| + |\Delta y| = 4\).</li>
+    <li>Now suppose a fast conveyor belt lets horizontal steps cost \(0.5\) while vertical steps still cost \(2\). Unweighted Manhattan distance would report \(h_1(0, 0) = 4\), whereas the obstacle-free horizontal-then-vertical cost along a \((2, 0)\) goal is only \(0.5(2) = 1 &lt; 2\): \(h_1\) <em>overestimates</em> and destroys A-star's optimality guarantee. Scaling by the minimum action cost \(c_{\min} = 0.5\) restores admissibility, giving \(h_{\text{scaled}}(n) = c_{\min}(|\Delta x| + |\Delta y|)\), while the anisotropic formula \(0.5|\Delta x| + 2|\Delta y|\) remains tighter and consistent.</li>
+  </ul>
+  <p><strong>Takeaway:</strong> Always derive grid heuristics from the relaxed problem using actual edge costs — never assume unit-cost geometric distances are admissible on weighted maps.</p>
+</div>
 <h3 id="4.2.6" class="subsection-title">4.2.6 Goal satisfaction and replanning</h3>
 <p>Goal satisfaction occurs when the agent reaches a state that passes the goal test. Passing the test ends the current plan. The agent then stops the current plan or moves to a new objective. A new objective starts a fresh search from the current state.</p>
 <p>If search finds no goal path, the agent should report failure or a relaxed objective. Failure reporting means stating that no valid path exists under current limits. A relaxed objective loosens a limit. For example, the agent may accept a higher cost limit. Relaxation must be explicit. Silently ignoring a safety limit is not allowed.</p>
@@ -626,6 +796,61 @@
 <p>Loop checks stop the agent from repeating useless action cycles. A cycle repeats states with no progress. Loop checks record visited states. If a state repeats, search prunes that branch. Without loop checks, search can circle forever in a grid with open space.</p>
 <div class="important-note">
   <p><strong>Key point:</strong> The goal test, not elapsed time alone, decides successful completion. An agent that runs for a long time has not necessarily succeeded. An agent that passes the goal test early has succeeded, even if time remains. Tie completion to the goal test every time.</p>
+</div>
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Incremental, Anytime, and Online Replanning:</strong> Re-running A-star from scratch after every unexpected obstacle throws away valid distance estimates across unaffected parts of the map. Four standard algorithms repair or adapt plans far more efficiently depending on whether the start moves, the environment is unknown, or wall-clock time is tightly bounded:</p>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Algorithm</th>
+      <th>Setting &amp; search direction</th>
+      <th>Key mechanism</th>
+      <th>Guarantee / trade-off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Lifelong Planning A* (LPA*)</strong></td>
+      <td>Dynamic edge costs; fixed start and fixed goal (forward search)</td>
+      <td>Maintains both \(g(s)\) and one-step lookahead \(\mathrm{rhs}(s)\); priority queue holds only locally inconsistent vertices (\(g(s) \neq \mathrm{rhs}(s)\))</td>
+      <td>Optimal shortest path; reuses unaffected \(g\)-values across consecutive graph updates</td>
+    </tr>
+    <tr>
+      <td><strong>D* Lite</strong></td>
+      <td>Dynamic edge costs; moving robot start, fixed goal (backward search from goal)</td>
+      <td>Adapts LPA* backward so \(g(s)\) estimates distance-to-goal; adds key-offset scalar \(k_m\) when the robot moves and costs change</td>
+      <td>Optimal shortest path; avoids \(O(|U|)\) priority-queue reordering after each move</td>
+    </tr>
+    <tr>
+      <td><strong>Anytime Repairing A* (ARA*)</strong></td>
+      <td>Static graph; strict per-decision time budget (forward search)</td>
+      <td>Runs inflated A-star (\(f = g + \epsilon h\)) with decreasing \(\epsilon\), reusing prior work via an <code>INCONS</code> set of closed states whose \(g\)-value dropped</td>
+      <td>Returns a valid \(\epsilon'\)-suboptimal plan fast and tightens toward optimal (\(\epsilon = 1\)) as time permits</td>
+    </tr>
+    <tr>
+      <td><strong>Learning Real-Time A* (LRTA*)</strong></td>
+      <td>Unknown environment explored online (interleaved act–sense–update)</td>
+      <td>Moves immediately to the neighbor minimizing \(c(s, a, s') + H(s')\), updating stored estimate \(H(s)\) to that minimum as it goes</td>
+      <td>Escapes local heuristic minima without full offline map knowledge; trades path optimality for immediate action</td>
+    </tr>
+  </tbody>
+</table>
+<div class="key-concept">
+  <p><strong>Inside D* Lite and ARA* (Core Equations):</strong></p>
+  <p>In <strong>D* Lite</strong> (Koenig and Likhachev), backward search defines the one-step lookahead goal distance as:</p>
+  \[
+  \mathrm{rhs}(s) = \begin{cases} 0 &amp; \text{if } s = s_{\text{goal}}, \\ \min_{s' \in \mathrm{Succ}(s)} \bigl(c(s, s') + g(s')\bigr) &amp; \text{otherwise.} \end{cases}
+  \]
+  <p>A vertex is <em>locally consistent</em> iff \(g(s) = \mathrm{rhs}(s)\). Only inconsistent vertices reside in priority queue \(U\), ordered lexicographically by the two-component key:</p>
+  \[
+  k(s) = \bigl[\min(g(s), \mathrm{rhs}(s)) + h(s_{\text{start}}, s) + k_m;\; \min(g(s), \mathrm{rhs}(s))\bigr]
+  \]
+  <p>Whenever the robot moves from \(s_{\text{last}}\) to \(s_{\text{start}}\) and observes changed edge costs, incrementing \(k_m \leftarrow k_m + h(s_{\text{last}}, s_{\text{start}})\) keeps every older queue key valid as a lower bound without rebuilding the entire heap (assuming a nonnegative heuristic satisfying \(h(s, s') \le c^*(s, s')\) and the triangle inequality).</p>
+  <p>In <strong>ARA*</strong> (Likhachev, Gordon, and Thrun), each call to <code>ImprovePath()</code> expands every state at most once: if a state's \(g\)-value decreases after it was already placed in <code>CLOSED</code>, it is parked in <code>INCONS</code> instead of re-entering <code>OPEN</code>, then merged back into <code>OPEN</code> before the next, smaller \(\epsilon\) pass. After each pass, the tighter provable suboptimality bound is:</p>
+  \[
+  \epsilon' = \min\!\left(\epsilon,\; \frac{g(s_{\text{goal}})}{\min_{s \in \mathrm{OPEN} \cup \mathrm{INCONS}} \bigl(g(s) + h(s)\bigr)}\right)
+  \]
 </div>
 <h3 id="4.2.7" class="subsection-title">4.2.7 Choosing between reflex and goal-based control</h3>
 <p>Reflex control fits fast, bounded reactions with known inputs and fixed responses. Goal-based control fits tasks where the route must be chosen or revised. This contrast can be drawn as a table.</p>
@@ -677,6 +902,68 @@
   <p><strong>Pitfalls:</strong> The hybrid design fails if priority rules conflict or if planner state goes stale. Conflicting priorities mean two safety rules demand opposite actions. Stale planner state means the plan was built from an old world picture. Replan after any stop that changes the world. Check that the planner restarts from the current state, not the pre-stop state.</p>
 </div>
 <p>Real systems use this split widely. A warehouse robot plans a route to a bay. A proximity trigger halts it when a worker steps into its path. After the worker clears, the robot replans from its stopped cell. A drone flies a searched route. A low-battery reflex rule forces a landing check before the planner risks a long detour. In each case, reflex speed guards safety. Goal search guards task success.</p>
+<div class="important-note">
+  <p><strong>Canonical Taxonomy of Hybrid Layered Architectures:</strong> The simple reflex-over-planner split above is one instance of a broader family formalized in agent-architecture theory (Wooldridge). Hybrid architectures are classified primarily by how sensory input and action output flow across their \(n\) layers:</p>
+  <ul>
+    <li><strong>Horizontal layering:</strong> Every layer connects directly to both perceptual input and action output, independently proposing actions in parallel. Design is conceptually simple, but a central <em>mediator</em> (control subsystem) must arbitrate conflicts. If each of \(n\) layers can suggest \(m\) actions, the mediator faces up to \(m^n\) possible layer interactions — creating both a design-complexity explosion and a single decision bottleneck.</li>
+    <li><strong>Vertical layering (one-pass vs. two-pass):</strong> Sensory input enters and action output exits through at most one layer. In <em>one-pass</em> architectures, control flows sequentially through each layer until the final layer emits an action. In <em>two-pass</em> architectures, sensory abstraction flows <em>up</em> the hierarchy (first pass) and chosen commands flow back <em>down</em> to actuators (second pass). Because layers interact only across \(n - 1\) adjacent interfaces, worst-case pairwise interactions drop from \(m^n\) to \(m^2(n - 1)\). The trade-off is reduced fault tolerance and flexibility: every decision depends on control passing cleanly between layers.</li>
+  </ul>
+</div>
+<table>
+  <thead>
+    <tr>
+      <th>Architecture</th>
+      <th>Layering style</th>
+      <th>Core layers (low → high)</th>
+      <th>Arbitration / control mechanism</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>TouringMachines</strong> (Ferguson)</td>
+      <td>Horizontal (3 concurrent layers)</td>
+      <td>Reactive (situation–action rules) · Planning (hierarchical plan schemas) · Modelling (world/entity prediction &amp; conflict goals)</td>
+      <td>Central control subsystem with <em>suppress</em> rules (hide selected percepts from a layer) and <em>censor</em> rules (block a layer's action output)</td>
+    </tr>
+    <tr>
+      <td><strong>InteRRaP</strong> (Müller)</td>
+      <td>Vertical, two-pass (3 layers + per-layer KBs)</td>
+      <td>Behaviour-based (world model) · Local planning (planning knowledge) · Cooperative planning (social knowledge)</td>
+      <td><em>Bottom-up activation</em> escalates unresolved situations upward; <em>top-down execution</em> invokes lower-layer primitives to carry out plans</td>
+    </tr>
+    <tr>
+      <td><strong>3T</strong> (Bonasso et al.)</td>
+      <td>Hierarchical three-tier</td>
+      <td>Reactive skills (primitive behaviours, e.g., RAPs) · Skill sequencing (instantiating &amp; monitoring skills) · Deliberation (high-level planning, deadlines, resources)</td>
+      <td>Planner outputs partially ordered tasks; sequencer binds and monitors active skills; reactive skills handle closed-loop control directly with the world</td>
+    </tr>
+  </tbody>
+</table>
+<figure class="visual-intuition">
+  <pre class="mermaid">
+flowchart LR
+  subgraph H["Horizontal Layering (e.g., TouringMachines)"]
+    direction TB
+    P1["Perceptual Input"] --> R1["Reactive Layer"]
+    P1 --> PL1["Planning Layer"]
+    P1 --> M1["Modelling Layer"]
+    R1 --> C1["Mediator / Control Rules"]
+    PL1 --> C1
+    M1 --> C1
+    C1 --> A1["Action Output"]
+  end
+  subgraph V["Two-Pass Vertical Layering (e.g., InteRRaP)"]
+    direction TB
+    P2["Perceptual Input"] --> B2["Behaviour Layer"]
+    B2 -->|"bottom-up activation"| L2["Local Planning Layer"]
+    L2 -->|"bottom-up activation"| CP2["Cooperative Layer"]
+    CP2 -->|"top-down execution"| L2
+    L2 -->|"top-down execution"| B2
+    B2 --> A2["Action Output"]
+  end
+  </pre>
+  <figcaption><strong>Figure 4.3:</strong> Control-flow contrast between horizontal layering (every layer reads percepts and competes via a central mediator, up to \(m^n\) interactions) and two-pass vertical layering (information escalates upward and execution descends downward across \(n - 1\) interfaces, at most \(m^2(n - 1)\) interactions).</figcaption>
+</figure>
 <div class="key-takeaway">
   <p><strong>Recap:</strong> Goal-based agents store a goal condition and search for a sequence that reaches it. Planning objectives add limits and a cost ranking. A-star ranks nodes by \(f(n) = g(n) + h(n)\) and needs an admissible \(h(n)\) for a lowest-cost promise. Goal satisfaction is passing the goal test. Replanning restarts search from the new current state when the world changes. Reflex triggers can guard the planner at the lowest level.</p>
 </div>

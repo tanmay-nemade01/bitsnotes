@@ -387,6 +387,56 @@
   <p>Each query token contributes only its single best match in the chunk. Because query and chunk are encoded separately, chunk-side token vectors are computed offline and stored; only the cheap MaxSim step runs at query time.</p>
   <p><strong>ANN Index Mechanisms (How “Nearest” Search Stays Fast):</strong> Exact search over millions of vectors is too slow, so indexes are approximate (ANN). Two standard families in Faiss-style libraries are: (1) <em>HNSW</em> — vectors are nodes in a layered navigable graph; search greedily walks from coarse layers to fine layers toward the query, trading visited nodes (the <code>efSearch</code> width) for recall; (2) <em>IVF-PQ</em> — a coarse quantizer partitions vectors into cells (search probes only the nearest few cells, controlled by <code>nprobe</code>), and product quantization compresses each vector into short codes so distances are computed on compressed reconstructions. Raising <code>efSearch</code> or <code>nprobe</code> raises latency and recall together; IVF-PQ cuts memory sharply but loses precision. The design knob is the recall–latency–memory trade-off, not an exact-versus-approximate switch.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Hybrid Score Fusion and Filtered ANN Search:</strong> Hybrid retrieval runs dense vector search and sparse BM25 search side by side, but their raw scores cannot be added directly: cosine similarity lies in \([-1, 1]\) while BM25 scores are unbounded positive numbers shaped by document length and IDF. <em>Reciprocal Rank Fusion (RRF)</em> avoids score calibration by combining only each chunk’s rank position \(r_m(d) \ge 1\) across the \(m\) result lists:</p>
+  <p>\[ \text{RRF}(d) = \sum_{m} \frac{1}{k + r_m(d)} \]</p>
+  <p>The smoothing constant \(k\) (standard default \(k = 60\)) dampens the gap between rank 1 and rank 2 so no single retriever dominates through one outlier hit, while keeping lower-ranked consensus items competitive. If a chunk does not appear in list \(m\), it contributes \(0\) for that list. An alternative is weighted linear fusion (\(\alpha \cdot \tilde{s}_{\text{dense}} + (1-\alpha) \cdot \tilde{s}_{\text{sparse}}\)), which preserves score margins but requires min–max or z-score normalisation and dataset-specific tuning of \(\alpha\).</p>
+  <p><strong>Worked Trace — RRF with \(k = 60\):</strong></p>
+  <ol>
+    <li><strong>Chunk A</strong> ranks 1st in dense search and 4th in BM25: \(\text{RRF}(A) = \frac{1}{60+1} + \frac{1}{60+4} = 0.01639 + 0.01563 \approx 0.0320\).</li>
+    <li><strong>Chunk B</strong> ranks 3rd in dense search and 1st in BM25: \(\text{RRF}(B) = \frac{1}{60+3} + \frac{1}{60+1} = 0.01587 + 0.01639 \approx 0.0323\).</li>
+    <li><strong>Chunk C</strong> ranks 2nd in dense search and is absent from BM25 top-\(K\): \(\text{RRF}(C) = \frac{1}{60+2} = 0.01613 \approx 0.0161\).</li>
+  </ol>
+  <p>Final fused order: <strong>B (0.0323) &gt; A (0.0320) &gt; C (0.0161)</strong>. Consensus across both retrievers lifts B above A, and both far outscore single-retriever C.</p>
+  <p><strong>Metadata Filtering Inside ANN Indexes:</strong> Enforcing access rights or date ranges (Section 14.1.2) on an approximate graph index creates a classic failure mode depending on <em>when</em> the filter runs:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Filtering Strategy</th>
+        <th>Mechanism</th>
+        <th>Failure Mode / Cost</th>
+        <th>Best Fit</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Post-Filtering</strong></td>
+        <td>Run top-\(k\) ANN search first, then discard chunks that fail the metadata predicate</td>
+        <td>Under strict filters (e.g., 1% match rate), most or all returned candidates are discarded, collapsing recall and returning fewer than \(k\) chunks</td>
+        <td>Only weak filters that pass most of the corpus</td>
+      </tr>
+      <tr>
+        <td><strong>Pre-Filtering (Exact Scan)</strong></td>
+        <td>Evaluate the metadata index first to collect matching IDs, then compute exact vector similarity only over those IDs</td>
+        <td>Exact recall, but latency grows linearly with the number of matching vectors when the filter is broad</td>
+        <td>Highly selective filters (small matching subset)</td>
+      </tr>
+      <tr>
+        <td><strong>Filterable HNSW (Inline)</strong></td>
+        <td>Builds extra graph edges linking vectors that share indexed metadata values; skips non-matching nodes during traversal</td>
+        <td>Extra index memory and build time; strict <em>combined</em> multi-field filters can still disconnect graph components</td>
+        <td>Single-field filters at medium selectivity</td>
+      </tr>
+      <tr>
+        <td><strong>Two-Hop Traversal (ACORN-style)</strong></td>
+        <td>At query time, expands neighbours-of-neighbours when direct neighbours fail the filter, combined with a planner falling back to exact scan when few vectors match</td>
+        <td>Higher search latency (more distance checks) than plain HNSW, so usually gated by a selectivity threshold</td>
+        <td>Strict multi-field filters or indexes with many soft-deleted chunks</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <p>Re-ranking adds a second, slower scorer over a short list. The first search returns, say, 50 candidates fast. A stronger model then orders those 50 well. You pay extra time only on the short list. Chunking choices follow the documents, not a fixed rule. Support manuals often chunk well by heading plus paragraph. Legal text often needs larger chunks so a clause keeps its conditions. Test on your own questions. A chunk size that wins on one document set can fail on the next.</p>
 
 <div class="important-note">
@@ -450,6 +500,55 @@
 <h3 id="14.1.5" class="subsection-title">14.1.5 Evaluation and failure modes in RAG</h3>
 <p>RAG quality depends on retrieval quality and on generation quality. Test each part on its own. If you test only the final answer, you cannot tell which part failed.</p>
 <p>Retrieval tests check whether the right chunks appear in the top results. A simple measure is the hit rate at \(k\): for \(N\) test questions, count how many have a relevant chunk in the top \(k\) results, then divide by \(N\). If 8 of 10 questions have a relevant chunk in the top 3, the hit rate at 3 is \(8/10 = 0.8\). Generation tests check whether the answer uses those chunks and stays faithful to them. A faithful answer adds no fact that the chunks do not support.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — RAG Evaluation Metric Taxonomy and Long-Context Position Effects:</strong> Hit rate at \(k\) treats rank 1 and rank \(k\) identically and cannot separate a retriever that barely retrieves the answer from one that ranks it first, nor can it score generated answers without human graders. Production RAG evaluation adds rank-aware retrieval metrics (complementing NDCG@k in Section 14.2.5) and the decomposed retrieval–generation metrics popularised by the RAGAS framework:</p>
+  <p><strong>Mean Reciprocal Rank (MRR):</strong> Over \(|Q|\) test queries, let \(\text{rank}_i\) be the position of the <em>first</em> relevant chunk for query \(i\) (with contribution \(0\) if none is retrieved):</p>
+  <p>\[ \text{MRR} = \frac{1}{|Q|}\sum_{i=1}^{|Q|}\frac{1}{\text{rank}_i} \]</p>
+  <p><strong>Worked check:</strong> Across three queries whose first relevant chunks appear at ranks \(1\), \(4\), and \(2\), \(\text{MRR} = (1/1 + 1/4 + 1/2)/3 = 1.75/3 \approx 0.583\). Raising a chunk from rank 4 to rank 1 adds \(0.75\) to its reciprocal rank, directly reflecting how top-ranked chunks get read first inside the prompt window.</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Stage Tested</th>
+        <th>How It Is Computed</th>
+        <th>Needs Reference Answer?</th>
+        <th>Diagnostic Signal When Low</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Context Precision@K</strong></td>
+        <td>Retrieval ranking</td>
+        <td>\(\frac{\sum_{k=1}^{K}(\text{Precision@}k \cdot v_k)}{\text{Total relevant in top } K}\), where \(v_k \in \{0,1\}\) marks chunk \(k\) as relevant</td>
+        <td>No (relevance judge)</td>
+        <td>Relevant chunks sit below distractors; add or tune a cross-encoder reranker</td>
+      </tr>
+      <tr>
+        <td><strong>Context Recall</strong></td>
+        <td>Retrieval coverage</td>
+        <td>Fraction of claims in the ground-truth reference answer that can be attributed to the retrieved context</td>
+        <td>Yes</td>
+        <td>Missing facts never reached the prompt; revisit chunking, hybrid search, or \(k\)</td>
+      </tr>
+      <tr>
+        <td><strong>Faithfulness (Groundedness)</strong></td>
+        <td>Generation</td>
+        <td>\(F = |V| / |S|\), where \(S\) is the set of atomic statements extracted from the answer and \(V \subseteq S\) are those supported by retrieved context</td>
+        <td>No (context-only judge)</td>
+        <td>Hallucination or parametric-memory leakage; tighten grounding instructions or lower temperature</td>
+      </tr>
+      <tr>
+        <td><strong>Answer Relevance</strong></td>
+        <td>Generation</td>
+        <td>Mean cosine similarity between the original query \(q\) and \(n\) reverse-generated questions inferred from the answer alone</td>
+        <td>No</td>
+        <td>Answer is off-topic, incomplete, or padded with filler despite being faithful</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Failure Mode — “Lost in the Middle” Positional Degradation:</strong> Even when the right chunk is retrieved and fits inside the prompt window, language models do not attend uniformly across long contexts. Empirical evaluations on multi-document QA and key-value retrieval show a <em>U-shaped</em> accuracy curve: performance is highest when the key evidence sits near the <strong>beginning</strong> or the <strong>end</strong> of the context, and drops sharply when it is buried in the middle among distractor chunks. <strong>Architectural mitigation:</strong> keep top-\(k\) tight after reranking rather than stuffing the window, and reorder selected chunks so the highest-scoring chunks occupy the start and end of the prompt rather than decaying monotonically from top to bottom.</p>
+</div>
 <div class="warning-box">
   <p><strong>Pitfalls:</strong> (1) A correct answer form with wrong facts pulled from stale documents. The prose reads well, so reviewers miss the error. (2) A good chunk set ignored by the model, which produces a generic answer from memory. (3) Retrieval that returns related text but not the chunk with the answer, so the model fills the gap with a guess. (4) Restricted chunks returned to the wrong user when metadata filtering is skipped.</p>
 </div>
@@ -477,6 +576,54 @@
   <p><strong>Sense-check:</strong> heavy scoring ran on 320 items, not 50,000. That is why the page loads fast. The cost fell by a factor of about \(50{,}000/320 \approx 156\) at the ranking stage.</p>
 </div>
 <p>The staged shape is the blueprint. Swap the models inside each stage and the flow still holds. Remove a stage and something breaks: skip filtering and the list shows sold-out items; skip re-ranking and the top 10 can be near-duplicates of one another.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Re-Ranking and Slate Optimization Algorithms:</strong> The re-ranking stage turns raw relevance scores into a balanced final slate. Four standard mechanisms cover most production requirements (note that MMR also deduplicates near-identical retrieved chunks in RAG pipelines):</p>
+  <p><strong>Maximal Marginal Relevance (MMR):</strong> Given candidate set \(C\) and already-selected slate \(S\), greedily pick the next item balancing relevance against maximum similarity to what is already shown, controlled by \(\lambda \in [0, 1]\) (\(\lambda = 1\) gives pure relevance; \(\lambda = 0\) gives pure diversity):</p>
+  <p>\[ i^* = \arg\max_{i \in C \setminus S} \Bigl[\lambda \cdot \text{rel}(i) - (1 - \lambda) \cdot \max_{j \in S} \text{sim}(i, j)\Bigr] \]</p>
+  <p><strong>Worked Trace — MMR Breaking Near-Duplicates (\(\lambda = 0.7\)):</strong> Suppose three candidates have relevance scores \(\text{rel}(i_1) = 0.90\), \(\text{rel}(i_2) = 0.88\), and \(\text{rel}(i_3) = 0.80\). Items \(i_1\) and \(i_2\) are near-identical black sneakers (\(\text{sim}(i_1, i_2) = 0.95\)), while \(i_3\) is a running jacket (\(\text{sim}(i_1, i_3) = 0.20\)):</p>
+  <ol>
+    <li><strong>Slot 1 (\(S = \emptyset\)):</strong> No redundancy penalty yet, so the highest-scoring item \(i_1\) (\(0.90\)) is selected.</li>
+    <li><strong>Slot 2 (\(S = \{i_1\}\)):</strong> Score for \(i_2\): \(0.7(0.88) - 0.3(0.95) = 0.616 - 0.285 = 0.331\). Score for \(i_3\): \(0.7(0.80) - 0.3(0.20) = 0.560 - 0.060 = 0.500\).</li>
+    <li>MMR selects <strong>\(i_3\)</strong> (\(0.500 &gt; 0.331\)), preventing two nearly identical sneakers from occupying the top two slots despite \(i_2\)’s higher raw score.</li>
+  </ol>
+  <table>
+    <thead>
+      <tr>
+        <th>Re-Ranking Mechanism</th>
+        <th>How It Works</th>
+        <th>Strength</th>
+        <th>Trade-Off / Cost</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>MMR (Pairwise Penalty)</strong></td>
+        <td>Greedily penalises each candidate by its single highest similarity to any item already placed in \(S\)</td>
+        <td>Simple, fast, deterministic; single tuning knob \(\lambda\)</td>
+        <td>Ignores joint diversity across the whole slate (only checks max pairwise overlap)</td>
+      </tr>
+      <tr>
+        <td><strong>Determinantal Point Process (DPP)</strong></td>
+        <td>Builds a kernel matrix \(L = \mathrm{Diag}(r)\cdot S \cdot \mathrm{Diag}(r)\) from relevance scores \(r\) and item similarity matrix \(S\); greedy MAP inference maximises \(\theta \sum_{i \in R} r_i + (1-\theta)\log\det(S_R)\)</td>
+        <td>Models <em>joint</em> slate volume (global repulsion when embeddings are orthogonal), capturing higher-order redundancy</td>
+        <td>More expensive matrix updates than MMR (requires fast Cholesky-style greedy updates in real time)</td>
+      </tr>
+      <tr>
+        <td><strong>Hard Slot / Window Rules</strong></td>
+        <td>Enforces caps such as “at most 2 items from the same brand/category in any sliding window of 5 slots” or fixed sponsored-slot placement</td>
+        <td>Guarantees exact business and legal policy compliance; trivially auditable</td>
+        <td>Rigid thresholds can force low-relevance fillers when a dominant category is exhausted</td>
+      </tr>
+      <tr>
+        <td><strong>Multi-Objective Scalarization</strong></td>
+        <td>Combines predictions from multiple heads (e.g., \(P(\text{click})\), \(P(\text{buy})\), expected watch time, freshness) via a weighted sum or product \(\sum_m \alpha_m \hat{y}_m(u,i)\)</td>
+        <td>Aligns ranking with long-term value rather than clickbait alone</td>
+        <td>Weight tuning across competing KPIs requires offline Pareto sweeps and online experiments</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 180" role="img" aria-label="Recommendation staged funnel" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -675,6 +822,55 @@
   </ol>
   <p><strong>Sense-check:</strong> all three orders contain the same items, so Precision@3 and Recall@3 are identical — yet the order \([0,2,3]\) buries the best item at rank 3, and NDCG alone drops to \(0.65\). Report NDCG@k alongside coverage (what share of the catalogue ever gets shown) so a high score is not bought by showing only popular items.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Beyond-Accuracy Metrics and Counterfactual Offline Evaluation:</strong> Relevance metrics alone cannot detect filter bubbles, popularity bias, or exposure skew in historical logs. Two families fill that gap:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Formula / Definition</th>
+        <th>What It Captures</th>
+        <th>Pitfall</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Catalogue Coverage</strong></td>
+        <td>\(\text{Cov@}k = \left|\bigcup_{u \in U} R_u\right| / |I|\)</td>
+        <td>Fraction of all catalogue items \(I\) recommended to at least one user</td>
+        <td>Can be gamed by sprinkling obscure items to random users once</td>
+      </tr>
+      <tr>
+        <td><strong>Novelty (Self-Information)</strong></td>
+        <td>\(\text{Nov}(R) = \frac{1}{|R|}\sum_{i \in R} \bigl(-\log_2 p(i)\bigr)\), where \(p(i)\) is the fraction of users who consumed item \(i\)</td>
+        <td>Rewards surfacing long-tail, less-familiar items rather than universal bestsellers</td>
+        <td>Pure novelty ignores relevance; an irrelevant rare item scores high</td>
+      </tr>
+      <tr>
+        <td><strong>Intra-List Diversity (ILD)</strong></td>
+        <td>\(\text{ILD}(R) = \frac{1}{|R|(|R|-1)}\sum_{i \neq j \in R} \text{dist}(i, j)\)</td>
+        <td>Average pairwise dissimilarity (e.g., \(1 - \cos(i,j)\)) among items inside one slate</td>
+        <td>Sensitive to the chosen embedding or attribute distance metric</td>
+      </tr>
+      <tr>
+        <td><strong>Calibration (KL Divergence)</strong></td>
+        <td>\(C_{\text{KL}}(p,q) = \sum_{g} p(g \mid u)\log\frac{p(g \mid u)}{\tilde{q}(g \mid u)}\), with \(\tilde{q} = (1-\alpha)q + \alpha p\) (\(\alpha \approx 0.01\))</td>
+        <td>Checks whether the slate’s category/genre mix \(q(g \mid u)\) reflects the user’s historical mix \(p(g \mid u)\) (\(0\) = exact match)</td>
+        <td>Preserves historical proportions, so it slows deliberate shifts into brand-new tastes</td>
+      </tr>
+      <tr>
+        <td><strong>Serendipity</strong></td>
+        <td>Relevant items that are also unexpected relative to the user’s obvious history or a popularity baseline</td>
+        <td>Distinguishes “pleasant surprise” from merely random or niche items</td>
+        <td>No single universal formula; depends on how “expectedness” is defined</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Debiasing Offline Logs — Inverse Propensity Scoring (IPS):</strong> Logged clicks suffer from selection and position bias: items never shown (or shown low down) rarely earn clicks. Let \(O_{u,i} \in \{0,1\}\) indicate whether item \(i\) was observed by user \(u\), and let \(P_{u,i} = P(O_{u,i}=1) &gt; 0\) be its <em>propensity</em> (logging probability). To estimate a new policy’s true quality \(\delta_{u,i}\) (such as click or rating utility) without bias, IPS reweights each observed event by \(1/P_{u,i}\), while <em>Self-Normalized IPS (SNIPS)</em> divides by the sum of weights to tame variance:</p>
+  <p>\[ \hat{R}_{\text{IPS}} = \frac{1}{|U|\cdot |I|}\sum_{(u,i):\,O_{u,i}=1} \frac{\delta_{u,i}}{P_{u,i}} \qquad \hat{R}_{\text{SNIPS}} = \frac{\sum_{(u,i):\,O_{u,i}=1} \delta_{u,i}/P_{u,i}}{\sum_{(u,i):\,O_{u,i}=1} 1/P_{u,i}} \]</p>
+  <p><strong>Trade-off:</strong> IPS is unbiased when all propensities \(P_{u,i}\) are known and strictly positive, but suffers extreme variance when a rarely logged item (\(P_{u,i} \ll 1\)) happens to receive a click. SNIPS trades a small finite-sample bias for dramatically lower variance; in production, propensities are often clipped or estimated via small randomized logging slices.</p>
+</div>
 <div class="warning-box">
   <p><strong>Scope:</strong> Ranking scores assume logged clicks signal preference. They do not, fully. Users click what is shown near the top, what looks familiar, and what is on sale. Treat offline metrics as a screening tool, not proof of user satisfaction.</p>
 </div>
@@ -706,6 +902,59 @@
     <li>NMS keeps A (higher confidence), deletes B as a duplicate, and keeps C. The application counts <strong>two</strong> objects, not three.</li>
   </ol>
   <p><strong>Pitfall — Threshold Choice:</strong> A threshold set too low merges two genuinely adjacent objects (two workers shoulder to shoulder become one); set too high, duplicates survive and inflate counts. The threshold is tuned on validation data with the same crowding the deployment camera will see.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Extended Vision Task Taxonomy, Tracking, and Soft-NMS:</strong> Production vision systems refine the three baseline tasks (classification, detection, segmentation) into more specific outputs and extend per-frame detection across time for video:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Task / Mechanism</th>
+        <th>Output Structure</th>
+        <th>How It Works / Key Distinction</th>
+        <th>Typical Deployment</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Semantic Segmentation</strong></td>
+        <td>One class ID per pixel</td>
+        <td>Labels regions (“road”, “sky”, “sidewalk”) without separating individual objects of the same class</td>
+        <td>Lane drivable-area masks, medical tissue maps</td>
+      </tr>
+      <tr>
+        <td><strong>Instance Segmentation</strong></td>
+        <td>Per-object pixel mask + class ID</td>
+        <td>Detects each countable object (“thing”) separately and predicts its exact pixel silhouette</td>
+        <td>Defect area measurement, robotic grasping</td>
+      </tr>
+      <tr>
+        <td><strong>Panoptic Segmentation</strong></td>
+        <td>Unified pixel ID: (class, instance ID)</td>
+        <td>Combines semantic segmentation for amorphous background regions (“stuff”: road, sky) with instance segmentation for countable objects (“things”: car #1, car #2)</td>
+        <td>Autonomous-driving full-scene parsing</td>
+      </tr>
+      <tr>
+        <td><strong>Keypoint / Pose Estimation</strong></td>
+        <td>Ordered \((x, y, c)\) joint coordinates</td>
+        <td>Predicts anatomical or structural landmarks (e.g., shoulders, elbows, box corners) plus visibility confidence</td>
+        <td>Warehouse ergonomics, sports analytics, industrial alignment</td>
+      </tr>
+      <tr>
+        <td><strong>OCR &amp; Layout Analysis</strong></td>
+        <td>Reading-ordered text blocks, tables, polygons</td>
+        <td>Pairs text-region detection with sequence recognition and page-layout grouping (feeds directly into RAG offline ingestion in Section 14.1.2)</td>
+        <td>Invoice extraction, scanned-manual indexing</td>
+      </tr>
+      <tr>
+        <td><strong>Multi-Object Tracking (MOT)</strong></td>
+        <td>Persistent track ID per object across frames</td>
+        <td><em>Tracking-by-detection</em> (e.g., SORT, ByteTrack): runs a detector per frame, predicts next-frame box locations with a constant-velocity <strong>Kalman filter</strong>, and solves optimal frame-to-track assignment with the <strong>Hungarian algorithm</strong> over IoU (or appearance) cost</td>
+        <td>Line-crossing counts, dwell time, avoiding double-counting in video</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Soft-NMS (Handling Crowded Scenes):</strong> Standard hard NMS deletes any box whose IoU with a higher-scoring box exceeds a threshold, which causes missed detections when two real objects stand close together. <em>Soft-NMS</em> keeps those boxes and instead decays their confidence score as a continuous function of overlap (linear or Gaussian decay with \(\text{IoU}(M, b_i)\)), so truly overlapping distinct objects can remain above the downstream confidence cut without extra model training or added asymptotic complexity.</p>
 </div>
 <figure class="visual-intuition">
   <svg viewBox="0 0 500 160" role="img" aria-label="Vision pipeline stages" xmlns="http://www.w3.org/2000/svg">
@@ -813,6 +1062,46 @@
   <p>\[ \mathcal{L}_i = -\log\frac{\exp\left(\text{sim}(x_i,y_i)/\tau\right)}{\sum_j \exp\left(\text{sim}(x_i,y_j)/\tau\right)} \]</p>
   <p>The numerator rewards the true pairing; the denominator sums over all candidate pairings in the batch, so the model must discriminate, not merely cluster. CLIP is the canonical instance: a dual encoder (image encoder plus text encoder) trained with this symmetric image-to-text and text-to-image loss on large image–text pair collections, after which zero-shot classification and cross-modal search reduce to the cosine comparison of Section 14.1.3. Lower \(\tau\) sharpens the distribution (harder discrimination); the paired-data requirement in the edge case above is exactly this training signal.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Vision-Language Connector Architectures and Visual Token Scaling:</strong> Modern vision-language models (VLMs) usually reuse a frozen pretrained vision encoder (such as CLIP ViT) and a frozen or fine-tuned LLM, linked by a trainable <em>connector</em> that maps visual patch features into the LLM’s input space. Three connector families trade simplicity against token compression:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Connector Family</th>
+        <th>Mechanism</th>
+        <th>Output Token Count</th>
+        <th>Strength / Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Linear / MLP Projector</strong> (LLaVA-style)</td>
+        <td>Maps each visual patch feature vector directly into the LLM embedding dimension via a linear layer or 2-layer MLP</td>
+        <td>Same as vision encoder patch count (variable with resolution)</td>
+        <td>Lightweight, fast to train, preserves fine spatial detail; does <em>not</em> compress visual tokens, inflating LLM compute</td>
+      </tr>
+      <tr>
+        <td><strong>Q-Former</strong> (BLIP-2-style)</td>
+        <td>A lightweight Transformer with a fixed set of learnable query embeddings (e.g., 32 queries) that cross-attend to frozen image features, then project linearly into the LLM</td>
+        <td>Fixed (e.g., 32 tokens, independent of image resolution)</td>
+        <td>Strong information bottleneck that drops irrelevant background and protects the LLM budget; requires two-stage pretraining and can lose tiny-text detail</td>
+      </tr>
+      <tr>
+        <td><strong>Perceiver Resampler</strong> (Flamingo-style)</td>
+        <td>Learned latent queries cross-attend over flattened image or video spatio-temporal grids to output a fixed token count (e.g., 64), fed into gated cross-attention layers inside the LLM</td>
+        <td>Fixed (e.g., 64 tokens across variable image/video sizes)</td>
+        <td>Handles multi-image and video sequences cleanly with bounded cross-attention cost; more complex interleaved LLM architecture</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Why Token Compression Matters — Patch Count Scaling:</strong> A Vision Transformer slices an image of size \(H \times W\) into non-overlapping \(P \times P\) patches, producing \(N_p = \lfloor H/P \rfloor \cdot \lfloor W/P \rfloor\) visual tokens. With \(P = 14\):</p>
+  <ul>
+    <li>A standard \(224 \times 224\) image yields \((224/14) \times (224/14) = 16 \times 16 = \mathbf{256}\) patch tokens (plus an optional class token).</li>
+    <li>A single \(1920 \times 1080\) frame yields \(\lfloor 1920/14 \rfloor \times \lfloor 1080/14 \rfloor = 137 \times 77 = \mathbf{10{,}549}\) patch tokens — over <strong>\(41\times\)</strong> more tokens.</li>
+  </ul>
+  <p>Because self-attention scales quadratically as \(O(N^2)\), feeding unpooled 1080p patches into an LLM increases attention operations by roughly \(41^2 \approx 1{,}700\times\) per frame. This is why high-resolution and video VLMs rely on token-compressing connectors (Q-Former, Perceiver Resampler), patch merging, or frame sampling (Section 14.3.1).</p>
+</div>
 <h3 id="14.3.4" class="subsection-title">14.3.4 Serving constraints: streaming, batch, edge, latency</h3>
 <p>Vision serving often faces high data volume, because one video frame is large. A single 1080p colour frame holds about two million pixel values. At 30 frames per second, a camera produces a heavy stream. Serving design starts from that volume.</p>
 <p>A <strong>streaming</strong> pipeline processes frames as they arrive and must keep up with the camera rate. Fall behind, and the queue grows without bound. Frame sampling, from Section 14.3.1, is the usual relief valve. A <strong>batch</strong> pipeline processes stored images or video files where delay is acceptable. Quality checks on uploaded photos fit batch serving. Answers arrive minutes later, and nobody minds.</p>
@@ -820,6 +1109,56 @@
 <p>Model compression and hardware accelerators help meet latency and throughput limits. Compression trades a small accuracy loss for speed and size. Accelerators trade cost for frames per second. State the trade in the design: which limit binds, and what was given up to meet it.</p>
 <h3 id="14.3.5" class="subsection-title">14.3.5 Evaluation, drift, and failure modes in multimodal systems</h3>
 <p>Vision evaluation checks detection and classification quality on labelled test data. Keep the test set separate from training data, and drawn from deployment-like conditions. A model that scores well on daylight test photos can still fail on the night footage the warehouse actually sends.</p>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Vision and Multimodal Evaluation Metrics:</strong> Plain accuracy breaks down on object detection (variable boxes per image), segmentation (dominant backgrounds), and cross-modal tasks. Each task family uses a matched metric:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Task Family</th>
+        <th>Primary Metric(s)</th>
+        <th>Formal Definition / Convention</th>
+        <th>Key Diagnostic / Blind Spot</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Object Detection</strong></td>
+        <td><strong>mAP@0.50</strong> and <strong>COCO AP (mAP@[0.50:0.95])</strong></td>
+        <td>Area under the Precision–Recall curve (AP) averaged across all classes; COCO averages over 10 IoU thresholds (\(0.50, 0.55, \dots, 0.95\)) and reports scale splits (\(\text{AP}^{\text{small}}\): area \(&lt; 32^2\), \(\text{AP}^{\text{medium}}\), \(\text{AP}^{\text{large}}\): area \(&gt; 96^2\) pixels)</td>
+        <td>High AP@0.50 with low AP@0.75 signals loose boxes (poor localisation); low \(\text{AP}^{\text{small}}\) flags insufficient input resolution or downsampling</td>
+      </tr>
+      <tr>
+        <td><strong>Segmentation</strong></td>
+        <td><strong>mIoU</strong> and <strong>Dice (F1)</strong></td>
+        <td>For predicted mask \(P\) and ground-truth mask \(G\): \(\text{IoU} = \frac{|P \cap G|}{|P \cup G|} = \frac{\text{TP}}{\text{TP}+\text{FP}+\text{FN}}\); \(\text{Dice} = \frac{2|P \cap G|}{|P|+|G|} = \frac{2\text{TP}}{2\text{TP}+\text{FP}+\text{FN}}\); mIoU averages over classes</td>
+        <td>Immune to large background areas; \(\text{Dice}\) weights overlap slightly more heavily than IoU (always \(\text{Dice} \ge \text{IoU}\))</td>
+      </tr>
+      <tr>
+        <td><strong>Image–Text Retrieval</strong></td>
+        <td><strong>Recall@K</strong> (R@1, R@5, R@10) &amp; Median Rank</td>
+        <td>Fraction of queries whose true paired item appears in the top \(K\) cross-modal matches</td>
+        <td>Depends on gallery size; always report the gallery size alongside R@K</td>
+      </tr>
+      <tr>
+        <td><strong>Image Captioning / Generation</strong></td>
+        <td><strong>CLIPScore</strong> (reference-free) &amp; CIDEr / BLEU</td>
+        <td>CLIPScore computes cosine similarity between image and text embeddings in CLIP space; n-gram metrics (BLEU, ROUGE-L, CIDEr) compare against reference captions</td>
+        <td>N-gram metrics penalise valid paraphrases; CLIPScore inherits CLIP’s pretraining biases</td>
+      </tr>
+      <tr>
+        <td><strong>VQA &amp; Speech (ASR)</strong></td>
+        <td><strong>VQA Accuracy</strong>; <strong>WER</strong></td>
+        <td>VQA scores exact or annotator-consensus soft accuracy; ASR uses Word Error Rate \(\text{WER} = (S + D + I)/N_{\text{ref}}\) (substitutions, deletions, insertions divided by reference word count)</td>
+        <td>VQA accuracy can be inflated by language priors (answering “yes” without reading the image); check with blank/swap tests</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Numeric Check — Why Pixel Accuracy Fails on Segmentation:</strong> On a \(100 \times 100\) (\(10{,}000\)-pixel) inspection frame where a defect covers \(500\) pixels (\(5\%\)) and background covers \(9{,}500\) pixels (\(95\%\)), a useless model predicting <em>all background</em> achieves \(\text{TP}=0, \text{FP}=0, \text{FN}=500, \text{TN}=9{,}500\). Its pixel accuracy looks strong at \(9{,}500/10{,}000 = \mathbf{95\%}\), yet foreground \(\text{IoU} = 0/(0+0+500) = \mathbf{0.00}\) and \(\text{Dice} = \mathbf{0.00}\). Always track per-class IoU or Dice on imbalanced masks.</p>
+  <p><strong>Diagnostic — The Modality Gap in Shared Embeddings:</strong> In dual-encoder models such as CLIP, unit-normalised image embeddings \(\mathbf{x}_i\) and text embeddings \(\mathbf{y}_i\) often occupy <em>two separate narrow cones</em> on the unit sphere rather than mixing uniformly. That separation is measured by the centroid difference:</p>
+  <p>\[ \vec{\Delta}_{\text{gap}} = \frac{1}{n}\sum_{i=1}^{n}\mathbf{x}_i - \frac{1}{n}\sum_{i=1}^{n}\mathbf{y}_i \]</p>
+  <p>Because random initialisation creates cone effects and low contrastive temperature \(\tau\) preserves the gap, cross-modal cosine similarities (image–text) are systematically lower than same-modality similarities (image–image). Do <em>not</em> compare raw image–text similarity scores directly against image–image thresholds during retrieval or anomaly checks; calibrate thresholds separately for each modality pair.</p>
+</div>
 <p>Multimodal evaluation also checks whether the answer uses every input correctly. Test with one input blanked or swapped. If the answer to "Is the light red?" stays the same when the image changes to a green light, the system ignores the image and guesses from the text pattern. That test catches a common shortcut: models that lean on the easier input.</p>
 <p>Drift occurs when cameras, lighting, or user behaviour change after deployment. A model trained on daylight images may fail on night footage from a new camera. Nothing in the code changed. The world changed under the model. Monitoring sample inputs and outputs helps detect such shifts early. Save a sample of live frames and predictions. Review them on a schedule. A rising share of low-confidence predictions is an early drift alarm.</p>
 <p>A fallback path, such as human review, handles low-confidence predictions. The model returns a confidence score with each prediction. Below a set cut, the item routes to a person. The person labels it, and that label becomes training data for the next model version. The loop closes: deployment produces the labelled data that fixes deployment gaps.</p>

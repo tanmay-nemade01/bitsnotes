@@ -337,6 +337,69 @@
   <p><strong>Pitfall:</strong> A binary payload does not fix a slow model. Message size is only one part of response time. Model run time, queue wait, and preprocessing can still dominate.</p>
 </div>
 <p>A second pitfall is a loose REST contract. JSON can carry a field with the wrong type and still look valid. Add schema checks at the edge if callers must not break the service. gRPC reduces this risk, but the schema must still be versioned with care.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — additional serving protocols and transport mechanics.</strong> REST (JSON) and gRPC (Protobuf) cover only two points in the serving-interface space. Modern inference services routinely expose additional protocols depending on browser compatibility, directionality, tensor payload size, and coupling:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Protocol / Interface</th>
+        <th>Direction &amp; Transport</th>
+        <th>Wire Format</th>
+        <th>Browser Support</th>
+        <th>Serving Fit &amp; Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>REST + SSE (Server-Sent Events)</strong></td>
+        <td>Server \(\to\) client over plain HTTP (<code>text/event-stream</code>)</td>
+        <td>UTF-8 text event frames</td>
+        <td>Native (<code>EventSource</code>) with auto-reconnect</td>
+        <td>Token-by-token LLM streaming through standard HTTP proxies; HTTP/1.1 caps browsers at 6 open connections per domain (use HTTP/2 to multiplex up to 100+ streams).</td>
+      </tr>
+      <tr>
+        <td><strong>WebSockets</strong> (RFC 6455)</td>
+        <td>Full-duplex over TCP after HTTP <code>Upgrade</code> handshake</td>
+        <td>Binary or text frames (2–14 B overhead)</td>
+        <td>Native (<code>ws://</code>, <code>wss://</code>)</td>
+        <td>Low-latency interactive voice or chat sessions from browsers; bypasses HTTP/2 multiplexing unless RFC 8441 extended CONNECT is used, and stateful connections complicate load balancing.</td>
+      </tr>
+      <tr>
+        <td><strong>gRPC-Web</strong></td>
+        <td>Unary &amp; server-streaming over HTTP/1.1 or HTTP/2 via proxy (e.g. Envoy)</td>
+        <td><code>grpc-web-text</code> (base64) or <code>grpc-web+proto</code> (unary only)</td>
+        <td>Via JS client + translating proxy</td>
+        <td>Reuses internal Protobuf contracts for web frontends; client-streaming and bidirectional streaming are unsupported because browser APIs do not expose raw HTTP/2 framing and trailers.</td>
+      </tr>
+      <tr>
+        <td><strong>Apache Arrow Flight</strong></td>
+        <td>Bidirectional batch streams over gRPC / HTTP/2</td>
+        <td>Arrow IPC columnar record batches</td>
+        <td>No (service-to-service)</td>
+        <td>High-throughput tabular/feature-matrix transfer; zero-copy in-process and minimum-copy over the network because sender and receiver share the columnar layout without row encode/decode.</td>
+      </tr>
+      <tr>
+        <td><strong>Message-Queue Async Interface</strong></td>
+        <td>Decoupled persistent queue (producer \(\to\) broker \(\to\) worker)</td>
+        <td>Binary or JSON envelope + payload ref</td>
+        <td>Via API gateway</td>
+        <td>Absorbs bursty jobs and survives brief consumer restarts (persistent communication); adds broker hops and requires a reply queue or polling handle for results.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>HTTP/2 multiplexing versus TCP head-of-line blocking (RFC 9113).</strong> Native gRPC runs on HTTP/2, interleaving binary <code>HEADERS</code> and <code>DATA</code> frames from many independent streams over one TCP connection, with HPACK header compression and per-stream <code>WINDOW_UPDATE</code> flow control. That eliminates <em>application-layer</em> head-of-line blocking (a stalled RPC does not stall sibling streams), and removes the need to open dozens of TCP sockets. However, RFC 9113 explicitly leaves <em>transport-layer</em> TCP head-of-line blocking unresolved: because all streams share one ordered TCP byte stream, a single lost packet pauses delivery of every multiplexed stream on that connection until retransmission completes. Under lossy links, connection pooling or HTTP/3 (QUIC) is needed to avoid cross-stream stalls.</p>
+  <p><strong>Protobuf wire evolution rule during rolling deploys.</strong> Each Protobuf field is encoded on the wire as a tag-length-value (TLV) record whose tag varint packs <code>(field_number &lt;&lt; 3) | wire_type</code> (wire types: <code>0</code> varint, <code>1</code> I64, <code>2</code> LEN, <code>5</code> I32). Old parsers safely skip unknown tags and new parsers assign defaults to missing fields, so <em>adding</em> fields is wire-safe. Renumbering or reusing a deleted field number corrupts decoding silently because the wire carries no type or name checks; deleted field numbers must always be locked out with <code>reserved</code> (e.g. <code>reserved 2, 15, 9 to 11;</code>). Use numbers 1–15 for hot fields because their tag fits in a single byte (16–2047 take two bytes).</p>
+</div>
+
+<div class="example-box">
+  <p><strong>Worked comparison — JSON versus Protobuf wire bytes.</strong> Consider sending two inference parameters, <code>user_id = 150</code> (field 1, <code>int32</code>) and <code>score_threshold = 0.75</code> (field 2, <code>float</code>):</p>
+  <ul>
+    <li><strong>JSON text:</strong> <code>{"user_id":150,"score_threshold":0.75}</code> serializes as \(11 + 3 + 19 + 5 = \mathbf{38\text{ bytes}}\) (field names and punctuation repeated every call).</li>
+    <li><strong>Protobuf TLV binary:</strong> field 1 tag <code>(1 &lt;&lt; 3) | 0 = 0x08</code> (1 B) + varint <code>150</code> as <code>0x96 0x01</code> (2 B) + field 2 tag <code>(2 &lt;&lt; 3) | 5 = 0x15</code> (1 B) + IEEE 754 float32 <code>0.75</code> (4 B) \(= \mathbf{8\text{ bytes}}\).</li>
+  </ul>
+  <p><strong>Result:</strong> The Protobuf payload is \(38 / 8 = 4.75\times\) smaller (a 79% byte reduction) even on a two-field request, though the absolute win matters most at high request rates, large repeated vectors, or constrained mobile links.</p>
+</div>
 <h3 id="6.1.2" class="subsection-title">6.1.2 Batch vs online inference</h3>
 <p>Online inference runs the model when a single request arrives and returns the result at once. This mode fits chat, search, fraud checks, and other tasks where a user or a live process waits for the answer. Batch inference collects many inputs over a time window and then runs the model on the group. This mode fits nightly scoring, report generation, and back-office processing where minutes or hours of delay are acceptable. Batch runs use hardware more fully because a large group lets the machine process many items in one pass. Online runs keep waiting time low, but many small runs can waste capacity and raise cost per prediction.</p>
 <p>The core contrast is who waits. In online mode, the caller waits and the machine works on one item. In batch mode, the items wait and the machine works on a group. A chat reply lives in online mode, and a waiting user feels every delay. A nightly risk report lives in batch mode, and nobody watches the clock.</p>
@@ -397,6 +460,47 @@
   </ol>
   <p><strong>Duplicate submission is the characteristic failure.</strong> If the submission response is lost, a naive retry creates a second paid job and scores the same records twice. The fix is a client-supplied unique request identifier: submitting the same identifier again returns the original operation instead of starting new work, so retries after a network failure are safe. Without that identifier, every retry policy must assume each attempt may have executed.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — bridging online and batch: feature-freshness modes and event-driven serving.</strong> Calling serving simply “online” or “batch” hides an orthogonal axis: <em>when the input features were computed</em>. Production prediction systems therefore fall into four common serving modes (plus a hybrid lookup pattern):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Serving Mode</th>
+        <th>Trigger &amp; Timing</th>
+        <th>Features Used</th>
+        <th>Strength &amp; Primary Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Scheduled batch prediction</strong></td>
+        <td>Periodic or triggered job; predictions stored in DB/warehouse for later reads</td>
+        <td>Batch features only</td>
+        <td>Maximizes accelerator utilisation; cannot score unseen queries and stays stale until the next run.</td>
+      </tr>
+      <tr>
+        <td><strong>Online prediction (batch features only)</strong></td>
+        <td>On-demand request returns immediately</td>
+        <td>Precomputed batch features fetched from low-latency store (e.g., item embeddings)</td>
+        <td>Handles arbitrary live queries with no streaming pipeline overhead; blind to intra-window user actions.</td>
+      </tr>
+      <tr>
+        <td><strong>Online prediction (batch + streaming features)</strong></td>
+        <td>On-demand request (sometimes termed <em>streaming prediction</em>)</td>
+        <td>Batch features combined with real-time streaming features (e.g., last-minute clicks)</td>
+        <td>Captures immediate context for fraud, pricing, or live ranking; adds feature-freshness and pipeline-parity complexity.</td>
+      </tr>
+      <tr>
+        <td><strong>Event-driven / FaaS serving</strong></td>
+        <td>Spins up compute from a shared pool only when an event or request arrives (scale-to-zero)</td>
+        <td>Event payload + optional remote feature lookup</td>
+        <td>Eliminates idle cost for spiky or sparse traffic; incurs cold-start model loading and requires rate limiting to prevent noisy-neighbour exhaustion or accidental DoS on the shared pool.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Hybrid popular-plus-tail pattern.</strong> Many recommendation and search systems combine batch and online serving side by side: high-frequency entities (popular items or repeat queries) are scored in batch and materialized for fast reads, while long-tail or brand-new queries fall through to on-demand online inference. When using a shared resource pool for event-driven serving, apply stricter per-client rate limits to anonymous traffic than to authenticated callers so an accidental retry storm or misconfigured client cannot starve unrelated services.</p>
+</div>
 <h3 id="6.1.3" class="subsection-title">6.1.3 Serving latency and throughput trade-offs</h3>
 <p>Latency is the time from request arrival to response completion, and it is often reported with a high percentile such as p95. Throughput is the count of requests completed in a fixed time span. A longer batching window raises throughput for many workloads, since grouped work uses the hardware with less overhead. The same window adds waiting time before a request even starts, so latency rises for callers in the group. Queueing also matters when arrival rate passes the service rate, since waiting requests pile up in a queue. Replicas, autoscaling, and a batching limit can cap queue delay while keeping throughput high.</p>
 <p>Read p95 in plain words. Latency is the wait for one caller, from arrival to a finished reply. p95 latency means 95 of 100 requests finish within that time. The other 5 may take longer. p95 protects users better than an average, because a few very slow replies can hide inside a good mean. Throughput is the count of requests completed in a fixed time span, such as requests per second.</p>
@@ -438,6 +542,50 @@
     </tbody>
   </table>
   <p><strong>Worked sense-check (\(S = 1/120\) s \(= 8.33\) ms):</strong> raising load from \(\rho = 0.50\) to \(\rho = 0.90\) takes 1.8× the arrivals but 5× the response time; from 0.90 to 0.99, arrivals rise only 10% yet response time rises 10×. Sense-check: doubling \(\rho\) toward 1 halves the denominator \(1-\rho\) each time the gap closes, and \(L = \lambda R\) stays consistent (\(108 \times 0.0833 \approx 9.0\)). The practical diagnostic needs no per-request timestamps: count requests in flight plus queued to get \(L\), divide by measured throughput \(\lambda\), and \(W = L/\lambda\) estimates mean response time. The design lesson is that “efficient” utilisation near 100% is a latency failure mode — headroom, not peak utilisation, is what keeps p95 low. Batching raises effective \(\mu\) per hardware unit, which lowers \(\rho\) at the same \(\lambda\); the batching-window wait discussed above is part of \(W_q\), so the two effects trade off inside one equation.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Beyond the mean — percentiles, service-time variance, and fan-out tail amplification.</strong> Mean response time \(R\) understates what real users feel at p95 and p99. Three analytical results explain why:</p>
+  <p><strong>1. M/M/1 response-time percentiles.</strong> In an FCFS M/M/1 queue, steady-state response time \(T\) is exponentially distributed with rate \(\mu - \lambda = (1-\rho)/S\), so its \(q\)-th quantile is a fixed multiple of the mean \(R = S/(1-\rho)\):</p>
+  <p>\[ R_q = -\frac{\ln(1-q)}{\mu - \lambda} = R \ln\!\left(\frac{1}{1-q}\right) \]</p>
+  <p>At the baseline above (\(\mu = 120\)/s, \(\rho = 0.90\), \(R = 83.3\text{ ms}\)): median \(R_{0.50} = 0.693 \times 83.3 \approx 57.8\text{ ms}\), <strong>p95</strong> is \(R_{0.95} = \ln(20) \times 83.3 \approx 2.996 \times 83.3 \approx \mathbf{250\text{ ms}}\), and <strong>p99</strong> is \(R_{0.99} = \ln(100) \times 83.3 \approx 4.605 \times 83.3 \approx \mathbf{384\text{ ms}}\). Raising load to \(\rho = 0.99\) (\(R = 833\text{ ms}\)) pushes p99 to \(\approx 3.84\text{ s}\).</p>
+  <p><strong>2. Service-time variance (Pollaczek–Khinchine for M/G/1).</strong> Real AI requests are rarely exponential: short prompts and long prompts share the same worker. For Poisson arrivals and any i.i.d. service distribution with squared coefficient of variation \(C_s^2 = \operatorname{Var}(S)/\mathbb{E}[S]^2\) and finite second moment (\(\rho &lt; 1\)), exact mean queue wait is:</p>
+  <p>\[ W_q = \frac{\rho}{1-\rho} \cdot \frac{1 + C_s^2}{2} \cdot \mathbb{E}[S] \]</p>
+  <p>Load \(\rho/(1-\rho)\) and variability \((1+C_s^2)/2\) multiply together. Keeping \(\rho = 0.90\) and \(\mathbb{E}[S] = 8.33\text{ ms}\) (so \(\frac{\rho}{1-\rho}\mathbb{E}[S] = 75.0\text{ ms}\)):</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Service-Time Regime</th>
+        <th>\(C_s^2 = \operatorname{Var}(S)/\mathbb{E}[S]^2\)</th>
+        <th>Mean Queue Wait \(W_q\)</th>
+        <th>Mean Total \(W = W_q + S\)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Deterministic (M/D/1, fixed-size inputs)</td>
+        <td>\(0\)</td>
+        <td>\(37.5\text{ ms}\)</td>
+        <td>\(45.8\text{ ms}\)</td>
+      </tr>
+      <tr>
+        <td>Exponential (M/M/1 baseline)</td>
+        <td>\(1\)</td>
+        <td>\(75.0\text{ ms}\)</td>
+        <td>\(83.3\text{ ms}\)</td>
+      </tr>
+      <tr>
+        <td>Heavy variance (mixed short/long prompts)</td>
+        <td>\(7\)</td>
+        <td>\(300.0\text{ ms}\)</td>
+        <td>\(308.3\text{ ms}\)</td>
+      </tr>
+    </tbody>
+  </table>
+  <p>A single long-running request queued ahead of fast requests multiplies queue wait by \(4\times\) at the <em>same average utilisation</em>. For general arrivals (G/G/1), Kingman's heavy-traffic approximation replaces \((1 + C_s^2)/2\) with \((C_a^2 + C_s^2)/2\), showing that bursty arrivals (\(C_a^2 &gt; 1\)) amplify queues identically.</p>
+  <p><strong>3. Fan-out tail amplification.</strong> When one composite inference request fans out in parallel to \(k\) independent leaf services and must wait for all \(k\) replies, a per-leaf slow probability \(p\) compounds geometrically:</p>
+  <p>\[ P(\text{at least one leaf slow}) = 1 - (1 - p)^k \]</p>
+  <p>With \(p = 0.01\) (99th-percentile leaf latency) across \(k = 100\) leaves, \(1 - 0.99^{100} \approx \mathbf{63.4\%}\) of user requests hit the slow path; even at \(p = 0.0001\) across \(k = 2{,}000\) leaves, \(1 - 0.9999^{2000} \approx \mathbf{18.1\%}\) are slow. Real measurements confirm this asymmetry: when a single leaf's p99 is \(10\text{ ms}\), waiting for 95% of leaves raises end-to-end p99 to \(70\text{ ms}\), while waiting for the final 5% doubles it to \(140\text{ ms}\).</p>
 </div>
 <p>Replicas help because each copy runs the same bundle. Autoscaling adds copies when load rises and removes them when load falls. A batching limit caps the group size, so no caller waits for an endless group to fill. Together, these controls cap queue delay while keeping throughput high.</p>
 <div class="warning-box">
@@ -503,6 +651,41 @@
   <p><strong>Scope:</strong> Edge and on-device deployment fit when delay, link risk, or privacy dominate. They fit poorly when the best model needs a large accelerator. Central serving remains better for huge models and central audit needs.</p>
 </div>
 <p>Updates are the quiet cost. Each device must receive the new bundle and report its version. A device that is switched off misses the update. A fleet can then run mixed versions for weeks. Version reports and a staged update plan keep that risk visible.</p>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — three additional deployment locations.</strong> Real systems rarely face a strict choice among central server, edge gateway, and native on-device execution. Three intermediate tiers close common gaps between latency, privacy, portability, and compute budget:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Deployment Tier</th>
+        <th>Where Computation Runs</th>
+        <th>Strength</th>
+        <th>Key Constraint / Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Hybrid edge–cloud (split / offloading)</strong></td>
+        <td>Lightweight screening or early layers on device; complex or uncertain cases sent to cloud</td>
+        <td>Combines real-time local feedback and reduced bandwidth (only summaries or escalations travel) with full cloud accuracy when needed</td>
+        <td>Requires explicit task-splitting rules and handles two synchronized model versions across device and cloud.</td>
+      </tr>
+      <tr>
+        <td><strong>In-browser (client-side WASM / WebGPU)</strong></td>
+        <td>Inside the user's web browser via WebAssembly (CPU) or WebGPU (GPU shaders), e.g., ONNX Runtime Web</td>
+        <td>Hardware-agnostic distribution across laptops and phones with zero server inference cost and local data privacy</td>
+        <td>Model download size and browser memory limits; CPU WASM still trails native execution (averaging 45% slower on Firefox and 55% slower on Chrome in SPEC CPU benchmarks, with peaks up to \(2.08\times\)–\(2.5\times\)), while WebGPU availability varies by browser.</td>
+      </tr>
+      <tr>
+        <td><strong>Regional / CDN edge PoP (serverless edge)</strong></td>
+        <td>Globally distributed points of presence operated by a cloud/CDN provider near users</td>
+        <td>Cuts round-trip network latency worldwide without owning or patching physical site hardware</td>
+        <td>Strict memory, model-size, and execution-time budgets compared with dedicated central accelerators.</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Atomic OTA updates for fleets.</strong> Because offline devices can miss rollouts or lose power mid-download, update clients on edge gateways and end devices should download the new model bundle to a separate staging slot, verify its cryptographic digest before switching the active pointer, and keep the previous slot intact for immediate local rollback if startup checks fail. That prevents a partial write from leaving a device with no working model.</p>
+</div>
 <h3 id="6.2.2" class="subsection-title">6.2.2 Model packaging</h3>
 <p>Model packaging groups the model weights, the inference code, the preprocessing steps, and the settings into one bundle. The bundle also records the model version, library versions, and the code version used to build it. A container image is a common form for this bundle, since it carries the runtime and libraries with the model. The same bundle runs in test, staging, and production, so a fault found in test is more likely to match the live fault. Packaging supports a clean rollback, since the prior bundle can be restored without rebuilding parts by hand. A bundle that hides its inputs, steps, or versions makes faults hard to trace in production.</p>
 <p>A good bundle answers five questions before anyone runs it. Which weights are inside. Which code runs them. Which preprocessing steps shape the input. Which settings control batch size and timeouts. Which library and code versions built the bundle. If any answer is missing, debug work starts by guessing.</p>
@@ -550,6 +733,74 @@
     </tbody>
   </table>
   <p><strong>Manifest rule:</strong> whichever form travels, record the image digest beside the model, code, and settings versions, and include a file inventory with checksums for the weights and preprocessing assets inside the bundle. Credentials do not belong inside the image at all: images are immutable and copied between registries and machines, so anything baked into a layer is distributed with every copy — inject secrets at start-up instead. A later audit can then answer not only “which release served this prediction?” but “which exact bytes, verified how?”</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — weight serialization formats and packaging safety.</strong> Not all files inside a model bundle carry equal risk or loading behaviour. Treating weights as pure numbers requires a format that cannot invoke arbitrary code during deserialization:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Format</th>
+        <th>Internal Structure</th>
+        <th>Executes Code on Load?</th>
+        <th>Loading &amp; Portability Notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Pickle / <code>.pkl</code> / legacy PyTorch <code>.pt</code></strong></td>
+        <td>Python pickle bytecode stream (ZIP64 archive in modern PyTorch)</td>
+        <td><strong>Yes</strong> (arbitrary callables via <code>GLOBAL</code>/<code>REDUCE</code>)</td>
+        <td>PyTorch 2.6+ defaults <code>torch.load</code> to <code>weights_only=True</code> (restricted unpickler for ZIP archives), narrowing RCE risk, though DoS/memory caveats remain and untrusted checkpoints should still be avoided.</td>
+      </tr>
+      <tr>
+        <td><strong><code>safetensors</code></strong></td>
+        <td>8-byte header length + UTF-8 JSON tensor map (dtype, shape, byte offsets) + raw contiguous payload</td>
+        <td><strong>No</strong> (structurally data-only; Rust parser externally audited)</td>
+        <td>Supports memory-mapped (<code>mmap</code>) lazy loading on CPU, avoiding extra intermediate RAM copies before transferring tensors to the accelerator.</td>
+      </tr>
+      <tr>
+        <td><strong>ONNX</strong></td>
+        <td>Protobuf computation graph + predefined operator sets + weights</td>
+        <td>No pickle path (graph ops only; watch custom-op libraries &amp; parser bugs)</td>
+        <td>Cross-framework portability across CPU, GPU, and browser runtimes; pin the opset version in the bundle manifest.</td>
+      </tr>
+      <tr>
+        <td><strong>GGUF</strong></td>
+        <td>Typed metadata (tokenizer, architecture) + tensor directory + block-quantized tensors in one file</td>
+        <td>No opcode VM (runtime chat-template rendering must stay sandboxed)</td>
+        <td>Tailored for single-file local and edge LLM runtimes; optimized for block-dequantizing kernels rather than general training frameworks.</td>
+      </tr>
+      <tr>
+        <td><strong>TensorFlow SavedModel</strong></td>
+        <td>Serialized graph, signatures, assets, and optional custom ops/layers</td>
+        <td><strong>Yes, in effect</strong> (graph ops and custom layers)</td>
+        <td>Self-contained serving directory with explicit input/output signatures; load untrusted bundles only inside isolated sandboxes.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<figure class="visual-intuition">
+  <pre class="mermaid">
+flowchart LR
+    C[Client HTTP / gRPC] --> F[Protocol Frontend &amp; Mgmt API]
+    F --> S[Per-Model Scheduler &amp; Queue]
+    S --> B[Backend Runtime Pool]
+    R[(Model Repository: repo/model/version)] --> B
+    B --> I[Model Instances CPU / GPU]
+    I --> F
+  </pre>
+  <figcaption><strong>Figure 6.3b:</strong> Reference multi-model server internals (Triton-style): separating the protocol frontend, per-model scheduler, backend runtime wrapper, and versioned model repository lets one serving process host multiple frameworks and model versions cleanly.</figcaption>
+</figure>
+
+<div class="warning-box">
+  <p><strong>Pitfall — cold starts and mismatched health probes.</strong> Large models can take minutes to pull weights, allocate accelerator memory, and warm up JIT kernels. If an orchestrator (such as Kubernetes) relies only on a single <code>livenessProbe</code> with a short timeout, it kills and restarts the pod before loading finishes, creating an infinite crash loop. Production model servers expose separate endpoints (for example, Triton's <code>/v2/health/live</code> and <code>/v2/health/ready</code>) mapped to three distinct probes:</p>
+  <ul>
+    <li><strong><code>startupProbe</code>:</strong> gates the other probes during initial loading and warm-up; set <code>failureThreshold × periodSeconds</code> above worst-case load time (e.g., 30 × 10 s = 5 min).</li>
+    <li><strong><code>readinessProbe</code>:</strong> controls traffic routing; returns healthy only after all required models are loaded and ready to score, so un-warmed replicas receive zero live requests.</li>
+    <li><strong><code>livenessProbe</code>:</strong> restarts a wedged process only <em>after</em> startup has succeeded.</li>
+  </ul>
 </div>
 <h3 id="6.2.3" class="subsection-title">6.2.3 Versioning and deployment configuration</h3>
 <p>Versioning links one model file to the code and settings that must run with it. A deployment record should name the model version, the code version, and the serving settings as one release. Settings cover items such as batch size, timeout values, replica count, and the endpoint path. Keeping settings apart from code lets a team change a limit without a new model build. A bad pairing of model and code can fail at startup or give wrong output with no error message. A clear version record lets a team restore the last known good release within minutes.</p>
@@ -693,6 +944,60 @@
     </tbody>
   </table>
   <p><strong>Choosing:</strong> use shadow to learn what the new model <em>would</em> output, canary to bound operational risk while exposure grows, and A/B to measure causal effect on real outcomes. Blue-green fits releases where a mixed-version fleet is itself the hazard — incompatible bundle pairs, schema changes — and a clean all-at-once switch with a warm fallback is worth the doubled capacity. Note what canary cannot do: without randomised assignment and adequate samples it cannot prove the new model is <em>better</em>, only that it is not <em>breaking</em> — the worked trace above is the A/B test's job, not the canary's.</p>
+</div>
+
+<h3 id="6.3.2" class="subsection-title">6.3.2 Advanced Experimentation: Interleaving, Bandits, and Variance Reduction</h3>
+<p>Beyond shadow, A/B, canary, and blue-green deployments, production AI teams use four additional rollout and experimentation methods when fixed-split A/B tests are too slow, too noisy, or too risky for real traffic:</p>
+<table>
+  <thead>
+    <tr>
+      <th>Method</th>
+      <th>How Traffic / Output Is Routed</th>
+      <th>Primary Advantage</th>
+      <th>Key Prerequisite / Limitation</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>A/A testing</strong></td>
+      <td>Splits live traffic between two identical copies of the current model</td>
+      <td>Validates random assignment, logging, and false-positive rate (~5% at \(\alpha=0.05\)) before trusting real A/B lifts</td>
+      <td>Consumes experiment time without evaluating a candidate model; detects SRM and pipeline skew early.</td>
+    </tr>
+    <tr>
+      <td><strong>Team-draft interleaving</strong></td>
+      <td>Blends top rankings from models A and B into one list per user, randomly choosing who picks first at each rank position</td>
+      <td>Removes inter-user variance and position bias; identifies the preferred ranker with far fewer samples than A/B</td>
+      <td>Limited to ranked-list tasks (search, feeds); measures relative preference clicks, not long-term retention or revenue.</td>
+    </tr>
+    <tr>
+      <td><strong>Multi-armed bandits (model rollout)</strong></td>
+      <td>Stateful router shifts live traffic dynamically toward models with higher observed reward (minimizing regret)</td>
+      <td>Reduces opportunity cost vs fixed 50/50 splits by starving clearly weaker models sooner</td>
+      <td>Requires online inference, short feedback loops, and real-time reward tracking; harder to run and audit than stateless A/B. <em>(Item-level contextual bandits belong to recommendation pipelines, covered separately.)</em></td>
+    </tr>
+    <tr>
+      <td><strong>Ring / progressive exposure</strong></td>
+      <td>Promotes the bundle across concentric trust rings (internal staff \(\to\) opt-in beta \(\to\) single region \(\to\) global)</td>
+      <td>Contains blast radius by user criticality rather than random sample size</td>
+      <td>Non-random rings cannot establish causal task improvement without a controlled comparison inside a ring.</td>
+    </tr>
+  </tbody>
+</table>
+
+<div class="key-concept">
+  <p><strong>Bandit selection rules and statistical variance reduction (CUPED &amp; Bonferroni).</strong> Three formal tools tighten rollout decisions and reduce wasted traffic:</p>
+  <p><strong>1. UCB1 and Beta–Bernoulli Thompson Sampling.</strong> For \(K\) candidate model versions with unknown mean reward \(\mu_k\), cumulative regret over \(T\) requests is \(\mathcal{R}_T = T\mu^* - \sum_{t=1}^{T}\mathbb{E}[R_t]\). Two classic algorithms achieve \(O(\ln T)\) regret (versus linear regret for random routing):</p>
+  <ul>
+    <li><strong>UCB1:</strong> selects the model maximizing empirical mean plus an uncertainty bonus,
+      \[ A_t = \arg\max_k \left( \hat{\mu}_k + \sqrt{\frac{2 \ln t}{n_k}} \right) \]
+      where \(n_k\) is the number of requests routed to model \(k\) so far.</li>
+    <li><strong>Thompson Sampling (Bernoulli reward \(R_t \in \{0,1\}\)):</strong> places a \(\mathrm{Beta}(\alpha_k, \beta_k)\) posterior on each model (starting at \(\alpha_k = \beta_k = 1\)), draws one sample \(\tilde{\mu}_k \sim \mathrm{Beta}(\alpha_k, \beta_k)\) per model, serves \(A_t = \arg\max_k \tilde{\mu}_k\), and updates \(\alpha_{A_t} \leftarrow \alpha_{A_t} + R_t\) and \(\beta_{A_t} \leftarrow \beta_{A_t} + (1 - R_t)\).</li>
+  </ul>
+  <p><strong>2. Variance reduction with CUPED.</strong> When pre-experiment user metric \(X\) is available (so randomization guarantees \(\mathbb{E}[X^{(t)}] = \mathbb{E}[X^{(c)}]\)), the control-variate estimator adjusts the post-launch metric \(Y\) without introducing bias:</p>
+  <p>\[ \widehat{Y}_{cv} = \overline{Y} - \theta\!\left(\overline{X} - \mathbb{E}[X]\right), \qquad \theta^* = \frac{\operatorname{Cov}(Y, X)}{\operatorname{Var}(X)} \]</p>
+  <p>At the optimal \(\theta^*\) (the OLS slope of \(Y\) on \(X\)), variance shrinks to \(\operatorname{Var}(\widehat{Y}_{cv}) = \operatorname{Var}(\overline{Y})(1 - \rho^2)\), where \(\rho = \operatorname{cor}(Y, X)\). In the worked A/B example from Section 6.3.1 (raw \(\operatorname{SE} \approx 0.0031\), required \(n \approx 14{,}748\) per group), a pre-experiment covariate with \(\rho = 0.70\) multiplies variance by \(1 - 0.70^2 = 0.51\): the standard error drops to \(0.0031\sqrt{0.51} \approx \mathbf{0.0022}\), cutting the required sample size nearly in half to \(\approx \mathbf{7{,}521}\) users per group.</p>
+  <p><strong>3. Multiple-testing correction (Bonferroni).</strong> Testing \(m\) metrics or model variants simultaneously at per-test \(\alpha = 0.05\) inflates the family-wise false-positive rate to \(1 - (1-\alpha)^m\) (for \(m = 5\) independent null tests, \(1 - 0.95^5 \approx \mathbf{22.6\%}\)). The conservative Bonferroni rule sets \(\alpha_{\text{adj}} = \alpha / m\) (so for \(m = 5\), require \(p &lt; 0.01\), i.e., \(|z| \gtrsim 2.576\) instead of \(1.96\)).</p>
 </div>
 <p>The interface from Section 6.1 carries the traffic split. The bundle from Section 6.2 makes each version restorable. Together they turn a release from a leap into a measured sequence. &lt;!-- appendix --></p>
 

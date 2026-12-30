@@ -447,6 +447,24 @@
   </table>
   <p><strong>Field-authority rule:</strong> Before comparing sources, name which source is authoritative for <em>each kept field</em> — for example, carrier status and tracking from the API, internal handling notes from the database. A mismatch is then a field-level contradiction to report, not two whole records to average. This keeps the sense-check in §9.1.2 enforceable: every kept value traces to its named authoritative source.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Driver-level read-only SQLite observation and snapshot isolation:</strong> "Mark the call read-only" is stronger when the database driver enforces it rather than trusting prompt wording alone. In Python's standard <code>sqlite3</code> module, open observation connections with a URI carrying <code>mode=ro</code>, set a busy handler timeout, and bind every lookup key with DB-API placeholders (<code>?</code> positional or <code>:name</code> named) instead of string formatting:</p>
+  <pre><code>import sqlite3
+
+con = sqlite3.connect("file:orders.db?mode=ro", uri=True)
+con.execute("PRAGMA busy_timeout = 5000")
+with con:
+    row = con.execute(
+        "SELECT status, tracking_number FROM orders WHERE order_id = ?",
+        ("1042",),
+    ).fetchone()</code></pre>
+  <ul>
+    <li><strong>Enforced read-only boundary:</strong> With <code>uri=True</code> and <code>mode=ro</code>, any accidental <code>INSERT</code>, <code>UPDATE</code>, or <code>DELETE</code> raises <code>OperationalError</code> instead of mutating state before approval. Parameterized placeholders prevent malformed keys or injected SQL fragments from altering the query structure. Note that <code>mode=ro</code> on the main connection does not automatically propagate to subsequently <code>ATTACH</code>-ed databases.</li>
+    <li><strong>Consistent reads under concurrent writers (WAL mode):</strong> SQLite defaults to rollback mode (<code>journal_mode=DELETE</code>), where writers lock out readers while modifying the database file. When the database is configured with <code>PRAGMA journal_mode=WAL</code> (Write-Ahead Logging), writers append changes to a separate <code>-wal</code> file while readers continue reading an unchanging snapshot captured when their read transaction began (snapshot isolation). An explicit read transaction (<code>BEGIN</code> followed by multiple <code>SELECT</code>s) therefore observes mutually consistent rows even if another process commits mid-read; seeing newer commits requires ending the read transaction and starting a new one.</li>
+    <li><strong>Edge cases for read-only WAL observation:</strong> Since SQLite 3.22.0, opening a WAL-mode database read-only requires that either (1) the <code>-shm</code> and <code>-wal</code> auxiliary files already exist and are readable, (2) the process has write permission on the containing directory to create them, or (3) the URI adds <code>immutable=1</code> when the file is strictly static. Even in WAL mode, a reader can still observe <code>SQLITE_BUSY</code> if another connection holds exclusive locking mode or is closing the last handle and cleaning up the WAL files — <code>PRAGMA busy_timeout</code> (up to milliseconds wait) absorbs brief contention without failing immediately.</li>
+  </ul>
+</div>
 <h3 id="9.1.3" class="subsection-title">9.1.3 Persist state and memory across steps</h3>
 <p>State is the set of values the current task needs in order to resume correctly. Typical state fields are the current step, the task key, facts already read, the draft action, and the approval status. Memory is stored information that can be reused in later tasks, such as a user preference or a past case outcome. State belongs to one run, while memory can outlive that run and be loaded again later.</p>
 <p>The difference is scope, not quality. State answers "where is this run, and what has it already done?" Memory answers "what did we learn that a later task can reuse?" A support run needs both: the run state holds order 1042 and its delivery status, while memory might hold a customer's preferred contact channel from an earlier case.</p>
@@ -532,6 +550,126 @@
   <p><strong>Durability is a choice with a price:</strong> an in-memory checkpointer loses every checkpoint when the process restarts, so it suits throwaway lab runs only; a file or database-backed checkpointer survives restarts. Within a durable store, saving <em>synchronously before the next step starts</em> gives the strongest recovery guarantee at extra latency; saving <em>asynchronously</em> while the next step runs is faster but can lose the most recent step in a crash; saving only <em>at exit or pause</em> is cheapest but cannot recover mid-step work. For this lab's pause-before-write design, the save at the approval pause is the non-negotiable one: it must be durable before the reviewer is asked to decide. Long threads also need a retention rule — prune old checkpoints on a schedule, or storage and resume lookups grow with every step.</p>
   <p><strong>Resume rule:</strong> reusing the same thread identifier with no new input continues the saved run; supplying new input starts new work on that thread; an empty thread identifier always starts empty. Log which of the three happened, so a reviewer can tell a true resume apart from a fresh run wearing an old run's name.</p>
 </div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Long-term memory taxonomy (CoALA), storage shapes, and write cadence:</strong> Treating every cross-run item as one flat "memory" store blurs three distinct kinds of reusable knowledge. Under the Cognitive Architectures for Language Agents (CoALA) framework, short-term <em>working memory</em> (analogous to the per-run state above) sits alongside three long-term memory modules — each with different read/write risks:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Long-term memory type</th>
+        <th>What is stored</th>
+        <th>Support-desk example</th>
+        <th>Write risk / note</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Semantic memory</strong></td>
+        <td>Structured facts and concepts about entities, users, or the domain (distinct from <em>semantic search</em>, which is an embedding-based retrieval technique)</td>
+        <td>Customer's preferred contact channel, tier, or account constraints</td>
+        <td>Low-to-moderate; stale facts mislead future runs if never updated or overwritten</td>
+      </tr>
+      <tr>
+        <td><strong>Episodic memory</strong></td>
+        <td>Past interaction trajectories, event sequences, and input–outcome pairs recalled as precedents</td>
+        <td>How a prior late-delivery ticket for this carrier was resolved (and whether the customer accepted)</td>
+        <td>Low; appending new episodes is safe, though retrieval must filter out irrelevant or noisy cases</td>
+      </tr>
+      <tr>
+        <td><strong>Procedural memory</strong></td>
+        <td>Implicit knowledge in model weights plus explicit instructions, rules, or agent code governing how to act</td>
+        <td>System prompt instructions, tool-invocation rules, and escalation policies</td>
+        <td>High; letting an agent rewrite its own procedures risks introducing bugs or subverting designer intent</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Storage shapes for semantic memory:</strong> (1) <em>Profile</em> — one continuously updated JSON document of scoped key–value pairs per entity (easy to inject whole into context, but full-document updates grow error-prone as the profile expands and may require schema-constrained decoding or splitting into sub-documents). (2) <em>Collection</em> — many narrowly scoped memory documents stored under namespaces (easier for an LLM to append and yields higher downstream recall, but shifts complexity onto deduplication, deletion, and conflicting-fact updates — models may over-insert or over-update).</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Write cadence</th>
+        <th>Mechanism</th>
+        <th>Advantage</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Hot path (in-line)</strong></td>
+        <td>Memory is extracted and written inside the active task loop before returning the reply</td>
+        <td>Immediately available to the next turn; transparent when informing the user what was saved</td>
+        <td>Adds user-facing latency and forces the model to multitask between solving the task and curating memory</td>
+      </tr>
+      <tr>
+        <td><strong>Background (asynchronous)</strong></td>
+        <td>A separate worker reads finished traces on a timer, cron schedule, or manual trigger and updates memory</td>
+        <td>Zero added reply latency; cleanly separates core workflow logic from memory consolidation</td>
+        <td>Not immediately visible to other concurrent threads; requires scheduling logic and frequency tuning</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Design rule:</strong> keep hot-path writes for high-signal, immediate preferences; push summarization and episodic consolidation into background jobs — and restrict autonomous writes to semantic and episodic stores unless a human reviews procedural updates, since background writes wait for the scheduler.</p>
+</div>
+
+<div class="example-box">
+  <p><strong>Worked calculation — scoring which long-term memories to retrieve:</strong> Once an episodic store holds hundreds of past cases, injecting all of them wastes context and distracts reasoning. Following the Generative Agents memory-stream retrieval formulation, score each candidate memory \(m\) against the current query \(q\) by combining three min–max normalized signals on \([0, 1]\):</p>
+  \[
+  \text{score}(m, q) = \alpha_{\text{recency}}\,\hat{r}(m) + \alpha_{\text{importance}}\,\hat{I}(m) + \alpha_{\text{relevance}}\,\hat{R}(m, q)
+  \]
+  <p>where raw recency decays exponentially over the hours \(h\) since the memory was last retrieved, \(r(m) = 0.995^{h}\); importance \(I(m) \in \{1, \dots, 10\}\) is an LLM-rated poignancy score assigned at creation time (from purely mundane \(1\) to critical \(10\)); and relevance \(R(m, q) = \cos(\mathbf{e}_m, \mathbf{e}_q)\) is the cosine similarity between memory and query embeddings. Each component is scaled across the candidate set \(M\) using \(\hat{x}(m) = \frac{x(m) - \min_{m' \in M} x(m')}{\max_{m' \in M} x(m') - \min_{m' \in M} x(m')}\) (with equal baseline weights \(\alpha_{\text{recency}} = \alpha_{\text{importance}} = \alpha_{\text{relevance}} = 1\)).</p>
+  <p><strong>Scenario:</strong> Query \(q\) asks how to handle a late express shipment. Three stored memories compete for one prompt slot:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Memory \(m\)</th>
+        <th>Hours \(h\)</th>
+        <th>Raw \(r(m)=0.995^h\)</th>
+        <th>Raw \(I(m)\)</th>
+        <th>Raw \(R(m,q)\)</th>
+        <th>\(\hat{r}\)</th>
+        <th>\(\hat{I}\)</th>
+        <th>\(\hat{R}\)</th>
+        <th>Total score</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>\(m_1\): Routine login check</td>
+        <td>2</td>
+        <td>0.990025</td>
+        <td>2</td>
+        <td>0.25</td>
+        <td>1.0000</td>
+        <td>0.0000</td>
+        <td>0.0000</td>
+        <td><strong>1.0000</strong></td>
+      </tr>
+      <tr>
+        <td>\(m_2\): Late-express refund precedent</td>
+        <td>120</td>
+        <td>0.547986</td>
+        <td>9</td>
+        <td>0.85</td>
+        <td>0.0000</td>
+        <td>1.0000</td>
+        <td>1.0000</td>
+        <td><strong>2.0000</strong></td>
+      </tr>
+      <tr>
+        <td>\(m_3\): Shipping carrier preference</td>
+        <td>40</td>
+        <td>0.818320</td>
+        <td>6</td>
+        <td>0.65</td>
+        <td>0.6116</td>
+        <td>0.5714</td>
+        <td>0.6667</td>
+        <td><strong>1.8497</strong></td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Final result:</strong> Ranking selects \(m_2\) (\(\mathbf{2.0000}\)) first and \(m_3\) (\(\mathbf{1.8497}\)) second, dropping \(m_1\) (\(\mathbf{1.0000}\)). A naive recency-only buffer would have picked \(m_1\) and buried the exact five-day-old refund precedent the support desk needed. Notice the edge case when all candidates tie on a dimension (\(\max = \min\)): guard the denominator against division by zero by setting that normalized component to \(0\) (or omitting it from ranking).</p>
+</div>
 <h3 id="9.1.4" class="subsection-title">9.1.4 Add human approval at HITL checkpoints</h3>
 <p>A human-in-the-loop checkpoint pauses the workflow before a high-impact action. The <em>human-in-the-loop</em> idea, often shortened to HITL, means a person stays in the loop as an approver. The pause message should show the proposed action, its arguments, and the facts that support it. The person can approve it, edit an argument, or reject it outright. The workflow resumes only after that decision is recorded in the saved state. A timeout should hold the action, not approve it by default.</p>
 <p><strong>Procedure — pause, decide, resume once:</strong></p>
@@ -594,6 +732,47 @@
   <p><strong>Idempotency key:</strong> a unique key generated once for the logical write — for example derived from run id, step name, and the hash of the approved draft — and sent with the request. The receiving system recognises a retry carrying the same key and returns the original result rather than performing the operation twice; the same key offered with <em>different</em> parameters is an error, which catches draft drift. This is the same mechanism production payment APIs expose for safely retrying POST requests after a connection error. Reads do not need it: safe, idempotent reads can simply be repeated.</p>
   <p><strong>Crash trace — the ambiguous minute:</strong> (1) The run approves the reschedule write for order 1042 and dispatches it under key \(k\). (2) The process dies after the service applied the write but before the confirmation reached the log — the ledger still says <em>dispatching</em>. (3) On resume, the workflow must <em>not</em> dispatch again blindly; it queries the service by key \(k\) (or re-reads order 1042), finds the applied reschedule, marks the ledger <em>confirmed</em>, and advances. A second dispatch with a fresh key at step (3) is exactly how a customer receives two messages or a double refund.</p>
   <p><strong>Stale-after-pause check:</strong> a long approval pause also ages the facts. Before dispatching, re-read the fields the write depends on (price, availability, current status); if they changed since approval, the approval no longer covers the action — return to <em>drafted</em> and ask again rather than executing a decision made about a world that no longer exists.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Complete HITL interaction patterns, interrupt modes, and checkpoint time-travel:</strong> The approve/edit/reject write gate above is one member of a broader family of human-in-the-loop control mechanisms in checkpointed agent workflows. Extending a lab graph beyond simple write approval relies on four additional patterns and modes:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Pattern / Mechanism</th>
+        <th>How it works</th>
+        <th>When to use it</th>
+        <th>Key constraint / pitfall</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Fourth decision type: <code>respond</code> (human-as-tool)</strong></td>
+        <td>Skips executing the tool and feeds the human's reply straight back as a synthetic tool result (distinct from <code>reject</code>, which denies execution and carries rejection feedback)</td>
+        <td>Clarification / <code>ask_user</code> prompts where the person supplies missing information</td>
+        <td>Never use <code>respond</code> to deny a side-effecting tool — the model treats its message as a <em>successful</em> tool output unless marked and handled as a rejection</td>
+      </tr>
+      <tr>
+        <td><strong>Static breakpoints vs dynamic <code>interrupt()</code></strong></td>
+        <td>Static breakpoints pause unconditionally before/after named nodes; dynamic <code>interrupt()</code> pauses inside node code based on runtime state (e.g., refund amount &gt; threshold)</td>
+        <td>Static for fixed audit steps or debugging; dynamic for risk-tiered gating that skips trivial actions</td>
+        <td>Because resuming re-runs the interrupted node from the top, multiple sequential <code>interrupt()</code> calls inside one node match resume values strictly by call index — keep their order deterministic</td>
+      </tr>
+      <tr>
+        <td><strong>Batched vs per-call interrupt modes</strong></td>
+        <td><em>Batched</em> mode issues one pause per model turn covering every proposed tool call (decisions supplied in request order); <em>per-call</em> mode issues a separate interrupt per tool call</td>
+        <td>Batched to reduce reviewer interruptions on related calls; per-call when parallel branches or distinct approvers review actions independently</td>
+        <td>When parallel branches interrupt simultaneously, resume values must be explicitly keyed by each interrupt's identifier so responses map back to the right branch</td>
+      </tr>
+      <tr>
+        <td><strong>Time-travel: Replay vs Fork</strong></td>
+        <td>Uses stored checkpoint history: <em>replay</em> re-executes downstream nodes from a prior checkpoint unchanged; <em>fork</em> updates state at that checkpoint to branch onto an alternate trajectory</td>
+        <td>Debugging failed tool chains, testing "what-if" policy edits, or recovering after a bad upstream step without re-running earlier nodes</td>
+        <td>Nodes after the chosen checkpoint re-execute live (LLM calls, API reads, and <code>interrupt()</code> calls fire again) — they do not merely read from cache</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Policy nuance on edits and notifications:</strong> In audit logs and frontends, distinguish real tool execution output from synthetic <code>reject</code>/<code>respond</code> messages generated by HITL middleware (using decision metadata rather than parsing message prose). Also keep human edits to tool arguments conservative — drastic argument rewrites can cause the model to treat the edited result as unexpected and re-invoke the tool in a subsequent turn.</p>
 </div>
 
 <h2 id="9.2" class="section-title">9.2 Iterative Retrieval, Reflection, and Query Routing</h2>
@@ -663,6 +842,60 @@
   \[ \Delta_t = K_t \setminus K_{t-1} \]
   <p>where \(\Delta_t\) (the new passages) is empty when the round returned only duplicates. Two different failures hide behind an empty \(\Delta_t\), and the log separates them: if the <em>query</em> is unchanged, the round was wasted by construction (the same-query pitfall above); if the query changed but \(\Delta_t\) is still empty, the source genuinely has nothing further on the missing fact — continuing to rephrase variations of the same request against the same source will not manufacture evidence.</p>
   <p><strong>Worked trace — a duplicate round:</strong> Round 1 keeps passages \(\{P_{policy1}, P_{faq3}\}\). Round 2, retargeted at the delivery date, returns \(\{P_{policy1}, R_{1042}\}\): \(P_{policy1}\) is already kept, so \(\Delta_2 = \{R_{1042}\}\) has size one and the round earned its cost. A hypothetical round 3 returning \(\{P_{policy1}, R_{1042}\}\) again would have \(\Delta_3 = \varnothing\): the correct reaction is to stop spending rounds on this source — or state that the remaining fact was not found — not to count two familiar passages as fresh corroboration. Near-duplicates need the same care: two versions of one policy page are one piece of evidence with two copies, and citing both does not make a claim twice as supported.</p>
+</div>
+
+<div class="important-note">
+  <p><strong>Beyond the Lecture — Taxonomy of multi-round and adaptive retrieval architectures:</strong> The generic retrieve–gap–rewrite loop above is one way to move past single-shot RAG. Research surveys organize multi-round retrieval into three families — <em>iterative</em>, <em>recursive</em>, and <em>adaptive</em> — alongside corrective and complexity-routed variants. Each architecture differs in what triggers the next search, how the query is formed, and how it stops:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Architecture (family)</th>
+        <th>Retrieval trigger &amp; query formation</th>
+        <th>Evidence action / stop rule</th>
+        <th>Best fit &amp; trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>ITER-RETGEN</strong> (Iterative)</td>
+        <td>Alternates generation and retrieval: the previously generated draft response is combined with the original query to form the next retrieval query</td>
+        <td>Feeds newly retrieved passages into the next generation pass for a fixed iteration count</td>
+        <td>Knowledge-intensive generation needing progressive context enrichment; risks semantic discontinuity or accumulating irrelevant text</td>
+      </tr>
+      <tr>
+        <td><strong>IRCoT</strong> (Recursive)</td>
+        <td>Seeds retrieval with question \(Q\), then interleaves single-sentence Chain-of-Thought steps with retrieval using the <em>last generated CoT sentence</em> as the next query</td>
+        <td>Stops when the generated sentence emits an answer marker (<code>answer is:</code>) or hits the maximum step budget (capping collected paragraphs for context fit)</td>
+        <td>Multi-hop QA where the next entity to look up depends on intermediate reasoning; errors in an early CoT sentence can steer retrieval off-track</td>
+      </tr>
+      <tr>
+        <td><strong>FLARE</strong> (Adaptive)</td>
+        <td>Generates a tentative next sentence \(\hat{s}_t\) without retrieval; triggers retrieval whenever <em>any</em> token probability in \(\hat{s}_t\) falls below threshold \(\theta \in [0, 1]\)</td>
+        <td>Formulates query by either masking tokens below \(\beta \in [0, 1]\) (implicit) or generating explicit questions for low-confidence spans, then regenerates \(s_t\)</td>
+        <td>Long-form generation; avoids retrieving on fluent/known sentences, though requires calibrated token probabilities (not always exposed by black-box APIs)</td>
+      </tr>
+      <tr>
+        <td><strong>CRAG</strong> (Corrective)</td>
+        <td>A lightweight retrieval evaluator scores each retrieved document into three confidence bands using upper and lower thresholds: <em>Correct</em>, <em>Ambiguous</em>, or <em>Incorrect</em></td>
+        <td><em>Correct</em>: decompose–filter–recompose into precise knowledge strips. <em>Incorrect</em>: discard and trigger external web search. <em>Ambiguous</em>: combine both</td>
+        <td>Protects against noisy or empty corpora; the <em>Ambiguous</em> middle band reduces sensitivity to evaluator errors</td>
+      </tr>
+      <tr>
+        <td><strong>Adaptive-RAG</strong> (Complexity-routed)</td>
+        <td>A lightweight classifier maps query \(q\) before retrieval into class <strong>A</strong> (straightforward), <strong>B</strong> (moderate), or <strong>C</strong> (complex)</td>
+        <td><strong>A</strong>: \(\text{LLM}(q)\) (no retrieval); <strong>B</strong>: single-step \(\text{LLM}(q, d)\); <strong>C</strong>: multi-step iterative \(\text{LLM}(q, d, c)\)</td>
+        <td>Avoids multi-round overhead on simple queries and single-shot failure on multi-hop queries; depends on classifier accuracy</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>FLARE decision rule:</strong></p>
+  \[
+  y_t = \begin{cases}
+  \hat{s}_t & \text{if } p(w) \ge \theta \text{ for all tokens } w \in \hat{s}_t \\
+  \text{LM}\bigl([\mathcal{D}_{q_t},\, x,\, y_{&lt;t}]\bigr) & \text{otherwise}
+  \end{cases}
+  \]
+  <p>where \(\theta = 0\) disables retrieval altogether and \(\theta = 1\) retrieves before every sentence. Notice also two common <em>query transformation</em> techniques when rewriting round-2 queries in a lab loop: <strong>HyDE</strong> (Hypothetical Document Embeddings) generates a hypothetical answer and embeds it to perform answer-to-answer similarity search instead of query-to-document search; <strong>Step-Back Prompting</strong> abstracts a specific query into a higher-level concept question and retrieves for both the original and abstracted queries.</p>
 </div>
 <h3 id="9.2.2" class="subsection-title">9.2.2 Reflect and self-correct before answering</h3>
 <p>Reflection checks a draft answer against the retrieved evidence before the workflow acts on it. The reflection step flags claims with no supporting passage, facts from the wrong source, and parts of the question left unanswered. It can ask for one more retrieval round, or it can require a rewrite that removes unsupported claims.</p>
@@ -744,6 +977,47 @@
   </table>
   <p><strong>Procedure:</strong> (1) split the draft into claims C1…Cn; (2) for each claim, attach exactly the evidence identifiers needed, or mark it unsupported; (3) aggregate — any unsupported claim forces <em>revise with retrieval</em> for that claim or deletion of that claim, never a rewrite that keeps the claim with softer wording. Keep the checker honest by construction: the checking step receives the claims and the evidence identifiers, not the generator's reasoning, so it cannot be persuaded by a confident explanation of why a date "must" be right. The completed matrix, with one evidence identifier per kept claim, becomes the reviewable artefact that the approval pause in §9.1.4 then trusts.</p>
 </div>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — Self-RAG reflection-token taxonomy:</strong> The lab implements reflection as a separate checking step after drafting. Self-RAG formalizes the same retrieve-and-critique separation directly inside generation using four discrete <em>reflection tokens</em> — removing the need for an external Natural Language Inference (NLI) classifier:</p>
+  <table>
+    <thead>
+      <tr>
+        <th>Token type</th>
+        <th>Input</th>
+        <th>Output domain</th>
+        <th>Granularity &amp; role</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>Retrieve</code></td>
+        <td>\(x\) or \((x, y_{&lt;t})\)</td>
+        <td>\(\{\text{yes}, \text{no}, \text{continue}\}\)</td>
+        <td>Per segment. Decides whether to invoke retrieval; <code>continue</code> reuses already retrieved rich evidence across multiple sentences without re-querying</td>
+      </tr>
+      <tr>
+        <td><code>ISREL</code></td>
+        <td>\((x, d)\)</td>
+        <td>\(\{\text{relevant}, \text{irrelevant}\}\)</td>
+        <td>Per segment &amp; passage. Filters whether retrieved passage \(d\) actually supplies useful information for \(x\)</td>
+      </tr>
+      <tr>
+        <td><code>ISSUP</code></td>
+        <td>\((x, d, y_t)\)</td>
+        <td>\(\{\text{fully supported}, \text{partially supported}, \text{no support}\}\)</td>
+        <td>Per segment &amp; passage. Measures attribution/entailment — whether every verification-worthy claim in \(y_t\) is supported (rather than contradicted) by \(d\)</td>
+      </tr>
+      <tr>
+        <td><code>ISUSE</code></td>
+        <td>\((x, y)\)</td>
+        <td>\(\{5, 4, 3, 2, 1\}\)</td>
+        <td>Once per full response. Rates overall perceived usefulness/plausibility of \(y\) independent of whether claims are factually verified</td>
+      </tr>
+    </tbody>
+  </table>
+  <p><strong>Inference-time control and lab mapping:</strong> At each segment \(y_t\) when <code>Retrieve = yes</code>, Self-RAG evaluates candidate passages in parallel and selects the best continuation using either <em>hard control</em> (forcing retrieval or filtering out irrelevant/unsupported candidates) or <em>soft control</em> (weighting segment-level beam scores by critique token probabilities, tunable at inference without retraining). In Lab 3's workflow, <code>Retrieve = yes</code> mirrors a round-2 retrieval trigger, <code>ISREL = irrelevant</code> matches dropping a passage from the evidence ledger, and <code>ISSUP = no support</code> corresponds to flagging an atomic claim for retrieval or deletion. <strong>Pitfall:</strong> never substitute <code>ISUSE</code> for <code>ISSUP</code> — a fluent, helpful-sounding draft with a fabricated delivery date can score high on perceived usefulness while failing factual support completely.</p>
+</div>
 <h3 id="9.2.3" class="subsection-title">9.2.3 Route queries across knowledge sources</h3>
 <p>Query routing sends each query to the source type that fits the question. A policy or manual question fits a document store with indexed passages. A live status question fits a database lookup or an API call with a record key. A general background question may fit a broader external source. Routing by question type avoids sending a live-record question to old documents.</p>
 <div class="key-concept">
@@ -779,6 +1053,23 @@
   <p>Document source: \(M = 0.82\), \(F = 0.70\), raw cost \(80 \Rightarrow \hat{C} = 0.80\). Database source: \(M = 0.78\), \(F = 0.95\), raw cost \(30 \Rightarrow \hat{C} = 0.30\).</p>
   <p>\[ \begin{aligned} S(\text{document}, q) &= 0.6(0.82) + 0.2(0.70) - 0.2(0.80) = 0.492 + 0.14 - 0.16 = \mathbf{0.472} \\ S(\text{database}, q) &= 0.6(0.78) + 0.2(0.95) - 0.2(0.30) = 0.468 + 0.19 - 0.06 = \mathbf{0.598} \end{aligned} \]</p>
   <p>Margin: \(\Delta = 0.598 - 0.472 = 0.126 \ge \delta = 0.10\), and \(0.598 \ge \tau = 0.40\), so the router accepts the database source for this sub-question. <strong>Sense-check with a near-tie:</strong> if the document freshness were \(0.95\) instead of \(0.70\), its score would rise to \(0.492 + 0.19 - 0.16 = 0.522\), giving \(\Delta = 0.076 &lt; \delta\). The margin rule then refuses the forced choice: query both eligible sources and keep whichever passages actually cover the needed fact. Without normalisation, the raw costs would have entered as \(-0.2(80)\) and \(-0.2(30)\) and buried both match signals — the exact failure the warning box describes, now quantified.</p>
+</div>
+
+<div class="key-concept">
+  <p><strong>Beyond the Lecture — When the linear routing score is valid (dominance, MPI, and weight sensitivity):</strong> The formula \(S(r, q) = w_1 M(r, q) + w_2 F(r) - w_3 C(r)\) is a special case of an <em>additive value function</em> over three attributes (match, freshness, negative cost). Multi-attribute utility theory supplies two structural rules and one calibration check that tell you when such a linear score can be trusted:</p>
+  <ul>
+    <li><strong>Strict dominance pruning:</strong> If candidate source \(r_A\) scores strictly lower than \(r_B\) on match, lower on freshness, <em>and</em> higher on cost (\(M(r_A, q) &lt; M(r_B, q)\), \(F(r_A) &lt; F(r_B)\), and \(C(r_A) &gt; C(r_B)\)), then \(r_B\) strictly dominates \(r_A\) under <em>every</em> choice of positive weights \((w_1, w_2, w_3)\). Prune \(r_A\) before tuning weights — no weight adjustment can ever make it win.</li>
+    <li><strong>Mutual preferential independence (MPI):</strong> An additive form \(V(x_1, x_2, x_3) = f_1(x_1) + f_2(x_2) + f_3(x_3)\) exactly represents preferences only when the trade-off between any two attributes does not depend on the fixed level of the third (Debreu's theorem). In routing, MPI breaks down at extreme values: when \(M(r, q) \approx 0\) (a source holds no relevant records or text), high freshness and low cost cannot compensate — yet an unguarded linear sum still awards \(w_2 F(r) - w_3 C(r)\). That is precisely why the <em>eligibility gate</em> above precedes scoring: it removes the extreme region where MPI fails.</li>
+    <li><strong>Weight-sensitivity switching boundary:</strong> Given weights summing to \(1\) (\(w_1 = 1 - w_2 - w_3\)), solve \(S(r_{\text{db}}, q) - S(r_{\text{doc}}, q) = 0\) to measure how robust a routing choice is to weight drift. Using the live-status worked example above — documents \((0.9, 0.5, 0.2)\) and database \((0.95, 1.0, 0.3)\):</li>
+  </ul>
+  \[
+  \begin{aligned}
+  S(\text{db}, q) - S(\text{doc}, q) &= 0.05\,w_1 + 0.50\,w_2 - 0.10\,w_3 \\
+  &= 0.05\,(1 - w_2 - w_3) + 0.50\,w_2 - 0.10\,w_3 \\
+  &= 0.05 + 0.45\,w_2 - 0.15\,w_3
+  \end{aligned}
+  \]
+  <p>Hence the database loses to the document store <em>only</em> when \(0.15\,w_3 &gt; 0.05 + 0.45\,w_2\), i.e., \(w_3 &gt; \tfrac{1}{3} + 3 w_2\). At the lab weights \((0.60, 0.20, 0.20)\), switching would require \(w_3 &gt; 0.933\) (impossible while \(w_2 = 0.20\) and weights sum to \(1\)), showing the live-status decision is highly robust. By contrast, if freshness is down-weighted to \(w_2 = 0.05\) and cost raised to \(w_3 = 0.50\) (so \(w_1 = 0.45\)), the difference flips negative: \(S(\text{db}, q) = 0.3275 &lt; S(\text{doc}, q) = 0.3300\) (\(-0.0025\)), routing a live-status query to static documents.</p>
 </div>
 <h3 id="9.2.4" class="subsection-title">9.2.4 Run the extended workflow and check its trace</h3>
 <p>The full run combines observation, retrieval, reflection, routing, and approval in one logged trace. The expected output is a final answer tied to source passages or records, plus the approval record for any write. The trace should let a reviewer replay which source was used at each step and why.</p>

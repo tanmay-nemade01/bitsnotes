@@ -74,6 +74,8 @@ export interface DocumentMetadata {
   topics?: string[];
   /** Provenance of the metadata — distinguishes authored vs generated. */
   metadataSource?: MetadataSource;
+  /** Exclude this resource from search indexing and the sitemap. */
+  noindex?: boolean;
 }
 
 export function getFallbackMetadata(lectureName: string, subjectName?: string): DocumentMetadata {

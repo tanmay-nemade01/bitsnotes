@@ -52,6 +52,10 @@ export interface CatalogEntry {
   authoredQuizCount: number;
   /** Whether a revision sheet exists for this resource. */
   hasRevision?: boolean;
+  /** Publication date from embedded/companion metadata (YYYY-MM-DD or ISO). */
+  datePublished?: string;
+  /** Exclude this resource from search indexing and the sitemap. */
+  noindex?: boolean;
 }
 
 export function extractCanonicalSlug(htmlContent?: string | null): string | null {
@@ -304,5 +308,38 @@ export function normalizeCatalogEntry(entry: RawCatalogEntry): CatalogEntry {
     metadataSource,
     authoredQuizCount,
     hasRevision: Boolean(entry.hasRevision) || Boolean((metadata as any)?.revision),
+    datePublished: metadata?.datePublished,
+    noindex: Boolean(metadata?.noindex),
   };
+}
+
+/**
+ * Guarantee unique lecture slugs within a subject while keeping the first
+ * entry's slug stable (assumes entries are already sorted by sortOrder).
+ */
+export function deduplicateSubjectSlugs<
+  T extends { slug: string; lectureNumber?: number; folderName: string }
+>(entries: T[]): T[] {
+  const seen = new Set<string>();
+  return entries.map((entry) => {
+    if (!seen.has(entry.slug)) {
+      seen.add(entry.slug);
+      return entry;
+    }
+
+    const baseCandidate =
+      entry.lectureNumber != null
+        ? `${entry.slug}-lecture-${entry.lectureNumber}`
+        : `${entry.slug}-${slugify(entry.folderName)}`;
+
+    let candidate = baseCandidate;
+    let suffix = 2;
+    while (seen.has(candidate)) {
+      candidate = `${baseCandidate}-${suffix}`;
+      suffix++;
+    }
+
+    seen.add(candidate);
+    return { ...entry, slug: candidate };
+  });
 }
