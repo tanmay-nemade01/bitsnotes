@@ -1,5 +1,20 @@
 import { env } from 'cloudflare:workers';
 
+export interface BlogHighlight {
+  label: string;
+  value: string;
+  sub?: string;
+}
+
+export interface BlogRelatedLecture {
+  title: string;
+  subject: string;
+  href: string;
+  concept: string;
+  sectionId?: string;
+  kind?: 'lecture' | 'subject' | 'revise';
+}
+
 export interface BlogPostFrontmatter {
   title: string;
   description: string;
@@ -12,6 +27,8 @@ export interface BlogPostFrontmatter {
   featured?: boolean;
   canonicalUrl?: string;
   author?: string;
+  highlights?: BlogHighlight[];
+  relatedLectures?: BlogRelatedLecture[];
 }
 
 export interface BlogPost {
@@ -45,6 +62,56 @@ function getSlug(path: string): string {
   return path.split('/').slice(-2, -1)[0];
 }
 
+function parseHighlights(raw: unknown): BlogHighlight[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: BlogHighlight[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const label = String(obj.label ?? '').trim();
+    const value = String(obj.value ?? '').trim();
+    if (!label || !value) continue;
+    items.push({
+      label,
+      value,
+      sub: obj.sub ? String(obj.sub).trim() : undefined,
+    });
+  }
+  return items.length > 0 ? items : undefined;
+}
+
+function parseRelatedLectures(raw: unknown): BlogRelatedLecture[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const items: BlogRelatedLecture[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const title = String(obj.title ?? '').trim();
+    const subject = String(obj.subject ?? '').trim();
+    const href = String(obj.href ?? '').trim();
+    const concept = String(obj.concept ?? '').trim();
+    if (!title || !href) continue;
+    const rawKind = obj.kind ? String(obj.kind) : undefined;
+    const kind =
+      rawKind === 'lecture' || rawKind === 'subject' || rawKind === 'revise'
+        ? rawKind
+        : href.startsWith('/revise/')
+          ? 'revise'
+          : href.startsWith('/subject/')
+            ? 'subject'
+            : 'lecture';
+    items.push({
+      title,
+      subject,
+      href,
+      concept,
+      sectionId: obj.sectionId ? String(obj.sectionId).trim() : undefined,
+      kind,
+    });
+  }
+  return items.length > 0 ? items : undefined;
+}
+
 function toFrontmatter(raw: Record<string, unknown> | BlogPostFrontmatter): BlogPostFrontmatter {
   return {
     title: String(raw.title ?? ''),
@@ -58,7 +125,49 @@ function toFrontmatter(raw: Record<string, unknown> | BlogPostFrontmatter): Blog
     featured: Boolean(raw.featured),
     canonicalUrl: raw.canonicalUrl ? String(raw.canonicalUrl) : undefined,
     author: raw.author ? String(raw.author) : undefined,
+    highlights: parseHighlights(raw.highlights),
+    relatedLectures: parseRelatedLectures(raw.relatedLectures),
   };
+}
+
+function humanizeSlugSegment(segment: string): string {
+  return segment
+    .split('-')
+    .filter(Boolean)
+    .map((w) => {
+      if (['ai', 'ml', 'mlso', 'llm', 'nlp', 'rag', 'rl', 'ir', 'dsa', 'os', 'dbms'].includes(w.toLowerCase())) {
+        return w.toUpperCase();
+      }
+      return w.charAt(0).toUpperCase() + w.slice(1);
+    })
+    .join(' ');
+}
+
+export function extractFallbackLecturesFromHtml(html: string): BlogRelatedLecture[] {
+  const seen = new Set<string>();
+  const results: BlogRelatedLecture[] = [];
+  const re = /<a\s+[^>]*href="(\/(?:view|subject|revise)\/[^"]+)"[^>]*>([^<]+)<\/a>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(html)) !== null && results.length < 6) {
+    const href = match[1].trim();
+    const rawTitle = match[2].replace(/\s+/g, ' ').trim();
+    if (!href || !rawTitle || seen.has(href)) continue;
+    seen.add(href);
+    const parts = href.split('/').filter(Boolean);
+    const prefix = parts[0];
+    const kind: 'lecture' | 'subject' | 'revise' =
+      prefix === 'revise' ? 'revise' : prefix === 'subject' ? 'subject' : 'lecture';
+    const subjectSlug = parts[1] ?? '';
+    const subject = subjectSlug ? humanizeSlugSegment(subjectSlug) : 'BitsNotes';
+    const concept =
+      kind === 'revise'
+        ? 'Condensed exam-hall fact sheet'
+        : kind === 'subject'
+          ? 'Full structured course hub'
+          : 'Free lecture notes on this concept';
+    results.push({ title: rawTitle, subject, href, concept, kind });
+  }
+  return results;
 }
 
 function sortByPublishedAt(posts: BlogPost[]): BlogPost[] {

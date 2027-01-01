@@ -136,6 +136,8 @@ for (const slug of blogFolders) {
       featured: Boolean(meta.featured),
       canonicalUrl: meta.canonicalUrl,
       author: meta.author,
+      highlights: Array.isArray(meta.highlights) ? meta.highlights : undefined,
+      relatedLectures: Array.isArray(meta.relatedLectures) ? meta.relatedLectures : undefined,
     },
   });
 

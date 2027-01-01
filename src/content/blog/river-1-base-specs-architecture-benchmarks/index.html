@@ -1,0 +1,368 @@
+<p>On December 31, 2026, River AI (a US-based lab co-founded by former xAI co-founder Igor Babuschkin) released <strong>River-1 Base</strong> (<code>riverai-org/River-1-Base</code>), a <strong>2.66T-parameter open-weight Mixture-of-Experts (MoE) foundation model</strong> activating <strong>52.8B parameters per token</strong> (50.4× sparsity) with a native <code>1,048,576</code>-token (1M) context window.</p>
+
+<p>The headline story is extreme pretraining efficiency. Built end-to-end by a four-person team in roughly 60 days on 2,304 NVIDIA GB300 GPUs, River-1 Base trained on <strong>15.42T tokens</strong> (<code>4.88 × 10²⁴</code> FLOPs) at <strong>57.3% sustained BF16-equivalent MFU</strong> (57.7% peak at 262K context) and 97.7% rolling 24-hour goodput — roughly <strong>$7.5M all-in</strong> at an illustrative $5.45/hr GPU rate (~$6M at steady-state speed).</p>
+
+<div class="blog-callout blog-callout--tldr">
+  <div class="blog-callout__title">TL;DR — Three Realities Before You Download</div>
+  <ul>
+    <li><strong>Pure base checkpoint:</strong> Not instruction-tuned or chat-ready. Needs raw completion prompts with explicit <code>[BOS]</code> (ID <code>128000</code>) and SFT/RL post-training.</li>
+    <li><strong>Vendor-reported launch scores:</strong> No independent third-party leaderboard evaluations exist yet as of January 1, 2027.</li>
+    <li><strong>Datacenter footprint:</strong> <code>5.32 TB</code> BF16 on disk (~<code>1.71 TiB</code> packed NVFP4/MXFP8 HBM across EP16 + <code>437.1 GiB</code> CPU-DRAM Engram tables).</li>
+  </ul>
+</div>
+
+<h2 id="quick-specs">Quick Specs at a Glance</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>Field</th>
+      <th>Verified Spec</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Developer</strong></td>
+      <td>River AI Inc. (United States; 4-person team)</td>
+    </tr>
+    <tr>
+      <td><strong>Official Release Date</strong></td>
+      <td>2026-12-31</td>
+    </tr>
+    <tr>
+      <td><strong>Status &amp; License</strong></td>
+      <td>Open-weight base model — <strong>River Open Model License Agreement</strong> (commercial/research/redistribution allowed; Section 10 requires externally distributed derivative models to include "River" in their name)</td>
+    </tr>
+    <tr>
+      <td><strong>Architecture</strong></td>
+      <td>62-layer all-MoE Transformer (<code>H = 8,192</code>, zero dense layers) — <strong>2,661.50B total / 52.80B active</strong> non-embedding matmul params; 50.4× sparsity; 1,536 routed experts (<code>top-16</code>) + 2 shared; 4-stream DS-mHC; 3:1 SWA GQA + Projected MLA; 234.98B Engram memory</td>
+    </tr>
+    <tr>
+      <td><strong>Context / Max Output</strong></td>
+      <td>Native <code>1,048,576</code> tokens (1M); max output tokens: <code>Undisclosed</code></td>
+    </tr>
+    <tr>
+      <td><strong>Modalities &amp; Vocabulary</strong></td>
+      <td>Text-only causal LM; untied <code>128,256</code>-token vocab (<code>BOS=128000</code>, <code>EOS=128001</code>)</td>
+    </tr>
+    <tr>
+      <td><strong>Hosted API Pricing</strong></td>
+      <td><code>Undisclosed</code> (no public per-token chat API; checkpoint storage listed at $0.10 / GB / month on <code>river.ai/pricing</code>)</td>
+    </tr>
+    <tr>
+      <td><strong>Weights Availability</strong></td>
+      <td><a href="https://huggingface.co/riverai-org/River-1-Base" target="_blank" rel="noopener">Hugging Face</a> — 254 BF16 safetensors shards (<code>4,957.64 GiB</code> / <code>5.32 TB</code>)</td>
+    </tr>
+    <tr>
+      <td><strong>Knowledge Cutoff</strong></td>
+      <td><code>Undisclosed</code> (evaluated on post-cutoff Dec 5–29, 2026 files)</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="architecture">Under the Hood: Architecture &amp; How It Works</h2>
+
+<figure class="blog-diagram">
+  <div class="blog-diagram__title">River-1 Base: 62-Layer Architecture &amp; Host/GPU Memory Split</div>
+  <div class="blog-diagram__subtitle">Separating total parameter capacity (2.66T) from active compute (52.8B) and HBM footprint (~1.71 TiB packed).</div>
+  <svg viewBox="0 0 810 278" role="img" aria-label="River-1 Base architecture diagram showing 4-stream DS-mHC, 3:1 hybrid attention, Latent MoE bottleneck, and CPU-DRAM Engram conditional memory">
+    <defs>
+      <marker id="r1-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L10,5 L0,9 z" fill="var(--accent)" />
+      </marker>
+    </defs>
+
+    <!-- GPU HBM Envelope -->
+    <rect x="16" y="16" width="496" height="246" rx="12" fill="var(--bg-subtle)" stroke="var(--border-strong)" stroke-width="1.5" />
+    <text x="32" y="37" fill="var(--text)" font-size="11" font-weight="700" font-family="var(--font-body)">GPU HBM (EP16 · ~1.71 TiB packed NVFP4 / MXFP8)</text>
+
+    <!-- Residual Stream Banner -->
+    <rect x="32" y="48" width="464" height="36" rx="8" fill="var(--accent-subtle)" stroke="var(--accent)" stroke-width="1.2" />
+    <text x="48" y="70" fill="var(--text)" font-size="11.5" font-weight="700" font-family="var(--font-body)">4-Stream DS-mHC Residual Highway (20 Sinkhorn FP32 · H = 8,192)</text>
+
+    <!-- Attention Split -->
+    <rect x="32" y="98" width="222" height="70" rx="8" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.2" />
+    <text x="46" y="117" fill="var(--accent)" font-size="10" font-weight="700" font-family="var(--font-body)">46 LOCAL LAYERS (3 OF 4)</text>
+    <text x="46" y="135" fill="var(--text)" font-size="12.5" font-weight="700" font-family="var(--font-body)">SWA GQA (W = 2,048)</text>
+    <text x="46" y="153" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-body)">64Q / 16KV · Half-RoPE + XSA</text>
+
+    <rect x="274" y="98" width="222" height="70" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.2" />
+    <text x="288" y="117" fill="var(--accent)" font-size="10" font-weight="700" font-family="var(--font-body)">16 GLOBAL LAYERS (EVERY 4TH + L61)</text>
+    <text x="288" y="135" fill="var(--text)" font-size="12.5" font-weight="700" font-family="var(--font-body)">Projected MLA (dc = 512)</text>
+    <text x="288" y="153" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-body)">576 B/tok FP8 KV · NoPE + SSMax</text>
+
+    <!-- Latent MoE -->
+    <rect x="32" y="182" width="464" height="66" rx="8" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.2" />
+    <text x="46" y="201" fill="var(--accent)" font-size="10" font-weight="700" font-family="var(--font-body)">ALL 62 LAYERS · ZERO DENSE LAYERS · LOSS-FREE ROUTING</text>
+    <text x="46" y="220" fill="var(--text)" font-size="12.5" font-weight="700" font-family="var(--font-body)">Latent MoE: 8,192 → 4,096 → Top-16 / 1,536 Experts (+2 Shared)</text>
+    <text x="46" y="236" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-body)">2,401.5B routed / 29.9B active · 2× less NVLink dispatch traffic</text>
+
+    <!-- NVLink-C2C bridge (80px generous gap: x=512 to x=592) -->
+    <line x1="520" y1="138" x2="584" y2="138" stroke="var(--accent)" stroke-width="2.2" marker-end="url(#r1-arrow)" marker-start="url(#r1-arrow)" />
+    <text x="552" y="122" fill="var(--accent)" font-size="10.5" font-weight="700" font-family="var(--font-body)" text-anchor="middle">NVLink</text>
+    <text x="552" y="156" fill="var(--accent)" font-size="10.5" font-weight="700" font-family="var(--font-body)" text-anchor="middle">C2C</text>
+
+    <!-- CPU Host DRAM Box -->
+    <rect x="592" y="16" width="202" height="246" rx="12" fill="var(--bg-subtle)" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="5 3" />
+    <text x="608" y="37" fill="var(--accent)" font-size="10.5" font-weight="700" font-family="var(--font-body)">HOST CPU DRAM</text>
+    <text x="608" y="54" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-body)">437.1 GiB (no GPU HBM)</text>
+
+    <rect x="608" y="72" width="170" height="78" rx="8" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.2" />
+    <text x="620" y="92" fill="var(--text)" font-size="12" font-weight="700" font-family="var(--font-body)">Engram · Layer 1</text>
+    <text x="620" y="110" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-body)">733.3M rows × 160d</text>
+    <text x="620" y="127" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-body)">2/3/4-gram SplitMix64</text>
+    <text x="620" y="142" fill="var(--accent)" font-size="10" font-weight="700" font-family="var(--font-body)">24 sparse rows / tok</text>
+
+    <rect x="608" y="164" width="170" height="78" rx="8" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.2" />
+    <text x="620" y="184" fill="var(--text)" font-size="12" font-weight="700" font-family="var(--font-body)">Engram · Layer 30</text>
+    <text x="620" y="202" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-body)">733.4M rows × 160d</text>
+    <text x="620" y="219" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-body)">8 heads · smooth gate</text>
+    <text x="620" y="234" fill="var(--accent)" font-size="10" font-weight="700" font-family="var(--font-body)">234.98B total / 0.31B act</text>
+  </svg>
+  <figcaption>Figure 1: Verified tensor dimensions and host/GPU placement from River AI's December 31, 2026 announcement and Hugging Face <code>config.json</code>.</figcaption>
+</figure>
+
+<h3 id="latent-moe">All-Layer Latent MoE (50.4× Sparsity) &amp; Auxiliary-Loss-Free Routing</h3>
+
+<p>Most public open-weight MoE models sit between 10× and 35× sparsity (DeepSeek-V4 Pro is ~32.7×; Kimi K3.1 Pro is ~26.9×). River-1 Base pushes to <strong>50.4× sparsity</strong> across a uniform <strong>62-layer Latent MoE</strong> with <strong>zero dense layers</strong>.</p>
+
+<p>Each layer's router reads the full <code>8,192</code>-dim state to pick <strong>top-16 of 1,536 SwiGLU routed experts</strong> (<code>intermediate=2048</code>; 2,401.53B total / 29.91B active), while a bottleneck projection compresses tokens to <code>latent_dim=4096</code> for expert execution — cutting NVLink dispatch traffic in half — before summing with <strong>2 full-width shared experts</strong> (<code>intermediate=4096</code>; 12.48B active). Routing uses zero auxiliary load-balancing loss: biases update from a global FP32 load histogram with an unbiased sigmoid combine (<code>sum=2.5</code>), keeping Layer 0's router in FP32.</p>
+
+<a href="/view/large-language-models-for-generative-ai/mixture-of-experts-rope-and-llm-inference-and-decoding" class="blog-study-card">
+  <div class="blog-study-card__body">
+    <span class="blog-study-card__eyebrow">LLMs for Generative AI · Lecture 5</span>
+    <span class="blog-study-card__title">Mixture of Experts, RoPE, and LLM Inference and Decoding</span>
+    <span class="blog-study-card__desc">Master sparse expert routing, load-balancing trade-offs, and Rotary Positional Embeddings.</span>
+  </div>
+  <span class="blog-study-card__cta">Free Notes →</span>
+</a>
+
+<h3 id="hybrid-attention">3:1 Hybrid Attention: Local SWA GQA + Global Projected MLA &amp; Native 1M Context</h3>
+
+<p>River-1 Base alternates <strong>46 local Sliding-Window GQA layers</strong> (<code>W=2048</code>, 64 Q / 16 KV heads, partial RoPE <code>rotary_dim=64</code>) with <strong>16 global Projected MLA layers</strong> (every 4th block + Layer 61; <code>dc=512</code>, 64 Q / 32 projected KV heads, <code>head_dim=128</code>).</p>
+
+<p>In FP8 serving, each global layer caches just <strong>576 bytes/token</strong> (512 B latent + 64 B FP16 norm scales) — a <strong>14.2× reduction</strong> vs. 32-KV-head FP8 or 16-KV-head BF16 GQA. Global layers drop RoPE (<strong>NoPE</strong>) and apply Clipped 10th-root Scalable Softmax (<code>s(p) = max(1, ((1 + (p + 1) / 2048) / 3)^0.1)</code>) to reach 1M context without YaRN frequency warping, alongside XSA, QK RMSNorm (<code>qk_mult=1.3</code>), rank-128 Gated RMSNorm, and 4-tap causal short convolutions.</p>
+
+<a href="/view/large-language-models-for-generative-ai/inference-optimization-kv-cache-attention-variants-and-quantization" class="blog-study-card">
+  <div class="blog-study-card__body">
+    <span class="blog-study-card__eyebrow">LLMs for Generative AI · Lecture 7</span>
+    <span class="blog-study-card__title">Inference Optimization: KV Cache, Attention Variants &amp; Quantization</span>
+    <span class="blog-study-card__desc">Work through exact KV-cache memory math comparing MQA, GQA, and MLA latent compression.</span>
+  </div>
+  <span class="blog-study-card__cta">Free Notes →</span>
+</a>
+
+<h3 id="engram-memory">4-Stream DS-mHC Residuals &amp; 235B Engram Conditional Memory</h3>
+
+<p>River-1 Base maintains <strong>4 parallel residual streams</strong> stabilized by <strong>Doubly-Stochastic Manifold-Constrained Hyper-Connections (DS-mHC)</strong> using 20 FP32 Sinkhorn-Knopp steps (simplex <code>pre</code>, softcap <code>3.0</code> on <code>post</code>) so stream mixing stays norm-preserving across 62 layers.</p>
+
+<p>Layers <code>1</code> and <code>30</code> prepend <strong>Engram conditional memory</strong>: prime-hashed 2-, 3-, and 4-gram tables totaling <strong>234.98B parameters</strong> (only <strong>0.31B active</strong>/token; <code>733,337,300</code> rows in L1 and <code>733,351,712</code> rows in L30, 8 heads × 160 dims). Because each token gathers just 24 rows per layer, all <code>437.1 GiB</code> stay pinned in host CPU DRAM over NVLink-C2C.</p>
+
+<h3 id="scaling-and-mfu">Hyperball μP Scaling, Live Neuron Revival &amp; 57.3% MFU on GB300s</h3>
+
+<p>Across a <code>15.42T</code>-token curriculum (<code>14.05T</code> at 16K → <code>1.19T</code> at 262K → <code>178B</code> linear cooldown at 1M), River AI transferred hyperparameters zero-shot via <strong>Hyperball μP</strong> (<code>MuonH</code>/<code>AdamH</code>; LR drift exponent <code>−0.0035</code> from widths 512–3,072 to 8,192). Switching to 6-step <strong>Polar Express</strong> per-head attention orthogonalization cut SwiGLU dormancy 40×–70×, and four waves of <strong>Live Neuron Revival</strong> revived <strong>269.6B parameters</strong> (total dormancy <code>18.0% → 8.8%</code>).</p>
+
+<p>On 2,304 NVIDIA GB300 NVL72 GPUs, River AI's custom Rust+CUDA stack sustained 57.3% MFU via <strong>Cork</strong> (AOT static CUDA graph replay, zero Python in loop), budgeted <strong>RuCCL</strong> collectives (1–16 SMs; 1.30× faster cross-rack AllReduce vs. NCCL 2.29), a persistent Blackwell MoE megakernel with dynamic expert replication (skew <code>1.38× → 1.08×</code>), Grace-Blackwell C2C offload, and buddy-rack snapshots (22.3 TB reload in ~500 ms).</p>
+
+<a href="/view/ml-system-optimization-mlso/distributed-machine-learning-training-strategies" class="blog-study-card">
+  <div class="blog-study-card__body">
+    <span class="blog-study-card__eyebrow">ML System Optimization · Lecture 8</span>
+    <span class="blog-study-card__title">Distributed Machine Learning Training Strategies</span>
+    <span class="blog-study-card__desc">Parallelism tradeoffs, collective communication bottlenecks, and mixed-precision training math.</span>
+  </div>
+  <span class="blog-study-card__cta">Free Notes →</span>
+</a>
+
+<h2 id="benchmarks">Verified Benchmarks (With Context)</h2>
+
+<figure class="blog-diagram">
+  <div class="blog-diagram__title">Base-to-Base Comparison: River-1 Base vs. DeepSeek-V4-Pro-Base</div>
+  <div class="blog-diagram__subtitle">Vendor-reported greedy-decoded scores (<code>temperature = 0</code>) using half the pretraining token budget (15.42T vs. 33T).</div>
+  <div class="blog-bar-chart">
+    <div class="blog-bar-group">
+      <div class="blog-bar-group__title">SWE-bench Verified Func (Execution, n=232)</div>
+      <div class="blog-bar-row is-highlight">
+        <span class="blog-bar-row__label">River-1 Base</span>
+        <div class="blog-bar-track"><div class="blog-bar-fill is-highlight" style="width: 60%;"></div></div>
+        <span class="blog-bar-row__val">59.91%</span>
+      </div>
+      <div class="blog-bar-row">
+        <span class="blog-bar-row__label">DSv4 Pro Base</span>
+        <div class="blog-bar-track"><div class="blog-bar-fill" style="width: 44%;"></div></div>
+        <span class="blog-bar-row__val">44.40%</span>
+      </div>
+    </div>
+
+    <div class="blog-bar-group">
+      <div class="blog-bar-group__title">MATH 4-Shot (Math-Verify, n=5,000)</div>
+      <div class="blog-bar-row is-highlight">
+        <span class="blog-bar-row__label">River-1 Base</span>
+        <div class="blog-bar-track"><div class="blog-bar-fill is-highlight" style="width: 82%;"></div></div>
+        <span class="blog-bar-row__val">82.18%</span>
+      </div>
+      <div class="blog-bar-row">
+        <span class="blog-bar-row__label">DSv4 Pro Base</span>
+        <div class="blog-bar-track"><div class="blog-bar-fill" style="width: 71%;"></div></div>
+        <span class="blog-bar-row__val">71.24%</span>
+      </div>
+    </div>
+
+    <div class="blog-bar-group">
+      <div class="blog-bar-group__title">LongBench-v2 256K (Ultra-long &gt;256K docs, n=96)</div>
+      <div class="blog-bar-row is-highlight">
+        <span class="blog-bar-row__label">River-1 Base</span>
+        <div class="blog-bar-track"><div class="blog-bar-fill is-highlight" style="width: 58%;"></div></div>
+        <span class="blog-bar-row__val">58.33%</span>
+      </div>
+      <div class="blog-bar-row">
+        <span class="blog-bar-row__label">DSv4 Pro Base</span>
+        <div class="blog-bar-track"><div class="blog-bar-fill" style="width: 46%;"></div></div>
+        <span class="blog-bar-row__val">45.83%</span>
+      </div>
+    </div>
+  </div>
+  <figcaption>Figure 2: All River-1 Base scores are vendor-reported from River AI's December 31, 2026 announcement; no third-party leaderboard runs exist yet as of January 1, 2027.</figcaption>
+</figure>
+
+<table>
+  <thead>
+    <tr>
+      <th>Benchmark</th>
+      <th class="col-highlight">River-1 Base<br>(2.66T/52.8B, 15.42T)</th>
+      <th>DeepSeek-V4-Pro-Base<br>(1.60T/49B, 33T)</th>
+      <th>River-0-Base<br>(23.4B act., 6.50T)</th>
+      <th>Source</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>SWE-bench Verified Func</strong> (exec, n=232)</td>
+      <td class="col-highlight"><strong>59.91%</strong></td>
+      <td>44.40%</td>
+      <td>43.97%</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>SWE-bench Verified Func</strong> (non-mem, n=210)</td>
+      <td class="col-highlight"><strong>57.14%</strong></td>
+      <td>42.86%</td>
+      <td>42.38%</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>Aider Polyglot</strong> (6 langs, n=225)</td>
+      <td class="col-highlight"><strong>50.22%</strong></td>
+      <td>48.44%</td>
+      <td>29.78%</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>LiveCodeBench Base</strong> (raw / prefill, n=454)</td>
+      <td class="col-highlight"><strong>43.17%</strong> / 46.04%</td>
+      <td>39.43% / —</td>
+      <td>37.44% / —</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>SciCode v3</strong> (sub / full, n=288 / 65)</td>
+      <td class="col-highlight"><strong>30.90% / 10.77%</strong>*</td>
+      <td>30.21% / 6.15%</td>
+      <td>26.04% / 10.77%</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>MATH 4-shot</strong> (Math-Verify, n=5,000)</td>
+      <td class="col-highlight"><strong>82.18%</strong></td>
+      <td>71.24%</td>
+      <td>75.58%</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>GPQA Diamond Base</strong> (n=198)</td>
+      <td class="col-highlight"><strong>57.07%</strong></td>
+      <td>51.52%</td>
+      <td>48.48%</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>MMLU-Pro 5-shot</strong> (n=12,032)</td>
+      <td class="col-highlight"><strong>74.34%</strong></td>
+      <td>71.98%</td>
+      <td>73.19%</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>SuperGPQA CoT Hard</strong> (n=706)</td>
+      <td class="col-highlight"><strong>30.17%</strong></td>
+      <td>24.93%</td>
+      <td>—</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>LongBench-v2 256K</strong> (all, n=503)</td>
+      <td class="col-highlight"><strong>50.50%</strong></td>
+      <td>47.71%</td>
+      <td>—</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+    <tr>
+      <td><strong>LongBench-v2 256K</strong> (&gt;256K docs, n=96)</td>
+      <td class="col-highlight"><strong>58.33%</strong></td>
+      <td>45.83%</td>
+      <td>—</td>
+      <td>Vendor-reported (River AI Blog)</td>
+    </tr>
+  </tbody>
+</table>
+
+<p><em>*SciCode v3 shows 30.90% / 10.77% with radix batching; River AI reports 34.72% / 12.31% single-stream.</em> On zero-contamination <strong>Private Eval Set (Dec 2026)</strong> UTF-8 bits per byte (lower is better), River-1 Base led on <code>OSS NewFiles</code> (<code>0.1856</code> vs. <code>0.2071</code> recovered Kimi K3.1* and <code>0.2413</code> DSv4 Pro Base) and new arXiv LaTeX (<code>0.3924</code> vs. <code>0.4037</code> and <code>0.4439</code>), while trailing on multilingual web text (<code>Paloma100 Micro</code>: <code>0.2256</code> vs. <code>0.2070</code> and <code>0.2237</code>) and closed-book trivia (<code>SimpleQA</code>, <code>TriviaQA</code>).</p>
+
+<h2 id="self-hosting">Pricing, Numerical Contract &amp; Self-Hosting Economics</h2>
+
+<p>There is <strong>no public per-token inference pricing</strong> for River-1 Base as of January 1, 2027. Managed SFT, async RL, and distillation run on River Cloud (checkpoint storage <strong>$0.10 / GB / month</strong> per <a href="https://river.ai/pricing" target="_blank" rel="noopener">river.ai/pricing</a>) or on-prem River Cluster.</p>
+
+<div class="blog-callout blog-callout--warning">
+  <div class="blog-callout__title">Self-Hosting Reality Check (EP16 + Host DRAM)</div>
+  <ul>
+    <li><strong>Checkpoint size:</strong> <code>4,957.64 GiB</code> (<code>5.32 TB</code>) across 254 BF16 safetensors shards. Most linear layers use <code>[in, out]</code> orientation (DS-mHC uses <code>[out, in]</code>).</li>
+    <li><strong>Mixed low-precision contract:</strong> <strong>NVFP4</strong> on eligible dense projections &amp; routed <code>w_gate</code>/<code>w_up</code> (L0–50); <strong>MXFP8</strong> on routed <code>w_down</code> (all layers) &amp; L51–61; <strong>BF16-pair SwiGLU</strong> (<code>tanh_bf16.npz</code>); <strong>BF16</strong> on MLA, routers (L1–61), Engram &amp; head; <strong>FP32</strong> on DS-mHC controllers, L0 router, biases &amp; logits.</li>
+    <li><strong>Hardware floor:</strong> Pin <code>layers.1.engram</code> &amp; <code>layers.30.engram</code> (<code>437.1 GiB</code>) in host CPU DRAM; GPU HBM still needs ~<code>1.71 TiB</code> packed across <strong>EP16</strong>.</li>
+    <li><strong>License naming clause:</strong> Section 10 of the River Open Model License requires any externally distributed derivative AI model to include <strong>"River"</strong> in its name.</li>
+  </ul>
+</div>
+
+<p>For the systems foundations behind sharding trillion-parameter models across nodes and low-bit quantization, browse our <a href="/subject/distributed-machine-learning">Distributed Machine Learning</a> course hub.</p>
+
+<h2 id="verdict">Practical Verdict: Who Should Use It?</h2>
+
+<div class="blog-callout blog-callout--verdict">
+  <div class="blog-callout__title">Bottom-Line Fit</div>
+  <p><strong>Strong fit:</strong> Post-training teams and research labs with multi-node GPU capacity seeking a code/STEM/long-context US open-weight base model for custom SFT, RL, or distillation. <strong>Skip for now:</strong> Developers wanting a drop-in chat API today, single-node 8×80GB setups, or trivia/multilingual-web-heavy workloads.</p>
+</div>
+
+<p>River AI openly flags two remaining limitations: <strong>25.5% of SwiGLU units in Layers 0–19 stayed dormant</strong> after four revival waves (Layers 20–61 stayed below 2.2%), and focusing 15.42T tokens on code, STEM, and long documents <strong>trades off closed-book trivia and short multilingual web text</strong>.</p>
+
+<h2 id="go-deeper">Go Deeper: Free Study Notes Behind This Architecture</h2>
+
+<ul>
+  <li><a href="/view/large-language-models-for-generative-ai/mixture-of-experts-rope-and-llm-inference-and-decoding">Mixture of Experts, RoPE, and LLM Inference and Decoding</a> — Sparse MoE routing, load balancing, and RoPE vs. length extrapolation.</li>
+  <li><a href="/view/large-language-models-for-generative-ai/inference-optimization-kv-cache-attention-variants-and-quantization">Inference Optimization: KV Cache, Attention Variants, and Quantization</a> — Exact KV-cache sizing math, GQA vs. MLA compression, and low-bit serving.</li>
+  <li><a href="/view/large-language-models-for-generative-ai/pre-training-scaling-laws-fine-tuning-and-lora">Pre-Training, Scaling Laws, Fine-Tuning and LoRA</a> — Compute-optimal scaling laws and parameter-efficient adaptation.</li>
+  <li><a href="/view/ml-system-optimization-mlso/distributed-machine-learning-training-strategies">Distributed Machine Learning Training Strategies</a> — Data, model, and pipeline parallelism, All-Reduce collectives, and mixed precision.</li>
+  <li><a href="/subject/distributed-machine-learning">Distributed Machine Learning (Course Hub)</a> — 16 lectures covering sharding, communication overlap, and quantization.</li>
+  <li><a href="/revise/distributed-machine-learning">Distributed Machine Learning (Revision Sheets)</a> — Condensed exam-hall fact sheets across all 16 lectures.</li>
+</ul>
+
+<p>Explore 40+ structured CS, AI, and systems engineering subjects free at <a href="/">BitsNotes</a>.</p>
+
+<h2 id="sources">Primary Sources</h2>
+
+<ul>
+  <li><a href="https://river.ai/river-1-base" target="_blank" rel="noopener">Introducing River-1-Base: Open-Weight Pretraining Beyond Frontier Efficiency — River AI</a></li>
+  <li><a href="https://huggingface.co/riverai-org/River-1-Base" target="_blank" rel="noopener">riverai-org/River-1-Base — Hugging Face Model Card &amp; Weights</a></li>
+  <li><a href="https://huggingface.co/riverai-org/River-1-Base/blob/main/config.json" target="_blank" rel="noopener">River-1-Base config.json — Architecture &amp; Numerical Contract</a></li>
+  <li><a href="https://huggingface.co/riverai-org/River-1-Base/blob/main/LICENSE" target="_blank" rel="noopener">River Open Model License Agreement (Effective December 31, 2026)</a></li>
+  <li><a href="https://river.ai/pricing" target="_blank" rel="noopener">River AI Platform Pricing</a></li>
+</ul>
+
+<p><em>Last verified: 2027-01-01. Specs and pricing may change after publication.</em></p>

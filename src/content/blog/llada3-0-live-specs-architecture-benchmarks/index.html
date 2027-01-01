@@ -1,0 +1,205 @@
+<p>On December 28, 2026, Ant Group's Inclusion AI team (alongside AntAfu and the Venus Team) released <strong>LLaDA3.0-Live</strong>, an open-weight, Apache 2.0 full-duplex speech-to-speech model for Chinese and English. Instead of chaining a separate VAD detector, Whisper transcription model, text LLM, and TTS server with brittle half-duplex turn-taking, it aligns listening, speaking, interruption handling, and asynchronous tool delegation on a single 400 ms streaming timeline.</p>
+
+<p>What makes this release genuinely interesting to CS engineers isn't just another voice demo — it's the architecture under the hood. The <strong>Thinker</strong> backbone pairs a 7.9B-total / 1.3B-active Mixture-of-Experts (MoE) model with a 3:1 hybrid of linear <strong>Kimi Delta Attention (KDA)</strong> and <strong>Gated Multi-Head Latent Attention (Gated MLA)</strong>, and trains autoregressive and block-diffusion objectives in the same weights so the model performs <strong>self-speculative decoding</strong> without a separate draft model.</p>
+
+<p>The honest caveat: all headline scores at launch are <strong>vendor-reported</strong> in <a href="https://arxiv.org/abs/2612.44721" target="_blank" rel="noopener">arXiv:2612.44721</a> (no independent third-party leaderboard run is verified yet as of December 30, 2026), and its compact 1.3B-active reasoning backbone still trails frontier proprietary voice systems on policy-heavy multi-turn tasks and spoken argument extraction. Think of it as a very fast, hackable full-duplex voice frontend rather than a drop-in replacement for a frontier agent.</p>
+
+<h2>Quick Specs at a Glance</h2>
+
+<table>
+  <thead>
+    <tr>
+      <th>Field</th>
+      <th>Verified Spec</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Developer</strong></td>
+      <td>Inclusion AI, AntAfu, and Venus Team (Ant Group)</td>
+    </tr>
+    <tr>
+      <td><strong>Official Release Date</strong></td>
+      <td>2026-12-28 (arXiv v2 revision: 2026-12-29)</td>
+    </tr>
+    <tr>
+      <td><strong>Status &amp; License</strong></td>
+      <td>Open-weight release — <strong>Apache 2.0</strong> (code and checkpoint weights)</td>
+    </tr>
+    <tr>
+      <td><strong>Architecture</strong></td>
+      <td>0.6B AuT streaming audio encoder + 7.9B total / 1.3B active MoE Thinker (24 layers, 3:1 KDA + Gated MLA) + 28-layer GQA Talker with 16-codebook MTP</td>
+    </tr>
+    <tr>
+      <td><strong>Context / Sequence Length</strong></td>
+      <td><code>262,144</code> <code>max_position_embeddings</code> in Thinker config; trained up to <code>32,768</code> tokens (S2/S3). Max output tokens: <code>Undisclosed</code></td>
+    </tr>
+    <tr>
+      <td><strong>Modalities &amp; Languages</strong></td>
+      <td>Streaming 16 kHz mono speech in → text/control events + 24 kHz mono speech out; bilingual Chinese &amp; English (+ 9 Chinese dialects; Talker config defines 10 language IDs)</td>
+    </tr>
+    <tr>
+      <td><strong>Hosted API Pricing</strong></td>
+      <td><code>Undisclosed</code> (no official commercial hosted API — self-hosted open weights)</td>
+    </tr>
+    <tr>
+      <td><strong>Weights Availability</strong></td>
+      <td><a href="https://huggingface.co/inclusionAI/LLaDA3.0-Live" target="_blank" rel="noopener">Hugging Face</a> &amp; <a href="https://modelscope.cn/models/inclusionAI/LLaDA3.0-Live" target="_blank" rel="noopener">ModelScope</a> — ~20.54 GB BF16 total (15.91 GB Thinker + 4.63 GB Talker)</td>
+    </tr>
+    <tr>
+      <td><strong>Knowledge Cutoff</strong></td>
+      <td><code>Undisclosed</code></td>
+    </tr>
+    <tr>
+      <td><strong>Primary Sources</strong></td>
+      <td><a href="https://arxiv.org/abs/2612.44721" target="_blank" rel="noopener">arXiv:2612.44721</a>, <a href="https://www.inclusion-ai.org/LLaDA-Research/blog/llada3-live/" target="_blank" rel="noopener">Official Blog</a>, <a href="https://github.com/inclusionAI/LLaDA3.0-Live" target="_blank" rel="noopener">GitHub</a></td>
+    </tr>
+  </tbody>
+</table>
+
+<h2>Under the Hood: Architecture &amp; How It Works</h2>
+
+<h3>Thinker–Talker &amp; the 400 ms Full-Duplex State Machine</h3>
+
+<p>LLaDA3.0-Live splits real-time voice into three synchronized components: a streaming audio encoder, the <strong>Thinker</strong> reasoning/control LLM, and the <strong>Talker</strong> speech decoder. The audio encoder is a 0.6B-parameter Audio Transformer (AuT) initialized from Qwen3-Omni (32 encoder layers, <code>d_model=1280</code>, 20 attention heads, 128 Mel bins). A Conv2D frontend applies 8× downsampling to reach 12.5 Hz (one token every 80 ms), so each <strong>400 ms chunk</strong> of 16 kHz mono audio becomes five embeddings projected via a 2-layer MLP adapter (<code>1280 → 1536</code>) into the Thinker's hidden space, with up to eight preceding chunks cached for left context.</p>
+
+<p>On every 400 ms tick — even while the assistant is already speaking — the Thinker reuses its recurrent state and attention cache to predict one of four explicit interaction states: <code>listen</code>, <code>silence</code>, <code>response</code>, or <code>backchannel</code>. In <code>response</code> or <code>backchannel</code>, it emits up to five spoken text tokens for that chunk. Crucially, the gateway limits audio buffered ahead of client playback to 400 ms by default; when the user interrupts and the Thinker yields the floor, the server cancels synthesis and the client flushes queued and late-arriving frames so you don't keep hearing stale words. For a deeper look at how stateful turn tracking, context assembly, and tool-integrated dialogue fit together, see our <a href="/subject/conversational-ai">Conversational AI</a> study hub.</p>
+
+<h3>7.9B/1.3B Fine-Grained MoE with 3:1 Hybrid KDA + Gated MLA</h3>
+
+<p>The Thinker is built on <code>Ling3.0-tiny</code>: 24 layers, <code>hidden_size=1536</code>, <code>vocab_size=157248</code>, and <strong>7.9B total parameters with just 1.3B active per token</strong>. Each MoE layer contains <strong>128 routed experts plus 1 shared expert</strong> (<code>moe_intermediate_size=512</code>, <code>first_k_dense_replace=1</code>), activating 8 routed experts per token across 8 expert groups (<code>n_group=8</code>, <code>topk_group=4</code>) with sigmoid scoring and auxiliary-loss-free routing (<code>topk_method="noaux_tc"</code>). If you want the core mechanics behind sparse expert routing and Rotary Positional Embeddings (here <code>rope_theta=6000000</code>, <code>partial_rotary_factor=0.5</code>), check out our <a href="/view/large-language-models-for-generative-ai/mixture-of-experts-rope-and-llm-inference-and-decoding">Mixture of Experts, RoPE, and LLM Inference and Decoding</a> notes.</p>
+
+<p>To keep streaming latency flat as a call stretches on, the 24 layers interleave linear <strong>Kimi Delta Attention (KDA)</strong> and <strong>Gated Multi-Head Latent Attention (Gated MLA)</strong> at a 3:1 ratio. KDA maintains a fixed-size recurrent state (<code>short_conv_kernel_size=4</code>, <code>kda_lower_bound=-5.0</code>, <code>kda_safe_gate=true</code>), while Gated MLA compresses keys and values into a low-rank latent (<code>kv_lora_rank=512</code>, <code>q_lora_rank=256</code>, 16 heads with <code>qk_nope_head_dim=128</code>, <code>qk_rope_head_dim=64</code>, <code>v_head_dim=128</code>, <code>use_qk_norm=true</code>) to shrink the KV cache footprint. Our <a href="/view/large-language-models-for-generative-ai/inference-optimization-kv-cache-attention-variants-and-quantization">Inference Optimization: KV Cache, Attention Variants, and Quantization</a> lecture walks through the exact KV-cache memory math behind MLA and GQA (the latter used by the Talker).</p>
+
+<h3>Self-Speculative Decoding via Shared Block Diffusion</h3>
+
+<p>Standard speculative decoding accelerates token generation by running a tiny draft model and verifying its proposals with the main LLM — which costs extra VRAM and a second model to maintain. LLaDA3.0-Live drops the separate drafter entirely. During Stage 3 pre-training (100B tokens at 32K sequence length, following 10B S0 alignment, 450B S1 multimodal, and 100B S2 long-context tokens — 660B total), the Thinker runs a dual-stream pass: a <strong>Clean Stream</strong> with causal autoregressive attention and a <strong>Noisy Stream</strong> with block-wise corruption (<code>block_size=8</code>) and left-to-right suffix masking, trained under the joint objective <code>L_LM = L_AR + 0.3 * L_BD</code>.</p>
+
+<p>At inference (<code>mode="self_spec"</code>), the Thinker drafts a block of tokens in parallel using its block-diffusion path and verifies them autoregressively on the <strong>exact same backbone and output head</strong>, encoding each audio chunk only once. In the paper's ablation, this raises average output from 1.00 to <strong>2.63 tokens per forward pass (TPF)</strong> — roughly 62% fewer sequential decoding forward passes. Keep one caveat in mind: TPF is not an automatic wall-clock speedup because each verification pass can differ in latency from a pure AR pass, and the S3 variant also received 100B additional pre-training tokens compared with the S2 AR baseline. For GPU memory-bandwidth limits and classic speculative decoding theory, read <a href="/view/large-language-models-for-generative-ai/temperature-inference-efficiency-and-speculative-decoding">Temperature, Inference Efficiency and Speculative Decoding</a>.</p>
+
+<h3>Streaming Talker (~10 ms First Frame) &amp; Async Agent Delegation</h3>
+
+<p>The <strong>Talker</strong> is initialized from <code>Qwen3-TTS-12Hz-1.7B-Base</code> (28 layers, <code>hidden_size=2048</code>, GQA with 16 query heads and 8 KV heads, 16 RVQ codebooks) and trained in three stages: ~5M hours of speech pre-training, ~10,000 hours of instruction/dialect/paralinguistic mid-training plus ~1,000 hours of long-form speech, and ~100 hours of target-speaker post-training. Rather than repeatedly invoking a 5-layer code predictor per codebook, it uses <strong>Codebook Multi-Token Prediction (MTP)</strong>: 4 shared layers run once per frame, followed by 15 codebook-specific layers with cross-frame causal attention, feeding an 8-layer sliding-window (<code>sliding_window=72</code>) waveform decoder with upsample rates <code>[8, 5, 4, 3]</code>. That produces <strong>24 kHz mono audio in 80 ms frames</strong> (1,920 samples/frame) with roughly <strong>10 ms first-frame synthesis latency</strong>, plus promptable control over pitch, speaking rate, loudness, 8 emotions, 11 paralinguistic cues (laughter, sighing, pausing, etc.), and 9 Chinese dialects.</p>
+
+<p>For tasks that take longer than a turn — web search, deep reasoning, or desktop GUI control via <strong>Agent-Venus</strong> — the Thinker decouples conversation from execution. It gives a brief spoken acknowledgment, then emits a request wrapped in <code>&lt;delegation&gt;...&lt;/delegation&gt;</code> tags. The runtime keeps raw tags out of the Talker's audio stream, dispatches validated requests to an external backend (such as <code>Qwen3.5-9B</code>, <code>DeepSeek4.1-Flash</code>, or <code>Ling3.2-Flash</code>), and injects the result summary alongside a later audio chunk so you can keep talking or redirect the task mid-flight. The underlying tool-schema and calling patterns mirror those covered in <a href="/view/agentic-ai/prompting-and-function-calling">Prompting and Function Calling</a>.</p>
+
+<h2>Verified Benchmarks (With Context)</h2>
+
+<p>All metrics below come directly from the authors' technical report (<a href="https://arxiv.org/abs/2612.44721" target="_blank" rel="noopener">arXiv:2612.44721</a>). As of December 30, 2026, independent third-party leaderboard runs for LLaDA3.0-Live are not yet published, so every row is labeled <strong>Vendor-reported</strong>.</p>
+
+<table>
+  <thead>
+    <tr>
+      <th>Benchmark</th>
+      <th>LLaDA3.0-Live<br>(7.9B/1.3B MoE, Open)</th>
+      <th>AmphionLive 9B<br>(Open)</th>
+      <th>GPT-Realtime /<br>GPT-Realtime-2 (Closed)</th>
+      <th>Qwen-Audio-3.1-<br>Realtime (Closed)</th>
+      <th>Source</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>Conversational Dynamics</strong><br>(AA Index protocol, /100)</td>
+      <td><strong>94.3</strong> (Pause 0.92, Turn 0.97, Int. 0.91, Back. 0.97)</td>
+      <td>87.2</td>
+      <td>93.9 (GPT-Realtime)</td>
+      <td>—</td>
+      <td>Vendor-reported (arXiv:2612.44721, Table 8)</td>
+    </tr>
+    <tr>
+      <td><strong>Turn-Taking Latency</strong><br>(FDB v1.0, lower is better)</td>
+      <td><strong>0.73 s</strong></td>
+      <td>1.00 s</td>
+      <td>1.20 s (GPT-Live)</td>
+      <td>1.24 s</td>
+      <td>Vendor-reported (arXiv:2612.44721, Sec 6.3.2)</td>
+    </tr>
+    <tr>
+      <td><strong>Interruption Stop / Reply</strong><br>(FDB v1.5, lower is better)</td>
+      <td><strong>0.60 s stop / 0.99 s reply</strong></td>
+      <td>0.23 s slower reply</td>
+      <td>—</td>
+      <td><strong>0.41 s</strong> stop / 1.40 s reply</td>
+      <td>Vendor-reported (arXiv:2612.44721, Sec 6.3.2)</td>
+    </tr>
+    <tr>
+      <td><strong>Task Delegation Pass@1</strong><br>(FDB v3)</td>
+      <td><strong>53.0%</strong> (Tool F1 92.6–93.8%, Arg 59.0–60.5%)</td>
+      <td>52.0%</td>
+      <td><strong>60.0%</strong> (Tool F1 87.6%, Arg 68.0%)</td>
+      <td>49.0%</td>
+      <td>Vendor-reported (arXiv:2612.44721, Table 10)</td>
+    </tr>
+    <tr>
+      <td><strong>Multi-Turn Tool Use</strong><br>(<code>τ</code>-Voice, half-duplex Pass@1)</td>
+      <td>18.6% (Retail 5.4%, Airline 31.3%, Telecom 27.6%)</td>
+      <td>23.4%</td>
+      <td>43.8% (GPT-Realtime-2)</td>
+      <td><strong>82.0%</strong></td>
+      <td>Vendor-reported (arXiv:2612.44721, Table 9)</td>
+    </tr>
+    <tr>
+      <td><strong>Seed-TTS-Eval CER / WER</strong><br>(lower is better)</td>
+      <td><strong>1.10% / 1.56%</strong> (streaming)</td>
+      <td>—</td>
+      <td>2.80% / 1.93% (GPT-Realtime-2)</td>
+      <td>—</td>
+      <td>Vendor-reported (arXiv:2612.44721, Table 6)</td>
+    </tr>
+    <tr>
+      <td><strong>TTS Robustness CER / UTMOSv2</strong></td>
+      <td><strong>1.67%</strong> / <strong>3.47</strong></td>
+      <td>—</td>
+      <td>5.31% / 3.32 (GPT-Realtime-2)</td>
+      <td>—</td>
+      <td>Vendor-reported (arXiv:2612.44721, Table 6)</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Additional context from the paper matters just as much as the bolded cells. On <code>MMAU</code> audio understanding, LLaDA3.0-Live posts <strong>78.90</strong> (vs. 76.90 for MiniCPM-o 4.5 and 63.60 for AmphionLive 9B), with <strong>98.10</strong> on Big Bench Audio (<code>BBA</code>), <strong>1.55% / 3.43%</strong> WER on LibriSpeech clean/other, and <strong>1.39%</strong> CER on AISHELL-1. On the speech instruction-following suite (Table 7), it hits 100% on pitch, speaking rate, and emotion, 99.33% on loudness, 83.82% on nonverbal cues, and drops sharply to <strong>58.40% on dialect control</strong>. Also note three evaluation caveats: hosted API latencies exclude measured network round-trip time; FDB v3 exposes a wide gap between picking the right tool (92.6%–93.8% F1) and extracting exact spoken arguments (59.0%–60.5%); and the <code>Self-spec</code> vs. <code>AR</code> ablation mixes S3's extra 100B tokens with the decoding strategy (general audio rose 69.22 → 73.61, AA Conversational Dynamics 91.40 → 94.30, FDB v3 Pass@1 50.00% → 53.00%, while text-centric scores stayed flat at 56.95 vs. 56.86).</p>
+
+<h2>Pricing, Compute &amp; Self-Hosting Economics</h2>
+
+<p>There is <strong>no official commercial hosted API pricing</strong> for LLaDA3.0-Live at launch (<code>Undisclosed</code>) — the economics are entirely self-hosting compute under Apache 2.0. Based on the Hugging Face repository file sizes, the BF16 safetensors weights total <strong>~20.54 GB</strong>: <code>thinker/model.safetensors</code> is <strong>15.91 GB</strong> (<code>17,084,573,056</code> bytes) and <code>talker/model.safetensors</code> is <strong>4.63 GB</strong> (<code>4,974,588,948</code> bytes), before KV/recurrent caches, audio buffers, and framework overhead.</p>
+
+<ul>
+  <li><strong>Single-stream local setup:</strong> Linux, Python 3.12, Transformers 5.2, and a single BF16-capable CUDA GPU with 24 GB+ VRAM can share the Thinker and Talker for a live demo. The standalone Talker can also run on CPU.</li>
+  <li><strong>Concurrent serving:</strong> For multi-user voice calls, the official <a href="https://github.com/inclusionAI/LLaDA3.0-Live" target="_blank" rel="noopener">SGLang / SGLang-Omni cookbook</a> places Thinker and Talker on two separate GPUs (8 Talker synthesis slots by default).</li>
+  <li><strong>Throughput benchmark (vendor-reported):</strong> On a single NVIDIA H20-3e GPU (batch size 1, concurrency 1, without SGLang), LLaDA3.0-Live achieved <strong>129.34 TPS</strong> at <strong>54.97 ms</strong> p95 TTFT without CUDA Graph, jumping to <strong>426.33 TPS</strong> at <strong>57.52 ms</strong> p95 TTFT with CUDA Graph (3.30× speedup, and 5.21× Step-Audio2-mini's 81.76 TPS under the same test).</li>
+  <li><strong>Quantization &amp; security note:</strong> No official FP8 or INT4 quantized checkpoints ship in the repo at launch. Loading requires <code>trust_remote_code=True</code> and pinned, matched revisions of <code>thinker/</code>, <code>talker/</code>, and <code>router/</code> — review the custom Python files before running in production.</li>
+</ul>
+
+<h2>Practical Verdict: Who Should Use It?</h2>
+
+<p><strong>Strong fit:</strong> Developers building <strong>bilingual (Chinese/English) low-latency voice frontends</strong> who want natural interruption handling, expressive streaming speech under Apache 2.0, and the freedom to pair a lightweight 1.3B-active voice interface with a stronger backend LLM (like <code>DeepSeek4.1-Flash</code> or <code>Qwen3.5-9B</code>) or a computer-use agent like Agent-Venus.</p>
+
+<p><strong>Poor fit (for now):</strong> Strict multi-turn enterprise customer-support automation where <code>τ-Voice</code>-style policy compliance dominates — LLaDA3.0-Live scored <strong>18.6% overall</strong> and just <strong>5.4% in retail</strong>, well behind closed-source <code>Qwen-Audio-3.1-Realtime</code> (82.0%) and <code>GPT-Realtime-2</code> (43.8%). It also isn't built for non-ZH/EN primary deployments or camera/screen-grounded voice tasks (the frontend is audio-only today).</p>
+
+<p><strong>Documented limitations to plan around:</strong> As noted in the model card and Section 7 of the paper, the model can mishear names and numbers, mispronounce words, or misfire interruptions; dialect control succeeds only 58.40% of the time; and you must validate delegated tool arguments, require user authorization for side effects, and strip raw <code>&lt;delegation&gt;</code> tags before sending text to the Talker.</p>
+
+<h2>Go Deeper: Free Study Notes Behind This Architecture</h2>
+
+<ul>
+  <li><a href="/view/large-language-models-for-generative-ai/mixture-of-experts-rope-and-llm-inference-and-decoding">Mixture of Experts, RoPE, and LLM Inference and Decoding</a> — How sparse expert routing, Rotary Positional Embeddings, and autoregressive decoding work in modern MoE LLMs like LLaDA3.0-Live's Thinker.</li>
+  <li><a href="/view/large-language-models-for-generative-ai/inference-optimization-kv-cache-attention-variants-and-quantization">Inference Optimization: KV Cache, Attention Variants, and Quantization</a> — Exact KV-cache sizing math and attention trade-offs across MQA, GQA (Talker), and MLA (Thinker).</li>
+  <li><a href="/view/large-language-models-for-generative-ai/temperature-inference-efficiency-and-speculative-decoding">Temperature, Inference Efficiency and Speculative Decoding</a> — Why LLM decoding is memory-bandwidth bound and how speculative draft-and-verify loops cut sequential passes.</li>
+  <li><a href="/view/agentic-ai/prompting-and-function-calling">Prompting and Function Calling</a> — Core patterns for structured tool schemas and function-calling loops behind asynchronous voice delegation.</li>
+  <li><a href="/subject/conversational-ai">Conversational AI (Subject Hub)</a> — Stateful system design, context assembly, KV caching, and tool-integrated dialogue architectures.</li>
+  <li><a href="/revise/agentic-ai">Agentic AI — Exam-Hall Revision Sheet</a> — Rapid fact sheet covering agent workflows, tool calling, multi-agent coordination, and production guardrails.</li>
+</ul>
+
+<p>Want to explore the rest of the stack from systems programming to deep reinforcement learning? Browse all 40+ structured CS &amp; AI subjects on <a href="/">BitsNotes</a>.</p>
+
+<h2>Primary Sources</h2>
+
+<ul>
+  <li><a href="https://arxiv.org/abs/2612.44721" target="_blank" rel="noopener">Technical Report — LLaDA3.0-Live: Listening, Speaking, and Delegating in Real-Time Full Duplex (arXiv:2612.44721)</a></li>
+  <li><a href="https://www.inclusion-ai.org/LLaDA-Research/blog/llada3-live/" target="_blank" rel="noopener">Official Launch Blog — Introducing LLaDA3.0-Live (Inclusion AI)</a></li>
+  <li><a href="https://huggingface.co/inclusionAI/LLaDA3.0-Live" target="_blank" rel="noopener">Hugging Face Weights, README &amp; Configs — inclusionAI/LLaDA3.0-Live</a></li>
+  <li><a href="https://github.com/inclusionAI/LLaDA3.0-Live" target="_blank" rel="noopener">GitHub Repository &amp; SGLang / Transformers Cookbooks — inclusionAI/LLaDA3.0-Live</a></li>
+  <li><a href="https://modelscope.cn/models/inclusionAI/LLaDA3.0-Live" target="_blank" rel="noopener">ModelScope Checkpoint Mirror — inclusionAI/LLaDA3.0-Live</a></li>
+</ul>
+
+<p><em>Last verified: 2026-12-30. Specs, benchmarks, and deployment tooling may change after publication.</em></p>
