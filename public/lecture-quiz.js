@@ -126,6 +126,7 @@
       });
 
       if (scoreVal) scoreVal.textContent = String(correctCount);
+      if (mistakesCountEl) mistakesCountEl.textContent = String(wrongIndices.length);
       if (progressFill) {
         progressFill.style.width = (total > 0 ? Math.round((done / total) * 100) : 0) + '%';
       }
